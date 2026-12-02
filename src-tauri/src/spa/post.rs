@@ -274,11 +274,12 @@ pub fn corrected_fsc(h1: &[f32], h2: &[f32], masked: &dyn Fn(&[f32]) -> Vec<f32>
                 // shells of both curves: what the halves share beyond it
                 // shows only where they agree better than the randomised.
                 if n >= t { 0.0 } else { t }
-            } else if n >= MASK_ONLY {
+            } else if n >= MASK_ONLY || n >= t {
                 // The halves with random phases agree this well only through
                 // the mask itself (nothing of the map is left in these
                 // shells): no evidence either way, and the ratio would blow
-                // up (−1.6 in an STA average at 7.6 Å voxels).
+                // up (−1.6 in an STA average at 7.6 Å voxels); nor where
+                // they agree as well as the real ones.
                 0.0
             } else {
                 ((t - n) / (1.0 - n)).clamp(-1.0, 1.0)
