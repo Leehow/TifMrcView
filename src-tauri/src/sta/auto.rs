@@ -234,12 +234,27 @@ pub fn raw_of_look(path: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// A tomogram our processing made from another (named `…_n2n`, `…_deconv`,
+/// `…_wedge`, `…_look`) with no dataset to say which: averaging it would
+/// average the processed map (and judge its resolution) instead of the data.
+fn processed_alone(path: &str) -> bool {
+    let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let processed = stem.split('_').any(|w| ["n2n", "deconv", "wedge", "look", "denoised"].contains(&w));
+    processed && dataset_of(path).is_none()
+}
+
 /// The inputs as tomograms to average: a look companion becomes its
 /// tomogram (averages are never made from the look file), repeats go.
 pub fn raw_inputs(inputs: &[String]) -> Result<Vec<String>> {
     let mut out: Vec<String> = vec![];
     for i in inputs {
         let r = raw_of_look(i)?.unwrap_or_else(|| i.clone());
+        if processed_alone(&r) {
+            bail!(
+                "{} 是处理过的断层图（降噪 / 反卷积 / 去缺失楔），只适合用来标注；平均和分辨率要用原始断层图和倾转图，但它旁边没有数据集（*.tomo.json），找不到原始数据。请在三维重构的项目文件夹里打开它（远程的请通过 SSH 打开，程序会先取回原始数据）",
+                Path::new(&r).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(r.clone())
+            );
+        }
         if !out.contains(&r) {
             out.push(r);
         }
@@ -1334,5 +1349,19 @@ mod tests {
         assert_eq!(default_out(&p("07_sart3.mrc")), dir.join("07_sart3_sta"));
         assert_eq!(dataset_of(&p("06_sart3.mrc")).unwrap().stack, dir.join("06.mrc").to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod processed_tests {
+    #[test]
+    fn a_processed_tomogram_without_its_dataset_is_not_averaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n).to_string_lossy().into_owned();
+        std::fs::write(p("a_sart3_b4_flip_wedge_deconv.mrc"), b"").unwrap();
+        std::fs::write(p("a_sart3_b4_flip.mrc"), b"").unwrap();
+        let e = super::raw_inputs(&[p("a_sart3_b4_flip_wedge_deconv.mrc")]).unwrap_err().to_string();
+        assert!(e.contains("原始断层图"), "{e}");
+        assert_eq!(super::raw_inputs(&[p("a_sart3_b4_flip.mrc")]).unwrap(), [p("a_sart3_b4_flip.mrc")]);
     }
 }

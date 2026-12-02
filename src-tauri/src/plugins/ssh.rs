@@ -20,6 +20,8 @@ mod processing;
 pub use processing::set_engine_urls;
 #[path = "ssh_tcp.rs"]
 mod tcp;
+#[path = "ssh_mirror.rs"]
+mod mirror;
 
 #[derive(Default)]
 pub struct Ssh {
@@ -325,7 +327,7 @@ impl Ssh {
             );
         }
         if conn.cancelled.load(Ordering::Relaxed)
-            && !["list", "download", "readText", "resolveMovie"].contains(&method)
+            && !["list", "download", "readText", "resolveMovie", "mirror"].contains(&method)
         {
             bail!("操作已取消");
         }
@@ -334,6 +336,14 @@ impl Ssh {
             .realpath(Path::new(text(args, "path")?))
             .context("无法访问路径，请检查路径及读取权限")?;
         match method {
+            "mirror" => mirror::mirror(
+                &sftp,
+                &format!("{}:{}", conn.host, conn.port),
+                &remote,
+                Path::new(text(args, "local")?),
+                conn.cache.parent().context("缓存目录")?,
+                &mirror::Transfer { done: &conn.done, total: &conn.total, cancelled: &conn.cancelled },
+            ),
             "resolveMovie" => {
                 let name = text(args, "movie")?
                     .rsplit(['/', '\\'])

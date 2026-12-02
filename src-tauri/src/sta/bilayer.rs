@@ -477,7 +477,7 @@ pub fn run_ticked(ticked: &[(String, u16)], edits: &Edits, out: &str, progress: 
     let sources: Vec<Source> = inputs
         .iter()
         .map(|i| {
-            let tomogram = super::auto::raw_of_look(i)?.unwrap_or_else(|| i.clone());
+            let tomogram = super::auto::raw_inputs(std::slice::from_ref(i))?.remove(0);
             let dataset = super::auto::dataset_of(&tomogram);
             Ok(super::auto::resolve(i, tomogram, dataset, &|_| {}).source())
         })

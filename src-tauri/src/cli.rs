@@ -1652,6 +1652,7 @@ mod tests {
             fsc_other: None,
             views_refined: None,
             pattern: None,
+            symmetry: None,
             map: Some("o/average.mrc".into()),
             halves: None,
             table: None,

@@ -91,6 +91,7 @@
       <p id="sta-old" class="sta-old" hidden></p>
       <p id="sta-summary"></p>
       <p id="sta-used" class="dim"></p>
+      <p id="sta-sym" class="dim" hidden></p>
       <img id="sta-slices" class="ws-img" alt="平均结构的三个中心截面（XY、XZ、YZ）">
       <div id="sta-fsc"></div>
       <div class="al-row"><button id="sta-open" class="small primary">在查看器中打开</button><button id="sta-folder" class="small">打开结果文件夹</button><button id="sta-export" class="small" title="导出颗粒坐标和姿态到 RELION 5 (.star) 或 Dynamo (.tbl)">导出 STAR / TBL…</button></div>
@@ -134,8 +135,42 @@
   // project (nothing open, a tilt series, a movie), the tomograms 三维重构 made in its project folder are
   // listed, so what was just reconstructed is here to click open and mark on.
   const asItems = (l) => l.map((s) => ({ path: s.raw, name: s.name || name(s.raw), look: s.look || null, scale: s.lookScale, offset: s.lookOffset, open: !!s.open }));
+  // An image opened over SSH is cached on its own, without its dataset: averaging it would use the
+  // processed image itself with a guessed tilt range. Its dataset, full tomogram and tilt series are
+  // fetched into a local copy of the project first (the SSH plugin's mirror), and that copy is used.
+  const mirrored = new Map();
+  async function mirrorOf(path) {
+    const remote = ext.remoteFiles?.get(path);
+    const p = remote?.folder?.processing;
+    if (!remote || !p?.mirror) return path;
+    if (mirrored.has(path)) return mirrored.get(path);
+    const out = W.out;
+    let poll = 0;
+    const tick = async () => {
+      try {
+        const t = await p.transfer();
+        if (t?.total) setStatus(out, `正在从服务器取回原始断层图和倾转图（平均要用未处理的数据）… ${Math.round((100 * t.done) / t.total)}%`);
+      } catch (_) { /* keep going */ }
+      poll = setTimeout(tick, 700);
+    };
+    setStatus(out, "正在从服务器取回这张图的数据集、原始断层图和倾转图…");
+    poll = setTimeout(tick, 700);
+    try {
+      const r = await p.mirror(remote.remotePath, path);
+      mirrored.set(path, r.path);
+      setStatus(out, "");
+      // The viewer shows the copy from now on, so marks and labels are made where the average reads them.
+      if (S.info?.path === path) setTimeout(() => openPath(r.path), 0);
+      return r.path;
+    } catch (e) {
+      setStatus(out, `没能从服务器取回原始数据：${e}。平均会直接用这张处理过的图，结果不可靠`);
+      return path;
+    } finally {
+      clearTimeout(poll);
+    }
+  }
   async function listed() {
-    const open = S.info?.path;
+    const open = S.info?.path ? await mirrorOf(S.info.path) : S.info?.path;
     W.source = open && S.info.sizeZ >= 3 ? open : null;
     if (W.source) {
       try {
@@ -352,6 +387,7 @@
     const pt = r.pattern ? `。在膜${r.pattern.insideA < 0 ? "外" : "内"}侧 ${Math.round(Math.abs(r.pattern.insideA))} Å 处找到重复排列（行距 ${Math.round(r.pattern.rowsA)} Å${r.pattern.fold > 1 ? `，${r.pattern.fold} 重对称，颗粒中心已放在对称轴上${r.pattern.symmetric ? "，并按这个对称性做了平均" : ""}` : ""}），已按它对齐` : "";
     $("sta-summary").textContent = res + pt;
     $("sta-used").textContent = usedText(r.used);
+    symmetryNote(r);
     // A result read from the folder, not made in this session: say when it is from, until a new run ends.
     const old = $("sta-old");
     old.hidden = !r.old;
@@ -395,6 +431,35 @@
         st(out).kinds.set(which, { data: d, off: new Set() });
         if (out === W.out) renderKinds();
       }).catch(() => { /* no backend, or none saved */ });
+    }
+  }
+
+  // Averaged as C1: the point group its halves show (sta.json `symmetry`), offered for the next run.
+  function symmetryNote(r) {
+    const el = $("sta-sym"), sy = r.symmetry;
+    el.hidden = !sy;
+    if (!sy) return;
+    const n = sy.symmetry;
+    if (n === "C1") {
+      el.textContent = "自动识别对称性：把两半图互相转一转都对不上，看不出旋转对称，按 C1（无对称）就好";
+      return;
+    }
+    const k = Number(n.slice(1)) || 0;
+    const kept = (sy.folds || []).find((f) => f[0] === k);
+    const pct = kept ? `，半图 2 转 ${Math.round(360 / k)}° 后与半图 1 的吻合还保留 ${Math.round(Math.min(1, kept[1]) * 100)}%` : "";
+    if (sy.tiltDeg > 25) {
+      el.textContent = `自动识别对称性：两半图看起来有 ${n} 对称${pct}，但对称轴和颗粒的竖直方向（膜上的颗粒就是膜法线）差了 ${Math.round(sy.tiltDeg)}°，按 ${n} 平均要求轴是竖直的，所以没有替你选上；想试可以在高级选项里手动选 ${n}`;
+      return;
+    }
+    el.textContent = `自动识别对称性：像 ${n}${pct}。已在高级选项里替你选上 ${n}，再平均一次就按 ${n} 做；不对就改回 C1`;
+    const sel = $("sta-opt-sym");
+    if (![...sel.options].some((o) => o.value === n)) sel.add(new Option(n, n));
+    for (const o of sel.options) o.textContent = o.textContent.replace("（推荐）", "") + (o.value === n ? "（推荐）" : "");
+    // A fresh result only, and only over C1: a choice the user made stays.
+    if (!r.old && sel.value === "C1" && W.symOffered !== r.map) {
+      W.symOffered = r.map;
+      sel.value = n;
+      saveOptions();
     }
   }
 

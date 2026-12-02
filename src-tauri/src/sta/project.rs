@@ -203,6 +203,10 @@ pub struct Report {
     /// layers and aligned (`flat::lattice`). None where there was none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pattern: Option<Pattern>,
+    /// Averaged without symmetry (C1): the point group its halves show
+    /// (`spa::discover::symmetry_of_halves`), offered for the next run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symmetry: Option<crate::spa::discover::HalvesSymmetry>,
     pub map: Option<String>,
     pub halves: Option<[String; 2]>,
     pub table: Option<String>,
@@ -625,6 +629,7 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
         fsc_other: None,
         views_refined: None,
         pattern: None,
+        symmetry: None,
         map: None,
         halves: None,
         table: None,
@@ -762,10 +767,19 @@ fn save(report: &mut Report, sources: &[Source], cuts: &[Cut], out: &super::refi
     report.map = Some(file("average.mrc"));
     report.halves = Some([file("half1.mrc"), file("half2.mrc")]);
     report.table = Some(file("particles.csv"));
+    // Averaged as C1: does it look symmetric? Judged on the halves, offered
+    // for the next run (the user decides).
+    let turned = report.pattern.is_some_and(|p| p.symmetric && p.fold > 1);
+    if super::options::load(Path::new(out_dir)).symmetry == "C1" && !turned {
+        report.symmetry = crate::spa::discover::symmetry_of_halves(&out.halves[0], &out.halves[1], n, radius, SYMMETRY_MOST);
+    }
     report.ms = started.elapsed().as_millis();
     std::fs::write(file("sta.json"), serde_json::to_string_pretty(&report)?)?;
     Ok(())
 }
+
+/// The largest n tried when an average is checked for an n-fold axis.
+const SYMMETRY_MOST: usize = 8;
 
 /// Guinier fit of the sharpening: shells coarser than this (Å) are left out,
 /// because at low frequency the amplitudes follow the particle's shape and
@@ -2001,6 +2015,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
         fsc_other: None,
         views_refined: None,
         pattern,
+        symmetry: None,
         map: None,
         halves: None,
         table: None,
@@ -2269,6 +2284,7 @@ pub fn keep_kinds(sources: &[Source], dir: &str, keep: &[usize], progress: Progr
         fsc_other: None,
         views_refined: None,
         pattern: None,
+        symmetry: None,
         map: None,
         halves: None,
         table: None,
@@ -3645,6 +3661,7 @@ pub fn run_places(
         fsc_other: None,
         views_refined: None,
         pattern: None,
+        symmetry: None,
         map: None,
         halves: None,
         table: None,

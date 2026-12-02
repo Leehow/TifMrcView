@@ -409,6 +409,10 @@ TifMrcView.register({
           pickFolder: async (start,space)=>{check();return pickRemoteFolder(start,space);},
           call: request=>{check();return native('processing',{request});},
           engineProgress: ()=>native('engineProgress'),
+          // Averaging a remote image: its dataset, full tomogram and tilt series fetched into a local
+          // copy laid out like the project, so it goes back to the unprocessed data (ssh_mirror.rs).
+          mirror: async (path, local)=>{check();return native('mirror',{path,local});},
+          transfer: ()=>native('progress'),
           previewFile: async path=>{
             check();
             // Only the processed stacks requested by the Cryo-ET review use

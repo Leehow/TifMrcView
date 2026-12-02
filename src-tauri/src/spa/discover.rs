@@ -854,6 +854,134 @@ fn norm(a: [f64; 3]) -> [f64; 3] {
     [a[0] / l, a[1] / l, a[2] / l]
 }
 
+/// A point group read off an average's two independent halves: half 2
+/// turned about the axis must match half 1 nearly as well as unturned.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HalvesSymmetry {
+    /// "C1" when no turn passes.
+    pub symmetry: String,
+    /// The n-fold axis found (unit, map frame: x, y, z) and its angle to z, degrees.
+    pub axis: [f64; 3],
+    pub tilt_deg: f64,
+    /// Correlation of the halves unturned (inside the mask).
+    pub halves: f64,
+    /// Per n tried: how much of the halves' own agreement survives the
+    /// 360°/n turn, measured above the half-way turn (1 = all, 0 = none).
+    pub folds: Vec<(usize, f64)>,
+    /// The same for the 2-fold across the axis (Dn), when tested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub two_fold: Option<f64>,
+}
+
+/// A b³ map blurred by a Gaussian of `sigma` voxels (separable, zero outside).
+fn blur3(v: &[f32], b: usize, sigma: f64) -> Vec<f32> {
+    let r = (3.0 * sigma).ceil() as isize;
+    let k: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f64 / (2.0 * sigma * sigma)).exp() as f32).collect();
+    let sum: f32 = k.iter().sum();
+    let k: Vec<f32> = k.iter().map(|x| x / sum).collect();
+    let mut cur = v.to_vec();
+    for axis in 0..3 {
+        let stride = [1, b, b * b][axis];
+        let src = cur.clone();
+        cur.par_iter_mut().enumerate().for_each(|(i, o)| {
+            let pos = (i / stride) % b;
+            let mut acc = 0f32;
+            for (j, w) in k.iter().enumerate() {
+                let q = pos as isize + j as isize - r;
+                if q >= 0 && (q as usize) < b {
+                    acc += w * src[(i as isize + (j as isize - r) * stride as isize) as usize];
+                }
+            }
+            *o = acc;
+        });
+    }
+    cur
+}
+
+/// Share of the halves' agreement a turn must keep to count.
+const HALVES_PASS: f64 = 0.7;
+/// Least the halves must agree better unturned than turned half-way: a
+/// map that is all cylinder (a membrane disc, a ring) tells no n.
+const HALVES_SPREAD: f64 = 0.03;
+
+/// The rotational symmetry of an average from its halves (`b`³, masked to
+/// `radius` voxels). For each n the axis is `best_axis` on their sum; the
+/// test is half 1 against half 2 turned by 360°/n, against the half-way
+/// turn (a cylinder matches both; the map itself alone FSC cannot judge,
+/// since turning any map about an axis makes it agree with itself a lot).
+/// The largest n that passes wins; then a 2-fold across its axis (Dn).
+/// None when the halves do not agree enough to tell anything.
+pub fn symmetry_of_halves(h1: &[f32], h2: &[f32], b: usize, radius: f64, most: usize) -> Option<HalvesSymmetry> {
+    // `best_axis` resamples by FFT: a side that is not a power of two is
+    // padded (the halves are masked to the sphere, so with zeros).
+    let p = b.next_power_of_two().max(2);
+    let masked = |v: &[f32]| {
+        let mut v = v.to_vec();
+        super::volume::mask_sphere(&mut v, b, radius, 4.0);
+        if p == b {
+            return v;
+        }
+        let o = (p - b) / 2;
+        let mut out = vec![0f32; p * p * p];
+        for z in 0..b {
+            for y in 0..b {
+                let from = (z * b + y) * b;
+                let to = ((z + o) * p + y + o) * p + o;
+                out[to..to + b].copy_from_slice(&v[from..from + b]);
+            }
+        }
+        out
+    };
+    let b = p;
+    // Blurred a little first: turning resamples (trilinear), which smooths
+    // the noise and would make a turned half agree better than the unturned.
+    let (h1, h2) = (blur3(&masked(h1), p, 1.0), blur3(&masked(h2), p, 1.0));
+    let halves = corr3(&h1, &h2);
+    if !(halves >= 0.2) {
+        return None;
+    }
+    let sum: Vec<f32> = h1.iter().zip(&h2).map(|(a, c)| a + c).collect();
+    let share = |base: f64, at: f64, half_way: f64| {
+        let spread = base - half_way;
+        if spread < HALVES_SPREAD { 0.0 } else { ((at - half_way) / spread).clamp(-1.0, 1.5) }
+    };
+    let mut folds = vec![];
+    let mut best: Option<(usize, [f64; 3])> = None;
+    for n in 2..=most.max(2) {
+        check_cancel().ok()?;
+        let (axis, _, _) = best_axis(&sum, b, n);
+        let turn = |deg: f64| corr3(&h1, &sample_by(&h2, b, &rot(axis, deg), [0.0; 3]));
+        // Every turn of the group must match (k·360°/n, k up to n/2), not
+        // only the first: broad blobs at low resolution let a 51° turn pass
+        // for a 60° one, never 154° for 180°.
+        let at = (1..=n / 2).map(|k| turn(360.0 * k as f64 / n as f64)).fold(f64::MAX, f64::min);
+        let half_way = turn(180.0 / n as f64);
+        let s = share(halves, at, half_way);
+        eprintln!("halves C{n}: unturned {halves:.3}, turned {at:.3}, half-way {half_way:.3} → {s:.2}");
+        folds.push((n, s));
+        if s >= HALVES_PASS {
+            best = Some((n, axis));
+        }
+    }
+    let Some((n, axis)) = best else {
+        let axis = [0.0, 0.0, 1.0];
+        return Some(HalvesSymmetry { symmetry: "C1".into(), axis, tilt_deg: 0.0, halves, folds, two_fold: None });
+    };
+    let tilt_deg = axis[2].abs().min(1.0).acos().to_degrees();
+    // Dn: a 2-fold across the axis, every 180°/n; half-way between two is
+    // the control.
+    let (a1, a2, sa) = (align_axis(&h1, b, axis), align_axis(&h2, b, axis), align_axis(&sum, b, axis));
+    let base = corr3(&a1, &a2);
+    let two_fold = dihedral_candidate(&sa, b, n).map(|(phi, dz, _, _)| {
+        let at = corr3(&a1, &turned(&a2, b, phi, dz, false));
+        let half_way = corr3(&a1, &turned(&a2, b, phi + 90.0 / n as f64, dz, false));
+        share(base, at, half_way)
+    });
+    let symmetry = if two_fold.is_some_and(|s| s >= HALVES_PASS) { format!("D{n}") } else { format!("C{n}") };
+    Some(HalvesSymmetry { symmetry, axis, tilt_deg, halves, folds, two_fold })
+}
+
 /// The map turned so that `axis` points along z.
 pub fn align_axis(v: &[f32], b: usize, axis: [f64; 3]) -> Vec<f32> {
     let z = [0.0, 0.0, 1.0];
@@ -866,4 +994,68 @@ pub fn align_axis(v: &[f32], b: usize, axis: [f64; 3]) -> Vec<f32> {
     // R takes axis to z; out(p) = v(Rᵀ p).
     let r = rot(norm(k), angle);
     sample_by(v, b, &transpose(&r), [0.0; 3])
+}
+
+#[cfg(test)]
+mod halves_tests {
+    use super::symmetry_of_halves;
+    use crate::spa::Rng;
+
+    /// Halves of a map: blobs at `at` (voxels from the centre), a membrane
+    /// slab below them, each half with its own noise.
+    fn halves(b: usize, at: &[[f64; 3]], seed: u64) -> (Vec<f32>, Vec<f32>) {
+        let c = b as f64 / 2.0;
+        let mut v = vec![0f32; b * b * b];
+        for z in 0..b {
+            for y in 0..b {
+                for x in 0..b {
+                    let p = [x as f64 - c, y as f64 - c, z as f64 - c];
+                    let mut s = if (p[2] + 7.0).abs() < 2.0 { 0.6 } else { 0.0 };
+                    for a in at {
+                        let d2 = (0..3).map(|i| (p[i] - a[i]).powi(2)).sum::<f64>();
+                        s += (-d2 / (2.0 * 2.2 * 2.2)).exp();
+                    }
+                    v[(z * b + y) * b + x] = s as f32;
+                }
+            }
+        }
+        let mut r = Rng(seed);
+        let mut noisy = |v: &[f32]| v.iter().map(|x| x + 0.25 * r.gauss() as f32).collect::<Vec<f32>>();
+        (noisy(&v), noisy(&v))
+    }
+
+    fn ring(n: usize, phase: f64) -> Vec<[f64; 3]> {
+        (0..n).map(|k| {
+            let t = (phase + 360.0 * k as f64 / n as f64).to_radians();
+            [9.0 * t.cos(), 9.0 * t.sin(), (k % 2) as f64 * 0.0 + 1.0]
+        }).collect()
+    }
+
+    #[test]
+    fn the_fold_of_an_average_is_read_off_its_halves() {
+        let b = 40;
+        for (n, want) in [(6, "C6"), (4, "C4"), (3, "C3")] {
+            let mut at = ring(n, 10.0);
+            // A part off the axis that every copy has: like a protein's arm.
+            at.extend(ring(n, 35.0).into_iter().map(|p| [0.6 * p[0], 0.6 * p[1], p[2] + 5.0]));
+            let (h1, h2) = halves(b, &at, 7 + n as u64);
+            let s = symmetry_of_halves(&h1, &h2, b, 17.0, 8).unwrap();
+            eprintln!("{n}: {} {:?} tilt {:.1}", s.symmetry, s.folds, s.tilt_deg);
+            assert_eq!(s.symmetry, want);
+            assert!(s.tilt_deg < 6.0, "{}", s.tilt_deg);
+        }
+        // Blobs anywhere: no axis.
+        let mut r = Rng(3);
+        let at: Vec<[f64; 3]> = (0..7).map(|_| [r.unit() * 18.0 - 9.0, r.unit() * 18.0 - 9.0, r.unit() * 10.0 - 4.0]).collect();
+        let (h1, h2) = halves(b, &at, 5);
+        let s = symmetry_of_halves(&h1, &h2, b, 17.0, 8).unwrap();
+        eprintln!("none: {} {:?}", s.symmetry, s.folds);
+        assert_eq!(s.symmetry, "C1");
+        // A membrane with a ring on it (turning makes rings): no n either.
+        let at: Vec<[f64; 3]> = (0..72).map(|k| { let t = (5.0 * k as f64).to_radians(); [9.0 * t.cos(), 9.0 * t.sin(), 1.0] }).collect();
+        let (h1, h2) = halves(b, &at, 9);
+        let s = symmetry_of_halves(&h1, &h2, b, 17.0, 8).unwrap();
+        eprintln!("ring: {} {:?}", s.symmetry, s.folds);
+        assert_eq!(s.symmetry, "C1");
+    }
 }
