@@ -448,7 +448,9 @@
     const kept = (sy.folds || []).find((f) => f[0] === k);
     const pct = kept ? `，半图 2 转 ${Math.round(360 / k)}° 后与半图 1 的吻合还保留 ${Math.round(Math.min(1, kept[1]) * 100)}%` : "";
     if (sy.tiltDeg > 25) {
-      el.textContent = `自动识别对称性：两半图看起来有 ${n} 对称${pct}，但对称轴和颗粒的竖直方向（膜上的颗粒就是膜法线）差了 ${Math.round(sy.tiltDeg)}°，按 ${n} 平均要求轴是竖直的，所以没有替你选上；想试可以在高级选项里手动选 ${n}`;
+      // Averaging with a symmetry turns about the particle's upright axis (the membrane normal for marks on
+      // membranes); an axis lying across it is most often the membrane itself, which looks the same turned over.
+      el.textContent = `自动识别对称性：绕颗粒的竖直方向（膜上的颗粒就是膜法线）看不出旋转对称，按 C1 就好（横着的方向上像 ${n}，多半是膜本身造成的）`;
       return;
     }
     el.textContent = `自动识别对称性：像 ${n}${pct}。已在高级选项里替你选上 ${n}，再平均一次就按 ${n} 做；不对就改回 C1`;
