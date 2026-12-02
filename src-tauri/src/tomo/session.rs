@@ -166,7 +166,7 @@ pub fn scan(folder: &str) -> Result<Session> {
         let name = series_name(f);
         if stacks.contains_key(&name) {continue;}
         if series.iter().any(|s|s.name==name){bail!("存在多个同名采集记录 {name}，请缩小到一个采集目录，避免混合不同序列");}
-        let doc=match std::fs::read_to_string(f).map_err(anyhow::Error::from).and_then(|t|crate::motion::series::parse(&t)){Ok(d)=>d,Err(e)=>{warnings.push(format!("{}：{e}",f.display()));continue}};
+        let doc=match crate::text_file::read(f).map_err(anyhow::Error::from).and_then(|t|crate::motion::series::parse(&t)){Ok(d)=>d,Err(e)=>{warnings.push(format!("{}：{e}",f.display()));continue}};
         let movies = doc.views.iter().filter(|v| crate::motion::series::resolve(f, &v.movie, None).is_some()).count();
         let stack = crate::project_dirs::motion_output(&text(&root.join(format!("{name}.mrc"))));
         let state = std::fs::read(format!("{stack}.motion-series.json")).ok().and_then(|b| serde_json::from_slice::<crate::motion::series::SeriesResult>(&b).ok()).filter(|r| Path::new(&r.mdoc).file_name() == f.file_name());

@@ -142,7 +142,7 @@ pub fn metadata(path: &str, nz: usize) -> Result<Metadata> {
     }
     for f in candidates {
         if f.exists() {
-            m = parse_mdoc(&std::fs::read_to_string(f)?)?;
+            m = parse_mdoc(&crate::text_file::read(f)?)?;
             break;
         }
     }

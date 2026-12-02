@@ -33,7 +33,7 @@ pub struct Piece {
 /// from the `.mdoc` or the extended header.
 fn coordinates(path: &Path, mrc: &MrcSource) -> Option<(Vec<[i64; 3]>, &'static str)> {
     let n = mrc.stack_depth();
-    let mdoc = std::fs::read_to_string(format!("{}.mdoc", path.display())).ok();
+    let mdoc = crate::text_file::read(format!("{}.mdoc", path.display())).ok();
     if let Some(c) = mdoc.as_deref().and_then(|t| from_mdoc(t, n)) {
         return Some((c, ".mdoc"));
     }

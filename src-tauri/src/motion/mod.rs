@@ -255,7 +255,7 @@ pub fn run(
         None
     };
     if let Some(mdoc) = req.mdoc.as_ref().or(automatic_mdoc.as_ref()) {
-        let doc = series::parse(&std::fs::read_to_string(mdoc)?)?;
+        let doc = series::parse(&crate::text_file::read(mdoc)?)?;
         if let Some((view, pre)) = doc.for_movie(&path) {
             if p.pixel_a.is_none() {
                 p.pixel_a = view.pixel_a.or(doc.pixel_a);

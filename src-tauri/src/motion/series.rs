@@ -244,7 +244,7 @@ pub fn find_mdoc(movie: &str) -> Option<String> {
             {
                 continue;
             }
-            if std::fs::read_to_string(&p)
+            if crate::text_file::read(&p)
                 .ok()
                 .and_then(|s| parse(&s).ok())
                 .is_some_and(|d| d.for_movie(movie).is_some())
@@ -381,7 +381,7 @@ pub fn run(
 ) -> Result<SeriesResult> {
     req.params.validate()?;
     let _index=if crate::acquisition::active().is_none(){req.folder.as_deref().map(|root|crate::acquisition::scope(Path::new(root))).transpose()?}else{None};
-    let doc = parse(&std::fs::read_to_string(&req.mdoc)?)?;
+    let doc = parse(&crate::text_file::read(&req.mdoc)?)?;
     if req.params.gain_path.is_none() && crate::acquisition::active().is_some_and(|i|i.gains().len()>1){bail!("检索到多个增益参考，请缩小采集范围或明确指定 gain，不能自动选取第一个");}
     let mut req = req.clone();
     let mut found_gain = None;
@@ -725,7 +725,7 @@ pub fn run(
     }
     d.aligned = None;
     d.tomograms.clear();
-    d.axis_hint = crate::tomo::geometry::parse_mdoc(&std::fs::read_to_string(&req.mdoc)?).ok().and_then(|m| m.axis);
+    d.axis_hint = crate::tomo::geometry::parse_mdoc(&crate::text_file::read(&req.mdoc)?).ok().and_then(|m| m.axis);
     if let Some(kv) = doc.kv {
         d.optics.kv = kv;
     }

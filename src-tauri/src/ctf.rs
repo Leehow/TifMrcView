@@ -827,7 +827,7 @@ pub fn fit_stack(img: &Arc<OpenImage>, req: &StackReq, progress: &(dyn Fn(usize,
 pub fn tilt_angles(path: &str, nz: usize) -> Option<Vec<f64>> {
     let p = std::path::Path::new(path);
     let read = |f: &std::path::Path| -> Option<Vec<f64>> {
-        let text = std::fs::read_to_string(f).ok()?;
+        let text = crate::text_file::read(f).ok()?;
         let t: Vec<f64> = text.split_whitespace().map(|v| v.parse().ok()).collect::<Option<_>>()?;
         (t.len() == nz).then_some(t)
     };

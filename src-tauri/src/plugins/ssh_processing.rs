@@ -134,8 +134,9 @@ fn exec(s: &Session, cmd: &str, input: &[u8]) -> Result<Vec<u8>> {
     let mut out = vec![];
     (&mut c).take(8 * 1024 * 1024 + 1).read_to_end(&mut out)?;
     ensure!(out.len() <= 8 * 1024 * 1024, "远程响应超过限制");
-    let mut err = String::new();
-    c.stderr().take(8192).read_to_string(&mut err)?;
+    let mut err = vec![];
+    c.stderr().take(8192).read_to_end(&mut err)?;
+    let err = String::from_utf8_lossy(&err);
     c.wait_close()?;
     ensure!(
         c.exit_status()? == 0,

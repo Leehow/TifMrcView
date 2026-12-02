@@ -27,8 +27,9 @@ fn command(session: &Session, cmd: &str, input: &[u8], limit: u64) -> Result<Vec
         let _ = c.close();
         bail!("远程预览返回过大");
     }
-    let mut error = String::new();
-    c.stderr().take(4096).read_to_string(&mut error)?;
+    let mut error = vec![];
+    c.stderr().take(4096).read_to_end(&mut error)?;
+    let error = String::from_utf8_lossy(&error);
     c.wait_close()?;
     ensure!(c.exit_status()? == 0, "远程预览不可用：{}", error.trim());
     Ok(output)

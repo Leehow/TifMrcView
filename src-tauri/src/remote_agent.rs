@@ -420,7 +420,7 @@ fn worker(id: &str) -> Result<Value> {
                 continue;
             }
             if let Some(mdoc) = &series.mdoc {
-                let doc = crate::motion::series::parse(&fs::read_to_string(mdoc)?)?;
+                let doc = crate::motion::series::parse(&crate::text_file::read(mdoc)?)?;
                 let [w, h] = doc.image_size.unwrap_or([4096, 4096]);
                 estimated = estimated.saturating_add(
                     (w as u64)

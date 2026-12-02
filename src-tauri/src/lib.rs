@@ -4,6 +4,7 @@ mod android;
 mod assoc;
 pub mod align;
 pub mod ctf;
+pub mod text_file;
 pub mod denoise;
 mod denoise_nad;
 mod nad_eed;
