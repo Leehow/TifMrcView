@@ -2047,7 +2047,10 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
             for (fine_n, fine_voxel) in finer_tilt_grids(sources, n, final_voxel, size_a) {
                 check_cancel()?;
                 let Ok(fine) = from_tilts(sources, &cuts, &out.poses, fine_n, fine_voxel, size_a, &tilt_sym, None, false, progress) else { break };
-                let (now, then) = (strength(&fine.fsc, fine_voxel), strength(&out.fsc, final_voxel));
+                // Judged on the FSC corrected for the mask: in a box four
+                // times the particle the soft mask's edge alone makes the
+                // halves agree out to twice the resolution they share.
+                let (now, then) = (honest_strength(&fine, fine_voxel, size_a), honest_strength(&out, final_voxel, size_a));
                 eprintln!("sta: average from the tilt images at {fine_voxel:.2} Å ({fine_n}³): strength {now:.5} against {then:.5} at {final_voxel:.2} Å");
                 if now < then {
                     break;
@@ -2073,6 +2076,19 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
     }
     save(&mut report, sources, &cuts, &out, out_dir, size_a, final_voxel, started)?;
     Ok(report)
+}
+
+/// `strength` of an average's halves by the FSC `save` reports (masked to
+/// the particle, corrected for the mask by randomised phases).
+fn honest_strength(a: &super::refine::Aligned, voxel_a: f64, size_a: f64) -> f64 {
+    let n = (a.map.len() as f64).cbrt().round() as usize;
+    let radius = (0.5 * size_a / voxel_a + 2.0).min(n as f64 / 2.0 - 3.0) + 2.0;
+    let masked = |v: &[f32]| {
+        let mut v = v.to_vec();
+        crate::spa::volume::mask_sphere(&mut v, n, radius, 6.0);
+        v
+    };
+    strength(&crate::spa::post::corrected_fsc(&a.halves[0], &a.halves[1], &masked, n), voxel_a)
 }
 
 /// Finer grids to average the tilt images on, coarse to fine: the voxel
