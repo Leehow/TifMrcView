@@ -2039,15 +2039,25 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
             if better {
                 out = tilted;
                 live(&out.map);
-                if super::refine::extent(&out.fsc) >= 0.8 * (n / 2) as f64 {
-                    if let Ok(finer_t) = from_tilts(sources, &cuts, &out.poses, 2 * n, final_voxel / 2.0, size_a, &tilt_sym, None, false, progress) {
-                        if strength(&finer_t.fsc, final_voxel / 2.0) >= strength(&out.fsc, final_voxel) {
-                            out = finer_t;
-                            final_voxel /= 2.0;
-                            live(&out.map);
-                        }
-                    }
+            }
+            // The tilt images are finer than the tomogram (a bin-4 tomogram
+            // has 30 Å voxels: a 220 Å particle is 7 of them, and the
+            // average cannot get past 61 Å): the average from them at finer
+            // voxels, kept where its halves agree further out.
+            for (fine_n, fine_voxel) in finer_tilt_grids(sources, n, final_voxel, size_a) {
+                check_cancel()?;
+                let Ok(fine) = from_tilts(sources, &cuts, &out.poses, fine_n, fine_voxel, size_a, &tilt_sym, None, false, progress) else { break };
+                let (now, then) = (strength(&fine.fsc, fine_voxel), strength(&out.fsc, final_voxel));
+                eprintln!("sta: average from the tilt images at {fine_voxel:.2} Å ({fine_n}³): strength {now:.5} against {then:.5} at {final_voxel:.2} Å");
+                if now < then {
+                    break;
                 }
+                out = fine;
+                final_voxel = fine_voxel;
+                report.averaged_from = Some("tilt images".into());
+                live(&out.map);
+            }
+            if report.averaged_from.as_deref() == Some("tilt images") {
                 let n_cur = (out.map.len() as f64).cbrt().round() as usize;
                 let weight = shell_weight(&out.fsc);
                 if let Ok(ref_t) = from_tilts(sources, &cuts, &out.poses, n_cur, final_voxel, size_a, &tilt_sym, Some((&out.halves, &weight)), opts.refine_2d_poses, progress) {
@@ -2063,6 +2073,30 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
     }
     save(&mut report, sources, &cuts, &out, out_dir, size_a, final_voxel, started)?;
     Ok(report)
+}
+
+/// Finer grids to average the tilt images on, coarse to fine: the voxel
+/// halved while the tilt images have pixels that fine, each box a power of
+/// two holding about 2.5 particle widths (at least the box of `n` voxels of
+/// `voxel` would hold, at most 128).
+fn finer_tilt_grids(sources: &[Source], n: usize, voxel: f64, size_a: f64) -> Vec<(usize, f64)> {
+    let px = sources
+        .iter()
+        .filter_map(|s| s.series.as_ref())
+        .filter_map(|f| serde_json::from_slice::<serde_json::Value>(&std::fs::read(f).ok()?).ok()?["optics"]["pixelA"].as_f64())
+        .fold(0f64, f64::max);
+    if px <= 0.0 {
+        return vec![];
+    }
+    let want_a = (2.5 * size_a).min(n as f64 * voxel);
+    let mut out = vec![];
+    let mut v = voxel / 2.0;
+    while v >= 0.99 * px && ((v / px).round() * px / v - 1.0).abs() <= 0.01 {
+        let side = ((want_a / v).ceil() as usize).next_power_of_two().clamp(n, 128);
+        out.push((side, v));
+        v /= 2.0;
+    }
+    out
 }
 
 /// One row of a saved `particles.csv`.
@@ -4596,5 +4630,21 @@ mod around_tests {
         let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
         assert!(mean(&after) < 0.7 * mean(&before), "{after:.1?} against {before:.1?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod finer_tilt_tests {
+    #[test]
+    fn the_tilt_images_are_averaged_down_to_their_pixel() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.tomo.json");
+        std::fs::write(&f, serde_json::json!({"version": 1, "stack": "a.mrc", "angles": [-60.0, 60.0], "optics": {"pixelA": 7.626}, "tomograms": []}).to_string()).unwrap();
+        let s = super::Source { path: "a.mrc".into(), tilts: [-60.0, 60.0], look: None, series: Some(f.to_string_lossy().into_owned()) };
+        let g = super::finer_tilt_grids(&[s], 32, 30.504, 220.0);
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0].0, 64);
+        assert!((g[0].1 - 15.252).abs() < 1e-6 && (g[1].1 - 7.626).abs() < 1e-6);
+        assert_eq!(g[1].0, 128);
     }
 }
