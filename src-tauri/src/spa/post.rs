@@ -246,6 +246,10 @@ pub fn sharpen(h1: &[f32], h2: &[f32], mask: &[f32], b: usize, px: f64, bfactor:
 /// in unrandomised signal from below, so FSC_n there is not noise alone.
 const LEAK: usize = 3;
 
+/// Where the phase-randomised halves agree at least this well (through
+/// the mask alone), a shell of `corrected_fsc` says nothing.
+const MASK_ONLY: f64 = 0.8;
+
 /// Masked FSC corrected for the correlation the mask itself brings, by
 /// phase randomisation (Chen et al., Ultramicroscopy 2013): beyond where
 /// the masked FSC falls below 0.8 the half maps' phases are randomised,
@@ -262,7 +266,19 @@ pub fn corrected_fsc(h1: &[f32], h2: &[f32], masked: &dyn Fn(&[f32]) -> Vec<f32>
     f_t.iter()
         .zip(&f_n)
         .enumerate()
-        .map(|(r, (&t, &n))| if r <= r_rand + LEAK || n >= 0.999 { t } else { (t - n) / (1.0 - n) })
+        .map(|(r, (&t, &n))| {
+            if r <= r_rand + LEAK {
+                t
+            } else if n >= MASK_ONLY {
+                // The halves with random phases agree this well only through
+                // the mask itself (nothing of the map is left in these
+                // shells): no evidence either way, and the ratio would blow
+                // up (−1.6 in an STA average at 7.6 Å voxels).
+                0.0
+            } else {
+                ((t - n) / (1.0 - n)).clamp(-1.0, 1.0)
+            }
+        })
         .collect()
 }
 
