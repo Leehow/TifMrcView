@@ -267,8 +267,13 @@ pub fn corrected_fsc(h1: &[f32], h2: &[f32], masked: &dyn Fn(&[f32]) -> Vec<f32>
         .zip(&f_n)
         .enumerate()
         .map(|(r, (&t, &n))| {
-            if r <= r_rand + LEAK {
+            if r <= r_rand {
                 t
+            } else if r <= r_rand + LEAK {
+                // Signal from below leaks through the mask into these
+                // shells of both curves: what the halves share beyond it
+                // shows only where they agree better than the randomised.
+                if n >= t { 0.0 } else { t }
             } else if n >= MASK_ONLY {
                 // The halves with random phases agree this well only through
                 // the mask itself (nothing of the map is left in these
