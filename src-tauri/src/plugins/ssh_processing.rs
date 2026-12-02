@@ -102,6 +102,11 @@ fn package(root: &Path) -> Result<Cow<'static, [u8]>> {
 fn engine_dir(session: &Session) -> Result<(std::path::PathBuf, std::path::PathBuf, bool)> {
     let sftp = session.sftp()?;
     let home = sftp.realpath(Path::new("."))?;
+    let h = home.to_string_lossy();
+    ensure!(
+        !(h.len() >= 3 && h.as_bytes()[0] == b'/' && h.as_bytes()[1].is_ascii_alphabetic() && h.as_bytes()[2] == b':'),
+        "这是一台 Windows 的 SSH（{h}），处理引擎只能在 Linux 上运行。请改连这台电脑里的 WSL（例如 127.0.0.1:2222，文件夹写成 /mnt/f/…），不要连 Windows 本身"
+    );
     let base = home.join(".cache/tifmrcview/engines");
     let dir = base.join(engine_hash()?);
     let installed = exec(
