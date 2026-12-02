@@ -80,6 +80,9 @@ pub struct Tracks {
     pub backend: String,
 }
 
+/// Views a lost contour is looked for again (`track_backend`).
+const RETRY: usize = 6;
+
 pub fn sample(v: &[f32], w: usize, h: usize, x: f64, y: f64) -> f32 {
     if x < 0.0 || y < 0.0 || x > (w - 1) as f64 || y > (h - 1) as f64 {
         return 0.0;
@@ -220,6 +223,12 @@ pub fn track_backend(
     let mut done = 1;
     for direction in [-1isize, 1] {
         let mut pos: Vec<Option<[f64; 2]>> = seeds.iter().copied().map(Some).collect();
+        // Views since a contour was last seen: a lost one is carried on at
+        // its predicted place (moved like the contours that were seen) and
+        // picked up again where the images allow, for `RETRY` views. A
+        // missing tilt (a 4° step) or a dim view used to end most contours
+        // for good: views −56…−42° of a series kept none.
+        let mut unseen = vec![0usize; points];
         let mut a = zero;
         loop {
             let bi = a as isize + direction;
@@ -305,6 +314,10 @@ pub fn track_backend(
                 cpu()
             };
             let mut result = vec![None; points];
+            let mut predicted: Vec<Option<[f64; 2]>> = vec![None; points];
+            for (j, q, _, _) in &active {
+                predicted[*j] = Some(*q);
+            }
             for ((j, q, _, step), (off, cc)) in active.into_iter().zip(peaks) {
                 let q = [q[0] + off[0] * step, q[1] + off[1] * step];
                 let margin = 0.0;
@@ -316,21 +329,36 @@ pub fn track_backend(
                     result[j] = Some((q, cc));
                 }
             }
-            let med = median(&result.iter().flatten().map(|v| v.1).collect::<Vec<_>>());
+            // The median cc of the contours still followed (a lost one
+            // correlates at noise level and would pull it down).
+            let med = median(&result.iter().enumerate().filter(|(j, v)| v.is_some() && unseen[*j] == 0).map(|(_, v)| v.unwrap().1).collect::<Vec<_>>());
+            let med = if med.is_finite() && med > 0.0 { med } else { median(&result.iter().flatten().map(|v| v.1).collect::<Vec<_>>()) };
             ccs[b] = med;
+            let mut kept: Vec<Option<[f64; 2]>> = vec![None; points];
             for (j, v) in result.into_iter().enumerate() {
-                pos[j] = v
-                    .filter(|(_, cc)| *cc > (med * 0.5).max(0.08))
-                    .map(|(q, cc)| {
-                        obs.push(Observation {
-                            view: b,
-                            point: j,
-                            xy: [q[0] - centre[0], q[1] - centre[1]],
-                            cc,
-                        });
-                        counts[b] += 1;
-                        q
-                    });
+                // A contour picked up again must stand out more.
+                let floor = if unseen[j] == 0 { (med * 0.5).max(0.08) } else { (med * 0.8).max(0.12) };
+                kept[j] = v.filter(|(_, cc)| *cc > floor).map(|(q, cc)| {
+                    obs.push(Observation { view: b, point: j, xy: [q[0] - centre[0], q[1] - centre[1]], cc });
+                    counts[b] += 1;
+                    q
+                });
+            }
+            // How the seen contours moved from their predicted places.
+            let moved: Vec<[f64; 2]> = (0..points).filter_map(|j| Some([kept[j]?[0] - predicted[j]?[0], kept[j]?[1] - predicted[j]?[1]])).collect();
+            let shift = if moved.len() >= 3 {
+                [median(&moved.iter().map(|m| m[0]).collect::<Vec<_>>()), median(&moved.iter().map(|m| m[1]).collect::<Vec<_>>())]
+            } else {
+                [0.0, 0.0]
+            };
+            for j in 0..points {
+                if let Some(q) = kept[j] {
+                    pos[j] = Some(q);
+                    unseen[j] = 0;
+                } else {
+                    unseen[j] += 1;
+                    pos[j] = predicted[j].filter(|_| unseen[j] <= RETRY).map(|q| [q[0] + shift[0], q[1] + shift[1]]);
+                }
             }
             done += 1;
             progress(done, count);
