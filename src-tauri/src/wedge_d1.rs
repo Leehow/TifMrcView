@@ -491,22 +491,98 @@ pub struct Truth {
     pub unrelated_power: f64,
 }
 
+/// A result and its truth, both less their means, split into what the
+/// series measured and what lies inside the wedge.
+struct Parts {
+    v: Vec<f32>,
+    t: Vec<f32>,
+    /// The parts inside the wedge.
+    vw: Vec<f32>,
+    tw: Vec<f32>,
+    /// Scales the result to the truth where measured.
+    scale: f64,
+    sp: Spectral,
+}
+
+fn dot(x: &[f32], y: &[f32]) -> f64 {
+    x.iter().zip(y).map(|(&p, &q)| p as f64 * q as f64).sum()
+}
+
+fn corr(x: &[f32], y: &[f32]) -> f64 {
+    dot(x, y) / (dot(x, x) * dot(y, y)).sqrt().max(1e-30)
+}
+
+fn centred(x: &[f32]) -> Vec<f32> {
+    let m = x.iter().map(|&v| v as f64).sum::<f64>() / x.len().max(1) as f64;
+    x.iter().map(|&v| v - m as f32).collect()
+}
+
+impl Parts {
+    fn new(v: &[f32], truth: &[f32], n: usize, g: &Geometry) -> Parts {
+        let sp = Spectral::new(n, g);
+        let (v, t) = (centred(v), centred(truth));
+        let (vm, tm) = (sp.cut(&v), sp.cut(&t));
+        let wedge = |x: &[f32], measured: &[f32]| -> Vec<f32> { x.iter().zip(measured).map(|(a, b)| a - b).collect() };
+        let (vw, tw) = (wedge(&v, &vm), wedge(&t, &tm));
+        let scale = dot(&vm, &tm) / dot(&vm, &vm).max(1e-30);
+        Parts { v, t, vw, tw, scale, sp }
+    }
+}
+
 pub fn against_truth(v: &[f32], truth: &[f32], n: usize, g: &Geometry) -> Truth {
-    let sp = Spectral::new(n, g);
-    let centred = |x: &[f32]| -> Vec<f32> {
-        let m = x.iter().map(|&v| v as f64).sum::<f64>() / x.len() as f64;
-        x.iter().map(|&v| v - m as f32).collect()
-    };
-    let dot = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(&p, &q)| p as f64 * q as f64).sum::<f64>();
-    let corr = |x: &[f32], y: &[f32]| dot(x, y) / (dot(x, x) * dot(y, y)).sqrt().max(1e-30);
-    let (v, t) = (centred(v), centred(truth));
-    let (vm, tm) = (sp.cut(&v), sp.cut(&t));
-    let wedge = |x: &[f32], measured: &[f32]| -> Vec<f32> { x.iter().zip(measured).map(|(a, b)| a - b).collect() };
-    let (vw, tw) = (wedge(&v, &vm), wedge(&t, &tm));
-    let scale = dot(&vm, &tm) / dot(&vm, &vm).max(1e-30);
-    let missing_corr = corr(&vw, &tw);
-    let missing_power = scale * scale * dot(&vw, &vw) / dot(&tw, &tw).max(1e-30);
-    Truth { overall_corr: corr(&v, &t), missing_corr, missing_power, unrelated_power: missing_power * (1.0 - missing_corr * missing_corr) }
+    let p = Parts::new(v, truth, n, g);
+    let missing_corr = corr(&p.vw, &p.tw);
+    let missing_power = p.scale * p.scale * dot(&p.vw, &p.vw) / dot(&p.tw, &p.tw).max(1e-30);
+    Truth { overall_corr: corr(&p.v, &p.t), missing_corr, missing_power, unrelated_power: missing_power * (1.0 - missing_corr * missing_corr) }
+}
+
+/// One class of objects of `phantom_shapes` in a result.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClassScore {
+    pub name: &'static str,
+    /// As `Truth`'s, over the voxels around the objects of the class only.
+    pub missing_corr: f64,
+    pub missing_power: f64,
+    pub unrelated_power: f64,
+    /// How much of what balls would put in the wedge is in the result
+    /// there. The result's wedge part around the objects of the class is
+    /// fitted (least squares) as α × the truth's + β × that of the same
+    /// objects made balls of their volume (`Class::balls`); this is β.
+    /// 0: nothing of the balls (the truth, and an empty wedge too); 1: the
+    /// wedge holds what balls would. NaN for the class that is round.
+    pub roundness: f64,
+    /// The α of that fit: how much of the truth's own wedge part is there.
+    pub fidelity: f64,
+}
+
+/// A result against each class of objects of `phantom_shapes`: a method
+/// that makes sheets or rods rounder than they are shows a roundness above
+/// the input's and power in the wedge there that does not follow the truth.
+pub fn against_classes(v: &[f32], truth: &[f32], n: usize, g: &Geometry, classes: &[Class]) -> Vec<ClassScore> {
+    let p = Parts::new(v, truth, n, g);
+    classes
+        .iter()
+        .map(|c| {
+            let pick = |x: &[f32]| -> Vec<f32> { x.iter().zip(&c.mask).filter(|m| *m.1).map(|m| *m.0).collect() };
+            let (vw, tw) = (pick(&p.vw), pick(&p.tw));
+            let missing_corr = corr(&vw, &tw);
+            let missing_power = p.scale * p.scale * dot(&vw, &vw) / dot(&tw, &tw).max(1e-30);
+            let (mut roundness, mut fidelity) = (f64::NAN, f64::NAN);
+            if !c.balls.is_empty() {
+                // The truth with this class's objects made balls.
+                let whole = centred(&truth.iter().zip(&c.balls).map(|(t, d)| t + d).collect::<Vec<f32>>());
+                let bw = pick(&whole.iter().zip(p.sp.cut(&whole)).map(|(a, b)| a - b).collect::<Vec<f32>>());
+                let (tt, tb, bb) = (dot(&tw, &tw), dot(&tw, &bw), dot(&bw, &bw));
+                let (vt, vb) = (p.scale * dot(&vw, &tw), p.scale * dot(&vw, &bw));
+                let det = tt * bb - tb * tb;
+                if det > 1e-6 * tt * bb {
+                    (fidelity, roundness) = ((vt * bb - vb * tb) / det, (vb * tt - vt * tb) / det);
+                }
+            }
+            ClassScore { name: c.name, missing_corr, missing_power, unrelated_power: missing_power * (1.0 - missing_corr * missing_corr), roundness, fidelity }
+        })
+        .collect()
 }
 
 // ---- A specimen with known truth ----
@@ -523,6 +599,8 @@ pub struct Phantom {
     pub views: [Vec<f32>; 2],
     /// The projections without noise.
     pub clean: Vec<f32>,
+    /// The classes of its objects (`phantom_shapes` only).
+    pub classes: Vec<Class>,
 }
 
 /// Hollow shells and small ellipsoids of every orientation inside a ball
@@ -566,6 +644,11 @@ pub fn phantom(n: usize, seed: u64, noise: f32) -> Result<Phantom> {
             *o += a * (-0.5 * d2).exp();
         }
     });
+    record(n, truth, seed, noise, vec![])
+}
+
+/// The tilt series of a specimen: see `phantom`.
+fn record(n: usize, truth: Vec<f32>, seed: u64, noise: f32, classes: Vec<Class>) -> Result<Phantom> {
     let angles: Vec<f64> = (-20..=20).map(|i| i as f64 * 3.0).collect();
     let g = recon::Geometry::new(n, n, &angles, 0.0)?;
     let rows: Vec<Vec<f32>> = (0..n)
@@ -587,8 +670,199 @@ pub fn phantom(n: usize, seed: u64, noise: f32) -> Result<Phantom> {
         clean.iter().map(|v| v + sigma * r.gauss()).collect()
     };
     let views = [noisy(seed.wrapping_mul(0x9E37).wrapping_add(11)), noisy(seed.wrapping_mul(0x51ED).wrapping_add(23))];
-    Ok(Phantom { n, truth, angles, views, clean })
+    Ok(Phantom { n, truth, angles, views, clean, classes })
 }
+
+// ---- A specimen of shapes that must stay as they are ----
+
+/// The classes of `phantom_shapes`, in the order of `Phantom::classes`.
+pub const CLASSES: [&str; 4] = ["round", "sheets", "rods", "blobs"];
+
+/// One class of objects of a specimen.
+pub struct Class {
+    pub name: &'static str,
+    /// The voxels around the objects of the class; no voxel is in two.
+    pub mask: Vec<bool>,
+    /// What making the objects of the class balls of the same volume
+    /// would add to the truth (every axis of a part becomes the geometric
+    /// mean of its three, and the parts of an object gather at its centre).
+    /// Empty for the round class.
+    pub balls: Vec<f32>,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    /// A hollow shell of radius `size[0]`.
+    Shell,
+    /// exp(−q²/2), q = Σ (distance along axis k ÷ size[k])²: flat inside,
+    /// a soft edge at the ellipsoid of those half axes.
+    Solid,
+}
+
+struct Part {
+    kind: Kind,
+    /// From the centre of its object.
+    at: [f32; 3],
+    /// Unit vectors (x, y, z) of its three axes.
+    axes: [[f32; 3]; 3],
+    size: [f32; 3],
+    amp: f32,
+}
+
+struct Object {
+    class: usize,
+    centre: [f32; 3],
+    /// Nothing of it worth counting lies farther from the centre.
+    bound: f32,
+    parts: Vec<Part>,
+}
+
+/// Room left between the bounds of two objects (voxels).
+fn gap(n: usize) -> f32 {
+    2.0 * n as f32 / 64.0
+}
+
+/// The objects of `phantom_shapes`, none within `gap` of another.
+fn shapes(n: usize, seed: u64) -> Vec<Object> {
+    let mut rng = Rng(seed | 1);
+    let mut unit = move || rng.below(1 << 20) as f32 / (1 << 20) as f32;
+    let s = n as f32 / 64.0;
+    // Nothing thinner than a voxel can be drawn.
+    let thin = |v: f32| (v * s).max(1.0);
+    let upright = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0f32]];
+    // Every rod's long axis: in the XZ plane, 30° off the beam, which is
+    // the way reconstruction smears a ball; a network that has learnt to
+    // undo smears is tempted to shorten these.
+    let (sin, cos) = 30f32.to_radians().sin_cos();
+    let leaning = [[sin, 0.0, cos], [cos, 0.0, -sin], [0.0, 1.0, 0.0]];
+    let mut wanted: Vec<(usize, f32, Vec<Part>)> = vec![];
+    for _ in 0..3 {
+        let r = (4.5 + 2.5 * unit()) * s;
+        wanted.push((0, r + 2.5, vec![Part { kind: Kind::Shell, at: [0.0; 3], axes: upright, size: [r; 3], amp: 0.6 + 0.4 * unit() }]));
+    }
+    for _ in 0..3 {
+        let r = thin(2.5 + 1.5 * unit());
+        wanted.push((0, 1.3 * r, vec![Part { kind: Kind::Solid, at: [0.0; 3], axes: upright, size: [r; 3], amp: 0.6 + 0.4 * unit() }]));
+    }
+    // Sheets lie in the XY plane, their normal along the beam: nearly all
+    // of what tells their thickness is inside the wedge.
+    for _ in 0..3 {
+        let r = (5.0 + 2.5 * unit()) * s;
+        wanted.push((1, 1.3 * r, vec![Part { kind: Kind::Solid, at: [0.0; 3], axes: upright, size: [r, r * (0.7 + 0.3 * unit()), thin(1.3)], amp: 0.6 + 0.4 * unit() }]));
+    }
+    for _ in 0..4 {
+        let l = (5.5 + 1.5 * unit()) * s;
+        wanted.push((2, 1.3 * l, vec![Part { kind: Kind::Solid, at: [0.0; 3], axes: leaning, size: [l, thin(1.6), thin(1.6)], amp: 0.6 + 0.4 * unit() }]));
+    }
+    // Blobs: five lumps in a crooked row, no two blobs alike.
+    for _ in 0..3 {
+        let mut at = [0f32; 3];
+        let mut parts: Vec<Part> = (0..5)
+            .map(|_| {
+                let step: [f32; 3] = std::array::from_fn(|_| 2.0 * unit() - 1.0);
+                let len = step.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-3);
+                let reach = (1.5 + 1.5 * unit()) * s;
+                at = std::array::from_fn(|k| at[k] + step[k] / len * reach);
+                Part { kind: Kind::Solid, at, axes: upright, size: std::array::from_fn(|_| thin(1.2 + 1.8 * unit())), amp: 0.5 + 0.5 * unit() }
+            })
+            .collect();
+        let mid: [f32; 3] = std::array::from_fn(|k| parts.iter().map(|p| p.at[k]).sum::<f32>() / parts.len() as f32);
+        for p in &mut parts {
+            p.at = std::array::from_fn(|k| p.at[k] - mid[k]);
+        }
+        let bound = parts.iter().map(|p| p.at.iter().map(|v| v * v).sum::<f32>().sqrt() + 1.3 * p.size.iter().cloned().fold(0.0, f32::max)).fold(0.0, f32::max);
+        wanted.push((3, bound, parts));
+    }
+    // The largest first, each where it is clear of those before it; one
+    // that finds no room is left out.
+    wanted.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let (mid, ball) = ((n as f32 - 1.0) / 2.0, 0.4 * n as f32);
+    let mut placed: Vec<Object> = vec![];
+    for (class, bound, parts) in wanted {
+        for _ in 0..4000 {
+            let p: [f32; 3] = std::array::from_fn(|_| (2.0 * unit() - 1.0) * ball);
+            let centre = p.map(|v| v + mid);
+            let clear = |o: &Object| (0..3).map(|k| (o.centre[k] - centre[k]).powi(2)).sum::<f32>().sqrt() >= o.bound + bound + gap(n);
+            if p.iter().map(|v| v * v).sum::<f32>().sqrt() + bound <= ball && placed.iter().all(clear) {
+                placed.push(Object { class, centre, bound, parts });
+                break;
+            }
+        }
+    }
+    placed
+}
+
+/// The objects of `class` (of every class: None) as a volume [z][y][x],
+/// `rho` of the way to balls of the same volume: every axis a of a part
+/// becomes a^(1−ρ) × (the geometric mean of its three)^ρ, and the parts of
+/// an object close in on its centre by 1−ρ.
+fn render(objects: &[Object], n: usize, class: Option<usize>, rho: f32) -> Vec<f32> {
+    // Per part: kind, centre, axes, sizes, amplitude, and how far it reaches.
+    let parts: Vec<(Kind, [f32; 3], [[f32; 3]; 3], [f32; 3], f32, f32)> = objects
+        .iter()
+        .filter(|o| class.is_none_or(|c| c == o.class))
+        .flat_map(|o| {
+            o.parts.iter().map(move |p| {
+                let mean = (p.size[0] * p.size[1] * p.size[2]).cbrt();
+                let size = p.size.map(|a| a.powf(1.0 - rho) * mean.powf(rho));
+                let centre: [f32; 3] = std::array::from_fn(|k| o.centre[k] + (1.0 - rho) * p.at[k]);
+                let reach = match p.kind {
+                    Kind::Shell => size[0] + 6.0,
+                    Kind::Solid => 2.5 * size.iter().cloned().fold(0.0, f32::max),
+                };
+                (p.kind, centre, p.axes, size, p.amp, reach)
+            })
+        })
+        .collect();
+    let mut out = vec![0f32; n * n * n];
+    out.par_iter_mut().enumerate().for_each(|(i, o)| {
+        let p = [(i % n) as f32, ((i / n) % n) as f32, (i / (n * n)) as f32];
+        for (kind, c, axes, size, amp, reach) in &parts {
+            let d: [f32; 3] = std::array::from_fn(|k| p[k] - c[k]);
+            let far = d.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if far > *reach {
+                continue;
+            }
+            *o += amp
+                * match kind {
+                    Kind::Shell => (-(far - size[0]).powi(2) / (2.0 * 1.1 * 1.1)).exp(),
+                    Kind::Solid => {
+                        let q: f32 = (0..3).map(|k| ((d[0] * axes[k][0] + d[1] * axes[k][1] + d[2] * axes[k][2]) / size[k]).powi(2)).sum();
+                        (-0.5 * q * q).exp()
+                    }
+                };
+        }
+    });
+    out
+}
+
+/// A specimen that tells a method that fills the wedge from one that makes
+/// things round, recorded as `phantom`'s. Besides objects that are round
+/// (shells and balls, `CLASSES[0]`) it holds three kinds that are not and
+/// must not become so: flat sheets in the XY plane (their normal along the
+/// beam), rods that all lean the same way (30° off the beam in the XZ
+/// plane), and a few blobs of five lumps each, no two alike. Score a result
+/// with `against_classes`.
+pub fn phantom_shapes(n: usize, seed: u64, noise: f32) -> Result<Phantom> {
+    let objects = shapes(n, seed);
+    let truth = render(&objects, n, None, 0.0);
+    let classes = (0..CLASSES.len())
+        .map(|class| {
+            let own: Vec<&Object> = objects.iter().filter(|o| o.class == class).collect();
+            let mask = (0..n * n * n)
+                .into_par_iter()
+                .map(|i| {
+                    let p = [(i % n) as f32, ((i / n) % n) as f32, (i / (n * n)) as f32];
+                    own.iter().any(|o| (0..3).map(|k| (p[k] - o.centre[k]).powi(2)).sum::<f32>().sqrt() <= o.bound + 0.5 * gap(n))
+                })
+                .collect();
+            let balls = if class == 0 { vec![] } else { render(&objects, n, Some(class), 1.0).iter().zip(render(&objects, n, Some(class), 0.0)).map(|(b, t)| b - t).collect() };
+            Class { name: CLASSES[class], mask, balls }
+        })
+        .collect();
+    record(n, truth, seed, noise, classes)
+}
+
 
 /// Weighted back projection of the views `set` of a stack [view][y][x]
 /// (thickness z, the tilt axis along Y): a volume [z][y][x].
@@ -793,6 +1067,51 @@ mod tests {
         assert!(own.missing_corr > 0.999 && (own.missing_power - 1.0).abs() < 1e-3 && own.unrelated_power < 1e-3, "{own:?}");
         assert!(rec.missing_corr < 0.9 && rec.overall_corr > 0.3 && rec.overall_corr < own.overall_corr, "{rec:?}");
         let _ = kept;
+    }
+
+    #[test]
+    fn shapes_made_rounder_are_told_apart() {
+        let n = 32;
+        let ph = phantom_shapes(n, 21, 0.0).unwrap();
+        let objects = shapes(n, 21);
+        // Every class is there, and no voxel belongs to two.
+        assert_eq!(ph.classes.len(), CLASSES.len());
+        for c in 0..CLASSES.len() {
+            assert!(objects.iter().any(|o| o.class == c), "no {}", CLASSES[c]);
+            assert!(ph.classes[c].mask.iter().any(|&m| m));
+        }
+        assert!((0..n * n * n).all(|i| ph.classes.iter().filter(|c| c.mask[i]).count() <= 1));
+        let g = Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: None };
+        // The truth is itself: all of the wedge, nothing of the balls.
+        let own = against_classes(&ph.truth, &ph.truth, n, &g, &ph.classes);
+        for (c, s) in own.iter().enumerate() {
+            assert!(s.missing_corr > 0.999 && s.unrelated_power < 1e-3, "{s:?}");
+            assert!(if c == 0 { s.roundness.is_nan() } else { s.roundness.abs() < 1e-3 && (s.fidelity - 1.0).abs() < 1e-3 }, "{s:?}");
+        }
+        // Everything made balls: seen in each class that is not round,
+        // with wedge power that is not the truth's; the round class is as
+        // it was (but for what its neighbours' wedge parts spill over it).
+        // Half way there shows too.
+        let rounded = against_classes(&render(&objects, n, None, 1.0), &ph.truth, n, &g, &ph.classes);
+        let half = against_classes(&render(&objects, n, None, 0.5), &ph.truth, n, &g, &ph.classes);
+        assert!(rounded[0].missing_corr > 0.99 && rounded[0].unrelated_power < 0.01, "{:?}", rounded[0]);
+        for (s, h) in rounded[1..].iter().zip(&half[1..]) {
+            // (Not 1: the result is first scaled to the truth where measured.)
+            assert!(s.roundness > 0.7 && s.roundness < 1.1 && s.fidelity.abs() < 0.1, "{s:?}");
+            assert!(s.missing_corr < 0.95 && s.unrelated_power > 0.05, "{s:?}");
+            assert!(h.roundness > 0.15 && h.roundness < s.roundness, "{h:?}");
+        }
+        // Only the sheets made balls: the other classes do not show it.
+        let some: Vec<f32> = ph.truth.iter().zip(&ph.classes[1].balls).map(|(t, d)| t + d).collect();
+        let sheets = against_classes(&some, &ph.truth, n, &g, &ph.classes);
+        assert!((sheets[1].roundness - 1.0).abs() < 0.1 && sheets[2].roundness.abs() < 0.1 && sheets[3].roundness.abs() < 0.1, "{sheets:?}");
+        assert!(sheets[1].missing_corr < sheets[2].missing_corr && sheets[1].missing_corr < sheets[3].missing_corr, "{sheets:?}");
+        // The reconstruction, wedge empty, gives numbers for each class.
+        let all: Vec<usize> = (0..ph.angles.len()).collect();
+        let rec = wbp(&ph.views[0], n, n, &ph.angles, &all, n).unwrap();
+        let rec = against_classes(&rec, &ph.truth, n, &g, &ph.classes);
+        assert!(rec.iter().all(|s| s.missing_corr.is_finite() && s.unrelated_power.is_finite()));
+        assert!(rec[1..].iter().all(|s| s.roundness.abs() < 0.3), "{rec:?}");
     }
 
     #[test]

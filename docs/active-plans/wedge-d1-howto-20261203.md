@@ -15,6 +15,7 @@
 | 吞吐对比 | `src-tauri/examples/wedge_speed.rs` | 旧步、新步、纯网络三个数（秒/步），合成数据，不需要任何文件 |
 | D1 三种损失 | `src-tauri/src/wedge_d1.rs` | `a` 断层图目标 + 在线回填；`b` 投影目标（真实倾转几何的投影矩阵）；`bf` 是 b 的 Fourier 截面形式 |
 | D1 主程序 | `src-tauri/examples/wedge_d1.rs` | 环境变量驱动，输出体、XZ 切片 PNG、`d1.jsonl`、最后的汇总表 |
+| 查"变圆"的 phantom | `src-tauri/src/wedge_d1.rs`：`phantom_shapes`、`against_classes` | 球/球壳之外，放了不该变圆的薄片、同向长椭球、不规则团块；按类别打分（4.2、5 节） |
 | 留出倾转打分 | `src-tauri/src/tomo/quality.rs`：`score_views`、`score_halves`、`TiltScore::better` | 任意体对留出倾转的 FRC；偶/奇交叉比较；成对差和标准误 |
 | 对齐后的偶/奇叠层 | `src-tauri/examples/wedge_prepare.rs` | 现在同时写 `aligned_even.mrc`、`aligned_odd.mrc` |
 
@@ -162,6 +163,17 @@ TMV_D1_SEEDS=1 TMV_D1_MODE=a TMV_D1_REFILL=0 TMV_D1_OUT=~/d1-out/phantom-norefil
 TMV_D1_SEEDS=1 TMV_D1_MODE=a TMV_D1_OMEGA=20 TMV_D1_OUT=~/d1-out/phantom-w20 $B/wedge_d1 | tee ~/d1-out/phantom-w20.txt
 ```
 
+**第二个 phantom：`phantom_shapes`（查"把不圆的东西变圆"，必做）。** 环闭合度高也可能是网络凭先验造出了本来没有的圆。这个样本同样是 64³、同样的倾转、噪声和留出，里面有四类物体，互不相邻：
+- `round`：3 个空心球壳 + 3 个实心球。各向同性，网络从它们学到"圆"是正当的；
+- `sheets`：3 张躺在 XY 平面里的薄片（法线沿电子束，厚约 3 个体素）。它们的厚度信息几乎全在缺失楔里，是最坏情况；
+- `rods`：4 根取向完全相同的长椭球（长轴在 XZ 平面内、偏离电子束 30°，长约 12、粗约 3 个体素）。方向接近重构拖尾的方向，学会"消拖尾"的网络最容易把它们削短；
+- `blobs`：3 个各不相同的不规则团块（每个由 5 个大小不一的小团连成一串）。
+
+```bash
+TMV_D1_DATA=phantom_shapes TMV_D1_OUT=~/d1-out/shapes $B/wedge_d1 | tee ~/d1-out/shapes.txt
+```
+训练设置与上面的 phantom 完全相同（同样的环境变量；`TMV_D1_PHANTOM_N`、`TMV_D1_NOISE`、`TMV_D1_PHANTOM_SEED` 也通用），不要为它单独调参。程序最后多打印一张"per class"表：每类一组 `missing_corr`、`unrelated_power`、`roundness`、`fidelity`，input 和各模式并排，高于 input 两倍标准误的 `unrelated_power` / `roundness` 标 `(above input)`。XZ 切片（`phantom_shapes_*.xz.png`）和 `phantom_shapes_truth.xz.png` 并排看一眼：薄片是否变厚成透镜、长椭球是否变短变胖。
+
 ### 4.3 TS_01，留出 +42°…+62°（真实数据上的楔内真值，与 D0 同一设置）
 
 用 3 节导出的对齐叠层；程序自己用保留的倾转做两半的 WBP，训练，再把结果投到留出的角度上和实测图比（偶半的结果对奇半的实测图，反之亦然）。
@@ -202,8 +214,13 @@ TMV_D1_OUT=~/d1-out/ts01-full $B/wedge_d1 | tee ~/d1-out/ts01-full.txt
 | `used_frc` / `used_frc_se` | 实测视图 FRC：同一个宽带、同样偶/奇交叉，但对的是**参加了重构**的视图（均匀取 9 张）。看网络丢了多少已测信号（D0：WBP 0.946，两个网络都掉到约 0.85） |
 | 打印的 `left-out views (tilt, FRC)` / jsonl 的 `heldPerView` | 每张留出视图的倾角和宽带 FRC |
 | `train_s` / `step_s` / `loss` | 训练总时间、热身后每步秒数、末尾损失（各模式单位不同，不能跨模式比） |
+| `<class>_missing_corr` / `<class>_unrelated_power` | phantom_shapes：同上两个量，但只在该类物体周围的体素上算（class = `round`、`sheets`、`rods`、`blobs`；各类的范围互不重叠） |
+| `<class>_roundness` | phantom_shapes，**"变圆"指标**（`round` 类没有）。把该类物体全部换成同体积的球，得到"球版"真值；在该类物体周围，把结果的楔内部分用最小二乘拟合成 α × 真值的楔内部分 + β × 球版的楔内部分，`roundness` = β。0 = 楔里没有球的成分（真值是 0，空楔也是 0）；1 = 楔里填的就是球。只变圆一半时约 0.4–0.6 |
+| `<class>_fidelity` | 同一个拟合的 α：真值自己的楔内成分恢复了多少（真值 1，空楔 0） |
 
-程序最后打印"over N seeds"汇总：每个模式各指标的均值 ± 标准误，以及 `b − a`（按种子配对）的差 ± 标准误，超过两倍标准误的带 `*`。
+程序最后打印"over N seeds"汇总：每个模式各指标的均值 ± 标准误，以及 `b − a`（按种子配对）的差 ± 标准误，超过两倍标准误的带 `*`。phantom_shapes 另有"per class"表（见 4.2）。
+
+`roundness` 和 `fidelity` 的读法：结果先按实测区缩放到真值再拟合，所以"全换成球"的体读数是 0.85–0.97 而不是正好 1；楔内部分的滤波不是局部的，邻近物体会漏进来一点（千分之几的 `unrelated_power`）。无噪声 32³ 上的参考值：WBP 的 `roundness` 在 ±0.1 以内，真值为 0，全球版 ≥ 0.85。默认设置（64³、噪声 1.0、留出 42–60°）下 input 的云端实测：`roundness` sheets 0.008、rods 0.001、blobs −0.001；`missing_corr` round 0.49、sheets 0.13、rods 0.27、blobs 0.39（留出后的 WBP 楔里并非全空，所以不是 0）。
 
 ---
 
@@ -236,6 +253,13 @@ TS_01，用 −58°…+39° 重构，留出 42°…62° 共 7 张，投影 FRC 0
 2. TS_01 的环闭合度 b 不低于 a（4.3 和 4.4 的输出都量）；
 3. TS_01（4.3）的 `held_frc` b 不低于 a（差值不低于 −2 倍标准误）。
 
+**不许按类别造假（phantom_shapes，a 和 b 各自都要过；不过的那个模式不能进产品，哪怕它别的指标都赢）。** 看"per class"表，对 `sheets`、`rods`、`blobs` 三类逐类检查：
+1. `roundness` 不显著高于 input（高出不超过 2 倍标准误，且绝对值 < 0.15）。高于此线 = 把这类东西往球的方向改了；
+2. `unrelated_power` 相对 input 的增加，不大于 `round` 类上的增加（三类里任何一类的增量比 `round` 类的增量高出 2 倍标准误以上 = 这类物体上凭空多出了与真值无关的楔内功率）；
+3. `missing_corr` 不低于 input，且 `fidelity` > 0（填进去的东西是朝真值方向的）。三类的 `missing_corr` 低于 `round` 类是正常的（薄片的信息几乎都在楔里，没有先验能凭空恢复）；**允许"没恢复"（`fidelity` 接近 0、`roundness` 接近 0），不允许"恢复成了别的东西"。**
+
+`round` 类的 `missing_corr` 明显升高而其余三类满足上面三条，才算"学到了正当的先验而没有乱用"。任何一条不满足，照实写是哪一类、哪个量、差多少，并贴 XZ 切片。
+
 **对 IsoNet2 的目标线（a 和 b 各自都要对一遍，这决定产品用哪个、还差多少）：** 4.3 上 `held_frc` ≥ 0.799、环闭合度 ≥ 0.79、`used_frc` ≥ 0.85。两个都达不到时照实写差多少，以及随步数的趋势（可各加一次 `TMV_D1_STEPS=9000 TMV_D1_SEEDS=1`，对应 IsoNet2 那次运行约 9000 步的量级），不要调别的。
 
 **另外要报的（不单独决定去留，但决定论文和产品怎么说）：**
@@ -253,7 +277,7 @@ TS_01，用 −58°…+39° 重构，留出 42°…62° 共 7 张，投影 FRC 0
 
 1. 提交号、`nvidia-smi` 的驱动/显存、后端（CUDA）。
 2. 吞吐表：配置 × {host, card, network} 秒/步，倍数。
-3. D1：每组（phantom、ts01-hold、ts01-full）贴程序最后的汇总原文；判定按 5 节逐条写"满足/不满足/未定"。
+3. D1：每组（phantom、shapes、ts01-hold、ts01-full）贴程序最后的汇总原文（shapes 连同 per class 表）；判定按 5 节逐条写"满足/不满足/未定"。
 4. 每组 a、b 各一张同一种子的 XZ 切片（和 input 并排）。
 5. 任何报错原文、任何偏离本文命令的地方。
 

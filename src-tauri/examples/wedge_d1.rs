@@ -5,7 +5,7 @@
 //! cargo run --release --no-default-features --features pro --example wedge_d1
 //!
 //! Everything is set by environment variables:
-//!   TMV_D1_DATA      phantom (default) | stacks | tomograms
+//!   TMV_D1_DATA      phantom (default) | phantom_shapes | stacks | tomograms
 //!   TMV_D1_MODE      modes to run, comma separated: a (tomogram target),
 //!                    b (projection target), bf (b in Fourier space); default a,b
 //!   TMV_D1_SEEDS     comma separated, default 1,2,3
@@ -19,6 +19,10 @@
 //!                    the tomograms and scored against (phantom default 42,60)
 //! phantom:   TMV_D1_PHANTOM_N 64 (a power of two), TMV_D1_NOISE 1.0 (× the
 //!            views' spread, per half), TMV_D1_PHANTOM_SEED 21
+//! phantom_shapes: the same variables; round objects beside sheets, rods
+//!            and blobs that must not be made round, each class scored on
+//!            its own (<class>_missing_corr, _unrelated_power, _roundness,
+//!            _fidelity)
 //! stacks:    TMV_D1_EVEN_STACK, TMV_D1_ODD_STACK (aligned views of the even
 //!            and odd frames, as `wedge_prepare` writes them), TMV_D1_TLT,
 //!            TMV_D1_THICKNESS 128; the halves are WBPs of the kept tilts
@@ -62,6 +66,8 @@ struct Data {
     /// over the tilts): what a result kept of the measured signal.
     used: Option<Held>,
     truth: Option<Vec<f32>>,
+    /// The classes of the truth's objects (phantom_shapes).
+    classes: Vec<wedge_d1::Class>,
 }
 
 /// A stack's sections [view][y][x], its width, height, sections and pixel (Å).
@@ -99,7 +105,7 @@ fn from_views(name: &str, views: [&[f32]; 2], w: usize, h: usize, z: usize, angl
     let pick = |set: &[usize], src: &[f32]| -> Vec<f32> { set.iter().flat_map(|&v| src[v * w * h..(v + 1) * w * h].iter().copied()).collect() };
     let some = |set: &[usize]| (set.len() >= 2).then(|| Held { angles: set.iter().map(|&v| angles[v]).collect(), views: [pick(set, views[0]), pick(set, views[1])] });
     let spread: Vec<usize> = (0..9).map(|i| kept[i * (kept.len() - 1) / 8]).collect();
-    Ok(Data { name: name.into(), dims: [w, h, z], halves, tilts: kept.iter().map(|&v| angles[v] as f32).collect(), pixel_a, held: some(&held), used: some(&spread), truth })
+    Ok(Data { name: name.into(), dims: [w, h, z], halves, tilts: kept.iter().map(|&v| angles[v] as f32).collect(), pixel_a, held: some(&held), used: some(&spread), truth, classes: vec![] })
 }
 
 fn load() -> Result<Data> {
@@ -114,13 +120,16 @@ fn load() -> Result<Data> {
         }
     };
     match std::env::var("TMV_D1_DATA").unwrap_or_else(|_| "phantom".into()).as_str() {
-        "phantom" => {
+        name @ ("phantom" | "phantom_shapes") => {
             let n: usize = env("TMV_D1_PHANTOM_N", 64);
             if !n.is_power_of_two() {
                 bail!("TMV_D1_PHANTOM_N must be a power of two");
             }
-            let ph = wedge_d1::phantom(n, env("TMV_D1_PHANTOM_SEED", 21), env("TMV_D1_NOISE", 1.0))?;
-            from_views("phantom", [&ph.views[0], &ph.views[1]], n, n, n, &ph.angles, hold(Some((42.0, 60.0))), 1.0, Some(ph.truth))
+            let (seed, noise) = (env("TMV_D1_PHANTOM_SEED", 21), env("TMV_D1_NOISE", 1.0));
+            let ph = if name == "phantom" { wedge_d1::phantom(n, seed, noise)? } else { wedge_d1::phantom_shapes(n, seed, noise)? };
+            let mut d = from_views(name, [&ph.views[0], &ph.views[1]], n, n, n, &ph.angles, hold(Some((42.0, 60.0))), 1.0, Some(ph.truth))?;
+            d.classes = ph.classes;
+            Ok(d)
         }
         "stacks" => {
             let (even, w, h, n, px) = read_stack(&std::env::var("TMV_D1_EVEN_STACK").context("TMV_D1_EVEN_STACK")?)?;
@@ -139,9 +148,9 @@ fn load() -> Result<Data> {
                 bail!("halves {dims:?} and {dims2:?}, {} tilts", tilts.len());
             }
             println!("tomograms: {dims:?}, {:.2} Å/voxel, {} tilts {:.1}°..{:.1}°", px, tilts.len(), tilts.iter().cloned().fold(f32::MAX, f32::min), tilts.iter().cloned().fold(f32::MIN, f32::max));
-            Ok(Data { name: "tomograms".into(), dims, halves: [even, odd], tilts, pixel_a: px, held: None, used: None, truth: None })
+            Ok(Data { name: "tomograms".into(), dims, halves: [even, odd], tilts, pixel_a: px, held: None, used: None, truth: None, classes: vec![] })
         }
-        other => bail!("TMV_D1_DATA: phantom, stacks or tomograms, not {other:?}"),
+        other => bail!("TMV_D1_DATA: phantom, phantom_shapes, stacks or tomograms, not {other:?}"),
     }
 }
 
@@ -157,6 +166,13 @@ fn measures(d: &Data, halves: [&[f32]; 2], input: Option<&quality::TiltScore>) -
     if let Some(truth) = &d.truth {
         let t = wedge_d1::against_truth(&mean, truth, d.dims[0], &g);
         out.extend([("overall_corr".into(), t.overall_corr), ("missing_corr".into(), t.missing_corr), ("missing_power".into(), t.missing_power), ("unrelated_power".into(), t.unrelated_power)]);
+        // Class by class: is anything made rounder than it is?
+        for c in wedge_d1::against_classes(&mean, truth, d.dims[0], &g, &d.classes) {
+            out.extend([(format!("{}_missing_corr", c.name), c.missing_corr), (format!("{}_unrelated_power", c.name), c.unrelated_power)]);
+            if c.roundness.is_finite() {
+                out.extend([(format!("{}_roundness", c.name), c.roundness), (format!("{}_fidelity", c.name), c.fidelity)]);
+            }
+        }
     }
     // Each half's result against the other half's views: those left out
     // (what the result says about the wedge) and some of those used (what
@@ -311,6 +327,20 @@ fn main() -> Result<()> {
                 }
                 let (mean, se) = stat(&y.iter().zip(&x).map(|(b, a)| b - a).collect::<Vec<_>>());
                 println!("    {k:<28} {mean:+.4} ± {se:.4}{}", if mean.abs() > 2.0 * se { " *" } else { "" });
+            }
+        }
+    }
+    // The classes of phantom_shapes: the input beside every mode. A class
+    // whose roundness or unrelated power rose above the input's while its
+    // missing_corr did not is being made up.
+    if !d.classes.is_empty() {
+        println!("\nper class (input, then each mode's mean ± standard error over the seeds):");
+        for c in &d.classes {
+            for what in ["missing_corr", "unrelated_power", "roundness", "fidelity"] {
+                let key = format!("{}_{what}", c.name);
+                let Some(base) = input.iter().find(|m| m.0 == key).map(|m| m.1) else { continue };
+                let cells: Vec<String> = modes.iter().map(|&mode| { let (m, se) = stat(&of(mode, &key)); format!("{} {m:.4}±{se:.4}{}", mode.name(), if (what == "unrelated_power" || what == "roundness") && m - base > 2.0 * se.max(1e-4) { " (above input)" } else { "" }) }).collect();
+                println!("  {key:<24} input {base:.4}  {}", cells.join("  "));
             }
         }
     }
