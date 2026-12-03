@@ -21,6 +21,12 @@
 //! Finally the network is applied to the whole tomogram in overlapping
 //! tiles. The beam axis, the tilt axis and the tilt range can be measured
 //! from the tomogram's power spectrum (`detect`).
+//!
+//! With tomograms from the even and the odd frames the pipeline trains on
+//! the two halves instead (`train_halves_on`, further down): one network
+//! denoises and fills the wedge. That training runs on the GPU only in
+//! practice; its steps keep everything on the card. `wedge_d1` is a bench
+//! of other losses for it, not used by the app.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,7 +37,7 @@ use burn::nn::conv::{Conv3d, Conv3dConfig};
 use burn::nn::PaddingConfig3d;
 use burn::optim::{AdamConfig, GradientsParams};
 use burn::tensor::activation::leaky_relu;
-use burn::tensor::{Device, Int, Tensor, TensorData};
+use burn::tensor::{Device, Tensor, TensorData};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -184,13 +190,13 @@ impl Geometry {
     }
 
     /// The axis normal to both the beam and the tilt axis.
-    fn across(&self) -> usize {
+    pub(crate) fn across(&self) -> usize {
         3 - self.beam - self.tilt
     }
 
     /// 1 for the Fourier components a tilt series measures, 0 in the
     /// missing wedge, for a cube of side n (unshifted frequencies).
-    fn mask(&self, n: usize) -> Vec<f32> {
+    pub(crate) fn mask(&self, n: usize) -> Vec<f32> {
         // A view tilted by α measures the plane through the tilt axis at
         // angle α from the plane normal to the beam; Friedel symmetry folds
         // each direction to (-90°, 90°].
@@ -214,7 +220,7 @@ impl Geometry {
 
 /// 3D FFT of a cube of side n in place: transforms along X, then turns the
 /// axes (X, Y, Z) → (Y, Z, X) so the next one is contiguous, three times.
-fn fft3(fft: &Fft, n: usize, re: &mut Vec<f32>, im: &mut Vec<f32>, inverse: bool) {
+pub(crate) fn fft3(fft: &Fft, n: usize, re: &mut Vec<f32>, im: &mut Vec<f32>, inverse: bool) {
     if inverse {
         im.par_iter_mut().for_each(|v| *v = -*v);
     }
@@ -243,19 +249,19 @@ fn cycle(a: &[f32], n: usize) -> Vec<f32> {
 }
 
 /// Fourier masks and transform for one cube size.
-struct Spectral {
+pub(crate) struct Spectral {
     n: usize,
     fft: Fft,
-    keep: Vec<f32>,
+    pub(crate) keep: Vec<f32>,
 }
 
 impl Spectral {
-    fn new(n: usize, g: &Geometry) -> Spectral {
+    pub(crate) fn new(n: usize, g: &Geometry) -> Spectral {
         Spectral { n, fft: Fft::new(n), keep: g.mask(n) }
     }
 
     /// `v` with only the Fourier components where `mask` is 1.
-    fn filter(&self, v: &[f32], mask: &[f32]) -> Vec<f32> {
+    pub(crate) fn filter(&self, v: &[f32], mask: &[f32]) -> Vec<f32> {
         let mut re = v.to_vec();
         let mut im = vec![0f32; v.len()];
         fft3(&self.fft, self.n, &mut re, &mut im, false);
@@ -268,12 +274,12 @@ impl Spectral {
     }
 
     /// The tilt-series view of `v`: its missing wedge removed.
-    fn cut(&self, v: &[f32]) -> Vec<f32> {
+    pub(crate) fn cut(&self, v: &[f32]) -> Vec<f32> {
         self.filter(v, &self.keep)
     }
 
     /// The measured components of `measured`, with `guess` inside the wedge.
-    fn fill(&self, measured: &[f32], guess: &[f32]) -> Vec<f32> {
+    pub(crate) fn fill(&self, measured: &[f32], guess: &[f32]) -> Vec<f32> {
         let diff: Vec<f32> = measured.iter().zip(guess).map(|(a, b)| a - b).collect();
         let d = self.cut(&diff);
         guess.iter().zip(d).map(|(g, d)| g + d).collect()
@@ -285,13 +291,23 @@ impl Spectral {
 /// A right-angle rotation of a cube: output axis i reads input axis
 /// `perm[i]`, mirrored where `flip[i]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Rot {
-    perm: [usize; 3],
-    flip: [bool; 3],
+pub(crate) struct Rot {
+    pub(crate) perm: [usize; 3],
+    pub(crate) flip: [bool; 3],
 }
 
 impl Rot {
-    fn apply(&self, v: &[f32], n: usize) -> Vec<f32> {
+    /// The rotation that undoes this one.
+    pub(crate) fn inverse(&self) -> Rot {
+        let (mut perm, mut flip) = ([0; 3], [false; 3]);
+        for a in 0..3 {
+            perm[self.perm[a]] = a;
+            flip[self.perm[a]] = self.flip[a];
+        }
+        Rot { perm, flip }
+    }
+
+    pub(crate) fn apply(&self, v: &[f32], n: usize) -> Vec<f32> {
         let mut out = vec![0f32; n * n * n];
         out.par_chunks_mut(n * n).enumerate().for_each(|(z, plane)| {
             for (i, o) in plane.iter_mut().enumerate() {
@@ -307,29 +323,62 @@ impl Rot {
     }
 }
 
-/// For each rotation, the source voxel of each output voxel (flat indices
-/// into a cube of side n), on the device: `Rot::apply` as a gather.
-fn turn_indices(rots: &[Rot], n: usize, dev: &Device) -> Vec<Tensor<1, Int>> {
-    let ids: Vec<f32> = (0..n * n * n).map(|i| i as f32).collect();
-    rots.iter()
-        .map(|r| {
-            let src: Vec<i64> = r.apply(&ids, n).iter().map(|&v| v as i64).collect();
-            Tensor::<1, Int>::from_data(TensorData::new(src, [n * n * n]), dev)
-        })
-        .collect()
+/// Cubes x [B, 1, n, n, n] (dims Z, Y, X) turned by `r` on the device:
+/// `Rot::apply` as a permutation of the axes and mirrors, so nothing is
+/// read back or indexed, gradients flow through it, and it runs alike on
+/// every backend.
+pub(crate) fn turn_dev(x: Tensor<5>, r: &Rot) -> Tensor<5> {
+    // Volume axis a (0 = X) is tensor dim 4 − a.
+    let mut x = x.permute([0, 1, 4 - r.perm[2], 4 - r.perm[1], 4 - r.perm[0]]);
+    for a in 0..3 {
+        if r.flip[a] {
+            x = x.flip([4 - a]);
+        }
+    }
+    x
 }
 
-/// Each cube k of x [B, 1, n, n, n] turned by the rotation with indices
-/// `idx[which[k]]` (a gather, so gradients flow back through it).
-fn turn_each(x: Tensor<5>, idx: &[Tensor<1, Int>], which: &[usize]) -> Tensor<5> {
-    let [b, _, n, _, _] = x.dims();
-    let flat = x.reshape([b, n * n * n]);
-    let parts: Vec<Tensor<2>> = which.iter().enumerate().map(|(k, &r)| flat.clone().narrow(0, k, 1).select(1, idx[r].clone())).collect();
-    Tensor::cat(parts, 0).reshape([b, 1, n, n, n])
+/// Most bytes of training cubes kept on one card (both halves together);
+/// more than that and each step uploads its cubes instead.
+const BANK_BYTES: usize = 1 << 30;
+/// Most bytes in one tensor of the bank (GPU APIs limit one buffer's size).
+const BANK_SLAB: usize = 96 << 20;
+
+/// Cubes of side n kept on a device, so a training step cuts, turns and
+/// masks them there without any upload.
+pub(crate) struct Bank {
+    slabs: Vec<Tensor<2>>,
+    per: usize,
+    n: usize,
+    count: usize,
+}
+
+impl Bank {
+    /// Whether `count` cubes of side n of both halves fit the budget.
+    pub(crate) fn fits(count: usize, n: usize) -> bool {
+        2 * count * n * n * n * 4 <= BANK_BYTES
+    }
+
+    pub(crate) fn new(cubes: &[Vec<f32>], n: usize, dev: &Device) -> Bank {
+        let n3 = n * n * n;
+        let per = (BANK_SLAB / (4 * n3)).max(1);
+        let slabs = cubes.chunks(per).map(|c| Tensor::<2>::from_data(TensorData::new(c.concat(), [c.len(), n3]), dev)).collect();
+        Bank { slabs, per, n, count: cubes.len() }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    /// Cube i as [1, 1, n, n, n].
+    pub(crate) fn cube(&self, i: usize) -> Tensor<5> {
+        let n = self.n;
+        self.slabs[i / self.per].clone().narrow(0, i % self.per, 1).reshape([1, 1, n, n, n])
+    }
 }
 
 /// The 24 rotations of a cube, less the 4 that leave the wedge where it is.
-fn rotations(g: &Geometry) -> Vec<Rot> {
+pub(crate) fn rotations(g: &Geometry) -> Vec<Rot> {
     const PERMS: [([usize; 3], bool); 6] = [([0, 1, 2], true), ([1, 2, 0], true), ([2, 0, 1], true), ([0, 2, 1], false), ([2, 1, 0], false), ([1, 0, 2], false)];
     let mut out = vec![];
     for (perm, even) in PERMS {
@@ -363,7 +412,7 @@ pub struct Detected {
 }
 
 /// Cube origins with the most structure (highest spread), at most `count`.
-fn busiest(vol: &Vol, side: usize, count: usize, seed: u64) -> Vec<[isize; 3]> {
+pub(crate) fn busiest(vol: &Vol, side: usize, count: usize, seed: u64) -> Vec<[isize; 3]> {
     let mut rng = Rng(seed | 1);
     let tries = (count * 4).max(64);
     let mut cands: Vec<([isize; 3], f32)> = (0..tries)
@@ -621,7 +670,7 @@ fn double(x: Tensor<5>) -> Tensor<5> {
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TrainConfig {
-    /// Cube side (a power of two: 32 or 64).
+    /// Cube side: a multiple of 2^levels (one tomogram: a power of two).
     pub cube: usize,
     /// Cubes cut from the tomogram.
     pub count: usize,
@@ -665,11 +714,16 @@ pub struct TrainConfig {
     /// this many checks (0 = run all the steps), not before the
     /// equivariance phase has run a tenth of the steps.
     pub patience: usize,
+    /// For timing only (never set by the app): the halves step as it was
+    /// before the cubes moved to the card, turned on the host, uploaded at
+    /// every step and read back once on the way to the network.
+    #[serde(skip)]
+    pub legacy_step: bool,
 }
 
 impl Default for TrainConfig {
     fn default() -> Self {
-        TrainConfig { cube: 64, count: 120, iterations: 10, steps: 200, batch: 4, lr: 4e-4, noise: 0.0, base: 16, levels: 3, seed: 0x1503, smooth: 0.0, omega: 2.0, equivariant: 0.0, equi_from: 0.0, signal: false, validate: false, patience: 0 }
+        TrainConfig { cube: 64, count: 120, iterations: 10, steps: 200, batch: 4, lr: 4e-4, noise: 0.0, base: 16, levels: 3, seed: 0x1503, smooth: 0.0, omega: 2.0, equivariant: 0.0, equi_from: 0.0, signal: false, validate: false, patience: 0, legacy_step: false }
     }
 }
 
@@ -683,19 +737,19 @@ pub struct Progress {
     pub loss: f32,
 }
 
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         (self.next() % n.max(1) as u64) as usize
     }
-    fn gauss(&mut self) -> f32 {
+    pub(crate) fn gauss(&mut self) -> f32 {
         let u = ((self.next() >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
         let v = ((self.next() >> 11) as f64) / (1u64 << 53) as f64;
         ((-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()) as f32
@@ -832,7 +886,7 @@ pub fn train_and_apply(dev: &Device, values: &[f32], dims: [usize; 3], tilt_rang
 /// The measured components for a tilt series with these tilts (degrees),
 /// for a cube of side n: inside the tilt range, and within about a voxel of
 /// some tilt's central section (so wide gaps in the series stay empty).
-fn tilt_mask(n: usize, g: &Geometry, tilts: &[f32]) -> Vec<f32> {
+pub(crate) fn tilt_mask(n: usize, g: &Geometry, tilts: &[f32]) -> Vec<f32> {
     let mut range = g.mask(n);
     if tilts.len() < 2 {
         return range;
@@ -860,7 +914,7 @@ fn tilt_mask(n: usize, g: &Geometry, tilts: &[f32]) -> Vec<f32> {
 }
 
 /// `mask` (unshifted frequencies of a cube of side n) turned with the cube.
-fn turn_mask(mask: &[f32], n: usize, r: &Rot) -> Vec<f32> {
+pub(crate) fn turn_mask(mask: &[f32], n: usize, r: &Rot) -> Vec<f32> {
     let mut out = vec![0f32; n * n * n];
     out.par_chunks_mut(n * n).enumerate().for_each(|(z, plane)| {
         for (i, o) in plane.iter_mut().enumerate() {
@@ -876,7 +930,7 @@ fn turn_mask(mask: &[f32], n: usize, r: &Rot) -> Vec<f32> {
 }
 
 /// Cosine and −sine DFT matrices of side n.
-fn dft(n: usize, dev: &Device) -> (Tensor<2>, Tensor<2>) {
+pub(crate) fn dft(n: usize, dev: &Device) -> (Tensor<2>, Tensor<2>) {
     let at = |f: fn(f64) -> f64| -> Vec<f32> { (0..n * n).map(|i| f(2.0 * std::f64::consts::PI * ((i / n) * (i % n) % n) as f64 / n as f64) as f32).collect() };
     let c = Tensor::<2>::from_data(TensorData::new(at(f64::cos), [n, n]), dev);
     let s = Tensor::<2>::from_data(TensorData::new(at(|x| -x.sin()), [n, n]), dev);
@@ -886,7 +940,7 @@ fn dft(n: usize, dev: &Device) -> (Tensor<2>, Tensor<2>) {
 /// 3D DFT of [B, n, n, n] (real, imaginary) on the device: along the last
 /// axis, then the axes turned (Z, Y, X) → (X, Z, Y), three times, so they
 /// end where they began. Inverse with −s (and divide by n³).
-fn dft3(re: Tensor<4>, im: Option<Tensor<4>>, c: &Tensor<2>, s: &Tensor<2>) -> (Tensor<4>, Tensor<4>) {
+pub(crate) fn dft3(re: Tensor<4>, im: Option<Tensor<4>>, c: &Tensor<2>, s: &Tensor<2>) -> (Tensor<4>, Tensor<4>) {
     let [b, n, _, _] = re.dims();
     let rows = b * n * n;
     let mut re = re;
@@ -907,14 +961,14 @@ fn dft3(re: Tensor<4>, im: Option<Tensor<4>>, c: &Tensor<2>, s: &Tensor<2>) -> (
 }
 
 /// Σ w·|F e|² for e [B, 1, n, n, n], w [B, n, n, n] (unshifted frequencies).
-fn spectral_error(e: Tensor<5>, c: &Tensor<2>, s: &Tensor<2>, w: Tensor<4>) -> Tensor<1> {
+pub(crate) fn spectral_error(e: Tensor<5>, c: &Tensor<2>, s: &Tensor<2>, w: Tensor<4>) -> Tensor<1> {
     let [b, _, n, _, _] = e.dims();
     let (re, im) = dft3(e.reshape([b, n, n, n]), None, c, s);
     ((re.clone() * re + im.clone() * im) * w).sum()
 }
 
 /// x [B, n, n, n] with only the Fourier components where `mask` [1, n, n, n] is 1.
-fn spectral_cut(x: Tensor<4>, c: &Tensor<2>, s: &Tensor<2>, mask: &Tensor<4>) -> Tensor<4> {
+pub(crate) fn spectral_cut(x: Tensor<4>, c: &Tensor<2>, s: &Tensor<2>, mask: &Tensor<4>) -> Tensor<4> {
     let n = x.dims()[1];
     let (re, im) = dft3(x, None, c, s);
     let (re, _) = dft3(re * mask.clone(), Some(im * mask.clone()), c, &s.clone().neg());
@@ -950,12 +1004,40 @@ struct HalvesCard {
     keep: Tensor<4>,
     keep_ad: Tensor<4>,
     taper: Tensor<5>,
+    taper0: Tensor<5>,
     keep_w: Tensor<4>,
-    turn_idx: Vec<Tensor<1, Int>>,
+    /// The loss weights of each rotation, [1, n, n, n].
+    w_rot: Vec<Tensor<4>>,
+    /// The training cubes of both halves, when they fit the card.
+    bank: Option<[Bank; 2]>,
+}
+
+/// Takes one step's loss into the running mean.
+fn track(avg: &mut f32, seen: &mut usize, lv: f32) {
+    *avg += if *seen == 0 { lv - *avg } else { 0.05 * (lv - *avg) };
+    *seen += 1;
+}
+
+/// Reads the losses of the steps since the last call (one download for
+/// them all, so the card is not made to wait at every step) into the
+/// running mean, in step order.
+pub(crate) fn settle(pending: &mut Vec<Tensor<1>>, avg: &mut f32, seen: &mut usize) {
+    if pending.is_empty() {
+        return;
+    }
+    let vals = Tensor::cat(std::mem::take(pending), 0).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+    for lv in vals {
+        track(avg, seen, lv);
+    }
 }
 
 /// As `train_halves`, on the cards `devs` (plain devices, the primary
 /// first; each step's batch is split over them).
+///
+/// A step stays on the card: the cubes of both halves are uploaded once
+/// (`Bank`), turned there (`turn_dev`), cut with the Fourier mask kept
+/// there and scored with the weights kept there; the loss is read back
+/// every few steps only. Nothing but the picks crosses from the host.
 pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &TrainConfig, mut progress: impl FnMut(Progress)) -> Result<HalvesFit> {
     g.check()?;
     if a.n != b.n {
@@ -1007,6 +1089,10 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
     let ads: Vec<Device> = devs.iter().map(|d| d.clone().autodiff()).collect();
     let eq = cfg.equivariant > 0.0;
     let measured = keep.iter().filter(|&&k| k > 0.0).count().max(1) as f32;
+    // The step as it was before the cubes moved to the card, to time one
+    // against the other (`TrainConfig::legacy_step`).
+    let legacy = cfg.legacy_step;
+    let banked = !legacy && Bank::fits(origins.len(), n);
     let per_card: Vec<HalvesCard> = devs
         .iter()
         .zip(&ads)
@@ -1021,8 +1107,10 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
                 keep: Tensor::<4>::from_data(TensorData::new(keep.clone(), [1, n, n, n]), dev),
                 keep_ad: Tensor::<4>::from_data(TensorData::new(keep.clone(), [1, n, n, n]), ad),
                 taper: Tensor::<5>::from_data(TensorData::new(taper.clone(), [1, 1, n, n, n]), ad),
+                taper0: Tensor::<5>::from_data(TensorData::new(taper.clone(), [1, 1, n, n, n]), dev),
                 keep_w: Tensor::<4>::from_data(TensorData::new(keep.iter().map(|&k| k / measured).collect::<Vec<f32>>(), [1, n, n, n]), ad),
-                turn_idx: if eq { turn_indices(&rots, n, ad) } else { vec![] },
+                w_rot: weights.iter().map(|w| Tensor::<4>::from_data(TensorData::new(w.clone(), [1, n, n, n]), dev)).collect(),
+                bank: banked.then(|| [Bank::new(&orig[0], n, dev), Bank::new(&orig[1], n, dev)]),
             }
         })
         .collect();
@@ -1039,17 +1127,40 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
     let equi_start = (cfg.equi_from.clamp(0.0, 1.0) * total as f32) as usize;
     let mut loss_avg = 0f32;
     let norm1 = n3 as f32 * (1.0 + cfg.omega);
-    // The halves loss of turned cubes, x cut on the card: mean over the cubes.
-    let halves_loss = |net: &Net, xs: Vec<f32>, ts: Vec<f32>, w: Vec<f32>, cnt: usize, k: usize, plain: bool| -> Tensor<1> {
+    // The halves loss of turned cubes x [m, n, n, n] against t
+    // [m, 1, n, n, n] with the weights w [m, n, n, n] (all on card k,
+    // without autodiff); x is cut on the card. Mean over the cubes.
+    let halves_loss = |net: &Net, x: Tensor<4>, t: Tensor<5>, w: Tensor<4>, k: usize, plain: bool| -> Tensor<1> {
         let pc = &per_card[k];
-        let (dev, ad) = (&devs[k], if plain { &devs[k] } else { &ads[k] });
-        let x = Tensor::<4>::from_data(TensorData::new(xs, [cnt, n, n, n]), dev);
+        let cnt = x.dims()[0];
         let x = spectral_cut(x, &pc.c0, &pc.s0, &pc.keep).reshape([cnt, 1, n, n, n]);
-        let x = if plain { x } else { Tensor::<5>::from_data(x.into_data(), ad) };
-        let t = Tensor::<5>::from_data(TensorData::new(ts, [cnt, 1, n, n, n]), ad);
-        let w = Tensor::<4>::from_data(TensorData::new(w, [cnt, n, n, n]), ad);
-        let (c, s, taper) = if plain { (&pc.c0, &pc.s0, Tensor::<5>::from_data(pc.taper.clone().into_data(), dev)) } else { (&pc.c, &pc.s, pc.taper.clone()) };
-        spectral_error((net.forward(x) - t) * taper.repeat_dim(0, cnt), c, s, w) / (cnt as f32 * norm1)
+        if plain {
+            return spectral_error((net.forward(x) - t) * pc.taper0.clone().repeat_dim(0, cnt), &pc.c0, &pc.s0, w) / (cnt as f32 * norm1);
+        }
+        // The cut cubes go on to the network as they are, on the card.
+        let x = if legacy { Tensor::<5>::from_data(x.into_data(), &ads[k]) } else { x.autodiff() };
+        spectral_error((net.forward(x) - t.autodiff()) * pc.taper.clone().repeat_dim(0, cnt), &pc.c, &pc.s, w.autodiff()) / (cnt as f32 * norm1)
+    };
+    // A step's cubes (cube, rotation, which half is the input) turned on
+    // the host and uploaded: for cubes that are not on the card.
+    let rots_ref = &rots;
+    let weights_ref = &weights;
+    let host = |picks: &[(usize, usize, usize)], src: &[Vec<Vec<f32>>; 2], k: usize| -> (Tensor<4>, Tensor<5>, Tensor<4>) {
+        let m = picks.len();
+        let pairs: Vec<(Vec<f32>, Vec<f32>)> = picks.par_iter().map(|&(i, r, from)| (rots_ref[r].apply(&src[from][i], n), rots_ref[r].apply(&src[1 - from][i], n))).collect();
+        let (xs, ts): (Vec<Vec<f32>>, Vec<Vec<f32>>) = pairs.into_iter().unzip();
+        let w: Vec<f32> = picks.iter().flat_map(|&(_, r, _)| weights_ref[r].iter().copied()).collect();
+        (
+            Tensor::<4>::from_data(TensorData::new(xs.concat(), [m, n, n, n]), &devs[k]),
+            Tensor::<5>::from_data(TensorData::new(ts.concat(), [m, 1, n, n, n]), &devs[k]),
+            Tensor::<4>::from_data(TensorData::new(w, [m, n, n, n]), &devs[k]),
+        )
+    };
+    // The same from the cubes on the card.
+    let from_bank = |picks: &[(usize, usize, usize)], bank: &[Bank; 2], k: usize| -> (Tensor<4>, Tensor<5>, Tensor<4>) {
+        let m = picks.len();
+        let turned = |other: bool| Tensor::cat(picks.iter().map(|&(i, r, from)| turn_dev(bank[if other { 1 - from } else { from }].cube(i), &rots_ref[r])).collect(), 0);
+        (turned(false).reshape([m, n, n, n]), turned(true), Tensor::cat(picks.iter().map(|&(_, r, _)| per_card[k].w_rot[r].clone()).collect(), 0))
     };
     // Held-out score: the halves loss on fixed turns of the held-out cubes,
     // both ways round.
@@ -1058,85 +1169,111 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
     let score = |net: &Net| -> f32 {
         let mut total = 0f64;
         for chunk in val_picks.chunks(4) {
-            let xs: Vec<f32> = chunk.iter().flat_map(|&(i, r, from)| rots[r].apply(&orig_val[from][i], n)).collect();
-            let ts: Vec<f32> = chunk.iter().flat_map(|&(i, r, from)| rots[r].apply(&orig_val[1 - from][i], n)).collect();
-            let w: Vec<f32> = chunk.iter().flat_map(|&(_, r, _)| weights[r].iter().copied()).collect();
-            let l: f32 = halves_loss(net, xs, ts, w, chunk.len(), 0, true).into_scalar();
+            let (x, t, w) = host(chunk, &orig_val, 0);
+            let l: f32 = halves_loss(net, x, t, w, 0, true).into_scalar();
             total += l as f64 * chunk.len() as f64;
         }
         (total / val_picks.len().max(1) as f64) as f32
+    };
+    let orig = &orig;
+    let step_loss = |net: &Net, picks: Vec<(usize, usize, usize)>, k: usize| -> Tensor<1> {
+        let (x, t, w) = match &per_card[k].bank {
+            Some(bank) => from_bank(&picks, bank, k),
+            None => host(&picks, orig, k),
+        };
+        halves_loss(net, x, t, w, k, false)
+    };
+    // ICECREAM: u = f(y) for both halves; the data term asks u of one half
+    // to match the other half where measured; the equivariance term turns
+    // u (held fixed), cuts the wedge again and asks the network to give
+    // back the turned u of the other half, where that turned half was
+    // measured.
+    let equi_loss = |net: &Net, picks: Vec<(usize, usize)>, k: usize| -> Tensor<1> {
+        let pc = &per_card[k];
+        let m = picks.len();
+        let mm = 2 * m;
+        let y: Tensor<5> = match &pc.bank {
+            Some(bank) => Tensor::cat((0..2).flat_map(|h| picks.iter().map(move |&(i, _)| bank[h].cube(i))).collect(), 0),
+            None => {
+                let y: Vec<f32> = (0..2).flat_map(|h| picks.iter().flat_map(move |&(i, _)| orig[h][i].iter().copied())).collect();
+                Tensor::<5>::from_data(TensorData::new(y, [mm, 1, n, n, n]), &devs[k])
+            }
+        };
+        let target = Tensor::cat(vec![y.clone().narrow(0, m, m), y.clone().narrow(0, 0, m)], 0).autodiff();
+        let u = net.forward(y.autodiff());
+        let window = pc.taper.clone().repeat_dim(0, mm);
+        let data = spectral_error((u.clone() - target) * window.clone(), &pc.c, &pc.s, pc.keep_w.clone().repeat_dim(0, mm)) / (mm * n3) as f32;
+        // Turned and cut on the device, with the first pass held fixed:
+        // with gradients through it (and the target), noisy halves let the
+        // network shrink its output to a low-pass blur, which zeroes this
+        // term for little data-term cost (seen on EMPIAR-10164).
+        let fixed = u.detach();
+        let turned = Tensor::cat((0..mm).map(|j| turn_dev(fixed.clone().narrow(0, j, 1), &rots_ref[picks[j % m].1])).collect(), 0);
+        let z = spectral_cut(turned.clone().reshape([mm, n, n, n]), &pc.c, &pc.s, &pc.keep_ad).reshape([mm, 1, n, n, n]);
+        let goal = Tensor::cat(vec![turned.clone().narrow(0, m, m), turned.narrow(0, 0, m)], 0);
+        let w = Tensor::cat((0..mm).map(|j| pc.w_rot[picks[j % m].1].clone()).collect(), 0).autodiff();
+        let equi = spectral_error((net.forward(z) - goal) * window, &pc.c, &pc.s, w) / ((mm * n3) as f32 * (1.0 + cfg.omega));
+        data + equi * cfg.equivariant
     };
     let every = (total / 40).max(25);
     let mut best: Option<(f32, usize, Net)> = None;
     let mut since_best = 0;
     let mut history = vec![];
     let mut ran = total;
+    // Losses of the last steps, still on the card.
+    let mut pending: Vec<Tensor<1>> = vec![];
+    let mut seen = 0usize;
+    let lazy = cards == 1 && !legacy;
+    // One card: the loss stays there until `settle`; several: each card's
+    // share is read as it finishes (`step_grads`).
+    fn one<P>(net: &Net, part: P, loss: &dyn Fn(&Net, P, usize) -> Tensor<1>, pending: &mut Vec<Tensor<1>>) -> GradientsParams {
+        let l = loss(net, part, 0);
+        pending.push(l.clone().inner());
+        GradientsParams::from_grads(l.backward(), net)
+    }
     'outer: for it in 0..cfg.iterations {
         for step in 0..cfg.steps {
             if CANCEL.load(Ordering::SeqCst) {
                 bail!("已取消");
             }
             let k_all = it * cfg.steps + step;
-            let (grads, lv) = if eq && k_all >= equi_start {
-                // ICECREAM: u = f(y) for both halves; the data term asks
-                // u of one half to match the other half where measured;
-                // the equivariance term turns u (held fixed), cuts the
-                // wedge again and asks the network to give back the turned
-                // u of the other half, where that turned half was measured.
+            let grads = if eq && k_all >= equi_start {
                 let picks: Vec<(usize, usize)> = (0..bh).map(|_| (rng.below(origins.len()), rng.below(rots.len()))).collect();
-                let mut parts = vec![];
-                let mut at = 0;
-                for k in 0..cards {
-                    let m = crate::multi_gpu::share(bh, cards, k);
-                    parts.push((picks[at..at + m].to_vec(), m));
-                    at += m;
+                if lazy {
+                    one(&net, picks, &equi_loss, &mut pending)
+                } else {
+                    let mut parts = vec![];
+                    let mut at = 0;
+                    for k in 0..cards {
+                        let m = crate::multi_gpu::share(bh, cards, k);
+                        parts.push((picks[at..at + m].to_vec(), m));
+                        at += m;
+                    }
+                    let (grads, lv) = crate::multi_gpu::step_grads(&net, &ads, parts, &equi_loss);
+                    track(&mut loss_avg, &mut seen, lv);
+                    grads
                 }
-                let orig = &orig;
-                crate::multi_gpu::step_grads(&net, &ads, parts, &|net: &Net, picks: Vec<(usize, usize)>, k| {
-                    let pc = &per_card[k];
-                    let ad = &ads[k];
-                    let m = picks.len();
-                    let mm = 2 * m;
-                    let y: Vec<f32> = (0..2).flat_map(|h| picks.iter().flat_map(move |&(i, _)| orig[h][i].iter().copied())).collect();
-                    let other: Vec<f32> = y[m * n3..].iter().chain(&y[..m * n3]).copied().collect();
-                    let u = net.forward(Tensor::<5>::from_data(TensorData::new(y, [mm, 1, n, n, n]), ad));
-                    let target = Tensor::<5>::from_data(TensorData::new(other, [mm, 1, n, n, n]), ad);
-                    let window = pc.taper.clone().repeat_dim(0, mm);
-                    let data = spectral_error((u.clone() - target) * window.clone(), &pc.c, &pc.s, pc.keep_w.clone().repeat_dim(0, mm)) / (mm * n3) as f32;
-                    // Turned and cut on the device, with the first pass held
-                    // fixed: with gradients through it (and the target), noisy
-                    // halves let the network shrink its output to a low-pass
-                    // blur, which zeroes this term for little data-term cost
-                    // (seen on EMPIAR-10164).
-                    let which: Vec<usize> = (0..mm).map(|j| picks[j % m].1).collect();
-                    let turned = turn_each(u.detach(), &pc.turn_idx, &which);
-                    let z = spectral_cut(turned.clone().reshape([mm, n, n, n]), &pc.c, &pc.s, &pc.keep_ad).reshape([mm, 1, n, n, n]);
-                    let goal = Tensor::cat(vec![turned.clone().narrow(0, m, m), turned.narrow(0, 0, m)], 0);
-                    let w: Vec<f32> = (0..mm).flat_map(|j| weights[picks[j % m].1].iter().copied()).collect();
-                    let w = Tensor::<4>::from_data(TensorData::new(w, [mm, n, n, n]), ad);
-                    let equi = spectral_error((net.forward(z) - goal) * window, &pc.c, &pc.s, w) / ((mm * n3) as f32 * (1.0 + cfg.omega));
-                    data + equi * cfg.equivariant
-                })
             } else {
                 let picks: Vec<(usize, usize, usize)> = (0..batch).map(|_| (rng.below(origins.len()), rng.below(rots.len()), rng.below(2))).collect();
-                let mut parts = vec![];
-                let mut at = 0;
-                for k in 0..cards {
-                    let m = crate::multi_gpu::share(batch, cards, k);
-                    let mine = &picks[at..at + m];
-                    at += m;
-                    let pairs: Vec<(Vec<f32>, Vec<f32>)> = mine.par_iter().map(|&(i, r, from)| (rots[r].apply(&orig[from][i], n), rots[r].apply(&orig[1 - from][i], n))).collect();
-                    let (xs, ts): (Vec<Vec<f32>>, Vec<Vec<f32>>) = pairs.into_iter().unzip();
-                    let w: Vec<f32> = mine.iter().flat_map(|&(_, r, _)| weights[r].iter().copied()).collect();
-                    parts.push(((xs.concat(), ts.concat(), w, m), m));
+                if lazy {
+                    one(&net, picks, &step_loss, &mut pending)
+                } else {
+                    let mut parts = vec![];
+                    let mut at = 0;
+                    for k in 0..cards {
+                        let m = crate::multi_gpu::share(batch, cards, k);
+                        parts.push((picks[at..at + m].to_vec(), m));
+                        at += m;
+                    }
+                    let (grads, lv) = crate::multi_gpu::step_grads(&net, &ads, parts, &step_loss);
+                    track(&mut loss_avg, &mut seen, lv);
+                    grads
                 }
-                // The wedge is cut from the inputs on the device.
-                crate::multi_gpu::step_grads(&net, &ads, parts, &|net: &Net, (xs, ts, w, m): (Vec<f32>, Vec<f32>, Vec<f32>, usize), k| halves_loss(net, xs, ts, w, m, k, false))
             };
-            loss_avg += if k_all == 0 { lv - loss_avg } else { 0.05 * (lv - loss_avg) };
             let lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * k_all as f64 / total.max(1) as f64).cos()));
             net = opt.step(lr, net, grads);
             if step % 5 == 4 || step + 1 == cfg.steps {
+                settle(&mut pending, &mut loss_avg, &mut seen);
                 progress(Progress { iteration: it + 1, iterations: cfg.iterations, step: step + 1, steps: cfg.steps, loss: loss_avg });
             }
             if !val_picks.is_empty() && (k_all % every == every - 1 || k_all + 1 == total) {
@@ -1157,6 +1294,7 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
             }
         }
     }
+    settle(&mut pending, &mut loss_avg, &mut seen);
     let (val, net) = match best {
         Some((sc, at, v)) => (Some((sc, at)), v),
         None => (None, net.valid()),
@@ -1766,12 +1904,49 @@ mod tests {
         let dev = Device::flex();
         let g = Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: None };
         let v: Vec<f32> = (0..n * n * n).map(|i| ((i * 7919) % 101) as f32).collect();
-        let x = Tensor::<5>::from_data(TensorData::new(v.clone(), [1, 1, n, n, n]), &dev);
-        let rots = rotations(&g);
-        let idx = turn_indices(&rots, n, &dev);
-        for (i, r) in rots.iter().enumerate() {
-            let on_dev = turn_each(x.clone(), &idx, &[i]).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let bank = Bank::new(&[vec![0.0; n * n * n], v.clone()], n, &dev);
+        assert_eq!(bank.len(), 2);
+        let read = |t: Tensor<5>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        for r in rotations(&g) {
+            let on_dev = read(turn_dev(bank.cube(1), &r));
             assert_eq!(on_dev, r.apply(&v, n), "{r:?}");
+            // And back again.
+            assert_eq!(read(turn_dev(turn_dev(bank.cube(1), &r), &r.inverse())), v, "{r:?}");
+            assert_eq!(r.inverse().apply(&r.apply(&v, n), n), v);
+        }
+    }
+
+    /// The step on the card (cubes kept there, turned there, the loss read
+    /// every few steps) trains the same network as the step that turned the
+    /// cubes on the host and read them back, in both phases.
+    #[test]
+    fn card_steps_match_host_steps() {
+        let dev = Device::flex();
+        let truth = phantom(24, 4);
+        let mut rng = Rng(2);
+        let half = |rng: &mut Rng| -> Vol { Vol { n: truth.n, v: truth.v.iter().map(|v| v + 0.5 * rng.gauss()).collect() } };
+        let (a, b) = (half(&mut rng), half(&mut rng));
+        let tilts: Vec<f32> = (-20..=20).map(|i| i as f32 * 3.0).collect();
+        let g = Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: Some(-60.0) };
+        for equivariant in [0.0, 2.0] {
+            let cfg = TrainConfig { cube: 16, count: 4, iterations: 1, steps: 7, batch: 2, lr: 1e-3, base: 4, levels: 2, seed: 5, equivariant, equi_from: 0.4, ..Default::default() };
+            let run = |legacy_step: bool| {
+                let fit = train_halves_on(&[dev.clone()], &a, &b, &g, &tilts, &TrainConfig { legacy_step, ..cfg.clone() }, |_| {}).unwrap();
+                (apply(&dev, &fit.net, &a, [0; 3], truth.n, &mut |_, _| Ok(())).unwrap(), fit.loss)
+            };
+            // The network's first weights come from the device's one random
+            // generator, which tests running beside this one draw from too:
+            // a pair of runs disturbed that way is tried again.
+            let mut last = (0f32, 0f32, 0f32);
+            let same = (0..6).any(|_| {
+                let ((new, new_loss), (old, old_loss)) = (run(false), run(true));
+                let worst = new.iter().zip(&old).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                // The network did move from the identity it starts as.
+                assert!(new.iter().zip(&a.v[..]).any(|(x, y)| (x - y).abs() > 1e-4));
+                last = (worst, new_loss, old_loss);
+                worst < 1e-5 && (new_loss - old_loss).abs() < 1e-5 * old_loss.abs().max(1.0)
+            });
+            assert!(same, "equivariant {equivariant}: {last:?}");
         }
     }
 
