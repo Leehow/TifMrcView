@@ -433,6 +433,7 @@ pub(crate) fn resolution(fsc: &[f64]) -> Shells {
 /// group is taken for other things than the particle and left out.
 const DISTINCT: f64 = 0.75;
 
+#[derive(Clone)]
 pub(super) struct Cut {
     pub(super) source: usize,
     /// Centre in voxels of the source tomogram (unbinned).
@@ -2074,8 +2075,160 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
             }
         }
     }
+    // Development probe: are the places one kind? TMV_STA_SPLIT=2,3 sorts
+    // them by their profile across the layer and averages each kind alone.
+    if detail.is_none() {
+        if let Ok(ks) = std::env::var("TMV_STA_SPLIT") {
+            let ks: Vec<usize> = ks.split(',').filter_map(|k| k.trim().parse().ok()).collect();
+            if let Err(e) = split_probe(sources, &cuts, &particles, &out, &ks, voxel_a, final_voxel, size_a, &sym, out_dir, progress) {
+                eprintln!("sta split: {e:#}");
+            }
+        }
+    }
     save(&mut report, sources, &cuts, &out, out_dir, size_a, final_voxel, started)?;
     Ok(report)
+}
+
+/// Resolution (Å) of an average by the FSC `save` reports.
+fn honest_resolution(a: &super::refine::Aligned, voxel_a: f64, size_a: f64) -> Option<f64> {
+    let n = (a.map.len() as f64).cbrt().round() as usize;
+    let radius = (0.5 * size_a / voxel_a + 2.0).min(n as f64 / 2.0 - 3.0) + 2.0;
+    let masked = |v: &[f32]| {
+        let mut v = v.to_vec();
+        crate::spa::volume::mask_sphere(&mut v, n, radius, 6.0);
+        v
+    };
+    let fsc = crate::spa::post::corrected_fsc(&a.halves[0], &a.halves[1], &masked, n);
+    let limit = resolution(&fsc).limit;
+    (limit > 0.0).then(|| n as f64 * voxel_a / limit)
+}
+
+/// Each place's density across the layer: the particle turned onto the
+/// average (whose z is the layer's normal), the mean of each z plane within
+/// a disk of `disk` voxels, standardised.
+fn layer_profiles(particles: &[Vec<f32>], poses: &[Pose], n: usize, disk: f64) -> Vec<Vec<f64>> {
+    let c = (n / 2) as f64;
+    particles
+        .iter()
+        .zip(poses)
+        .map(|(p, pose)| {
+            let back = cc::transform(p, n, &pose.r, pose.t);
+            let mut prof = vec![0f64; n];
+            let mut count = vec![0f64; n];
+            for z in 0..n {
+                for y in 0..n {
+                    for x in 0..n {
+                        let (dx, dy) = (x as f64 - c, y as f64 - c);
+                        if dx * dx + dy * dy <= disk * disk {
+                            prof[z] += back[(z * n + y) * n + x] as f64;
+                            count[z] += 1.0;
+                        }
+                    }
+                }
+            }
+            for z in 0..n {
+                prof[z] /= count[z].max(1.0);
+            }
+            let mean = prof.iter().sum::<f64>() / n as f64;
+            let sd = (prof.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n as f64).sqrt().max(1e-12);
+            prof.iter().map(|v| (v - mean) / sd).collect()
+        })
+        .collect()
+}
+
+/// Lloyd's k-means, started from the point nearest the mean and then each
+/// point farthest from those chosen. Labels by point.
+fn kmeans(x: &[Vec<f64>], k: usize) -> Vec<usize> {
+    let d2 = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(p, q)| (p - q) * (p - q)).sum::<f64>();
+    let dim = x[0].len();
+    let mean: Vec<f64> = (0..dim).map(|j| x.iter().map(|v| v[j]).sum::<f64>() / x.len() as f64).collect();
+    let first = (0..x.len()).min_by(|&a, &b| d2(&x[a], &mean).total_cmp(&d2(&x[b], &mean))).unwrap_or(0);
+    let mut centres = vec![x[first].clone()];
+    while centres.len() < k {
+        let far = (0..x.len())
+            .max_by(|&a, &b| {
+                let da = centres.iter().map(|c| d2(&x[a], c)).fold(f64::MAX, f64::min);
+                let db = centres.iter().map(|c| d2(&x[b], c)).fold(f64::MAX, f64::min);
+                da.total_cmp(&db)
+            })
+            .unwrap_or(0);
+        centres.push(x[far].clone());
+    }
+    let mut labels = vec![usize::MAX; x.len()];
+    for _ in 0..100 {
+        let next: Vec<usize> = x.iter().map(|v| (0..k).min_by(|&a, &b| d2(v, &centres[a]).total_cmp(&d2(v, &centres[b]))).unwrap_or(0)).collect();
+        if next == labels {
+            break;
+        }
+        labels = next;
+        for (j, c) in centres.iter_mut().enumerate() {
+            let of: Vec<&Vec<f64>> = x.iter().zip(&labels).filter(|(_, l)| **l == j).map(|(v, _)| v).collect();
+            if !of.is_empty() {
+                *c = (0..dim).map(|i| of.iter().map(|v| v[i]).sum::<f64>() / of.len() as f64).collect();
+            }
+        }
+    }
+    labels
+}
+
+/// Fewest places a kind needs to be averaged alone in `split_probe`.
+const SPLIT_FEWEST: usize = 40;
+
+/// TMV_STA_SPLIT: the places sorted by `layer_profiles` into k kinds (each k
+/// of `ks`), each kind averaged from the tilt images alone on the final grid,
+/// next to as many places drawn at random from all of them (fewer places
+/// alone cost resolution). Printed and written to `split.json`.
+#[allow(clippy::too_many_arguments)]
+fn split_probe(sources: &[Source], cuts: &[Cut], particles: &[Vec<f32>], out: &super::refine::Aligned, ks: &[usize], tomo_voxel: f64, voxel: f64, size_a: f64, sym: &[Mat], out_dir: &str, progress: Progress) -> Result<()> {
+    if particles.len() != cuts.len() || out.poses.len() != cuts.len() {
+        bail!("places and poses do not match");
+    }
+    let fine_n = (out.map.len() as f64).cbrt().round() as usize;
+    let disk = (0.4 * size_a / tomo_voxel).min(BOX as f64 / 2.0 - 2.0);
+    let profiles = layer_profiles(particles, &out.poses, BOX, disk);
+    let dir = Path::new(out_dir).join("split");
+    std::fs::create_dir_all(&dir)?;
+    let all = honest_resolution(out, voxel, size_a);
+    eprintln!("sta split: all {} places {:?} Å", cuts.len(), all);
+    let average = |of: &[usize]| -> Result<(super::refine::Aligned, Option<f64>)> {
+        let sub: Vec<Cut> = of.iter().map(|&i| cuts[i].clone()).collect();
+        let poses: Vec<Pose> = of.iter().map(|&i| out.poses[i]).collect();
+        let a = from_tilts(sources, &sub, &poses, fine_n, voxel, size_a, sym, None, false, progress)?;
+        let r = honest_resolution(&a, voxel, size_a);
+        Ok((a, r))
+    };
+    let mut rng = Rng(7);
+    let mut rows = vec![];
+    for &k in ks {
+        let labels = kmeans(&profiles, k.max(1));
+        for j in 0..k {
+            let of: Vec<usize> = (0..cuts.len()).filter(|&i| labels[i] == j).collect();
+            let halves = [0u8, 1].map(|h| of.iter().filter(|&&i| cuts[i].half & 1 == h).count());
+            let mean: Vec<f64> = (0..BOX).map(|z| of.iter().map(|&i| profiles[i][z]).sum::<f64>() / of.len().max(1) as f64).collect();
+            if of.len() < SPLIT_FEWEST || halves.iter().any(|&h| h < SPLIT_FEWEST / 4) {
+                eprintln!("sta split: k={k} kind {j}: {} places (halves {halves:?}), too few", of.len());
+                rows.push(serde_json::json!({"k": k, "kind": j, "places": of.len(), "profile": mean}));
+                continue;
+            }
+            check_cancel()?;
+            let (a, r) = average(&of)?;
+            output::write_mrc(&dir.join(format!("k{k}_kind{j}.mrc")).to_string_lossy(), &a.map, [fine_n; 3], voxel, false)?;
+            // As many places drawn at random from all of them.
+            let mut pool: Vec<usize> = (0..cuts.len()).collect();
+            for i in (1..pool.len()).rev() {
+                let j = (rng.next() as usize) % (i + 1);
+                pool.swap(i, j);
+            }
+            let mut random: Vec<usize> = pool[..of.len()].to_vec();
+            random.sort_unstable();
+            let (_, rr) = average(&random)?;
+            eprintln!("sta split: k={k} kind {j}: {} places {:?} Å; {} random places {:?} Å", of.len(), r, random.len(), rr);
+            rows.push(serde_json::json!({"k": k, "kind": j, "places": of.len(), "resolution": r, "random": rr, "profile": mean}));
+        }
+    }
+    let report = serde_json::json!({"places": cuts.len(), "all": all, "voxel": voxel, "tomogramVoxel": tomo_voxel, "disk": disk, "kinds": rows});
+    std::fs::write(dir.join("split.json"), serde_json::to_string_pretty(&report)?)?;
+    Ok(())
 }
 
 /// `strength` of an average's halves by the FSC `save` reports (masked to
