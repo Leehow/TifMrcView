@@ -370,3 +370,88 @@ pub fn refine(tr: &Tracks, angles: &[f64], centre: f64, groups: Groups) -> Resul
     }
     Ok(best)
 }
+
+/// Whether what the model leaves over is local: refit the saved tracks of a
+/// dataset (`TMV_ALIGN_JSON` = a `*.tomo.json`), then per view the residual
+/// vectors of its contours, fitted by a function of where they are in the
+/// image (affine, then quadratic). Residuals that such a field takes away are
+/// the sample bending (what local alignment fixes); ones it leaves are
+/// tracking noise.
+/// `TMV_ALIGN_JSON=… cargo test … tomo::model::residual_field -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn residual_field() {
+    let path = std::env::var("TMV_ALIGN_JSON").expect("TMV_ALIGN_JSON");
+    let d: super::dataset::Dataset = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let a = d.alignment.as_ref().expect("alignment");
+    let angles: Vec<f64> = a.views.iter().map(|v| v.angle).collect();
+    let tr = &a.tracks;
+    for (name, groups) in [("none", Groups::NONE), ("groups", Groups::default_for(angles.len()))] {
+        let s = solve(tr, &angles, a.axis, groups).unwrap();
+        let vm = views(&angles, s.axis, &s.rotations, &s.tilts);
+        // Per view: (xy, residual vector, weight).
+        let mut per: Vec<Vec<([f64; 2], [f64; 2], f64)>> = vec![vec![]; angles.len()];
+        for (o, &w) in tr.observations.iter().zip(&s.weights) {
+            let (v, x) = (&vm[o.view], s.points[o.point]);
+            let [c, sn] = v.trig;
+            let p = mul(&v.r, [c * x[0] + sn * x[2], x[1]]);
+            let r = [o.xy[0] - s.magnifications[o.view] * p[0] - s.shifts[o.view][0], o.xy[1] - s.magnifications[o.view] * p[1] - s.shifts[o.view][1]];
+            per[o.view].push((o.xy, r, w));
+        }
+        let rms = |v: &[[f64; 2]]| (v.iter().map(|r| r[0] * r[0] + r[1] * r[1]).sum::<f64>() / v.len().max(1) as f64).sqrt();
+        // Least squares of each residual component on the basis.
+        let fit = |obs: &[([f64; 2], [f64; 2], f64)], order: usize| -> Vec<[f64; 2]> {
+            let basis = |p: [f64; 2]| -> Vec<f64> {
+                let (x, y) = (p[0] / 500.0, p[1] / 500.0);
+                let mut b = vec![1.0, x, y];
+                if order >= 2 {
+                    b.extend([x * x, x * y, y * y]);
+                }
+                b
+            };
+            let k = basis([0.0, 0.0]).len();
+            if obs.len() < k + 3 {
+                return obs.iter().map(|o| o.1).collect();
+            }
+            let mut out = vec![[0.0; 2]; obs.len()];
+            for comp in 0..2 {
+                let mut ata = vec![vec![0.0; k]; k];
+                let mut atb = vec![0.0; k];
+                for o in obs {
+                    let b = basis(o.0);
+                    for i in 0..k {
+                        atb[i] += b[i] * o.1[comp];
+                        for j in 0..k {
+                            ata[i][j] += b[i] * b[j];
+                        }
+                    }
+                }
+                for i in 0..k {
+                    ata[i][i] += 1e-9;
+                }
+                let c = solve_dense(ata, atb);
+                for (n, o) in obs.iter().enumerate() {
+                    let b = basis(o.0);
+                    out[n][comp] = o.1[comp] - (0..k).map(|i| c[i] * b[i]).sum::<f64>();
+                }
+            }
+            out
+        };
+        let (mut all0, mut all1, mut all2) = (vec![], vec![], vec![]);
+        eprintln!("{name}: residual {:.3}, axis {:.2}", s.residual, s.axis);
+        for (i, obs) in per.iter().enumerate() {
+            if obs.is_empty() {
+                continue;
+            }
+            let r0: Vec<[f64; 2]> = obs.iter().map(|o| o.1).collect();
+            let (r1, r2) = (fit(obs, 1), fit(obs, 2));
+            if i % 3 == 0 {
+                eprintln!("  view {i:2} {:6.1}°: {:3} contours, rms {:.2} → affine {:.2} → quadratic {:.2}", angles[i], obs.len(), rms(&r0), rms(&r1), rms(&r2));
+            }
+            all0.extend(r0);
+            all1.extend(r1);
+            all2.extend(r2);
+        }
+        eprintln!("  all: rms {:.2} → affine field {:.2} → quadratic field {:.2} (working pixels, bin {})", rms(&all0), rms(&all1), rms(&all2), a.bin);
+    }
+}
