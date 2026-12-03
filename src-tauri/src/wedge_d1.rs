@@ -1,0 +1,808 @@
+//! D1 bench of the missing-wedge training (Pro): three losses on the same
+//! network, cubes, rotations, steps and seeds, to find out which target a
+//! wedge-filling network should be trained against. Test code only: nothing
+//! in the app calls it (`examples/wedge_d1.rs` does).
+//!
+//! Every step takes cube pairs from the even and odd half tomograms, fills
+//! each cube's wedge with the current network's own guess (held fixed, with
+//! noise added up to the data's level; `Config::refill`), turns the cube by
+//! one of the 20 right-angle rotations that move the wedge, cuts the wedge
+//! of the series out again and asks the network for the turned cube. That
+//! much follows IsoNet2 and DeepDeWedge. The losses differ in what the
+//! network's result is compared with:
+//!
+//! - `Mode::Tomogram`: the turned (filled) cube of the other half, in
+//!   Fourier space, where that turned cube was measured: weight 1 where the
+//!   input was measured too (denoising) and `omega` where it was not (the
+//!   wedge), each averaged over its own size. The halves loss of `wedge.rs`
+//!   with the refill it lacks.
+//! - `Mode::Projection`: the network's result is turned back to the frame
+//!   the data were taken in and projected along every tilt of the series
+//!   (`Projector`, the same rays as `recon::forward`); so is the other
+//!   half's cube, and the projections are compared, each view weighted by
+//!   its noise. After Equivariant Splitting (Sechaud et al. 2026): turning
+//!   the specimen is turning the rays, so views of the turned specimen that
+//!   fall inside the wedge are measured answers for it. No masks, no omega.
+//! - `Mode::Slices`: the same comparison in the cube's Fourier transform
+//!   (the central-section theorem): each component weighted by how many
+//!   views' sections pass through it (and their noise weights), turned with
+//!   the cube. Cheaper; differs from `Projection` where the sections'
+//!   interpolation and the cube's finite size matter.
+//!
+//! The measured data here are the half tomograms: a cube's "measured
+//! projections" are the projections of the other half's cube. That is what
+//! the tilt views say about the cube as far as the half tomogram
+//! reproduces its views (WBP nearly, SART less so); the views' own noise
+//! spectra and CTFs do not enter.
+//!
+//! Everything on the card is plain Burn tensor work (slices, axis
+//! permutations, mirrors, matrix products, convolutions), 32-bit floats,
+//! no tensor above `PART_BYTES`: the same code on CUDA, Vulkan, Metal and
+//! the CPU.
+
+use std::sync::atomic::Ordering;
+
+use anyhow::{bail, Result};
+use burn::module::Module;
+use burn::optim::{AdamConfig, GradientsParams};
+use burn::tensor::{Device, Tensor, TensorData};
+use rayon::prelude::*;
+
+use crate::tomo::recon;
+use crate::wedge::{self, turn_dev, Bank, Geometry, Net, Rng, Spectral, Vol};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mode {
+    Tomogram,
+    Projection,
+    Slices,
+}
+
+impl Mode {
+    /// "a" (tomogram target), "b" (projection target), "bf" (its Fourier form).
+    pub fn parse(s: &str) -> Result<Mode> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "a" | "tomogram" => Mode::Tomogram,
+            "b" | "projection" => Mode::Projection,
+            "bf" | "slices" => Mode::Slices,
+            other => bail!("TMV_D1_MODE: a, b or bf, not {other:?}"),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Tomogram => "a",
+            Mode::Projection => "b",
+            Mode::Slices => "bf",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub mode: Mode,
+    /// Fill each input's own wedge with the network's guess before turning.
+    pub refill: bool,
+    pub steps: usize,
+    pub cube: usize,
+    /// Cubes cut from the tomograms.
+    pub count: usize,
+    /// Cubes per step (half as many positions, both halves of each).
+    pub batch: usize,
+    pub lr: f64,
+    pub base: usize,
+    pub levels: usize,
+    pub seed: u64,
+    /// `Mode::Tomogram`: weight of the wedge against the measured part.
+    pub omega: f32,
+    /// Cubes where the halves agree, without outliers (`wedge::signal_cubes`);
+    /// off: the cubes with the highest spread.
+    pub signal: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { mode: Mode::Tomogram, refill: true, steps: 3000, cube: 48, count: 120, batch: 4, lr: 4e-4, base: 16, levels: 3, seed: 1, omega: 2.0, signal: true }
+    }
+}
+
+pub struct Fit {
+    pub net: Net,
+    /// Running training loss at the end (each mode in its own units).
+    pub loss: f32,
+    /// (step, running loss) every 50 steps.
+    pub history: Vec<(usize, f32)>,
+    /// Training time, all steps.
+    pub seconds: f64,
+    /// Seconds per step after the first steps (kernels compiled and tuned).
+    pub step_s: f64,
+    /// Weight of each view in the projection and slice losses.
+    pub view_weights: Vec<f32>,
+}
+
+/// Most bytes in one projector matrix (GPU APIs limit one buffer's size).
+const PART_BYTES: usize = 48 << 20;
+
+/// The projections of cubes of side n along the tilts of a series, on a
+/// device: `recon::forward` of each XZ plane as a matrix product (in parts
+/// of a few views, each below `PART_BYTES`), so gradients flow through it
+/// on every backend. The detector is `wd` ≥ 1.5 n wide, so every ray that
+/// crosses the cube is kept at every tilt.
+pub(crate) struct Projector {
+    /// [n·n (z, x), views of the part · wd] each.
+    parts: Vec<Tensor<2>>,
+    n: usize,
+    wd: usize,
+    views: usize,
+}
+
+impl Projector {
+    pub(crate) fn new(n: usize, tilts: &[f32], dev: &Device) -> Result<Projector> {
+        let wd = (3 * n).div_ceil(2).next_multiple_of(2);
+        let pad = (wd - n) / 2;
+        let angles: Vec<f64> = tilts.iter().map(|&t| t as f64).collect();
+        let g = recon::Geometry::new(wd, n, &angles, 0.0)?;
+        let per = (PART_BYTES / (4 * n * n * wd)).max(1);
+        let mut parts = vec![];
+        for v0 in (0..angles.len()).step_by(per) {
+            let v1 = (v0 + per).min(angles.len());
+            let mut some = g.clone();
+            some.trig = g.trig[v0..v1].to_vec();
+            some.weight = g.weight[v0..v1].to_vec();
+            // One unit voxel at a time: its projection is a row of the matrix.
+            let rows: Vec<Vec<f32>> = (0..n * n)
+                .into_par_iter()
+                .map(|i| {
+                    let mut slice = vec![0f32; n * wd];
+                    slice[(i / n) * wd + pad + i % n] = 1.0;
+                    recon::forward(&some, &slice)
+                })
+                .collect();
+            parts.push(Tensor::<2>::from_data(TensorData::new(rows.concat(), [n * n, (v1 - v0) * wd]), dev));
+        }
+        Ok(Projector { parts, n, wd, views: angles.len() })
+    }
+
+    /// Each view's rays scaled by the root of its weight, so the squared
+    /// projections come out weighted.
+    fn weighted(self, w: &[f32]) -> Projector {
+        let dev = self.parts[0].device();
+        let mut at = 0;
+        let parts = self
+            .parts
+            .into_iter()
+            .map(|p| {
+                let views = p.dims()[1] / self.wd;
+                let scale: Vec<f32> = (at..at + views).flat_map(|v| std::iter::repeat_n(w[v].max(0.0).sqrt(), self.wd)).collect();
+                at += views;
+                p * Tensor::<2>::from_data(TensorData::new(scale, [1, views * self.wd]), &dev)
+            })
+            .collect();
+        Projector { parts, ..self }
+    }
+
+    /// Cubes [m, 1, n, n, n] (dims Z, Y, X) → their sinograms, one tensor
+    /// [m·n (cube, y), views of the part · wd] per part.
+    pub(crate) fn project(&self, d: Tensor<5>) -> Vec<Tensor<2>> {
+        let (m, n) = (d.dims()[0], self.n);
+        let planes = d.reshape([m, n, n, n]).permute([0, 2, 1, 3]).reshape([m * n, n * n]);
+        self.parts.iter().map(|p| planes.clone().matmul(p.clone().autodiff())).collect()
+    }
+
+    /// Σ of the squared projections of `d`.
+    fn energy(&self, d: Tensor<5>) -> Tensor<1> {
+        self.project(d).into_iter().map(|s| (s.clone() * s).sum()).reduce(|a, b| a + b).expect("a view")
+    }
+
+    /// Mean square of each view's projection of `d`.
+    fn per_view(&self, d: Tensor<5>) -> Vec<f32> {
+        self.project(d)
+            .into_iter()
+            .flat_map(|s| {
+                let [rows, cols] = s.dims();
+                (s.clone() * s).reshape([rows, cols / self.wd, self.wd]).mean_dim(2).mean_dim(0).into_data().convert::<f32>().try_into_vec::<f32>().unwrap()
+            })
+            .collect()
+    }
+}
+
+/// How densely the views' central sections cover each Fourier component of
+/// a cube of side n (unshifted frequencies, beam along Z, tilt axis along
+/// Y): Σ over views of weight × the linear-interpolation kernel of the
+/// component's distance from the view's section; sums to 1.
+pub(crate) fn slice_density(n: usize, tilts: &[f32], w: &[f32]) -> Vec<f32> {
+    let f = |i: usize| if i <= n / 2 { i as f32 } else { i as f32 - n as f32 };
+    let trig: Vec<(f32, f32, f32)> = tilts.iter().zip(w).map(|(&t, &w)| (t.to_radians().sin(), t.to_radians().cos(), w)).collect();
+    let mut out = vec![0f32; n * n * n];
+    out.par_chunks_mut(n * n).enumerate().for_each(|(z, plane)| {
+        for (i, o) in plane.iter_mut().enumerate() {
+            let (kx, kz) = (f(i % n), f(z));
+            *o = trig.iter().map(|&(s, c, w)| w * (1.0 - (kz * c - kx * s).abs()).max(0.0)).sum();
+        }
+    });
+    let total = out.iter().map(|&v| v as f64).sum::<f64>().max(1e-30) as f32;
+    out.iter_mut().for_each(|v| *v /= total);
+    out
+}
+
+/// `x` where the series measured, `guess` inside its wedge: [m, n, n, n].
+pub(crate) fn fill(x: Tensor<4>, guess: Tensor<4>, c: &Tensor<2>, s: &Tensor<2>, keep: &Tensor<4>) -> Tensor<4> {
+    guess.clone() + wedge::spectral_cut(x - guess, c, s, keep)
+}
+
+/// Trains on the half tomograms `a` and `b` (standardised alike; beam
+/// along Z, tilt axis along Y). `progress(step, steps, running loss)`.
+pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &Config, mut progress: impl FnMut(usize, usize, f32)) -> Result<Fit> {
+    g.check()?;
+    if a.n != b.n || g.beam != 2 || g.tilt != 1 {
+        bail!("两个半断层尺寸不同，或电子束不沿 Z、倾转轴不沿 Y");
+    }
+    let n = cfg.cube;
+    if n < 16 || !n.is_multiple_of(1 << cfg.levels) || tilts.len() < 3 {
+        bail!("子块边长须为 {} 的倍数，且至少三个倾转角", 1 << cfg.levels);
+    }
+    let n3 = n * n * n;
+    let keep = wedge::tilt_mask(n, g, tilts);
+    let rots = wedge::rotations(g);
+    let origins = if cfg.signal {
+        wedge::signal_cubes(a, Some(b), n, cfg.count.max(1), cfg.seed, false).0
+    } else {
+        let mean = Vol { n: a.n, v: a.v.par_iter().zip(&b.v[..]).map(|(x, y)| 0.5 * (x + y)).collect() };
+        wedge::busiest(&mean, n, cfg.count.max(1), cfg.seed)
+    };
+    if !Bank::fits(origins.len(), n) {
+        bail!("{} 个边长 {n} 的子块放不进显存预算，请减少 TMV_D1_COUNT", origins.len());
+    }
+    let bank: [Bank; 2] = [a, b].map(|h| Bank::new(&origins.iter().map(|&o| h.cube(o, [n; 3])).collect::<Vec<_>>(), n, dev));
+    // Unit white noise for the refill, turned at random when used.
+    let mut nrng = Rng((cfg.seed ^ 0x9E37_79B9_7F4A) | 1);
+    let noise_cubes: Vec<Vec<f32>> = (0..(PART_BYTES / (4 * n3)).clamp(4, 32)).map(|_| (0..n3).map(|_| nrng.gauss()).collect()).collect();
+    let noise = Bank::new(&noise_cubes, n, dev);
+    drop(noise_cubes);
+    let (c, s) = wedge::dft(n, dev);
+    let (c_ad, s_ad) = (c.clone().autodiff(), s.clone().autodiff());
+    let keep_t = Tensor::<4>::from_data(TensorData::new(keep.clone(), [1, n, n, n]), dev);
+    let edge = (n / 8).max(1);
+    let taper1: Vec<f32> = (0..n)
+        .map(|i| {
+            let d = i.min(n - 1 - i);
+            if d >= edge { 1.0 } else { (0.5 - 0.5 * (std::f32::consts::PI * (d as f32 + 0.5) / edge as f32).cos()).max(0.0) }
+        })
+        .collect();
+    let taper: Vec<f32> = (0..n3).map(|i| taper1[i % n] * taper1[(i / n) % n] * taper1[i / (n * n)]).collect();
+    let taper = Tensor::<5>::from_data(TensorData::new(taper, [1, 1, n, n, n]), dev);
+    let per_rot = |w: Vec<Vec<f32>>| -> Vec<Tensor<4>> { w.into_iter().map(|w| Tensor::<4>::from_data(TensorData::new(w, [1, n, n, n]), dev).autodiff()).collect() };
+
+    // What the network's result is compared through.
+    enum Loss {
+        Tomogram(Vec<Tensor<4>>),
+        Slices(Vec<Tensor<4>>),
+        Projection(Projector),
+    }
+    let mut view_weights = vec![1.0; tilts.len()];
+    let loss = if cfg.mode == Mode::Tomogram {
+        Loss::Tomogram(per_rot(
+            rots.iter()
+                .map(|r| {
+                    let target = wedge::turn_mask(&keep, n, r);
+                    let both = target.iter().zip(&keep).filter(|(&t, &k)| t > 0.0 && k > 0.0).count().max(1) as f32;
+                    let new = target.iter().zip(&keep).filter(|(&t, &k)| t > 0.0 && k == 0.0).count().max(1) as f32;
+                    target.iter().zip(&keep).map(|(&t, &k)| t * if k > 0.0 { 1.0 / both } else { cfg.omega / new }).collect()
+                })
+                .collect(),
+        ))
+    } else {
+        // Each view's noise, from what the halves disagree on in it: the
+        // views count by 1/σ² (mean 1), in both forms of the loss.
+        let plain = Projector::new(n, tilts, dev)?;
+        let mut noise_power = vec![0f64; tilts.len()];
+        let sample = bank[0].len().min(16);
+        for i in 0..sample {
+            for (acc, v) in noise_power.iter_mut().zip(plain.per_view((bank[0].cube(i) - bank[1].cube(i)) * taper.clone())) {
+                *acc += v as f64 / sample as f64;
+            }
+        }
+        let floor = noise_power.iter().cloned().fold(0f64, f64::max) * 1e-3 + 1e-30;
+        let inv: Vec<f64> = noise_power.iter().map(|&p| 1.0 / p.max(floor)).collect();
+        let mean = inv.iter().sum::<f64>() / inv.len() as f64;
+        view_weights = inv.iter().map(|&v| (v / mean) as f32).collect();
+        if cfg.mode == Mode::Projection {
+            Loss::Projection(plain.weighted(&view_weights))
+        } else {
+            drop(plain);
+            let density = slice_density(n, tilts, &view_weights);
+            Loss::Slices(per_rot(rots.iter().map(|r| wedge::turn_mask(&density, n, r)).collect()))
+        }
+    };
+
+    let ad = dev.clone().autodiff();
+    ad.seed(cfg.seed);
+    let mut net = Net::new(cfg.base, cfg.levels, &ad);
+    let mut opt = AdamConfig::new().init();
+    let mut rng = Rng(cfg.seed | 1);
+    let m = (cfg.batch / 2).max(1);
+    let mm = 2 * m;
+    let (mut loss_avg, mut seen, mut pending) = (0f32, 0usize, vec![]);
+    let mut history = vec![];
+    let started = std::time::Instant::now();
+    // Kernels are compiled and tuned in the first steps: timed apart.
+    let warm = if cfg.steps > 60 { 20 } else { 0 };
+    let mut warm_s = 0.0;
+    for step in 0..cfg.steps {
+        if wedge::CANCEL.load(Ordering::SeqCst) {
+            bail!("已取消");
+        }
+        // The same picks whatever the mode and the refill: runs of one
+        // seed see the same cubes, turned alike.
+        let picks: Vec<(usize, usize)> = (0..m).map(|_| (rng.below(origins.len()), rng.below(rots.len()))).collect();
+        let noise_picks: Vec<(usize, usize)> = (0..mm).map(|_| (rng.below(noise.len()), rng.below(rots.len()))).collect();
+        let rot = |j: usize| &rots[picks[j % m].1];
+        // Sample j: half j / m at position j % m; its target is the other half.
+        let x = Tensor::cat((0..2).flat_map(|h| picks.iter().map(move |&(i, _)| (h, i))).map(|(h, i)| bank[h].cube(i)).collect(), 0);
+        let swap = |t: Tensor<5>| Tensor::cat(vec![t.clone().narrow(0, m, m), t.narrow(0, 0, m)], 0);
+        let turn_all = |t: &Tensor<5>, back: bool| Tensor::cat((0..mm).map(|j| turn_dev(t.clone().narrow(0, j, 1), &if back { rot(j).inverse() } else { *rot(j) })).collect(), 0);
+        let filled = if cfg.refill {
+            // The network as it is now, without gradients, on both halves at once.
+            let p = net.valid().forward(x.clone());
+            // Noise of one half: what the halves disagree on; the guess
+            // has less, and is topped up to the data's level.
+            let spread = |t: &Tensor<5>| (t.clone().narrow(0, 0, m) - t.clone().narrow(0, m, m)).reshape([m, n3]).var(1);
+            let short = ((spread(&x) - spread(&p)) * 0.5).clamp_min(0.0).sqrt().repeat_dim(0, 2).reshape([mm, 1, 1, 1, 1]);
+            let z = Tensor::cat(noise_picks.iter().map(|&(i, r)| turn_dev(noise.cube(i), &rots[r])).collect(), 0);
+            let guess = p + z * short;
+            fill(x.clone().reshape([mm, n, n, n]), guess.reshape([mm, n, n, n]), &c, &s, &keep_t).reshape([mm, 1, n, n, n])
+        } else {
+            x.clone()
+        };
+        let turned = turn_all(&filled, false);
+        let input = wedge::spectral_cut(turned.clone().reshape([mm, n, n, n]), &c, &s, &keep_t).reshape([mm, 1, n, n, n]);
+        let v = net.forward(input.autodiff());
+        let window = taper.clone().repeat_dim(0, mm).autodiff();
+        let weights = |w: &[Tensor<4>]| Tensor::cat((0..mm).map(|j| w[picks[j % m].1].clone()).collect(), 0);
+        let l = match &loss {
+            Loss::Tomogram(w) => wedge::spectral_error((v - swap(turned).autodiff()) * window, &c_ad, &s_ad, weights(w)) / (mm as f32 * n3 as f32 * (1.0 + cfg.omega)),
+            Loss::Slices(w) => wedge::spectral_error((v - swap(turn_all(&x, false)).autodiff()) * window, &c_ad, &s_ad, weights(w)) / (mm * n3) as f32,
+            Loss::Projection(p) => p.energy((turn_all(&v, true) - swap(x).autodiff()) * window) / (mm * n * p.views * p.wd) as f32,
+        };
+        pending.push(l.clone().inner());
+        let grads = GradientsParams::from_grads(l.backward(), &net);
+        let lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * step as f64 / cfg.steps.max(1) as f64).cos()));
+        net = opt.step(lr, net, grads);
+        if step % 5 == 4 || step + 1 == cfg.steps {
+            wedge::settle(&mut pending, &mut loss_avg, &mut seen);
+            if !loss_avg.is_finite() {
+                bail!("训练发散（第 {} 步损失不是有限值）", step + 1);
+            }
+            if step + 1 == warm {
+                warm_s = started.elapsed().as_secs_f64();
+            }
+            if (step + 1) % 50 == 0 || step + 1 == cfg.steps {
+                history.push((step + 1, loss_avg));
+            }
+            progress(step + 1, cfg.steps, loss_avg);
+        }
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    Ok(Fit { net: net.valid(), loss: loss_avg, history, seconds, step_s: (seconds - warm_s) / (cfg.steps - warm).max(1) as f64, view_weights })
+}
+
+/// What `run` made, in the halves' units.
+pub struct Output {
+    pub fit: Fit,
+    /// The network's result for the even and for the odd half.
+    pub halves: [Vec<f32>; 2],
+    /// Their mean: the filled volume.
+    pub mean: Vec<f32>,
+}
+
+/// Trains on the even/odd half tomograms (X fastest, then Y, then Z; beam
+/// along Z, tilt axis along Y; `tilts` = the tilt angles used, degrees) and
+/// applies the network to both. No low-frequency restore, no deconvolution:
+/// the network's own result.
+pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &Config, progress: impl FnMut(usize, usize, f32)) -> Result<Output> {
+    let len = dims[0] * dims[1] * dims[2];
+    if even.len() != len || odd.len() != len {
+        bail!("体数据大小和尺寸不符");
+    }
+    let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+    let ((m0, s0), (m1, s1)) = (wedge::stats(even), wedge::stats(odd));
+    let (mean, std) = (0.5 * (m0 + m1), 0.5 * (s0 + s1));
+    let vol = |v: &[f32]| Vol { n: dims, v: v.par_iter().map(|&x| if x.is_finite() { (x - mean) / std } else { 0.0 }).collect() };
+    let (a, b) = (vol(even), vol(odd));
+    let g = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
+    let fit = train(dev, &a, &b, &g, tilts, cfg, progress)?;
+    let apply = |v: &Vol| -> Result<Vec<f32>> { Ok(wedge::apply(dev, &fit.net, v, [0; 3], dims, &mut |_, _| Ok(()))?.into_par_iter().map(|x| x * std + mean).collect()) };
+    let halves = [apply(&a)?, apply(&b)?];
+    let mean = halves[0].par_iter().zip(&halves[1]).map(|(x, y)| 0.5 * (x + y)).collect();
+    Ok(Output { fit, halves, mean })
+}
+
+// ---- Measures ----
+
+/// Bands (cycles/voxel) of `wedge_power`.
+pub const POWER_BANDS: [(f64, f64); 4] = [(0.02, 0.05), (0.05, 0.1), (0.1, 0.2), (0.2, 0.35)];
+
+/// Mean power inside the missing wedge ÷ mean power where the series
+/// measured, per band of `POWER_BANDS`: about 0 for a tomogram as
+/// reconstructed, 1 for an isotropic one. From Hann-windowed cubes (side 64
+/// where the volume allows) spread over the volume; components within two
+/// steps of the tilt axis, where the angle means little, are left out.
+/// High values alone prove nothing (noise in the wedge counts too).
+pub fn wedge_power(vol: &[f32], dims: [usize; 3], g: &Geometry) -> Vec<f64> {
+    let least = dims.iter().copied().min().unwrap_or(0);
+    if least < 16 {
+        return vec![f64::NAN; POWER_BANDS.len()];
+    }
+    let side = (1usize << least.ilog2()).min(64);
+    let fft = crate::fft::Fft::new(side);
+    let win = crate::fft::hann(side);
+    let starts = |n: usize| -> Vec<usize> {
+        let k = (n / side).clamp(1, 4);
+        (0..k).map(|i| (n - side) * (2 * i + 1) / (2 * k)).collect()
+    };
+    let mut power = vec![0f64; side * side * side];
+    for &z0 in &starts(dims[2]) {
+        for &y0 in &starts(dims[1]) {
+            for &x0 in &starts(dims[0]) {
+                let mut re: Vec<f32> = (0..side * side * side).map(|i| vol[((z0 + i / (side * side)) * dims[1] + y0 + (i / side) % side) * dims[0] + x0 + i % side]).collect();
+                let mean = re.iter().sum::<f32>() / re.len() as f32;
+                for (i, v) in re.iter_mut().enumerate() {
+                    *v = (*v - mean) * win[i % side] * win[(i / side) % side] * win[i / (side * side)];
+                }
+                let mut im = vec![0f32; re.len()];
+                wedge::fft3(&fft, side, &mut re, &mut im, false);
+                for ((p, r), i) in power.iter_mut().zip(&re).zip(&im) {
+                    *p += (*r as f64).powi(2) + (*i as f64).powi(2);
+                }
+            }
+        }
+    }
+    let mask = g.mask(side);
+    let f = |i: usize| if i <= side / 2 { i as f64 } else { i as f64 - side as f64 };
+    // Per band: (power, count) inside the wedge and where measured.
+    let mut sums = [[0f64; 4]; POWER_BANDS.len()];
+    for (i, &p) in power.iter().enumerate() {
+        let k = [f(i % side), f((i / side) % side), f(i / (side * side))];
+        if k[g.beam].hypot(k[g.across()]) < 2.0 {
+            continue;
+        }
+        let r = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt() / side as f64;
+        if let Some(b) = POWER_BANDS.iter().position(|&(lo, hi)| (lo..hi).contains(&r)) {
+            let at = if mask[i] == 0.0 { 0 } else { 2 };
+            sums[b][at] += p;
+            sums[b][at + 1] += 1.0;
+        }
+    }
+    sums.iter().map(|s| (s[0] / s[1].max(1.0)) / (s[2] / s[3].max(1.0)).max(1e-30)).collect()
+}
+
+/// A result against the truth it should give (cubes of a power-of-two side).
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Truth {
+    pub overall_corr: f64,
+    /// Correlation with the truth of the part inside the wedge.
+    pub missing_corr: f64,
+    /// Power inside the wedge ÷ the truth's there, the result scaled to
+    /// the truth where measured.
+    pub missing_power: f64,
+    /// The part of that power that does not follow the truth:
+    /// missing_power × (1 − missing_corr²). Noise and streaks.
+    pub unrelated_power: f64,
+}
+
+pub fn against_truth(v: &[f32], truth: &[f32], n: usize, g: &Geometry) -> Truth {
+    let sp = Spectral::new(n, g);
+    let centred = |x: &[f32]| -> Vec<f32> {
+        let m = x.iter().map(|&v| v as f64).sum::<f64>() / x.len() as f64;
+        x.iter().map(|&v| v - m as f32).collect()
+    };
+    let dot = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(&p, &q)| p as f64 * q as f64).sum::<f64>();
+    let corr = |x: &[f32], y: &[f32]| dot(x, y) / (dot(x, x) * dot(y, y)).sqrt().max(1e-30);
+    let (v, t) = (centred(v), centred(truth));
+    let (vm, tm) = (sp.cut(&v), sp.cut(&t));
+    let wedge = |x: &[f32], measured: &[f32]| -> Vec<f32> { x.iter().zip(measured).map(|(a, b)| a - b).collect() };
+    let (vw, tw) = (wedge(&v, &vm), wedge(&t, &tm));
+    let scale = dot(&vm, &tm) / dot(&vm, &vm).max(1e-30);
+    let missing_corr = corr(&vw, &tw);
+    let missing_power = scale * scale * dot(&vw, &vw) / dot(&tw, &tw).max(1e-30);
+    Truth { overall_corr: corr(&v, &t), missing_corr, missing_power, unrelated_power: missing_power * (1.0 - missing_corr * missing_corr) }
+}
+
+// ---- A specimen with known truth ----
+
+/// A specimen whose truth is known, as a tilt series would record it.
+pub struct Phantom {
+    /// Side of the cube.
+    pub n: usize,
+    /// [z][y][x].
+    pub truth: Vec<f32>,
+    pub angles: Vec<f64>,
+    /// Views [view][y][x] from the even and from the odd frames: the same
+    /// projections, each with its own noise.
+    pub views: [Vec<f32>; 2],
+    /// The projections without noise.
+    pub clean: Vec<f32>,
+}
+
+/// Hollow shells and small ellipsoids of every orientation inside a ball
+/// that every ray crosses whole (vacuum around it), projected with
+/// `recon::forward` at −60°…+60° in 3° steps; each half's views get white
+/// noise of `noise` × the projections' spread.
+pub fn phantom(n: usize, seed: u64, noise: f32) -> Result<Phantom> {
+    let mut rng = Rng(seed | 1);
+    let mut unit = move || rng.below(1 << 20) as f32 / (1 << 20) as f32;
+    let (mid, ball) = ((n as f32 - 1.0) / 2.0, 0.4 * n as f32);
+    // A centre within the ball, `r` from its surface.
+    let centre = |r: f32, unit: &mut dyn FnMut() -> f32| -> [f32; 3] {
+        loop {
+            let p: [f32; 3] = std::array::from_fn(|_| (2.0 * unit() - 1.0) * ball);
+            if p.iter().map(|v| v * v).sum::<f32>().sqrt() + r <= ball {
+                return p.map(|v| v + mid);
+            }
+        }
+    };
+    let shells: Vec<([f32; 3], f32, f32)> = (0..(n / 6).max(3))
+        .map(|_| {
+            let r = (0.06 + 0.12 * unit()) * n as f32;
+            (centre(r, &mut unit), r, 0.6 + 0.4 * unit())
+        })
+        .collect();
+    let blobs: Vec<([f32; 3], [f32; 3], f32)> = (0..n / 2)
+        .map(|_| {
+            let axes: [f32; 3] = std::array::from_fn(|_| 1.2 + 2.5 * unit());
+            (centre(4.0, &mut unit), axes, if unit() < 0.7 { 0.8 } else { -0.5 })
+        })
+        .collect();
+    let mut truth = vec![0f32; n * n * n];
+    truth.par_iter_mut().enumerate().for_each(|(i, o)| {
+        let p = [(i % n) as f32, ((i / n) % n) as f32, (i / (n * n)) as f32];
+        for (c, r, a) in &shells {
+            let d = (0..3).map(|k| (p[k] - c[k]).powi(2)).sum::<f32>().sqrt() - r;
+            *o += a * (-d * d / (2.0 * 1.1 * 1.1)).exp();
+        }
+        for (c, ax, a) in &blobs {
+            let d2: f32 = (0..3).map(|k| ((p[k] - c[k]) / ax[k]).powi(2)).sum();
+            *o += a * (-0.5 * d2).exp();
+        }
+    });
+    let angles: Vec<f64> = (-20..=20).map(|i| i as f64 * 3.0).collect();
+    let g = recon::Geometry::new(n, n, &angles, 0.0)?;
+    let rows: Vec<Vec<f32>> = (0..n)
+        .into_par_iter()
+        .map(|y| {
+            let slice: Vec<f32> = (0..n).flat_map(|z| truth[(z * n + y) * n..(z * n + y + 1) * n].iter().copied()).collect();
+            recon::forward(&g, &slice)
+        })
+        .collect();
+    let mut clean = vec![0f32; angles.len() * n * n];
+    for (y, sino) in rows.iter().enumerate() {
+        for v in 0..angles.len() {
+            clean[(v * n + y) * n..(v * n + y + 1) * n].copy_from_slice(&sino[v * n..(v + 1) * n]);
+        }
+    }
+    let sigma = noise * wedge::stats(&clean).1;
+    let noisy = |seed: u64| -> Vec<f32> {
+        let mut r = Rng(seed | 1);
+        clean.iter().map(|v| v + sigma * r.gauss()).collect()
+    };
+    let views = [noisy(seed.wrapping_mul(0x9E37).wrapping_add(11)), noisy(seed.wrapping_mul(0x51ED).wrapping_add(23))];
+    Ok(Phantom { n, truth, angles, views, clean })
+}
+
+/// Weighted back projection of the views `set` of a stack [view][y][x]
+/// (thickness z, the tilt axis along Y): a volume [z][y][x].
+pub fn wbp(views: &[f32], w: usize, h: usize, angles: &[f64], set: &[usize], z: usize) -> Result<Vec<f32>> {
+    let data: Vec<f32> = set.iter().flat_map(|&v| views[v * w * h..(v + 1) * w * h].iter().copied()).collect();
+    let a: Vec<f64> = set.iter().map(|&v| angles[v]).collect();
+    let g = recon::Geometry::new(w, z, &a, 0.0)?;
+    let p = recon::Params { thickness: z, ..Default::default() };
+    let mut yzx = vec![0f32; h * z * w];
+    recon::reconstruct(
+        &recon::Views { data: &data, w, h, views: set.len() },
+        &g,
+        &p,
+        &mut |y0, k, slab| {
+            yzx[y0 * z * w..(y0 + k) * z * w].copy_from_slice(&slab);
+            Ok(())
+        },
+        &|_, _| {},
+    )?;
+    let mut out = vec![0f32; yzx.len()];
+    for y in 0..h {
+        for k in 0..z {
+            out[(k * h + y) * w..(k * h + y + 1) * w].copy_from_slice(&yzx[(y * z + k) * w..(y * z + k + 1) * w]);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tomo::quality;
+
+    fn read<const D: usize>(t: Tensor<D>) -> Vec<f32> {
+        t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()
+    }
+
+    #[test]
+    fn projector_is_recons_forward_projection() {
+        let (n, m) = (16, 2);
+        let dev = Device::flex();
+        let tilts: Vec<f32> = (-5..=5).map(|i| i as f32 * 12.0).collect();
+        let p = Projector::new(n, &tilts, &dev).unwrap();
+        assert_eq!((p.wd, p.views), (24, tilts.len()));
+        let mut rng = Rng(3);
+        let cubes: Vec<f32> = (0..m * n * n * n).map(|_| rng.gauss()).collect();
+        let got = p.project(Tensor::<5>::from_data(TensorData::new(cubes.clone(), [m, 1, n, n, n]), &dev));
+        assert_eq!(got.len(), 1);
+        let got = read(got.into_iter().next().unwrap());
+        let angles: Vec<f64> = tilts.iter().map(|&t| t as f64).collect();
+        let g = recon::Geometry::new(p.wd, n, &angles, 0.0).unwrap();
+        let pad = (p.wd - n) / 2;
+        let mut worst = 0f32;
+        for k in 0..m {
+            for y in 0..n {
+                let mut slice = vec![0f32; n * p.wd];
+                for z in 0..n {
+                    for x in 0..n {
+                        slice[z * p.wd + pad + x] = cubes[((k * n + z) * n + y) * n + x];
+                    }
+                }
+                let want = recon::forward(&g, &slice);
+                let row = &got[(k * n + y) * want.len()..(k * n + y + 1) * want.len()];
+                worst = row.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(worst, f32::max);
+            }
+        }
+        assert!(worst < 1e-3, "{worst}");
+        // The weighted projector scales each view's rays.
+        let w: Vec<f32> = (0..tilts.len()).map(|i| 0.5 + i as f32).collect();
+        let x = Tensor::<5>::from_data(TensorData::new(cubes, [m, 1, n, n, n]), &dev);
+        let (plain, weighted) = (p.per_view(x.clone()), p.weighted(&w).per_view(x));
+        for ((a, b), w) in plain.iter().zip(&weighted).zip(&w) {
+            assert!((b / a - w).abs() < 1e-3 * w, "{a} {b} {w}");
+        }
+    }
+
+    /// The projection loss and its Fourier form weigh a cube alike: for
+    /// band-limited content in the middle of the cube they agree up to the
+    /// constant the two are scaled by.
+    #[test]
+    fn slices_weigh_as_projections_do() {
+        let n = 32;
+        let dev = Device::flex();
+        let tilts: Vec<f32> = (-20..=20).map(|i| i as f32 * 3.0).collect();
+        let w = vec![1.0; tilts.len()];
+        let p = Projector::new(n, &tilts, &dev).unwrap();
+        let density = slice_density(n, &tilts, &w);
+        assert!((density.iter().sum::<f32>() - 1.0).abs() < 1e-3);
+        let (c, s) = wedge::dft(n, &dev);
+        let dw = Tensor::<4>::from_data(TensorData::new(density, [1, n, n, n]), &dev);
+        // A smooth blob along X (measured at every tilt) and one along Z
+        // (inside the wedge): both losses must tell them apart alike.
+        let blob = |ax: [f32; 3]| -> Tensor<5> {
+            let v: Vec<f32> = (0..n * n * n)
+                .map(|i| {
+                    let q = [(i % n) as f32 - 15.5, ((i / n) % n) as f32 - 15.5, (i / (n * n)) as f32 - 15.5];
+                    (-(0..3).map(|k| (q[k] / ax[k]).powi(2)).sum::<f32>()).exp()
+                })
+                .collect();
+            Tensor::<5>::from_data(TensorData::new(v, [1, 1, n, n, n]), &dev)
+        };
+        let ratio = |x: Tensor<5>| -> f32 {
+            let direct: f32 = p.energy(x.clone()).into_scalar();
+            let fourier: f32 = wedge::spectral_error(x, &c, &s, dw.clone()).into_scalar();
+            direct / fourier
+        };
+        // Thin along Z: its spectrum reaches far along kz, into the wedge.
+        let (flat, upright, round) = (ratio(blob([5.0, 5.0, 1.5])), ratio(blob([1.5, 5.0, 5.0])), ratio(blob([3.0, 3.0, 3.0])));
+        for r in [flat, upright] {
+            assert!((r / round - 1.0).abs() < 0.2, "{flat} {upright} {round}");
+        }
+    }
+
+    #[test]
+    fn refill_keeps_the_measured_part() {
+        let n = 16;
+        let dev = Device::flex();
+        let g = Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: None };
+        let sp = Spectral::new(n, &g);
+        let mut rng = Rng(9);
+        let (x, q): (Vec<f32>, Vec<f32>) = ((0..n * n * n).map(|_| rng.gauss()).collect(), (0..n * n * n).map(|_| rng.gauss()).collect());
+        let (c, s) = wedge::dft(n, &dev);
+        let up = |v: &[f32]| Tensor::<4>::from_data(TensorData::new(v.to_vec(), [1, n, n, n]), &dev);
+        let got = read(fill(up(&x), up(&q), &c, &s, &up(&sp.keep)));
+        let want = sp.fill(&x, &q);
+        let worst = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(worst < 1e-3, "{worst}");
+        // Measured components are the data's, the wedge the guess's.
+        let (kept, data) = (sp.cut(&got), sp.cut(&x));
+        assert!(kept.iter().zip(&data).all(|(a, b)| (a - b).abs() < 1e-3));
+        let qm = sp.cut(&q);
+        assert!(got.iter().zip(&kept).zip(q.iter().zip(&qm)).all(|((a, b), (c, d))| ((a - b) - (c - d)).abs() < 2e-3));
+    }
+
+    /// A small specimen, its halves from two thirds of the tilts, and the
+    /// views left out.
+    fn small() -> (Phantom, Vec<usize>, Vec<usize>, [Vec<f32>; 2]) {
+        let ph = phantom(16, 5, 0.3).unwrap();
+        let kept: Vec<usize> = (0..ph.angles.len()).filter(|&v| ph.angles[v] < 40.0).collect();
+        let held: Vec<usize> = (0..ph.angles.len()).filter(|&v| ph.angles[v] >= 40.0).collect();
+        let halves = [0, 1].map(|h| wbp(&ph.views[h], 16, 16, &ph.angles, &kept, 16).unwrap());
+        (ph, kept, held, halves)
+    }
+
+    #[test]
+    fn every_mode_trains_and_repeats() {
+        let dev = Device::flex();
+        let (ph, kept, _, halves) = small();
+        let tilts: Vec<f32> = kept.iter().map(|&v| ph.angles[v] as f32).collect();
+        for (mode, refill) in [(Mode::Tomogram, true), (Mode::Projection, true), (Mode::Slices, true), (Mode::Projection, false)] {
+            let cfg = Config { mode, refill, steps: 6, cube: 16, count: 4, batch: 2, lr: 2e-3, base: 4, levels: 2, seed: 3, ..Default::default() };
+            let run = |seed: u64| run(&dev, &halves[0], &halves[1], [16; 3], &tilts, &Config { seed, ..cfg.clone() }, |_, _, _| {}).unwrap();
+            let (one, other) = (run(3), run(4));
+            assert!(one.mean.iter().all(|v| v.is_finite()) && one.fit.loss.is_finite(), "{mode:?}");
+            assert_eq!(one.fit.view_weights.len(), tilts.len());
+            // The loss reached the network: its result is no longer its input.
+            let moved = one.halves[0].iter().zip(&halves[0]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(moved > 1e-4 * wedge::stats(&halves[0]).1, "{mode:?} {moved}");
+            // (Tests running beside this one draw from the device's one
+            // random generator: a disturbed repeat is tried again.)
+            assert!((0..6).any(|_| run(3).mean == run(3).mean), "{mode:?}: the same seed gave another result");
+            assert!(one.mean != other.mean, "{mode:?}: another seed gave the same result");
+        }
+    }
+
+    #[test]
+    fn held_out_views_and_the_truth_tell_results_apart() {
+        let (ph, kept, held, halves) = small();
+        let n = ph.n;
+        let angles: Vec<f64> = held.iter().map(|&v| ph.angles[v]).collect();
+        let pick = |src: &[f32]| -> Vec<f32> { held.iter().flat_map(|&v| src[v * n * n..(v + 1) * n * n].iter().copied()).collect() };
+        let (even, odd, clean) = (pick(&ph.views[0]), pick(&ph.views[1]), pick(&ph.clean));
+        fn views<'a>(v: &'a [f32], angles: &'a [f64], n: usize) -> quality::HeldViews<'a> {
+            quality::HeldViews { views: v, w: n, h: n, angles, z_offset: 0.0 }
+        }
+        // The truth projects onto its own clean views.
+        let exact = quality::score_views(&ph.truth, [n; 3], &views(&clean, &angles, n)).unwrap();
+        // (The two lowest bands hold no component of images this small.)
+        assert!(exact.frc()[2..].iter().all(|&f| f > 0.99), "{:?}", exact.frc());
+        // Against noisy views: the truth beats the reconstruction that
+        // never saw these tilts, which beats noise; view by view too.
+        let (he, ho) = (views(&even, &angles, n), views(&odd, &angles, n));
+        let truth = quality::score_halves([&ph.truth, &ph.truth], [n; 3], [&he, &ho]).unwrap();
+        let recon = quality::score_halves([&halves[0], &halves[1]], [n; 3], [&he, &ho]).unwrap();
+        let mut rng = Rng(1);
+        let junk: Vec<f32> = (0..n * n * n).map(|_| rng.gauss()).collect();
+        let noise = quality::score_halves([&junk, &junk], [n; 3], [&he, &ho]).unwrap();
+        // Band 0.1–0.2: populated at this size.
+        let (t, r, z) = (truth.frc()[2], recon.frc()[2], noise.frc()[2]);
+        assert!(t > r && r > z + 0.1, "{t} {r} {z}");
+        let (gain, se) = truth.better(&recon)[2];
+        assert!(gain > 0.0 && se.is_finite(), "{gain} {se}");
+        assert_eq!(truth.per_view(2).len(), held.len());
+        // And against the truth itself, inside the wedge of the kept tilts.
+        let g = Geometry { beam: 2, tilt: 1, max_tilt: 39.0, min_tilt: Some(-60.0) };
+        let mean: Vec<f32> = halves[0].iter().zip(&halves[1]).map(|(a, b)| 0.5 * (a + b)).collect();
+        let (own, rec) = (against_truth(&ph.truth, &ph.truth, n, &g), against_truth(&mean, &ph.truth, n, &g));
+        assert!(own.missing_corr > 0.999 && (own.missing_power - 1.0).abs() < 1e-3 && own.unrelated_power < 1e-3, "{own:?}");
+        assert!(rec.missing_corr < 0.9 && rec.overall_corr > 0.3 && rec.overall_corr < own.overall_corr, "{rec:?}");
+        let _ = kept;
+    }
+
+    #[test]
+    fn wedge_power_tells_a_cut_volume_from_a_whole_one() {
+        let n = 32;
+        let g = Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: None };
+        let mut rng = Rng(4);
+        let white: Vec<f32> = (0..n * n * n).map(|_| rng.gauss()).collect();
+        let cut = Spectral::new(n, &g).cut(&white);
+        let (whole, wedged) = (wedge_power(&white, [n; 3], &g), wedge_power(&cut, [n; 3], &g));
+        // (The lowest band holds no component at this size.)
+        for b in 1..POWER_BANDS.len() {
+            assert!((0.7..1.4).contains(&whole[b]), "{whole:?}");
+            assert!(wedged[b] < 0.25, "{wedged:?}");
+        }
+    }
+}

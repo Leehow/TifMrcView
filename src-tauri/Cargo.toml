@@ -220,6 +220,10 @@ name = "wedge_repro"
 required-features = ["pro"]
 
 [[example]]
+name = "wedge_d1"
+required-features = ["pro"]
+
+[[example]]
 name = "wedge_speed"
 required-features = ["pro"]
 
