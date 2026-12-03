@@ -230,6 +230,8 @@ pub fn main(args: Vec<String>) -> i32 {
     };
     match result {
         Ok(mut v) => {
+            // Pictures made for the window (STA rounds, cards) are not for the JSON.
+            drop_pictures(&mut v);
             let status = if v.get("needsChoice").and_then(Value::as_bool) == Some(true) { NEEDS_CHOICE } else { 0 };
             if let Value::Object(o) = &mut v {
                 let mut head = serde_json::Map::new();
@@ -248,6 +250,19 @@ pub fn main(args: Vec<String>) -> i32 {
             status
         }
         Err(e) => fail(cmd, &e, result_file(cmd, &opts)),
+    }
+}
+
+/// Removes the base64 PNG pictures in a result (the STA code makes them for
+/// the window: in the JSON they would only be noise).
+fn drop_pictures(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.retain(|_, x| !x.as_str().is_some_and(|s| s.starts_with("iVBORw0KGgo")));
+            o.values_mut().for_each(drop_pictures);
+        }
+        Value::Array(a) => a.iter_mut().for_each(drop_pictures),
+        _ => {}
     }
 }
 
@@ -879,7 +894,7 @@ fn sta_marks(o: &Opts, file: &str, found: &[auto_sta::Resolved], out: &Path, pro
         _ => {}
     };
     let dev = || Ok(device());
-    let mut v = run_marks(&inputs, &marks, size.as_deref(), o.flag("only"), Some(&out.to_string_lossy()), &dev, &emit, &|_| String::new())?;
+    let mut v = run_marks(&inputs, &marks, size.as_deref(), o.flag("only"), Some(&out.to_string_lossy()), &dev, &emit, &crate::app_control::b64_encode)?;
     progress.done();
     let r = &v["report"];
     let map = r["map"].as_str().unwrap_or("average.mrc");
@@ -918,7 +933,7 @@ fn sta_template(map: &str, found: &[auto_sta::Resolved], out: &Path, progress: &
         _ => {}
     };
     let dev = || Ok(device());
-    let b64 = |_: &[u8]| String::new();
+    let b64 = crate::app_control::b64_encode;
     let own = review::own_map(&inputs, &map, &out_s, &b64).with_context(|| format!("--template {map}"))?;
     if own["assumed"] == true {
         eprintln!("tmv sta: the map does not say its voxel size; the tomogram's is taken");
@@ -962,7 +977,7 @@ fn sta_kinds(keep: Option<&[usize]>, found: &[auto_sta::Resolved], out: &Path, p
         "sta-live" => sta_live_png(&v),
         _ => {}
     };
-    let b64 = |_: &[u8]| String::new();
+    let b64 = crate::app_control::b64_encode;
     let saved = if keep.is_some() { placed::kinds_saved(&out_s, None, &b64).ok().flatten() } else { None };
     let mut v = match saved {
         Some(v) => v,
