@@ -14,6 +14,10 @@
 //!   TMV_D1_OMEGA 2   wedge weight of mode a
 //!   TMV_D1_REFILL 1  fill the inputs' wedge with the network's guess (0: off)
 //!   TMV_D1_SIGNAL 1  cubes where the halves agree (0: highest spread)
+//!   TMV_D1_RAMP 1    modes b and bf: weigh each view's residual by the ramp
+//!                    (0: plain squared projections, nearly all low frequencies)
+//!   TMV_D1_PROBE 100 every so many steps, the share of the loss's gradient
+//!                    that lies in the wedge of the network's input (0: off)
 //!   TMV_D1_OUT       directory for volumes, XZ sections and d1.jsonl
 //!   TMV_D1_HOLD      "LO,HI": tilts in that range (degrees) are left out of
 //!                    the tomograms and scored against (phantom default 42,60)
@@ -237,6 +241,8 @@ fn main() -> Result<()> {
         omega: env("TMV_D1_OMEGA", 2.0),
         refill: env("TMV_D1_REFILL", 1) != 0,
         signal: env("TMV_D1_SIGNAL", 1) != 0,
+        ramp: env("TMV_D1_RAMP", 1) != 0,
+        probe: env("TMV_D1_PROBE", 100),
         ..Default::default()
     };
     if d.dims.iter().any(|&k| k < base.cube) {
@@ -290,13 +296,16 @@ fn main() -> Result<()> {
             })?;
             let (mut m, score) = measures(&d, [&r.halves[0], &r.halves[1]], input_score.as_ref())?;
             m.extend([("train_s".to_string(), r.fit.seconds), ("step_s".to_string(), r.fit.step_s), ("loss".to_string(), r.fit.loss as f64)]);
+            if !r.fit.wedge_share.is_empty() {
+                m.push(("wedge_share".to_string(), r.fit.wedge_share.iter().map(|s| s.1 as f64).sum::<f64>() / r.fit.wedge_share.len() as f64));
+            }
             println!("{} seed {seed}: {}", mode.name(), show(&m));
             if score.is_some() {
                 println!("  left-out views (tilt, FRC): {:.3?}", per_view(&score));
             }
             record(serde_json::json!({
                 "data": d.name, "mode": mode.name(), "seed": seed, "backend": backend, "refill": cfg.refill, "steps": cfg.steps, "cube": cfg.cube,
-                "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "omega": cfg.omega, "signal": cfg.signal,
+                "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "omega": cfg.omega, "signal": cfg.signal, "ramp": cfg.ramp, "wedgeShare": r.fit.wedge_share,
                 "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights, "heldPerView": per_view(&score),
             }))?;
             save(&format!("{}_s{seed}", mode.name()), &r.mean)?;
