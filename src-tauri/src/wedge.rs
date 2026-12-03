@@ -714,6 +714,14 @@ pub struct TrainConfig {
     /// this many checks (0 = run all the steps), not before the
     /// equivariance phase has run a tenth of the steps.
     pub patience: usize,
+    /// With two half tomograms: before a cube is turned, its own wedge is
+    /// filled with what the network makes of it at that moment (held
+    /// fixed, with noise added up to the data's level), as IsoNet2 and
+    /// DeepDeWedge do; the turned, filled cube of the other half is the
+    /// target. Without it the turned inputs lack two wedges, which the
+    /// tomogram the network is applied to never does. Takes the place of
+    /// the equivariance steps.
+    pub refill: bool,
     /// For timing only (never set by the app): the halves step as it was
     /// before the cubes moved to the card, turned on the host, uploaded at
     /// every step and read back once on the way to the network.
@@ -723,7 +731,7 @@ pub struct TrainConfig {
 
 impl Default for TrainConfig {
     fn default() -> Self {
-        TrainConfig { cube: 64, count: 120, iterations: 10, steps: 200, batch: 4, lr: 4e-4, noise: 0.0, base: 16, levels: 3, seed: 0x1503, smooth: 0.0, omega: 2.0, equivariant: 0.0, equi_from: 0.0, signal: false, validate: false, patience: 0, legacy_step: false }
+        TrainConfig { cube: 64, count: 120, iterations: 10, steps: 200, batch: 4, lr: 4e-4, noise: 0.0, base: 16, levels: 3, seed: 0x1503, smooth: 0.0, omega: 2.0, equivariant: 0.0, equi_from: 0.0, signal: false, validate: false, patience: 0, refill: false, legacy_step: false }
     }
 }
 
@@ -880,8 +888,15 @@ pub fn train_and_apply(dev: &Device, values: &[f32], dims: [usize; 3], tilt_rang
 // input was measured too it learns to denoise, where the input lacks it
 // (the original wedge, turned away in the target) it learns to fill the
 // wedge, weighted by `omega`. Noise in the target averages out, so no
-// pre-smoothing is needed. The wedge of the inputs is not refilled with the
-// network's guesses between rounds (that feeds its errors back).
+// pre-smoothing is needed. With `TrainConfig::refill` (what the pipeline
+// runs) each input's own wedge is first filled with the network's guess of
+// the moment, so the turned input lacks one wedge, as the tomogram does
+// that the network is applied to in the end.
+
+/// `x` where the series measured, `guess` inside its wedge: [m, n, n, n].
+pub(crate) fn fill(x: Tensor<4>, guess: Tensor<4>, c: &Tensor<2>, s: &Tensor<2>, keep: &Tensor<4>) -> Tensor<4> {
+    guess.clone() + spectral_cut(x - guess, c, s, keep)
+}
 
 /// The measured components for a tilt series with these tilts (degrees),
 /// for a cube of side n: inside the tilt range, and within about a voxel of
@@ -1010,6 +1025,8 @@ struct HalvesCard {
     w_rot: Vec<Tensor<4>>,
     /// The training cubes of both halves, when they fit the card.
     bank: Option<[Bank; 2]>,
+    /// Unit white noise for the refill, turned at random when used.
+    noise: Option<Bank>,
 }
 
 /// Takes one step's loss into the running mean.
@@ -1039,6 +1056,17 @@ pub(crate) fn settle(pending: &mut Vec<Tensor<1>>, avg: &mut f32, seen: &mut usi
 /// there and scored with the weights kept there; the loss is read back
 /// every few steps only. Nothing but the picks crosses from the host.
 pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &TrainConfig, mut progress: impl FnMut(Progress)) -> Result<HalvesFit> {
+    Ok(halves_stretch(devs, a, b, g, tilts, cfg, None, 0..cfg.iterations * cfg.steps, &mut progress)?.1)
+}
+
+/// The steps `span` of the `iterations × steps` of a halves training, on
+/// from the network `start` (a new one: None; the optimiser starts afresh
+/// either way, the learning rate goes on along its curve). Returns the
+/// network as it trains, to go on from, beside the result. A training may
+/// so change its data on the way (`train_halves_and_apply_on` with a
+/// `Check`).
+#[allow(clippy::too_many_arguments)]
+fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &TrainConfig, start: Option<Net>, span: std::ops::Range<usize>, progress: &mut dyn FnMut(Progress)) -> Result<(Net, HalvesFit)> {
     g.check()?;
     if a.n != b.n {
         bail!("两个半断层尺寸不同");
@@ -1087,12 +1115,18 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
     let orig_val: [Vec<Vec<f32>>; 2] = [a, b].map(|h| held.iter().map(|&o| h.cube(o, [n; 3])).collect());
     let cards = devs.len().max(1);
     let ads: Vec<Device> = devs.iter().map(|d| d.clone().autodiff()).collect();
-    let eq = cfg.equivariant > 0.0;
+    let eq = cfg.equivariant > 0.0 && !cfg.refill;
     let measured = keep.iter().filter(|&&k| k > 0.0).count().max(1) as f32;
     // The step as it was before the cubes moved to the card, to time one
     // against the other (`TrainConfig::legacy_step`).
     let legacy = cfg.legacy_step;
     let banked = !legacy && Bank::fits(origins.len(), n);
+    let noise_cubes: Vec<Vec<f32>> = if cfg.refill {
+        let mut nrng = Rng((cfg.seed ^ 0x9E37_79B9_7F4A) | 1);
+        (0..((48 << 20) / (4 * n * n * n)).clamp(4, 32)).map(|_| (0..n * n * n).map(|_| nrng.gauss()).collect()).collect()
+    } else {
+        vec![]
+    };
     let per_card: Vec<HalvesCard> = devs
         .iter()
         .zip(&ads)
@@ -1111,6 +1145,7 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
                 keep_w: Tensor::<4>::from_data(TensorData::new(keep.iter().map(|&k| k / measured).collect::<Vec<f32>>(), [1, n, n, n]), ad),
                 w_rot: weights.iter().map(|w| Tensor::<4>::from_data(TensorData::new(w.clone(), [1, n, n, n]), dev)).collect(),
                 bank: banked.then(|| [Bank::new(&orig[0], n, dev), Bank::new(&orig[1], n, dev)]),
+                noise: cfg.refill.then(|| Bank::new(&noise_cubes, n, dev)),
             }
         })
         .collect();
@@ -1119,10 +1154,16 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
     let bh = (cfg.batch / 2).max(1).max(cards);
     let batch = cfg.batch.max(cards);
     let n3 = n * n * n;
-    ads[0].seed(cfg.seed);
-    let mut net = Net::new(cfg.base, cfg.levels, &ads[0]);
+    drop(noise_cubes);
+    let mut net = match start {
+        Some(net) => net,
+        None => {
+            ads[0].seed(cfg.seed);
+            Net::new(cfg.base, cfg.levels, &ads[0])
+        }
+    };
     let mut opt = AdamConfig::new().init();
-    let mut rng = Rng(cfg.seed | 1);
+    let mut rng = Rng((cfg.seed ^ (span.start as u64).wrapping_mul(0x9E37_79B9)) | 1);
     let total = cfg.iterations * cfg.steps;
     let equi_start = (cfg.equi_from.clamp(0.0, 1.0) * total as f32) as usize;
     let mut loss_avg = 0f32;
@@ -1215,11 +1256,45 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
         let equi = spectral_error((net.forward(z) - goal) * window, &pc.c, &pc.s, w) / ((mm * n3) as f32 * (1.0 + cfg.omega));
         data + equi * cfg.equivariant
     };
+    // Refill: both halves of each pick go through the network as it is
+    // (no gradients); its guess, with noise up to the data's level, fills
+    // each cube's own wedge; the filled cubes are turned, the wedge of the
+    // series is cut out of them again, and the network must give back the
+    // turned, filled cube of the other half where that was measured.
+    let refill_loss = |net: &Net, picks: Vec<(usize, usize)>, k: usize| -> Tensor<1> {
+        let pc = &per_card[k];
+        let m = picks.len() / 2;
+        let mm = 2 * m;
+        // The second half of the picks says which noise, turned how.
+        let (picks, noise_picks) = picks.split_at(m);
+        let x: Tensor<5> = match &pc.bank {
+            Some(bank) => Tensor::cat((0..2).flat_map(|h| picks.iter().map(move |&(i, _)| bank[h].cube(i))).collect(), 0),
+            None => {
+                let y: Vec<f32> = (0..2).flat_map(|h| picks.iter().flat_map(move |&(i, _)| orig[h][i].iter().copied())).collect();
+                Tensor::<5>::from_data(TensorData::new(y, [mm, 1, n, n, n]), &devs[k])
+            }
+        };
+        let guess = net.valid().forward(x.clone());
+        // Noise of one half: what the halves disagree on; the guess has
+        // less, and is topped up.
+        let spread = |t: &Tensor<5>| (t.clone().narrow(0, 0, m) - t.clone().narrow(0, m, m)).reshape([m, n3]).var(1);
+        let short = ((spread(&x) - spread(&guess)) * 0.5).clamp_min(0.0).sqrt().repeat_dim(0, 2).reshape([mm, 1, 1, 1, 1]);
+        let noise = pc.noise.as_ref().expect("noise for the refill");
+        let z = Tensor::cat((0..mm).map(|j| { let (i, r) = noise_picks[j % m]; turn_dev(noise.cube((i + j) % noise.len()), &rots_ref[r]) }).collect(), 0);
+        let filled = fill(x.reshape([mm, n, n, n]), (guess + z * short).reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n]);
+        let turned = Tensor::cat((0..mm).map(|j| turn_dev(filled.clone().narrow(0, j, 1), &rots_ref[picks[j % m].1])).collect(), 0);
+        let input = spectral_cut(turned.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n]);
+        let target = Tensor::cat(vec![turned.clone().narrow(0, m, m), turned.narrow(0, 0, m)], 0);
+        let w = Tensor::cat((0..mm).map(|j| pc.w_rot[picks[j % m].1].clone()).collect(), 0).autodiff();
+        spectral_error((net.forward(input.autodiff()) - target.autodiff()) * pc.taper.clone().repeat_dim(0, mm), &pc.c, &pc.s, w) / (mm as f32 * norm1)
+    };
+    // Steps on cube pairs (both halves of each): the refill, else ICECREAM's.
+    let pair_loss: &(dyn Fn(&Net, Vec<(usize, usize)>, usize) -> Tensor<1> + Sync) = if cfg.refill { &refill_loss } else { &equi_loss };
     let every = (total / 40).max(25);
     let mut best: Option<(f32, usize, Net)> = None;
     let mut since_best = 0;
     let mut history = vec![];
-    let mut ran = total;
+    let mut ran = span.end;
     // Losses of the last steps, still on the card.
     let mut pending: Vec<Tensor<1>> = vec![];
     let mut seen = 0usize;
@@ -1231,25 +1306,29 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
         pending.push(l.clone().inner());
         GradientsParams::from_grads(l.backward(), net)
     }
-    'outer: for it in 0..cfg.iterations {
-        for step in 0..cfg.steps {
+    let last = span.end;
+    'outer: for k_all in span {
+        {
+            let (it, step) = (k_all / cfg.steps.max(1), k_all % cfg.steps.max(1));
             if CANCEL.load(Ordering::SeqCst) {
                 bail!("已取消");
             }
-            let k_all = it * cfg.steps + step;
-            let grads = if eq && k_all >= equi_start {
+            let grads = if cfg.refill || (eq && k_all >= equi_start) {
                 let picks: Vec<(usize, usize)> = (0..bh).map(|_| (rng.below(origins.len()), rng.below(rots.len()))).collect();
+                // The refill's noise: a cube and a turn for each pick.
+                let extra = |rng: &mut Rng, m: usize| -> Vec<(usize, usize)> { if cfg.refill { (0..m).map(|_| (rng.below(1 << 16), rng.below(rots.len()))).collect() } else { vec![] } };
                 if lazy {
-                    one(&net, picks, &equi_loss, &mut pending)
+                    let noise = extra(&mut rng, picks.len());
+                    one(&net, [picks, noise].concat(), pair_loss, &mut pending)
                 } else {
                     let mut parts = vec![];
                     let mut at = 0;
                     for k in 0..cards {
                         let m = crate::multi_gpu::share(bh, cards, k);
-                        parts.push((picks[at..at + m].to_vec(), m));
+                        parts.push(([picks[at..at + m].to_vec(), extra(&mut rng, m)].concat(), m));
                         at += m;
                     }
-                    let (grads, lv) = crate::multi_gpu::step_grads(&net, &ads, parts, &equi_loss);
+                    let (grads, lv) = crate::multi_gpu::step_grads(&net, &ads, parts, pair_loss);
                     track(&mut loss_avg, &mut seen, lv);
                     grads
                 }
@@ -1272,11 +1351,11 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
             };
             let lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * k_all as f64 / total.max(1) as f64).cos()));
             net = opt.step(lr, net, grads);
-            if step % 5 == 4 || step + 1 == cfg.steps {
+            if step % 5 == 4 || step + 1 == cfg.steps || k_all + 1 == last {
                 settle(&mut pending, &mut loss_avg, &mut seen);
                 progress(Progress { iteration: it + 1, iterations: cfg.iterations, step: step + 1, steps: cfg.steps, loss: loss_avg });
             }
-            if !val_picks.is_empty() && (k_all % every == every - 1 || k_all + 1 == total) {
+            if !val_picks.is_empty() && (k_all % every == every - 1 || k_all + 1 == last) {
                 let v = net.valid();
                 let sc = score(&v);
                 history.push((k_all + 1, sc));
@@ -1295,11 +1374,11 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
         }
     }
     settle(&mut pending, &mut loss_avg, &mut seen);
-    let (val, net) = match best {
+    let (val, made) = match best {
         Some((sc, at, v)) => (Some((sc, at)), v),
         None => (None, net.valid()),
     };
-    Ok(HalvesFit { net, loss: loss_avg, val, history, steps: ran, cards })
+    Ok((net, HalvesFit { net: made, loss: loss_avg, val, history, steps: ran, cards }))
 }
 
 /// `out` with its lowest measured frequencies (half power at |k| = `half`
@@ -1411,14 +1490,39 @@ pub fn restore_low<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf:
 /// and fills the wedge in one network, and returns the mean of its results
 /// for both halves, in the halves' units.
 pub fn train_halves_and_apply(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &TrainConfig, progress: impl FnMut(Progress)) -> Result<Vec<f32>> {
-    Ok(train_halves_and_apply_on(dev, false, even, odd, dims, tilts, cfg, progress)?.0.into_vec())
+    Ok(train_halves_and_apply_on(dev, false, even, odd, dims, tilts, cfg, None, progress)?.0.into_vec())
+}
+
+/// Part of the training run on the `Check`'s half tomograms before it goes
+/// on with the full ones.
+pub const CHECK_PART: f64 = 0.3;
+
+/// A check of the wedge filling on views kept back (after the leave-out
+/// FRC of MBIR, Yan et al. 2019, and the cross-validation of
+/// Sparse2Inverse): the first `CHECK_PART` of the training runs on half
+/// tomograms made without the highest tilts of the series; the network is
+/// then applied to them and its results handed to `score`, which projects
+/// them along the views kept back. After that the training goes on, the
+/// same network, with the full half tomograms. What is scored is so a
+/// network part trained, filling a wedge a few degrees wider than the
+/// final one: a lower bound of what the result has, from data it never saw.
+pub struct Check<'a> {
+    /// The half tomograms without the views kept back; the dims of the full ones.
+    pub even: &'a [f32],
+    pub odd: &'a [f32],
+    /// The tilts they were made from.
+    pub tilts: &'a [f32],
+    /// Given the network's results for `even` and `odd` (their units) and
+    /// the steps trained so far; says whether the final result should take
+    /// its lowest frequencies from the data (`restore_low`).
+    pub score: &'a mut dyn FnMut([&[f32]; 2], usize) -> Result<bool>,
 }
 
 /// As `train_halves_and_apply`, with what the training reported; with
 /// `all_cards` the result is computed on every free card (`multi_gpu`),
 /// taken only once the training is done.
 #[allow(clippy::too_many_arguments)]
-pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &TrainConfig, mut progress: impl FnMut(Progress)) -> Result<(crate::bigbuf::Buf, HalvesFit)> {
+pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &TrainConfig, check: Option<Check>, mut progress: impl FnMut(Progress)) -> Result<(crate::bigbuf::Buf, HalvesFit)> {
     let len = dims[0] * dims[1] * dims[2];
     if even.len() != len || odd.len() != len {
         bail!("体数据大小和尺寸不符");
@@ -1434,15 +1538,57 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
     // the tiles' sums) is a `Buf`: on a server with too little memory for a
     // big tomogram they live in scratch files and the job is slower, not killed.
     let std_vol = |v: &[f32]| Vol { n: dims, v: crate::bigbuf::Buf::from_fn(v.len(), |i| { let x = v[i]; if x.is_finite() { (x - mean) / std } else { 0.0 } }) };
-    let (a, b) = (std_vol(even), std_vol(odd));
     let g = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
+    let total = cfg.iterations * cfg.steps;
+    // The lowest frequencies from the data, unless the check finds the
+    // result better without (TMV_WEDGE_RESTORE_LOW=0 or 1 decides instead,
+    // to measure one against the other).
+    let mut restore = true;
+    let mut begun: Option<(Net, usize)> = None;
+    if let Some(check) = check {
+        if check.even.len() != len || check.odd.len() != len || check.tilts.len() < 2 {
+            bail!("验证用的半断层与原半断层尺寸不符");
+        }
+        let (lo, hi) = check.tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+        let gv = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
+        let first = ((total as f64 * CHECK_PART) as usize).clamp(1.min(total), total);
+        let (va, vb) = (std_vol(check.even), std_vol(check.odd));
+        // No early stop and no pick of the best in this part: it hands on
+        // the network as it is.
+        let part = TrainConfig { validate: false, patience: 0, ..cfg.clone() };
+        let (net, fit) = halves_stretch(&[dev.clone()], &va, &vb, &gv, check.tilts, &part, None, 0..first, &mut progress)?;
+        let mut results = vec![];
+        for vol in [va, vb] {
+            let mut r = apply_buf(&[dev.clone()], &fit.net, &vol, [0; 3], dims, &mut |_, _| {
+                if CANCEL.load(Ordering::SeqCst) {
+                    bail!("已取消");
+                }
+                Ok(())
+            })?;
+            drop(vol);
+            r.par_iter_mut().for_each(|x| *x = *x * std + mean);
+            results.push(r);
+        }
+        restore = (check.score)([&results[0][..], &results[1][..]], first)?;
+        begun = Some((net, first));
+    }
+    match std::env::var("TMV_WEDGE_RESTORE_LOW").as_deref() {
+        Ok("0") => restore = false,
+        Ok("1") => restore = true,
+        _ => {}
+    }
+    let (a, b) = (std_vol(even), std_vol(odd));
     // Trained on one card, applied on all: splitting each step's batch over
     // two RTX 3090s made the training no faster (amax, cube 48: 0.9 h
     // projected on two cards, 0.8 h on one) and the second card's memory
     // grew by about 1 GB/s. TMV_SPLIT_TRAINING=1 splits it anyway.
     let split = all_cards && std::env::var_os("TMV_SPLIT_TRAINING").is_some();
     let mut gpus = if split { crate::multi_gpu::gpus(dev) } else { crate::multi_gpu::Gpus::one(dev) };
-    let fit = train_halves_on(&gpus.devs, &a, &b, &g, tilts, cfg, &mut progress)?;
+    let (start, from) = match begun {
+        Some((net, at)) => (Some(net), at),
+        None => (None, 0),
+    };
+    let fit = halves_stretch(&gpus.devs, &a, &b, &g, tilts, cfg, start, from..total, &mut progress)?.1;
     if all_cards && !split {
         gpus = crate::multi_gpu::gpus(dev);
     }
@@ -1473,7 +1619,7 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
         }
     }
     let out = out.expect("two halves");
-    Ok((restore_low(out, even, odd, dims, tilts, LOW_HALF), fit))
+    Ok((if restore { restore_low(out, even, odd, dims, tilts, LOW_HALF) } else { out }, fit))
 }
 
 /// Half power (cycles/voxel) of the measured low frequencies taken from the
@@ -1969,6 +2115,41 @@ mod tests {
         let cfg = TrainConfig { equivariant: 2.0, equi_from: 0.5, ..cfg };
         let out = train_halves_and_apply(&dev, &a, &b, truth.n, &tilts, &cfg, |_| {}).unwrap();
         assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    /// The pipeline's training: each input's wedge refilled with the
+    /// network's guess; with a `Check`, the first part on other halves,
+    /// scored once, then on with the same network.
+    #[test]
+    fn trains_with_refill_and_a_check() {
+        let dev = Device::flex();
+        let truth = phantom(24, 4);
+        let mut rng = Rng(2);
+        let half = |rng: &mut Rng| -> Vec<f32> { truth.v.iter().map(|v| v + 0.5 * rng.gauss()).collect() };
+        let (a, b) = (half(&mut rng), half(&mut rng));
+        let tilts: Vec<f32> = (-20..=20).map(|i| i as f32 * 3.0).collect();
+        let cfg = TrainConfig { cube: 16, count: 4, iterations: 2, steps: 5, batch: 4, lr: 1e-3, base: 4, levels: 2, seed: 1, refill: true, ..Default::default() };
+        let plain = train_halves_and_apply(&dev, &a, &b, truth.n, &tilts, &TrainConfig { refill: false, ..cfg.clone() }, |_| {}).unwrap();
+        let filled = train_halves_and_apply(&dev, &a, &b, truth.n, &tilts, &cfg, |_| {}).unwrap();
+        assert!(filled.iter().all(|v| v.is_finite()) && filled != plain);
+        // Two cards (the same CPU) share the refill step.
+        let g = Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: Some(-60.0) };
+        let (va, vb) = (Vol { n: truth.n, v: a.clone().into() }, Vol { n: truth.n, v: b.clone().into() });
+        let fit = train_halves_on(&[dev.clone(), dev.clone()], &va, &vb, &g, &tilts, &cfg, |_| {}).unwrap();
+        assert!(fit.loss.is_finite() && fit.steps == 10 && fit.cards == 2);
+        // The check: three of the ten steps on the halves handed in, one
+        // score, every step counted once.
+        let kept = &tilts[2..tilts.len() - 2];
+        let (mut scored, mut steps) = (vec![], vec![]);
+        let mut score = |r: [&[f32]; 2], at: usize| -> Result<bool> {
+            scored.push((r[0].len(), r[1].len(), at, r[0].iter().chain(r[1]).all(|v| v.is_finite()), r[0] != r[1]));
+            Ok(false)
+        };
+        let check = Check { even: &b, odd: &a, tilts: kept, score: &mut score };
+        let (out, fit) = train_halves_and_apply_on(&dev, false, &a, &b, truth.n, &tilts, &cfg, Some(check), |p| if p.iteration <= p.iterations { steps.push((p.iteration - 1) * p.steps + p.step) }).unwrap();
+        assert_eq!(scored, vec![(a.len(), a.len(), 3, true, true)]);
+        assert!(out.iter().all(|v| v.is_finite()) && fit.steps == 10);
+        assert!(steps.windows(2).all(|w| w[0] < w[1]) && steps.contains(&3) && steps.last() == Some(&10), "{steps:?}");
     }
 
     /// Two "cards" (the same CPU), signal cubes and held-out early stopping.

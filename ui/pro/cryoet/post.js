@@ -56,7 +56,8 @@
   $("pp-wedge").onclick = async () => {
     const r = await W.step("缺失楔补偿", "tomo_wedge", { source: $("pp-source").value });
     if (!r) return;
-    W.status(`缺失楔补偿完成 · ${(r.ms / 1000).toFixed(1)} s`);
+    // The check on tilt views kept back, when the step made one.
+    W.status(`缺失楔补偿完成 · ${(r.ms / 1000).toFixed(1)} s${r.note ? ` · ${r.note.replace(/^缺失楔补偿：/, "")}` : ""}`);
     await openPath(r.paths[0]);
   };
 

@@ -80,6 +80,61 @@ pub struct Tomogram {
     /// be found again in the tilt images (`sta::tilt`).
     #[serde(default)]
     pub z_offset: Option<f64>,
+    /// For a tomogram whose missing wedge was filled: how far to trust it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<WedgeTrust>,
+}
+
+/// How far a wedge-filled tomogram can be trusted, measured on tilt views
+/// kept back from it (`pipeline::wedge`, `wedge::Check`): during the first
+/// part of the training the highest tilts at both ends were left out of
+/// the half tomograms; the network's results were projected along them and
+/// compared with the views themselves by Fourier ring correlation, each
+/// half's result against the other half's views (`quality::score_halves`).
+/// The network scored is part trained and fills a wedge a few degrees wider
+/// than the final one, so the numbers are a lower bound for the result.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WedgeTrust {
+    /// The check was run (else `reason` says why not).
+    pub checked: bool,
+    pub reason: Option<String>,
+    /// The filled result agrees with the views kept back better than the
+    /// reconstruction it started from, by more than two standard errors.
+    pub passed: bool,
+    /// Tilts (°) of the views kept back.
+    pub held_tilts: Vec<f64>,
+    /// Mean over those views of the FRC at 0.05–0.25 cycles/pixel
+    /// (`quality::HELD_WIDE`) and its standard error: the filled result.
+    pub frc: f64,
+    pub frc_se: f64,
+    /// The same for the half tomograms as reconstructed, and what they
+    /// were reconstructed with ("SART", "WBP").
+    pub base_frc: f64,
+    pub base_frc_se: f64,
+    pub base: String,
+    /// Mean of the differences view by view, and its standard error.
+    pub gain: f64,
+    pub gain_se: f64,
+    /// Per view kept back: the filled result's FRC and the reconstruction's.
+    pub per_view: Vec<[f64; 2]>,
+    /// The same score on views that were used: what the network kept of
+    /// the measured signal, and the reconstruction's.
+    pub used_frc: f64,
+    pub used_base_frc: f64,
+    /// FRC at 0.02–0.05 cycles/pixel of the result as the network gave it
+    /// and with its lowest frequencies taken from the data
+    /// (`wedge::restore_low`), and which of the two the tomogram got.
+    pub low_frc: f64,
+    pub low_frc_restored: f64,
+    pub restored_low: bool,
+    /// Training steps done when the check was made, of how many.
+    pub steps: [usize; 2],
+    /// Not made yet: a map of the trust by position (design §5.2, the
+    /// agreement on components cut out on purpose, by place).
+    pub confidence_map: Option<String>,
+    /// The line shown to the user.
+    pub line: String,
 }
 
 /// A companion tomogram of the same specimen, sampled twice as coarsely and
@@ -277,7 +332,7 @@ mod tests {
         std::fs::create_dir_all(&old).unwrap();
         let stack = s(&old.join("ts.mrc"));
         let mut d = started(&stack);
-        d.add_tomogram(Tomogram { path: s(&old.join("2_tomograms/ts_wbp.mrc")), kind: "full".into(), bin: 4, thickness: 10, method: "wbp".into(), phase_flipped: false, halves: None, look: Some(Look { path: s(&old.join("3_clean/ts_look.mrc")), scale: 2.0, offset: [0.0; 3] }), z_offset: None });
+        d.add_tomogram(Tomogram { path: s(&old.join("2_tomograms/ts_wbp.mrc")), kind: "full".into(), bin: 4, thickness: 10, method: "wbp".into(), phase_flipped: false, halves: None, look: Some(Look { path: s(&old.join("3_clean/ts_look.mrc")), scale: 2.0, offset: [0.0; 3] }), z_offset: None, trust: None });
         d.save().unwrap();
         assert_eq!(path_for(&stack), old.join("2_tomograms/ts.tomo.json"));
         assert!(old.join("2_tomograms/ts.tomo.json").is_file());
@@ -300,7 +355,7 @@ mod tests {
         let stack = s(&old.join("1_motion/ts.mrc"));
         let mut d = started(&stack);
         d.even = Some(s(&old.join("1_motion/ts_even.mrc")));
-        d.add_tomogram(Tomogram { path: s(&old.join("2_tomograms/ts_wbp.mrc")), kind: "full".into(), bin: 4, thickness: 10, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None });
+        d.add_tomogram(Tomogram { path: s(&old.join("2_tomograms/ts_wbp.mrc")), kind: "full".into(), bin: 4, thickness: 10, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, trust: None });
         d.save().unwrap();
         assert!(old.join("2_tomograms/ts.tomo.json").is_file());
         assert!(!old.join("1_motion/ts.tomo.json").exists());

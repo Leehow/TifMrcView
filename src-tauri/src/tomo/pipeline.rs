@@ -9,8 +9,11 @@
 //!   network maps one half's section to the other's; both halves are
 //!   denoised and averaged), or between neighbouring sections when there
 //!   are no halves.
-//! - wedge: missing-wedge correction (IsoNet method, `crate::wedge`) with
-//!   the tilt range actually used.
+//! - wedge: missing-wedge correction (`crate::wedge`) with the tilts
+//!   actually used. With even/odd halves: one network trained across them,
+//!   each input's wedge refilled with the network's guess as IsoNet2 and
+//!   DeepDeWedge do, and a check on tilt views kept back, recorded with
+//!   the tomogram (`WedgeTrust`). Needs a GPU.
 //! - membranes: membrane segmentation (`crate::membrane`) of the latest
 //!   tomogram, written into its label map (material "膜").
 
@@ -78,6 +81,10 @@ pub struct Made {
     pub paths: Vec<String>,
     pub backend: String,
     pub ms: f64,
+    /// Something to tell the user about what was made (the wedge step's
+    /// check on views kept back).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Result<Made> {
@@ -145,6 +152,7 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
             halves: None,
             look: None,
             z_offset: (req.params.y_slope == 0.0).then_some(req.params.z_offset),
+            trust: None,
         });
     }
     if made.len() == 3 {
@@ -155,7 +163,7 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
         d.add_tomogram(t);
     }
     d.save()?;
-    Ok(Made { paths, backend, ms: now.elapsed().as_secs_f64() * 1e3 })
+    Ok(Made { paths, backend, ms: now.elapsed().as_secs_f64() * 1e3, note: None })
 }
 
 /// Per-tilt CTF of the stack, kept in the dataset.
@@ -318,7 +326,7 @@ pub fn deconvolve(d: &mut Dataset, source: Option<&str>, progress: Progress) -> 
     progress("反卷积", 1, 1);
     d.add_tomogram(Tomogram { path: path.clone(), kind: "deconvolved".into(), method: "wiener".into(), halves: None, ..src });
     d.save()?;
-    Ok(Made { paths: vec![path], backend: "CPU".into(), ms: now.elapsed().as_secs_f64() * 1e3 })
+    Ok(Made { paths: vec![path], backend: "CPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note: None })
 }
 
 /// A volume's values, either read into memory or mapped from a float32 MRC file.
@@ -492,7 +500,7 @@ pub fn denoise(dev: &burn::tensor::Device, d: &mut Dataset, req: &DenoiseStep, p
     d.add_tomogram(Tomogram { path: path.clone(), kind: "denoised".into(), method: if mode == Mode::Frames { "n2n-halves" } else { "n2n-neighbours" }.into(), halves: None, ..full });
     d.save()?;
     crate::compute::executed("自监督去噪", dev);
-    Ok(Made { paths: vec![path], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3 })
+    Ok(Made { paths: vec![path], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note: None })
 }
 
 fn dims(img: &OpenImage) -> [usize; 3] {
@@ -557,11 +565,178 @@ impl std::fmt::Display for TooSlow {
 
 impl std::error::Error for TooSlow {}
 
-/// Even/odd halves: cube 48, trained on the halves for two thirds of the
-/// steps and with ICECREAM's equivariance term for the last third.
-/// Runtime is checked on the current device by the caller's budget.
-fn halves_config() -> crate::wedge::TrainConfig {
-    crate::wedge::TrainConfig { cube: 48, iterations: 3, steps: 1000, equivariant: 2.0, equi_from: 0.67, ..Default::default() }
+/// `wedge` cannot run: no GPU. Training on a CPU would take days, so the
+/// step says so instead (process on a computer with a GPU, or over SSH).
+#[derive(Debug)]
+pub struct NoGpu;
+
+impl std::fmt::Display for NoGpu {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "缺失楔补偿需要 GPU：这台电脑没有可用的 GPU，请在有 GPU 的电脑上处理，或通过 SSH 在服务器上运行")
+    }
+}
+
+impl std::error::Error for NoGpu {}
+
+/// Even/odd halves: trained across the halves with each input's wedge
+/// refilled (`TrainConfig::refill`), on cubes where the specimen shows.
+/// The size follows the card's memory (MB; None: unknown), for about 45
+/// minutes a tomogram on a 16 GB desktop card at 0.45 s a step of cube 64
+/// (0.2 s of cube 48). A Mac's GPU takes several times as long per step and
+/// keeps the smaller training. Slower cards run the same steps, longer.
+fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
+    let base = crate::wedge::TrainConfig { refill: true, signal: true, iterations: 3, ..Default::default() };
+    match card_mb {
+        _ if cfg!(target_os = "macos") => crate::wedge::TrainConfig { cube: 48, steps: 1000, ..base },
+        Some(mb) if mb >= 20_000 => crate::wedge::TrainConfig { cube: 64, steps: 1500, batch: 6, count: 240, ..base },
+        Some(mb) if mb >= 11_000 => crate::wedge::TrainConfig { cube: 64, steps: 1500, count: 240, ..base },
+        _ => crate::wedge::TrainConfig { cube: 48, steps: 2000, count: 240, ..base },
+    }
+}
+
+/// Memory of the card the training runs on, MB.
+fn card_mb() -> Option<u64> {
+    let cards = crate::resources::discover();
+    let mask = std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_default();
+    let first = mask.split(',').next().unwrap_or("").trim().to_string();
+    cards.iter().find(|g| !first.is_empty() && (g.uuid == first || g.index.to_string() == first)).or(cards.first()).map(|g| g.total_mb)
+}
+
+/// Views kept back from the half tomograms to check the wedge filling on.
+struct KeptBack {
+    angles: Vec<f64>,
+    /// [view][y][x] from the even and from the odd frames.
+    views: [Vec<f32>; 2],
+}
+
+/// What the check of the wedge filling needs (`wedge::Check`).
+struct CheckData {
+    /// Even and odd half tomograms made without the views kept back.
+    halves: [Vec<f32>; 2],
+    /// The tilts they were made from.
+    tilts: Vec<f32>,
+    held: KeptBack,
+    /// Some of the views that were used.
+    used: KeptBack,
+    w: usize,
+    h: usize,
+    z_offset: f64,
+    /// What the halves were reconstructed with.
+    base: String,
+}
+
+/// Reconstructs the half tomograms of `src` again without the highest
+/// tilts at both ends (two a side from 30 views on, else one), as `src`
+/// was made as far as its record says (binning, thickness, depth, phase
+/// flipping; SART as the one-click pipeline runs it, else WBP). Err: why
+/// the check cannot be made for this tomogram.
+fn check_data(d: &Dataset, src: &Tomogram, shape: [usize; 3], progress: Progress) -> Result<std::result::Result<CheckData, String>> {
+    let (Some(even), Some(odd)) = (&d.even, &d.odd) else { return Ok(Err("没有奇偶帧半叠层".into())) };
+    let Some(z_offset) = src.z_offset else { return Ok(Err("断层沿 Y 做过倾斜展平，不能投影回倾转图像".into())) };
+    let Some(a) = d.alignment.as_ref() else { return Ok(Err("没有对齐".into())) };
+    // Positions among the views used, by tilt.
+    let kept: Vec<usize> = (0..a.views.len()).filter(|&i| !a.views[i].excluded).collect();
+    if kept.len() < 15 {
+        return Ok(Err(format!("只有 {} 张倾转图像", kept.len())));
+    }
+    let mut by_tilt: Vec<usize> = (0..kept.len()).collect();
+    by_tilt.sort_by(|&x, &y| a.views[kept[x]].refined().total_cmp(&a.views[kept[y]].refined()));
+    let ends = if kept.len() >= 30 { 2 } else { 1 };
+    let mut held: Vec<usize> = by_tilt[..ends].iter().chain(&by_tilt[by_tilt.len() - ends..]).copied().collect();
+    held.sort_unstable();
+    let rest: Vec<usize> = (0..kept.len()).filter(|j| !held.contains(j)).collect();
+    let inner = &by_tilt[ends..by_tilt.len() - ends];
+    let mut used: Vec<usize> = (0..9).map(|i| inner[i * (inner.len() - 1) / 8]).collect();
+    used.dedup();
+    let mut without = a.clone();
+    for &j in &held {
+        without.views[kept[j]].excluded = true;
+    }
+    let angle = |j: usize| a.views[kept[j]].refined();
+    let sart = src.method.starts_with("sart");
+    let params = recon::Params { thickness: src.thickness, z_offset, ..if sart { recon::Params { method: recon::Method::Sart, iterations: 3, lambda: 0.5, ..Default::default() } } else { Default::default() } };
+    let (mut halves, mut held_views, mut used_views, mut size) = (vec![], vec![], vec![], (0, 0));
+    for (k, path) in [even, odd].into_iter().enumerate() {
+        check_cancel()?;
+        let img = open(path)?;
+        output::validate(&img, a, src.bin)?;
+        let stage = format!("缺失楔补偿：验证用的{}半", if k == 0 { "偶数帧" } else { "奇数帧" });
+        let (mut all, w, h, _) = output::aligned(&img, a, src.bin, 0, 0, &|i, n| progress(&format!("{stage}：对齐叠层"), i, n))?;
+        if [w, h, src.thickness] != shape {
+            return Ok(Err("半叠层与断层的尺寸不一致".into()));
+        }
+        if src.phase_flipped {
+            let Some(ctf) = d.ctf.as_ref() else { return Ok(Err("断层做过相位翻转，但数据集里没有 CTF".into())) };
+            output::flip_views(&mut all, w, h, a, src.bin, (ctf, &d.optics, pixel_a(d, &img)), 0.0);
+        }
+        let pick = |set: &[usize]| -> Vec<f32> { set.iter().flat_map(|&j| all[j * w * h..(j + 1) * w * h].iter().copied()).collect() };
+        held_views.push(pick(&held));
+        used_views.push(pick(&used));
+        let others = pick(&rest);
+        drop(all);
+        let angles: Vec<f64> = rest.iter().map(|&j| angle(j)).collect();
+        progress(&stage, k, 2);
+        // Already flipped: the build does not flip again.
+        halves.push(volume(&Build { alignment: &without, bin: src.bin, params: &params, ctf: None, ctf_3d: false }, others, w, h, &angles)?);
+        size = (w, h);
+    }
+    let pair = |mut v: Vec<Vec<f32>>| -> [Vec<f32>; 2] { let b = v.pop().unwrap(); [v.pop().unwrap(), b] };
+    Ok(Ok(CheckData {
+        halves: pair(halves),
+        tilts: rest.iter().map(|&j| angle(j) as f32).collect(),
+        held: KeptBack { angles: held.iter().map(|&j| angle(j)).collect(), views: pair(held_views) },
+        used: KeptBack { angles: used.iter().map(|&j| angle(j)).collect(), views: pair(used_views) },
+        w: size.0,
+        h: size.1,
+        z_offset,
+        base: if sart { "SART" } else { "WBP" }.into(),
+    }))
+}
+
+/// Scores the network's results `out` for the check's half tomograms on
+/// the views kept back (and some that were used), beside the half
+/// tomograms themselves.
+fn trust_of(c: &CheckData, out: [&[f32]; 2], shape: [usize; 3], steps: [usize; 2]) -> Result<super::dataset::WedgeTrust> {
+    use super::quality::{score_halves, HeldViews};
+    fn views<'a>(c: &CheckData, b: &'a KeptBack, k: usize) -> HeldViews<'a> {
+        HeldViews { views: &b.views[k], w: c.w, h: c.h, angles: &b.angles, z_offset: c.z_offset }
+    }
+    let cross = |vols: [&[f32]; 2], b: &KeptBack| score_halves(vols, shape, [&views(c, b, 0), &views(c, b, 1)]);
+    let base = [&c.halves[0][..], &c.halves[1][..]];
+    let (filled, plain) = (cross(out, &c.held)?, cross(base, &c.held)?);
+    // The lowest frequencies from the data: each half's own, so the other
+    // half's views stay independent of it.
+    let restored: Vec<Vec<f32>> = (0..2).map(|k| crate::wedge::restore_low(out[k].to_vec(), &c.halves[k], &c.halves[k], shape, &c.tilts, crate::wedge::LOW_HALF)).collect();
+    let with_low = cross([&restored[0], &restored[1]], &c.held)?;
+    let ((frc, frc_se), (base_frc, base_frc_se), (gain, gain_se)) = (filled.wide_mean(), plain.wide_mean(), filled.wide_better(&plain));
+    let (low_frc, low_frc_restored) = (filled.frc()[0], with_low.frc()[0]);
+    // The data's lowest frequencies stay unless they score worse on the
+    // views kept back, in their own band or over the wide one.
+    let restored_low = low_frc_restored >= low_frc && with_low.wide_mean().0 >= frc - frc_se;
+    let passed = gain > 2.0 * gain_se;
+    let line = format!("缺失楔补偿：留出倾转验证 FRC {frc:.2}（{} {base_frc:.2}）{}", c.base, if passed { "" } else { "，未通过验证：与不补偿相比没有显著提高" });
+    Ok(super::dataset::WedgeTrust {
+        checked: true,
+        reason: None,
+        passed,
+        held_tilts: c.held.angles.clone(),
+        frc,
+        frc_se,
+        base_frc,
+        base_frc_se,
+        base: c.base.clone(),
+        gain,
+        gain_se,
+        per_view: filled.wide_per_view().into_iter().zip(plain.wide_per_view()).map(|(x, y)| [x, y]).collect(),
+        used_frc: cross(out, &c.used)?.wide_mean().0,
+        used_base_frc: cross(base, &c.used)?.wide_mean().0,
+        low_frc,
+        low_frc_restored,
+        restored_low,
+        steps,
+        confidence_map: None,
+        line,
+    })
 }
 
 /// One tomogram: the IsoNet method with a σ1 pre-smooth (noise is not
@@ -576,6 +751,11 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
     let used: Vec<_> = a.views.iter().filter(|v| !v.excluded).map(|v| v.refined()).collect();
     let range = [used.iter().copied().fold(f64::INFINITY, f64::min) as f32, used.iter().copied().fold(f64::NEG_INFINITY, f64::max) as f32];
     let src = source(d, req.source.as_deref())?.clone();
+    // No training on a CPU (days): the unit tests do, and
+    // TMV_WEDGE_ALLOW_CPU=1 for a trial run without a card.
+    if *dev == burn::tensor::Device::flex() && !cfg!(test) && std::env::var_os("TMV_WEDGE_ALLOW_CPU").is_none() {
+        return Err(NoGpu.into());
+    }
     crate::wedge::CANCEL.store(false, Ordering::SeqCst);
     let started = std::time::Instant::now();
     let projected = std::sync::Mutex::new(None::<f64>);
@@ -595,6 +775,7 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
             progress(&format!("缺失楔补偿：第 {}/{} 轮", p.iteration, p.iterations), (p.iteration.max(1) - 1) * p.steps + p.step, p.iterations * p.steps)
         }
     };
+    let mut trust: Option<super::dataset::WedgeTrust> = None;
     // With even/odd halves one network denoises and fills the wedge
     // (Noise2Noise across the halves); else the IsoNet method on the one.
     let trained = (|| -> Result<_> { Ok(match (&src.halves, req.single) {
@@ -612,9 +793,29 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
                 bail!("两半体积与原始重构的尺寸或像素标定不一致，不能训练缺失楔补偿");
             }
             let tilts: Vec<f32> = used.iter().map(|&t| t as f32).collect();
-            let cfg = req.cfg.clone().unwrap_or_else(halves_config);
-            let method = if cfg.equivariant > 0.0 { "icecream" } else { "halves" };
-            (crate::wedge::train_halves_and_apply_on(dev, true, &a, &b, shape, &tilts, &cfg, tick)?.0, shape, px, method)
+            let cfg = req.cfg.clone().unwrap_or_else(|| halves_config(card_mb()));
+            let method = if cfg.refill { "halves-refill" } else if cfg.equivariant > 0.0 { "icecream" } else { "halves" };
+            // The check on views kept back: part of the step, however long
+            // the two extra reconstructions take on this computer.
+            let total = cfg.iterations * cfg.steps;
+            let out = match check_data(d, &src, shape, progress)? {
+                Ok(c) => {
+                    let mut score = |r: [&[f32]; 2], at: usize| -> Result<bool> {
+                        progress("缺失楔补偿：留出倾转验证", 0, 1);
+                        let t = trust_of(&c, r, shape, [at, total])?;
+                        let restore = t.restored_low;
+                        trust = Some(t);
+                        Ok(restore)
+                    };
+                    let check = crate::wedge::Check { even: &c.halves[0], odd: &c.halves[1], tilts: &c.tilts, score: &mut score };
+                    crate::wedge::train_halves_and_apply_on(dev, true, &a, &b, shape, &tilts, &cfg, Some(check), tick)?.0
+                }
+                Err(reason) => {
+                    trust = Some(super::dataset::WedgeTrust { line: format!("缺失楔补偿：未做留出倾转验证（{reason}）"), reason: Some(reason), restored_low: true, ..Default::default() });
+                    crate::wedge::train_halves_and_apply_on(dev, true, &a, &b, shape, &tilts, &cfg, None, tick)?.0
+                }
+            };
+            (out, shape, px, method)
         }
         _ => {
             let (v, shape, px) = load(&src.path)?;
@@ -633,10 +834,11 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
     crate::live::show_section("缺失楔补偿：中间层", &out, shape, shape[2] / 2, &[]);
     let path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_wedge", stem_suffix(&src.path, &d.stack)));
     output::write_mrc(&path, &out, shape, px, false)?;
-    d.add_tomogram(Tomogram { path: path.clone(), kind: "wedge".into(), method: method.into(), halves: None, ..src });
+    let note = trust.as_ref().map(|t| t.line.clone());
+    d.add_tomogram(Tomogram { path: path.clone(), kind: "wedge".into(), method: method.into(), halves: None, trust, ..src });
     d.save()?;
     crate::compute::executed("缺失楔学习与补全", dev);
-    Ok(Made { paths: vec![path], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3 })
+    Ok(Made { paths: vec![path], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note })
 }
 
 /// Segments the membranes of `source` (else the latest tomogram that is not
@@ -655,7 +857,7 @@ pub fn membranes_pass(dev: &burn::tensor::Device, d: &mut Dataset, source: Optio
     let Some(src) = src.cloned() else { bail!("先完成重构") };
     let model = crate::membrane::model_path().ok_or_else(|| anyhow::anyhow!("先选择 MemBrain-seg 模型文件"))?;
     let r = crate::membrane::segment_file_pass(dev, &model, &src.path, pass, progress)?;
-    Ok(Made { paths: vec![r.labels], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3 })
+    Ok(Made { paths: vec![r.labels], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note: None })
 }
 
 #[cfg(test)]
@@ -680,7 +882,7 @@ mod layout {
         // An unlisted existing file is kept: the next gets _2; a listed one is replaced.
         std::fs::write(&full, b"x").unwrap();
         assert_eq!(output_path(&d, TOMOGRAMS, "wbp_b4"), dir.path().join("2_tomograms/ts_wbp_b4_2.mrc").to_string_lossy());
-        d.tomograms.push(Tomogram { path: full.clone(), kind: "full".into(), bin: 4, thickness: 1, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None });
+        d.tomograms.push(Tomogram { path: full.clone(), kind: "full".into(), bin: 4, thickness: 1, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, trust: None });
         assert_eq!(output_path(&d, TOMOGRAMS, "wbp_b4"), full);
     }
 
@@ -749,6 +951,68 @@ mod wedge_acceptance {
             let restored = Dataset::open(&d.stack, 5, None).unwrap();
             assert_eq!(restored.tomograms.last().unwrap().path, made.paths[0]);
         }
+    }
+
+    /// With half stacks and a level tomogram the step keeps the highest
+    /// tilts back, scores the filling on them and records it.
+    #[test]
+    fn wedge_stage_checks_itself_on_views_kept_back() {
+        let dev = burn::tensor::Device::flex();
+        let dir = tempfile::tempdir().unwrap();
+        let path = |s: &str| dir.path().join(s).to_string_lossy().into_owned();
+        let (n, z) = (32usize, 16usize);
+        let angles: Vec<f64> = (-10..=10).map(|i| i as f64 * 6.0).collect();
+        // A specimen of a few blobs, projected, with noise of its own per half.
+        let truth: Vec<f32> = (0..n * n * z).map(|i| {
+            let p = [(i % n) as f32, ((i / n) % n) as f32, (i / (n * n)) as f32];
+            [([10.0, 12.0, 6.0], 2.5), ([21.0, 18.0, 9.0], 3.0), ([15.0, 24.0, 8.0], 2.0)].iter().map(|(c, r): &([f32; 3], f32)| (-(0..3).map(|k| (p[k] - c[k]).powi(2)).sum::<f32>() / (2.0 * r * r)).exp()).sum()
+        }).collect();
+        let clean: Vec<f32> = angles.iter().flat_map(|&t| super::super::quality::project(&truth, n, n, z, t, 0.0).unwrap()).collect();
+        let mut seed = 9u64;
+        let mut noisy = || -> Vec<f32> { clean.iter().map(|v| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); v + 0.3 * ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) }).collect() };
+        let (even, odd) = (noisy(), noisy());
+        output::write_mrc(&path("stack.mrc"), &clean, [n, n, angles.len()], 11.0, false).unwrap();
+        output::write_mrc(&path("even_stack.mrc"), &even, [n, n, angles.len()], 11.0, false).unwrap();
+        output::write_mrc(&path("odd_stack.mrc"), &odd, [n, n, angles.len()], 11.0, false).unwrap();
+        for (name, v) in [("source.mrc", &clean), ("even.mrc", &even), ("odd.mrc", &odd)] {
+            let all: Vec<usize> = (0..angles.len()).collect();
+            let vol = crate::wedge_d1::wbp(v, n, n, &angles, &all, z).unwrap();
+            output::write_mrc(&path(name), &vol, [n, n, z], 11.0, false).unwrap();
+        }
+        let views: Vec<serde_json::Value> = angles.iter().enumerate().map(|(i, a)| serde_json::json!({
+            "fileIndex":i,"angle":a,"residual":0.0,"shift":[0.0,0.0],"mag":1.0,"rotation":0.0,"tilt":a,"cc":1.0,"contours":0,"flagged":false,"excluded":false
+        })).collect();
+        let mut d: Dataset = serde_json::from_value(serde_json::json!({
+            "version":1,"stack":path("stack.mrc"),"even":path("even_stack.mrc"),"odd":path("odd_stack.mrc"),"angles":angles,
+            "optics":{"kv":300.0,"csMm":2.7,"amplitude":0.07,"pixelA":11.0},
+            "alignment":{"width":n,"height":n,"bin":1,"axis":0.0,"patch":{"nx":2,"ny":2,"size":16},"residual":0.0,"quality":"test","views":views,"tracks":{"observations":[],"points":0,"cc":[],"counts":[]},"ms":0.0},
+            "tomograms":[{"path":path("source.mrc"),"kind":"full","bin":1,"thickness":z,"method":"wbp","zOffset":0.0,"halves":[path("even.mrc"),path("odd.mrc")]}]
+        })).unwrap();
+        let cfg = crate::wedge::TrainConfig { cube:16, count:4, iterations:1, steps:10, batch:2, base:4, levels:2, seed:7, refill:true, lr:1e-3, ..Default::default() };
+        let made = wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None }, &|_,_,_| {}).unwrap();
+        let saved = d.tomograms.last().unwrap();
+        assert_eq!((saved.kind.as_str(), saved.method.as_str()), ("wedge", "halves-refill"));
+        let t = saved.trust.as_ref().expect("a trust record");
+        assert!(t.checked && t.reason.is_none(), "{t:?}");
+        assert_eq!(t.held_tilts, vec![-60.0, 60.0]);
+        assert_eq!((t.per_view.len(), t.steps, t.base.as_str()), (2, [3, 10], "WBP"));
+        for v in [t.frc, t.frc_se, t.base_frc, t.gain, t.gain_se, t.used_frc, t.used_base_frc, t.low_frc, t.low_frc_restored] {
+            assert!(v.is_finite(), "{t:?}");
+        }
+        // The half tomograms without the two views still say something
+        // about them; views that were used agree better than views kept back.
+        assert!(t.base_frc > 0.2 && t.used_base_frc > t.base_frc, "{t:?}");
+        assert!(t.line.starts_with("缺失楔补偿：留出倾转验证 FRC ") && t.line.contains("（WBP "), "{}", t.line);
+        assert_eq!(made.note.as_deref(), Some(t.line.as_str()));
+        // Kept with the dataset.
+        let again = Dataset::open(&d.stack, 5, None).unwrap();
+        assert_eq!(again.tomograms.last().unwrap().trust.as_ref().unwrap().line, t.line);
+        // Without half stacks the step still runs, and says why it made no check.
+        d.even = None;
+        let cfg = crate::wedge::TrainConfig { cube:16, count:2, iterations:1, steps:2, batch:2, base:2, levels:2, seed:7, refill:true, ..Default::default() };
+        wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None }, &|_,_,_| {}).unwrap();
+        let t = d.tomograms.last().unwrap().trust.clone().unwrap();
+        assert!(!t.checked && t.reason.is_some() && t.line.contains("未做留出倾转验证"), "{t:?}");
     }
 
     #[test]

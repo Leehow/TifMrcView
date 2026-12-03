@@ -54,7 +54,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 use rayon::prelude::*;
 
 use crate::tomo::recon;
-use crate::wedge::{self, turn_dev, Bank, Geometry, Net, Rng, Spectral, Vol};
+use crate::wedge::{self, fill, turn_dev, Bank, Geometry, Net, Rng, Spectral, Vol};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
@@ -262,11 +262,6 @@ pub(crate) fn slice_density(n: usize, tilts: &[f32], w: &[f32], ramp: bool) -> V
     let total = out.iter().map(|&v| v as f64).sum::<f64>().max(1e-30) as f32;
     out.iter_mut().for_each(|v| *v /= total);
     out
-}
-
-/// `x` where the series measured, `guess` inside its wedge: [m, n, n, n].
-pub(crate) fn fill(x: Tensor<4>, guess: Tensor<4>, c: &Tensor<2>, s: &Tensor<2>, keep: &Tensor<4>) -> Tensor<4> {
-    guess.clone() + wedge::spectral_cut(x - guess, c, s, keep)
 }
 
 /// Trains on the half tomograms `a` and `b` (standardised alike; beam
