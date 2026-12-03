@@ -136,19 +136,7 @@
     #agent-ask .row,#agent-setup .row{display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap}
     #agent-setup{position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45)}
     #agent-setup code{display:block;user-select:all;white-space:pre-wrap;word-break:break-all;background:rgba(127,127,127,.15);padding:6px 8px;border-radius:6px;margin:4px 0 10px;font-size:12px}
-    #agent-setup h4{margin:10px 0 2px}
-    #agent-jobs{position:fixed;right:14px;bottom:14px;z-index:9997;width:min(340px,calc(100vw - 28px));display:flex;flex-direction:column;gap:6px;font-size:12px}
-    #agent-jobs .aj{background:var(--panel,#222);color:var(--fg,#eee);border:1px solid var(--line,rgba(127,127,127,.35));border-radius:8px;padding:8px 10px;box-shadow:0 4px 14px rgba(0,0,0,.25)}
-    #agent-jobs .aj.running{border-color:var(--accent,#4c8dff)}
-    #agent-jobs .aj.failed,#agent-jobs .aj.stopped{border-color:#d1242f}
-    #agent-jobs .aj-head{display:flex;gap:6px;align-items:baseline}
-    #agent-jobs .aj-head b{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    #agent-jobs .aj-x{border:0;background:none;color:inherit;opacity:.6;cursor:pointer;padding:0 2px}
-    #agent-jobs .aj-stage{opacity:.85;margin:3px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-    #agent-jobs .aj-bar{height:4px;border-radius:2px;background:rgba(127,127,127,.25);overflow:hidden}
-    #agent-jobs .aj-bar i{display:block;height:100%;background:var(--accent,#4c8dff);transition:width .4s}
-    #agent-jobs .aj-row{display:flex;gap:6px;justify-content:space-between;align-items:center;margin-top:5px;flex-wrap:wrap}
-    #agent-jobs .aj-row span{opacity:.7}`;
+    #agent-setup h4{margin:10px 0 2px}`;
   document.head.append(css);
   let idleTimer = 0;
   function doing(text) {
@@ -531,7 +519,7 @@
       app: await T.app.getName(), version: await T.app.getVersion(),
       gpu: await invoke("gpu_info").catch((e) => String(e)), sam: await invoke("sam_status").catch(() => null),
     }) },
-    jobs: { args: "[id=…] [cancel=true] [minutes=N]", desc: "命令行和 AI 助手跑的 tmv 任务（对应 tmv jobs）：不给 id 时列出正在运行和最近 N 分钟结束的；给 id 时是这个任务的完整记录（命令、版本、机器、每步用时、结果和输出文件、日志末尾）；cancel=true 停止它。窗口右下角同时显示它们的进度", run: async (a) => {
+    jobs: { args: "[id=…] [cancel=true] [minutes=N]", desc: "命令行和 AI 助手跑的 tmv 任务（对应 tmv jobs）：不给 id 时列出正在运行和最近 N 分钟结束的；给 id 时是这个任务的完整记录（命令、版本、机器、每步用时、结果和输出文件、日志末尾）；cancel=true 停止它。正在运行的任务在窗口的「正在处理」面板里显示它正在处理的图，和在界面里点按钮跑时一样", run: async (a) => {
       if (!a.id) return { jobs: await invoke("agent_jobs", { minutes: a.minutes || 24 * 60 }) };
       if (a.cancel) { doing(`停止任务 ${a.id}`); return { cancelled: await invoke("agent_job_cancel", { id: String(a.id) }) }; }
       return { job: await invoke("agent_job", { id: String(a.id) }) };
@@ -569,111 +557,41 @@
   }
 
   // ---------- jobs started from a terminal or by an agent (src/jobs.rs) ----------
-  // Every `tmv tomo/sta/spa/…` keeps a record; this corner shows the ones
-  // running and those that just ended, so the user follows what an agent (or
-  // a terminal) does without a window of its own, can stop it and open what
-  // it made.
+  // Every `tmv tomo/sta/spa/denoise/…` keeps a record and copies the
+  // pictures it makes as it goes. While one runs outside the window, the
+  // 「正在处理」 pane (cryoet/live.js) shows it exactly as it shows a job
+  // run from the window's own buttons: the tilt being motion-corrected, the
+  // section being reconstructed, raw beside denoised, each round's average.
 
-  const jobsBox = document.createElement("div");
-  jobsBox.id = "agent-jobs";
-  jobsBox.setAttribute("aria-live", "polite");
-  document.body.append(jobsBox);
   const dismissed = new Set();
-  const etas = new Map();
   const NAMES = { tomo: "重构断层", sta: "子断层平均", spa: "单颗粒", ctf: "CTF", denoise: "降噪", membranes: "膜分割", membrane: "膜分割", labels: "按坐标做标签", run: "自动处理" };
-  const STATES = { running: "", done: "完成", failed: "失败", needs_choice: "等你选择", cancelled: "已停止", stopped: "中断" };
-  const IMAGE = /\.(mrc|mrcs|rec|map|st|ali|tif|tiff|labels\.tif)$/i;
+  const STATES = { done: "完成", failed: "失败", needs_choice: "等你选择", cancelled: "已停止", stopped: "中断" };
+  const IMAGE = /\.(mrc|mrcs|rec|map|st|ali|tif|tiff)$/i;
   const base = (p) => String(p || "").split(/[\\/]/).pop();
-  const mins = (s) => (s < 60 ? `${Math.round(s)} 秒` : s < 3600 ? `${Math.floor(s / 60)} 分 ${Math.round(s % 60)} 秒` : `${(s / 3600).toFixed(1)} 小时`);
-
-  function jobCard(j) {
-    const el = document.createElement("div");
-    el.className = `aj ${j.state}`;
-    el.dataset.job = j.id;
-    const who = j.by === "agent" ? "AI 助手" : "命令行";
-    const head = document.createElement("div");
-    head.className = "aj-head";
-    const title = document.createElement("b");
-    title.textContent = `${who} · ${NAMES[j.command] || j.command} · ${base(j.input) || ""}`;
-    title.title = `tmv ${j.command} ${j.input || ""}\n任务 ${j.id} · ${j.version || ""} · ${j.host || ""}`;
-    head.append(title);
-    const st = document.createElement("span");
-    st.textContent = STATES[j.state] ?? j.state;
-    head.append(st);
-    if (j.state !== "running") {
-      const x = document.createElement("button");
-      x.className = "aj-x";
-      x.textContent = "×";
-      x.title = "不再显示";
-      x.onclick = () => { dismissed.add(j.id); el.remove(); };
-      head.append(x);
-    }
-    el.append(head);
-    const stage = document.createElement("div");
-    stage.className = "aj-stage";
-    if (j.state === "running") {
-      stage.textContent = j.total > 1 ? `${j.stage} ${j.done}/${j.total}` : j.stage || "开始…";
-      el.append(stage);
-      const bar = document.createElement("div");
-      bar.className = "aj-bar";
-      const fill = document.createElement("i");
-      fill.style.width = j.total > 0 ? `${Math.min(100, (100 * j.done) / j.total).toFixed(1)}%` : "0";
-      bar.append(fill);
-      el.append(bar);
-    } else if (j.result?.error) {
-      stage.textContent = j.result.error;
-      stage.title = j.result.error;
-      el.append(stage);
-    }
-    const row = document.createElement("div");
-    row.className = "aj-row";
-    const time = document.createElement("span");
-    const secs = j.state === "running" ? (Date.now() - j.started) / 1000 : j.seconds ?? ((j.ended || j.updated) - j.started) / 1000;
-    if (!etas.has(j.id)) etas.set(j.id, window.TmvEta?.() || (() => ""));
-    const eta = j.state === "running" ? etas.get(j.id)(j) : "";
-    time.textContent = [mins(secs), eta].filter(Boolean).join(" · ");
-    row.append(time);
-    const acts = document.createElement("div");
-    if (j.state === "running") {
-      const stop = document.createElement("button");
-      stop.className = "small";
-      stop.textContent = "停止";
-      stop.onclick = async () => {
-        stop.disabled = true;
-        try { await invoke("agent_job_cancel", { id: j.id }); } catch (e) { toast(String(e), 5000); }
-        pollJobs();
-      };
-      acts.append(stop);
-    } else {
-      const outs = (j.outputs || []).filter((p) => IMAGE.test(p) && !/\.tmv\.json$/.test(p)).slice(-3);
-      for (const p of outs) {
-        const b = document.createElement("button");
-        b.className = "small";
-        b.textContent = outs.length > 1 ? base(p) : "打开结果";
-        b.title = p;
-        b.onclick = () => (docs() ? docs().open(p) : openPath(p));
-        acts.append(b);
-      }
-    }
-    row.append(acts);
-    el.append(row);
-    return el;
-  }
+  const label = (j) => ({
+    who: j.by === "agent" ? "AI 助手" : "命令行",
+    what: `${NAMES[j.command] || j.command}${j.input ? ` · ${base(j.input)}` : ""}`,
+    state: STATES[j.state] || j.state,
+    outputs: (j.outputs || []).filter((p) => IMAGE.test(p)).slice(-3),
+  });
 
   let jobsTimer = 0;
-  let jobsSig = "";
   async function pollJobs() {
     clearTimeout(jobsTimer);
+    const dock = Pro.liveDock;
     let jobs = [];
-    if (!document.hidden) jobs = await invoke("agent_jobs", { minutes: 30 }).catch(() => []);
-    const shown = jobs.filter((j) => !dismissed.has(j.id)).slice(0, 4);
-    const sig = JSON.stringify(shown.map((j) => [j.id, j.state, j.stage, j.done, Math.floor((Date.now() - j.started) / 1000)]));
-    if (sig !== jobsSig) {
-      jobsSig = sig;
-      jobsBox.replaceChildren(...shown.map(jobCard));
+    if (!document.hidden && dock) jobs = await invoke("agent_jobs", { minutes: 30 }).catch(() => []);
+    if (dock) {
+      if (!dock.onClose) dock.onClose = (id) => dismissed.add(id);
+      const cur = dock.watching() && jobs.find((j) => j.id === dock.watching());
+      const running = jobs.find((j) => j.state === "running" && !dismissed.has(j.id));
+      // A running job first; a job that just ended stays until closed or replaced.
+      const pick = cur?.state === "running" ? cur : running || cur;
+      if (pick) dock.watch(pick, label(pick));
+      else if (dock.watching()) dock.unwatch();
     }
-    const running = jobs.some((j) => j.state === "running");
-    jobsTimer = setTimeout(pollJobs, running ? 1000 : 4000);
+    const busy = jobs.some((j) => j.state === "running");
+    jobsTimer = setTimeout(pollJobs, busy ? 700 : 3000);
   }
   document.addEventListener("visibilitychange", () => { if (!document.hidden) pollJobs(); });
   pollJobs();

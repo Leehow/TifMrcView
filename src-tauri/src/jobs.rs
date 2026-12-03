@@ -95,7 +95,7 @@ pub fn begin(cmd: &str, args: &[String], input: Option<&str>) {
     let path = d.join(format!("{id}.json"));
     prune(&d);
     let record = json!({
-        "id": id,
+        "id": id.clone(),
         "state": "running",
         "command": cmd,
         "args": args,
@@ -115,7 +115,59 @@ pub fn begin(cmd: &str, args: &[String], input: Option<&str>) {
     });
     if write_atomic(&path, &record).is_ok() {
         *current().lock().unwrap() = Some(Current { path, record, started: Instant::now(), last_write: Instant::now() });
+        publish_frames(d, id);
     }
+}
+
+/// Where a job's newest picture is: `<id>.picture` (live.rs `picture`
+/// format, a section as it is made) or `<id>.png` (a finished picture).
+pub fn frame_path(id: &str, png: bool) -> Option<PathBuf> {
+    valid_id(id).then(|| dir().map(|d| d.join(format!("{id}.{}", if png { "png" } else { "picture" })))).flatten()
+}
+
+/// Copies what the job shows (live.rs: the section being made, the
+/// picture of a round) to the jobs folder whenever it changes, at most
+/// about three times a second, so the open window shows the same pictures
+/// as when the job runs inside it. The record's `frame` names the newest.
+fn publish_frames(d: PathBuf, id: String) {
+    let _ = std::thread::Builder::new().name("job-frames".into()).spawn(move || {
+        let mut seen = 0;
+        loop {
+            std::thread::sleep(Duration::from_millis(350));
+            let g = crate::live::GEN.load(std::sync::atomic::Ordering::Relaxed);
+            if g == seen {
+                continue;
+            }
+            seen = g;
+            let png = crate::live::PNG.lock().unwrap().clone();
+            let (kind, title) = match png {
+                // The PNG is the newest when nothing was drawn after it.
+                Some((title, bytes, at)) if at == g => {
+                    let tmp = d.join(format!("{id}.png.tmp"));
+                    if std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, d.join(format!("{id}.png")))).is_err() {
+                        continue;
+                    }
+                    ("png", title)
+                }
+                _ => {
+                    let Some(bytes) = crate::live::picture() else { continue };
+                    let tmp = d.join(format!("{id}.picture.tmp"));
+                    if std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, d.join(format!("{id}.picture")))).is_err() {
+                        continue;
+                    }
+                    ("picture", String::new())
+                }
+            };
+            let mut g2 = current().lock().unwrap();
+            let Some(c) = g2.as_mut() else { return };
+            if c.record["state"] != "running" {
+                return;
+            }
+            c.record["frame"] = json!({"kind": kind, "gen": g, "title": title});
+            let _ = write_atomic(&c.path, &c.record);
+            c.last_write = Instant::now();
+        }
+    });
 }
 
 /// The id of this process's job, if it is recorded.

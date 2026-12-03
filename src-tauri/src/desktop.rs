@@ -3974,6 +3974,7 @@ pub fn run() {
             #[cfg(feature = "pro")] agent_jobs,
             #[cfg(feature = "pro")] agent_job,
             #[cfg(feature = "pro")] agent_job_cancel,
+            #[cfg(feature = "pro")] agent_job_frame,
             #[cfg(feature = "pro")] labels_marks,
             #[cfg(feature = "pro")] agent_look,
             #[cfg(feature = "pro")] close_document,

@@ -875,6 +875,7 @@ fn sta_marks(o: &Opts, file: &str, found: &[auto_sta::Resolved], out: &Path, pro
     let emit = |name: &str, v: Value| match name {
         "sta-progress" => progress.report(v["label"].as_str().unwrap_or(""), v["done"].as_u64().unwrap_or(0) as usize, v["total"].as_u64().unwrap_or(0) as usize),
         "sta-note" => eprintln!("tmv sta: {v}"),
+        "sta-live" => sta_live_png(&v),
         _ => {}
     };
     let dev = || Ok(device());
@@ -913,6 +914,7 @@ fn sta_template(map: &str, found: &[auto_sta::Resolved], out: &Path, progress: &
     let emit = |name: &str, v: Value| match name {
         "sta-progress" => progress.report(v["label"].as_str().unwrap_or(""), v["done"].as_u64().unwrap_or(0) as usize, v["total"].as_u64().unwrap_or(0) as usize),
         "sta-note" => eprintln!("tmv sta: {v}"),
+        "sta-live" => sta_live_png(&v),
         _ => {}
     };
     let dev = || Ok(device());
@@ -957,6 +959,7 @@ fn sta_kinds(keep: Option<&[usize]>, found: &[auto_sta::Resolved], out: &Path, p
     let emit = |name: &str, v: Value| match name {
         "sta-progress" => progress.report(v["label"].as_str().unwrap_or(""), v["done"].as_u64().unwrap_or(0) as usize, v["total"].as_u64().unwrap_or(0) as usize),
         "sta-note" => eprintln!("tmv sta: {v}"),
+        "sta-live" => sta_live_png(&v),
         _ => {}
     };
     let b64 = |_: &[u8]| String::new();
@@ -1078,7 +1081,7 @@ fn sta(o: &Opts) -> Result<Value> {
         .collect();
 
     if let StaMode::Find = mode {
-        let cards = auto_sta::find(&sources, &out, &|| Ok(device()), &|s, i, n| progress.report(s, i, n), &|_| {}, &note)?;
+        let cards = auto_sta::find(&sources, &out, &|| Ok(device()), &|s, i, n| progress.report(s, i, n), &sta_live, &note)?;
         progress.done();
         let cards_dir = out.join("cards");
         let tomos: Vec<&str> = found.iter().map(|f| f.tomogram.as_str()).collect();
@@ -1115,7 +1118,7 @@ fn sta(o: &Opts) -> Result<Value> {
         let marks: Vec<Mark> = serde_json::from_slice::<Saved>(&bytes).map(|s| s.marks).or_else(|_| serde_json::from_slice::<Vec<Mark>>(&bytes)).with_context(|| format!("--points {file}: not a marks.json"))?;
         let points = points_of(&marks, &inputs, &sources)?;
         let dir = out.join(auto_sta::MARKED);
-        let outcome = auto_sta::auto_points(&sources, &points, &out, &|| Ok(device()), &|s, i, n| progress.report(s, i, n), &|_| {}, &note)?;
+        let outcome = auto_sta::auto_points(&sources, &points, &out, &|| Ok(device()), &|s, i, n| progress.report(s, i, n), &sta_live, &note)?;
         progress.done();
         let auto_sta::Outcome::Done(d) = outcome else { bail!("no average") };
         eprintln!("{}", sta_summary(&d.report));
@@ -1131,7 +1134,7 @@ fn sta(o: &Opts) -> Result<Value> {
         v["open"] = json!(d.report.map);
         return Ok(v);
     }
-    let outcome = auto_sta::auto(&sources, if let StaMode::Pick(n) = mode { Some(n) } else { None }, &out, &|| Ok(device()), &|s, i, n| progress.report(s, i, n), &|_| {}, &note)?;
+    let outcome = auto_sta::auto(&sources, if let StaMode::Pick(n) = mode { Some(n) } else { None }, &out, &|| Ok(device()), &|s, i, n| progress.report(s, i, n), &sta_live, &note)?;
     let cards_dir = out.join("cards");
     let d = match outcome {
         auto_sta::Outcome::Done(d) => d,
@@ -1450,8 +1453,25 @@ fn denoise(o: &Opts) -> Result<Value> {
     let pairs: Vec<(Vec<f32>, Option<Vec<f32>>)> = (0..k).map(|i| Ok((crate::denoise::input(&img, 0, i * nz / k, 0, 0)?, None))).collect::<Result<_>>()?;
     let corr = crate::denoise::noise_correlation(&pairs[0].0, w, h);
     let cfg = dl::TrainConfig::default();
+    // What the window shows while it trains (live.rs): the middle of one
+    // training slice, as it is on the left and denoised so far on the right.
+    let (cw, ch) = (w.min(384), h.min(384));
+    let (x0, y0) = ((w - cw) / 2, (h - ch) / 2);
+    let crop: Vec<f32> = (0..ch).flat_map(|y| pairs[0].0[(y0 + y) * w + x0..][..cw].to_vec()).collect();
     let ((net, mean, std, loss), backend) = crate::classify::on_device(|dev| {
-        crate::ctf_gpu::guarded(|| dl::train(dev, &pairs, w, h, Mode::N2v, &cfg, |s, n, _| progress.report("训练降噪网络", s, n)))?
+        let mut snapshot = |net: dl::Net, mean: f32, std: f32, step: usize, loss: f32| {
+            let model = Learned { net, mode: Mode::N2v, mean, std, loss, source: info.name.clone(), bin: 1 };
+            let out = model.apply(dev, &crop, cw, ch);
+            let gap = 6;
+            let ww = cw * 2 + gap;
+            let mut pic = vec![f32::NAN; ww * ch];
+            for y in 0..ch {
+                pic[y * ww..][..cw].copy_from_slice(&crop[y * cw..][..cw]);
+                pic[y * ww + cw + gap..][..cw].copy_from_slice(&out[y * cw..][..cw]);
+            }
+            crate::live::show(&format!("降噪：左 原图 · 右 降噪后（第 {step} 步）"), ww, ch, &pic, &[]);
+        };
+        crate::ctf_gpu::guarded(|| dl::train_live(dev, &pairs, w, h, Mode::N2v, &cfg, |s, n, _| progress.report("训练降噪网络", s, n), &mut snapshot))?
     })?;
     *MODEL.lock().unwrap() = Some(std::sync::Arc::new(Learned { net, mode: Mode::N2v, mean, std, loss, source: info.name.clone(), bin: 1 }));
     let p = Path::new(input);
@@ -1493,6 +1513,31 @@ fn look(o: &Opts) -> Result<Value> {
     meta["png"] = json!(out);
     meta["open"] = json!(info.path);
     Ok(meta)
+}
+
+const STA_LIVE_TITLE: &str = "子断层平均：正在得到的平均（正中的三个截面）";
+
+/// An STA round's average as the window draws it, for the open window
+/// watching this job (live.rs → jobs.rs), at most every 350 ms.
+fn sta_live(vol: &[f32]) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(350)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    if let Some(png) = crate::sta::auto::live_png(vol, 120) {
+        crate::live::png(STA_LIVE_TITLE, png);
+    }
+}
+
+/// The same from an `sta-live` event ({png: base64}).
+fn sta_live_png(v: &Value) {
+    if let Some(png) = v["png"].as_str().and_then(|b| crate::app_control::b64_decode(b).ok()) {
+        crate::live::png(STA_LIVE_TITLE, png);
+    }
 }
 
 /// `tmv jobs`: the recorded jobs (jobs.rs), started here, by an agent or in

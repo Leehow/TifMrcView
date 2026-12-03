@@ -138,6 +138,15 @@ async fn agent_job(id: String) -> CmdResult<serde_json::Value> {
     tauri::async_runtime::spawn_blocking(move || crate::jobs::get(&id, 15)).await.map_err(err)?.map_err(err)
 }
 
+/// A `tmv` job's newest picture (jobs.rs `frame_path`): the section it is
+/// making in live_picture's format, or a PNG (`png`), so the window draws it
+/// as when the job runs inside it.
+#[tauri::command]
+async fn agent_job_frame(id: String, png: bool) -> tauri::ipc::Response {
+    let bytes = tauri::async_runtime::spawn_blocking(move || crate::jobs::frame_path(&id, png).and_then(|p| std::fs::read(p).ok()).unwrap_or_default()).await.unwrap_or_default();
+    tauri::ipc::Response::new(bytes)
+}
+
 /// Stops a running `tmv` job from the window.
 #[tauri::command]
 async fn agent_job_cancel(id: String) -> CmdResult<serde_json::Value> {
