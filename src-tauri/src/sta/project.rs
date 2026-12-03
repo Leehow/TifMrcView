@@ -187,6 +187,12 @@ pub struct Report {
     pub sharpen_b: Option<f64>,
     /// `resolution_a` is limited at a zero of the contrast transfer.
     pub ctf_limited: bool,
+    /// For an average of a layer (a membrane drawn as a surface, its normal
+    /// along z): how far the halves agree along the normal (Å), from the FSC
+    /// within `NORMAL_CONE_DEG` of it. A layer changes only across itself, so
+    /// the whole-shell FSC (`resolution_a`) is mostly noise and stops early.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal_a: Option<f64>,
     pub fsc: Vec<f64>,
     /// What the average was made from, when there was a choice: "tilt
     /// images" or "tomogram"; and the FSC of the one not kept.
@@ -631,6 +637,7 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
         views_refined: None,
         pattern: None,
         symmetry: None,
+        normal_a: None,
         map: None,
         halves: None,
         table: None,
@@ -2017,6 +2024,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
         views_refined: None,
         pattern,
         symmetry: None,
+        normal_a: None,
         map: None,
         halves: None,
         table: None,
@@ -2075,6 +2083,10 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
             }
         }
     }
+    // A layer: its resolution across itself.
+    if !both && pattern.is_none() {
+        report.normal_a = normal_resolution(&out, final_voxel, size_a);
+    }
     // Development probe: are the places one kind? TMV_STA_SPLIT=2,3 sorts
     // them by their profile across the layer and averages each kind alone.
     if detail.is_none() {
@@ -2087,6 +2099,28 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
     }
     save(&mut report, sources, &cuts, &out, out_dir, size_a, final_voxel, started)?;
     Ok(report)
+}
+
+/// Half angle (degrees) about a layer's normal of the cone `normal_a` is
+/// measured in: wide enough for some hundred Fourier voxels a shell at 64³,
+/// narrow enough that the layer's signal fills it.
+const NORMAL_CONE_DEG: f64 = 30.0;
+
+/// `Report::normal_a`: the corrected FSC within `NORMAL_CONE_DEG` of z, read
+/// past a zero of the contrast transfer (where the halves agree again).
+fn normal_resolution(a: &super::refine::Aligned, voxel_a: f64, size_a: f64) -> Option<f64> {
+    let n = (a.map.len() as f64).cbrt().round() as usize;
+    let radius = (0.5 * size_a / voxel_a + 2.0).min(n as f64 / 2.0 - 3.0) + 2.0;
+    let masked = |v: &[f32]| {
+        let mut v = v.to_vec();
+        crate::spa::volume::mask_sphere(&mut v, n, radius, 6.0);
+        v
+    };
+    let fsc = crate::spa::post::corrected_fsc_cone(&a.halves[0], &a.halves[1], &masked, n, Some(NORMAL_CONE_DEG.to_radians().cos()));
+    let s = resolution(&fsc);
+    let shell = if s.dip { s.signal } else { s.limit };
+    eprintln!("sta: along the layer's normal (±{NORMAL_CONE_DEG}°) the halves agree to {:.1} Å", n as f64 * voxel_a / shell.max(1e-9));
+    (shell > 0.0).then(|| n as f64 * voxel_a / shell)
 }
 
 /// Resolution (Å) of an average by the FSC `save` reports.
@@ -2488,6 +2522,7 @@ pub fn keep_kinds(sources: &[Source], dir: &str, keep: &[usize], progress: Progr
         views_refined: None,
         pattern: None,
         symmetry: None,
+        normal_a: None,
         map: None,
         halves: None,
         table: None,
@@ -3865,6 +3900,7 @@ pub fn run_places(
         views_refined: None,
         pattern: None,
         symmetry: None,
+        normal_a: None,
         map: None,
         halves: None,
         table: None,

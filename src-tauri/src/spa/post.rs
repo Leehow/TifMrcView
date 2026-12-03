@@ -27,6 +27,14 @@ pub fn fsc(a: &[f32], c: &[f32], b: usize, radius: f64) -> Vec<f64> {
 }
 
 pub fn fsc_raw(a: &[f32], c: &[f32], b: usize) -> Vec<f64> {
+    fsc_raw_cone(a, c, b, None)
+}
+
+/// `fsc_raw` over the part of each shell within `cone` (cosine of the half
+/// angle) of the z axis: for a layer lying in xy, whose density changes only
+/// along z, that is where the halves share anything; the rest of each shell
+/// is noise and pulls the whole-shell curve down.
+pub fn fsc_raw_cone(a: &[f32], c: &[f32], b: usize, cone: Option<f64>) -> Vec<f64> {
     let (ar, ai) = fourier::ft3(b, a);
     let (cr, ci) = fourier::ft3(b, c);
     let shells = b / 2 + 1;
@@ -39,6 +47,12 @@ pub fn fsc_raw(a: &[f32], c: &[f32], b: usize) -> Vec<f64> {
                     let r = shell_of(z, y, x, b).round() as usize;
                     if r >= shells {
                         continue;
+                    }
+                    if let Some(cos) = cone {
+                        let len = shell_of(z, y, x, b);
+                        if len > 0.0 && (fourier::freq(z, b) as f64).abs() < cos * len {
+                            continue;
+                        }
                     }
                     let j = (z * b + y) * b + x;
                     s[r] += (ar[j] * cr[j] + ai[j] * ci[j]) as f64;
@@ -255,14 +269,19 @@ const MASK_ONLY: f64 = 0.8;
 /// the masked FSC falls below 0.8 the half maps' phases are randomised,
 /// masked the same way, and FSC = (FSC_t − FSC_n) / (1 − FSC_n).
 pub fn corrected_fsc(h1: &[f32], h2: &[f32], masked: &dyn Fn(&[f32]) -> Vec<f32>, b: usize) -> Vec<f64> {
-    let f_t = fsc_raw(&masked(h1), &masked(h2), b);
+    corrected_fsc_cone(h1, h2, masked, b, None)
+}
+
+/// `corrected_fsc` within a cone about z (see `fsc_raw_cone`).
+pub fn corrected_fsc_cone(h1: &[f32], h2: &[f32], masked: &dyn Fn(&[f32]) -> Vec<f32>, b: usize, cone: Option<f64>) -> Vec<f64> {
+    let f_t = fsc_raw_cone(&masked(h1), &masked(h2), b, cone);
     // From where the masked FSC itself falls below 0.8: the unmasked one
     // falls much earlier (solvent noise), and real signal leaking through
     // the mask into the first randomised shells would then be subtracted.
     let Some(r_rand) = (1..f_t.len()).find(|&r| f_t[r] < 0.8) else {
         return f_t;
     };
-    let f_n = fsc_raw(&masked(&randomise_phases(h1, b, r_rand as f64, 1)), &masked(&randomise_phases(h2, b, r_rand as f64, 2)), b);
+    let f_n = fsc_raw_cone(&masked(&randomise_phases(h1, b, r_rand as f64, 1)), &masked(&randomise_phases(h2, b, r_rand as f64, 2)), b, cone);
     f_t.iter()
         .zip(&f_n)
         .enumerate()
@@ -323,4 +342,35 @@ pub fn flip_hand(v: &[f32], b: usize) -> Vec<f32> {
         out[z * b * b..(z + 1) * b * b].copy_from_slice(&v[zz * b * b..(zz + 1) * b * b]);
     }
     out
+}
+
+#[cfg(test)]
+mod cone_tests {
+    use super::*;
+
+    /// Two halves of a layer: the same profile along z (a dark band between
+    /// two bright ones) plus independent noise. Within a cone about z they
+    /// agree far further out than over whole shells.
+    #[test]
+    fn a_layer_agrees_better_along_its_normal_than_over_whole_shells() {
+        let b = 64;
+        let mut rng = crate::spa::Rng(3);
+        let mut noise = || (rng.next() as f64 / u64::MAX as f64 - 0.5) as f32 * 6.0;
+        let profile = |z: usize| {
+            let d = z as f64 - 32.0;
+            (-(d * d) / 8.0).exp() - 0.6 * (-((d - 6.0) * (d - 6.0)) / 3.0).exp() - 0.6 * (-((d + 6.0) * (d + 6.0)) / 3.0).exp()
+        };
+        let layer: Vec<f32> = (0..b * b * b).map(|i| profile(i / (b * b)) as f32).collect();
+        // A patch of the layer, as an average of patches is: inside a sphere.
+        let mut h1: Vec<f32> = layer.iter().map(|v| v + noise()).collect();
+        let mut h2: Vec<f32> = layer.iter().map(|v| v + noise()).collect();
+        mask_sphere(&mut h1, b, 24.0, 6.0);
+        mask_sphere(&mut h2, b, 24.0, 6.0);
+        let whole = fsc_raw(&h1, &h2, b);
+        let cone = fsc_raw_cone(&h1, &h2, b, Some(30f64.to_radians().cos()));
+        // Where the layer's profile still has signal (shells 5 to 8 here).
+        let mean = |f: &[f64]| f[5..=8].iter().sum::<f64>() / 4.0;
+        assert!((1..=8).all(|r| cone[r] >= whole[r] - 0.02), "whole {whole:.2?}\ncone {cone:.2?}");
+        assert!(mean(&cone) > mean(&whole) + 0.15, "whole {whole:.2?}\ncone {cone:.2?}");
+    }
 }
