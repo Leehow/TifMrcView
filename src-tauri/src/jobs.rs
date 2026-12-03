@@ -398,6 +398,9 @@ pub fn spawn(args: &[String], by: &str) -> Result<String> {
 /// Waits up to `wait` for job `id` to leave "running" (or to have a record
 /// at all, just after `spawn`).
 pub fn wait(id: &str, wait: Duration) -> Result<Value> {
+    if !valid_id(id) {
+        bail!("没有这个任务：{id}");
+    }
     let start = Instant::now();
     loop {
         if let Some(v) = read(id) {
