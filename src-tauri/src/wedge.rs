@@ -41,6 +41,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::conv_grad::conv3d;
 use crate::fft::Fft;
 use crate::image::OpenImage;
 
@@ -601,7 +602,7 @@ impl Block {
     }
 
     fn forward(&self, x: Tensor<5>) -> Tensor<5> {
-        leaky_relu(self.c2.forward(leaky_relu(self.c1.forward(x), 0.1)), 0.1)
+        leaky_relu(conv3d(&self.c2, leaky_relu(conv3d(&self.c1, x), 0.1)), 0.1)
     }
 }
 
@@ -645,14 +646,14 @@ impl Net {
         for (b, p) in self.down.iter().zip(&self.pool) {
             x = b.forward(x);
             skips.push(x.clone());
-            x = p.forward(x);
+            x = conv3d(p, x);
         }
         x = self.bottom.forward(x);
         for (r, b) in self.raise.iter().zip(&self.up) {
-            x = leaky_relu(r.forward(double(x)), 0.1);
+            x = leaky_relu(conv3d(r, double(x)), 0.1);
             x = b.forward(Tensor::cat(vec![x, skips.pop().unwrap()], 1));
         }
-        input + self.head.forward(x)
+        input + conv3d(&self.head, x)
     }
 }
 
