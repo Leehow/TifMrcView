@@ -37,6 +37,19 @@
 
 结论：第一轮只解决了"权重梯度线程太少"；grouped 只在通道少时赢，前向 / 输入梯度该用 GEMM，大通道的权重梯度要另一种算法，显存要有上限。
 
+### 0.2 第二轮实测（f434ca5，RTX 5080 / CUDA）
+
+| | 前向 | 前向+反向 | 整步（ms） |
+|---|---|---|---|
+| cube 48：Burn | 33.6 | 427.8 | 441.1 |
+| cube 48：第一轮 | 33.5 | 221.7 | 235.4 |
+| cube 48：auto | 11.9 | 133.8 | **147.9** |
+| cube 64：auto | 22.5 | 312.2 | **327.5**（Burn 1206.2） |
+
+`wedge_speed` network：cube 48 0.1477 s，cube 64 0.3275 s，cube 96 base 32 4 层 batch 4 1.926 s（Burn 9.59）；显存峰值 3.2 / 5.6 / 14.4 GB。cube 96 的 `conv_bench` 900 秒没跑完（Burn 自己的梯度那几列太慢，第三轮可用 `TMV_BENCH_BURN=0` 跳过）。
+
+auto 选的：前向在通道多、空间小的层用 gemm，1>16、k=1、k2s2 用 direct；输入梯度 flip（1>16）、flip-gemm（16>16）、其余 gemm；权重梯度在 48³ 上 grouped ≈ tiles ≈ gemm（grouped 4.93 / 14.75 / 25.64，tiles 5.21 / 15.43 / 25.57，gemm 20.2 / 21.7 / 25.7 ms），≤24³ gemm 赢。PyTorch f32 19.1 ms / 步（amp 11.0）→ 还差 7.7 倍。反向是大头：三个 48³ 层的权重梯度约 45 ms，其余是逐元素算子、上采样、Adam。
+
 ## 1. 原因（读 Burn 0.22.1 / burn-cubecl / cubek-convolution 0.3.1 源码）
 
 Burn 的 CubeCL 后端靠 **autotune** 在几种卷积核之间挑最快的。我们的发行构建没有开 `autotune`（它会在首次使用时把所有任务的所有算子都试一遍；SAM 在 M1 Max 上加载慢 15–20 倍）。不开的时候 `ConvStrategy::default()` = `Direct`，三条路径分别是：
@@ -85,6 +98,20 @@ Burn 的 CubeCL 后端靠 **autotune** 在几种卷积核之间挑最快的。�
 
 **没有做的**（原因见 §5）：f16 / bf16 激活；GEMM 相关的三个函数在云端只编译过，没执行过（CPU 后端没有它们）。
 
+### 2.3 第三轮：自己的权重梯度核，激活和上采样并进算子
+
+全部在 `conv_grad.rs`，都是 CubeCL 核（和 `nad_eed_gpu.rs` 同一种写法：`#[cube(launch)]`、平铺的 `f32` 数组），同一份源码编到 CUDA / Metal / Vulkan；没有厂商专用路径。只对 f32 生效，别的类型退回原来的张量算子。
+
+1. **权重梯度 `kernel`（不物化列矩阵）**。`tmv_wgrad_4` / `tmv_wgrad_1`。输入和输出梯度先转成通道在最后（NDHWC）。一个线程 = 一个（batch × 输出深度切片，核的一个位置 tap，4 个输入通道 × 4 个输出通道），沿这个切片的 H'×W' 逐体素累加 16 个部分和；通道数不是 4 的倍数时用每线程 1×1 的 `tmv_wgrad_1`。线程按"切片在最外层"排列，所以一个 256 线程的块几乎都在同一个切片里、按同样的顺序读同样的几行，工作集在 L1 / L2 里（grouped 之所以卡在约 15 GB 的访存，是因为一个块跨很多深度切片）。结果是 [N·D', 27, C_in, C_out] 的部分和（16>16 @48³ batch 4 = 5 MB），再 `sum_dim(0)`。没有列矩阵，临时内存只有两份转置后的激活。作为第四种形式参加"量一次取最快"，不是强制的：它输了就还是 grouped / tiles / gemm。`TMV_CONV_WGRAD=kernel` 可以强制。
+2. **偏置 + leaky_relu 并进卷积算子**（`conv3d_act(conv, x, 0.1)`）。前向：卷积（带偏置）后 1 个核 `tmv_leaky`（原来 leaky_relu 是 3 个核外加 autodiff 的节点）；反向：1 个核 `tmv_leaky_grad`（由输出的符号把梯度乘 1 或 0.1），然后才是三种梯度。autodiff 图里每个 conv+激活 从约 4 个节点变成 1 个，状态里多存的是输出（原来 leaky_relu 的节点也存）。
+3. **上采样 `double`**：1 个核 `tmv_double`（原来 3 次 reshape + repeat），反向 1 个核 `tmv_halve`（8 个体素相加；原来是 3 次 repeat 的反向）。登记成扩展算子 `double3d`。
+4. `TMV_CONV_FUSE=0`（或 `conv_grad::set_fused(false)`）关掉 2、3，回到第二轮的张量算子，用来 A/B。`TMV_CONV_GRAD=burn` 仍然整个换回 Burn。
+5. **没做**：Adam 合成一个核（Burn 的优化器逐参数走 `Tensor` 接口，要自己写一个优化器并保存兼容的状态，量出来 Adam ≈ 14 ms / 148 再决定）；fusion 构建（要改 `nad_eed_gpu.rs` / `motion/sum_gpu.rs`，与本题无关的文件，另一个线程在改主仓库）；相位分解的上采样卷积（先看 3 的效果）。
+
+正确性（云端 CPU）：
+- `activation_and_doubling_match_the_tensor_operations`：flex 上经 autodiff，`double(conv3d_act(..))` 对 `leaky_relu(conv.forward)` + repeat 的输出、输入梯度、权重梯度。
+- `kernels_match_on_cubecls_cpu`（特性 `train-cpu`，只为测试加的：burn 的 CubeCL CPU 运行时）：**真正执行这六个核**，`kernel` 权重梯度对 Burn（5 种形状：通道是 / 不是 4 的倍数、padding 0/1、k2s2、k1、batch 1–3），leaky、leaky 的梯度、double、halve 对张量算子。`cargo test --no-default-features --features train-cpu --lib conv_grad`：5 通过（相对误差 ≤ 2e-4）。所以核的索引、边界、4×4 分组在 CPU 上是对的；**在 GPU 上的速度、以及 WGSL / Metal / SPIR-V 的编译，云端没有验证**。
+
 ## 3. 第二轮的预期（由 §0.1 的实测逐层数字 + 估算）
 
 `tiles` 没有实测，它的成本主要是建列矩阵的内存流量（27 × 输入激活，写一遍读一遍）：16 通道 @48³ batch 4 约 0.76 GB，估 5–8 ms；所以下面每个数都给了"tiles 如估计"和"tiles 不赢（退回 grouped / gemm）"两种情况。
@@ -98,6 +125,20 @@ Burn 的 CubeCL 后端靠 **autotune** 在几种卷积核之间挑最快的。�
 拆开看 cube 48（毫秒）：前向 GEMM 约 12，输入梯度 GEMM 约 10，权重梯度约 55（tiles）或 90（grouped / gemm），**其余 30–80 是逐元素算子和 Adam**（`leaky_relu` 每次 3 个核、`double()` 3 次复制、cat、偏置、每个参数十来个小核；实测整网前向 33–66 ms，而卷积本身用 direct 也只有约 25 ms）。
 
 **所以这一轮到不了"PyTorch 的 2–3 倍以内"**（cube 48 要 40–57 ms）。剩下的两块都不是换一种现成算子能解决的，见 §5。
+
+### 3.1 第三轮的预期（cube 48，base 16，3 层，batch 4；都没在 GPU 上量过）
+
+| 部分 | 第二轮实测 / 推算 | 第三轮预期 |
+|---|---|---|
+| 三个 48³ 层的权重梯度 | ≈ 45 ms（4.9 + 14.8 + 25.6） | `kernel` 如设想（工作集进缓存）：10–20 ms；不赢：仍 45（auto 自动留在旧形式） |
+| 激活、上采样（前向 + 反向） | 估 30–50 ms | 10–20 ms |
+| Adam | ≈ 14 ms | 不变 |
+| 前向卷积、输入梯度、其余 | ≈ 40 ms | 不变 |
+| **整步** | **147.9** | **75–100 ms**（kernel 不赢时 115–130） |
+
+cube 64：327 → 约 170–230 ms。cube 96 base 32 4 层 batch 4：1.93 s → 约 1.2–1.5 s（64 通道以上的层 gemm 本来就赢，kernel 帮不上；显存峰值应略降，因为 96³ 的层不再需要 grouped / tiles 的临时量）。相对 PyTorch f32（19.1 ms）仍是 4–5 倍，还没进 2–3 倍：见 §5。
+
+`kernel` 的风险：每个线程读 x 是隔 C_in 个 float 取 4 个、读 grad 是隔 C_out 取 4 个，访存总量和 grouped 一样（约 27 × 激活），赢不赢完全取决于缓存命中，必须实测。如果 1>16 层（`tmv_wgrad_1`，C_in = 1）它输给 grouped，是正常的。
 
 ## 4. 测试步骤
 
@@ -140,6 +181,19 @@ TMV_SPEED_CUBE=64 $B/wedge_speed
 TMV_SPEED_CUBE=96 TMV_SPEED_BASE=32 TMV_SPEED_LEVELS=4 TMV_SPEED_STEPS=40 TMV_SPEED_ONLY=network $B/wedge_speed   # 另开一个终端 watch -n1 nvidia-smi，记显存峰值
 TMV_CONV_TILE_MB=64 TMV_BENCH_ONLY=layers $B/conv_bench        # 列矩阵上限调小，看 tiles 一列变多少
 
+# F. 第三轮（3 个新东西各自的效果；A 的逐层表里 wgrad 多了 kernel 一列，整网多了 "auto, plain" 一行 = 第二轮）
+TMV_BENCH_BURN=0 $B/conv_bench                                 | tee ~/conv_bench_48_r3.txt     # 不量 Burn 自己的梯度，快
+TMV_BENCH_BURN=0 TMV_BENCH_CUBE=64 $B/conv_bench               | tee ~/conv_bench_64_r3.txt
+TMV_BENCH_BURN=0 TMV_BENCH_CUBE=96 TMV_BENCH_BASE=32 TMV_BENCH_LEVELS=4 TMV_BENCH_BATCH=2 TMV_BENCH_REPS=3 $B/conv_bench | tee ~/conv_bench_96_r3.txt
+TMV_SPEED_ONLY=network $B/wedge_speed                          # 全开（对比第二轮 0.1477）
+TMV_CONV_FUSE=0 TMV_SPEED_ONLY=network $B/wedge_speed          # 只关激活 / 上采样的核
+TMV_CONV_WGRAD=kernel TMV_SPEED_ONLY=network $B/wedge_speed    # 所有层强制 kernel
+TMV_CONV_WGRAD=grouped TMV_SPEED_ONLY=network $B/wedge_speed   # 对照
+TMV_SPEED_CUBE=64 TMV_SPEED_ONLY=network $B/wedge_speed
+TMV_SPEED_CUBE=96 TMV_SPEED_BASE=32 TMV_SPEED_LEVELS=4 TMV_SPEED_STEPS=40 TMV_SPEED_ONLY=network $B/wedge_speed
+# 核本身的数值（CubeCL 的 CPU 运行时，另一次 debug 编译约 15 分钟、约 5 GB）
+cargo test --no-default-features --features train-cpu --lib conv_grad
+
 # C. PyTorch 对照（torch 2.7 cu128）
 python3 ../scripts/conv_bench_torch.py                         | tee ~/torch_48.txt
 python3 ../scripts/conv_bench_torch.py --amp --channels-last   | tee ~/torch_48_amp.txt
@@ -170,6 +224,8 @@ TMV_GPU=metal TMV_CONV_GRAD=burn TMV_SPEED_ONLY=network TMV_SPEED_STEPS=40 $B/we
 python3 ../scripts/conv_bench_torch.py --device mps                  # 有 torch 的话
 ```
 
+第三轮在 Metal 上：`TMV_GPU=metal TMV_BENCH_BURN=0 $B/conv_bench`，再 `TMV_GPU=metal TMV_CONV_FUSE=0 TMV_SPEED_ONLY=network TMV_SPEED_STEPS=40 $B/wedge_speed` 对比。六个新核（`tmv_wgrad_4`、`tmv_wgrad_1`、`tmv_leaky`、`tmv_leaky_grad`、`tmv_double`、`tmv_halve`）第一次在 WGSL 上编译，报错把原文贴回来；`tmv_wgrad_4` 有 16 个累加器和 15 个标量参数，是最可能被 WGSL 编译器拒绝的一个（拒绝时先 `TMV_CONV_WGRAD=grouped` 跑完其余项）。
+
 Metal 上要特别看：(1) 有没有核编译或执行报错（分组 2D 卷积的核是 48×48、tiles 的批量矩阵乘、三种 GEMM，都没在 Metal 上跑过这些形状）；(2) 三个 gemm 列有没有数（Metal 有 f32 矩阵指令）；(3) auto 选了什么。
 
 ### 4.3 要报的数
@@ -179,13 +235,19 @@ Metal 上要特别看：(1) 有没有核编译或执行报错（分组 2D 卷积
 3. PyTorch 同一张表（f32；`--amp --channels-last`）。
 4. autotune 构建的 `conv_bench`（第二遍）。
 5. 任何 panic / 核编译错误的原文、显存峰值（`nvidia-smi` 看一眼 96³ 那次）。
-6. 结论：auto / burn、auto / torch（整步）；逐层 tiles 对 grouped 对 gemm 谁赢；整网 fwd+back 减去逐层 auto 之和（= 逐元素开销）。
+6. 第三轮：逐层 wgrad 的 kernel 一列对 grouped / tiles / gemm；整网 "auto, plain" 对 "auto"（= 激活 + 上采样的核省了多少）；`TMV_CONV_WGRAD=kernel` 与 `grouped` 的整步；48³ 三层最后选了什么。
+7. 结论：auto / burn、auto / torch（整步）；逐层 tiles 对 grouped 对 gemm 谁赢；整网 fwd+back 减去逐层 auto 之和（= 逐元素开销）。
 
-## 5. 还差的部分，和下一步（需要在有 GPU 的机器上开发）
+## 5. 还差的部分，和下一步
 
-1. **权重梯度不物化列矩阵**。`tiles` 的上限是 27 倍激活的内存流量；cuDNN 级别的做法是一个专门的核：每个线程块负责一段体素，把输入窗口读进共享内存，直接累加 [C_out × 27·C_in] 的部分和，最后再归并。这要写一个 CubeCL 核（仓库里已有先例：`nad_eed_gpu.rs`），同一份核在 Metal / Vulkan / CUDA 上都能跑，但必须边写边在 GPU 上量，云端做不了。预期把 cube 48 的权重梯度从约 55 ms 降到 10–15 ms。
-2. **逐元素算子**。把"偏置 + leaky_relu"并进卷积这个自定义算子的前向和反向（各 1 个核，而不是 3 + 若干个），`double()` + 3³ 卷积改成低分辨率的相位分解卷积，Adam 的更新合成一个核；或者修好 fusion 构建（`nad_eed_gpu.rs` / `motion/sum_gpu.rs` 直接取 `CubeBackend` 张量，开 `train-fusion` 编译不过）再量。预期 30–80 ms → 10–20 ms。
-3. **f16 / bf16（tensor core）**。这一轮没做，理由：(a) 实测 f32 的 GEMM 前向已经是 0.34–1.37 ms 一层，差距不在前向；PyTorch 的 amp 也只是 19.1 → 11.0；(b) 我们的损失是按元素平均的，输出梯度量级约 1e-6，低于 f16 的最小正规数 6e-5，直接转半精度会下溢成 0，必须先做逐层的梯度缩放（相当于 GradScaler），这要在 GPU 上验证数值；(c) Metal 的 f16 张量在 cubecl-wgpu 里是否可用没有查实。等 1、2 做完、卷积重新成为大头时再做，先在 `conv_bench` 里加一列 f16 的 GEMM 时间来决定值不值。
-4. 如果 `conv_bench` 显示某个形状上 Burn autotune（`train-autotune` 构建）选的核比我们三种都快，把那个核加进对应的形式列表即可（`burn_cubecl::kernel::conv` 里公开的函数），量一次的机制不用变。
+第三轮做了原来的 1（权重梯度核）和 2 的大半（激活、上采样）。按 §3.1 的预期 cube 48 在 75–100 ms，离 PyTorch 的 2–3 倍（40–57 ms）还差的部分：
 
-做完 1 和 2 后 cube 48 的估计是 12 + 10 + 15 + 15 ≈ 50 ms，才进入 PyTorch 的 2–3 倍以内。
+1. **`kernel` 在 GPU 上调参**（要在 leehowpc 上边量边改）：每线程 4×4 通道还是 8×2 / 2×8、一个块 256 线程还是一个切片一个块并用共享内存缓存 x 的行、要不要把 3 个 kx 合在一个线程里（x 的同一行读一次）。现在的版本是按缓存局部性设计、但一次都没在 GPU 上量过的第一版。
+2. **Adam 合成一个核**（≈ 14 ms → 约 3 ms）：自己的优化器，一个参数一个核同时更新 m、v、权重；要保证保存的优化器状态与现在兼容，或明确不兼容。
+3. **输入梯度、前向在 48³ 的 16 / 32 通道层**：现在是 Burn 的 GEMM / direct，合计约 20–25 ms；可以按 `kernel` 同样的线程排列写前向核（flip 让输入梯度复用它）。
+4. **上采样 + 3³ 卷积的相位分解**（在低分辨率上做 8 个 2³ 卷积，省掉 8 倍大的中间量）。
+5. **f16 / bf16（tensor core）**：理由同前：(a) 差距不在前向，PyTorch 的 amp 也只是 19.1 → 11.0；(b) 损失按元素平均，输出梯度约 1e-6，低于 f16 最小正规数 6e-5，要先做梯度缩放并在 GPU 上验证数值；(c) Metal 的 f16 在 cubecl-wgpu 里是否可用没有查实。
+6. fusion 构建：`nad_eed_gpu.rs` / `motion/sum_gpu.rs` 直接取 `CubeBackend` 张量，开 `train-fusion` 编译不过；逐元素算子已经并进自己的核之后，fusion 的收益剩下 cat、loss、Adam，优先级低于 2。
+7. 如果 `conv_bench` 显示某个形状上 Burn autotune（`train-autotune` 构建）选的核比我们的都快，把它加进对应的形式列表即可。
+
+1–4 都做完的估计：12（前向）+ 10（输入梯度）+ 12（权重梯度）+ 12（激活等）+ 3（Adam）≈ 50 ms，才进入 2–3 倍以内。

@@ -53,6 +53,7 @@ fn main() -> Result<()> {
     let only = std::env::var("TMV_BENCH_ONLY").unwrap_or_default();
     let (dev, backend) = tifmrcview_lib::classify::device();
     let ad = dev.clone().autodiff();
+    let slow = std::env::var("TMV_BENCH_BURN").map_or(true, |v| v != "0");
     println!(
         "device {backend}: cube {cube}, base {base}, levels {levels}, batch {batch}, {reps} calls each{}",
         if cfg!(feature = "train-autotune") { ", autotune on" } else { "" }
@@ -70,8 +71,8 @@ fn main() -> Result<()> {
     };
 
     if only.is_empty() || only == "layers" {
-        println!("\n{:>18} | {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} | {:>7}  picked (fwd / xgrad / wgrad, memory)", "layer (3x3x3)", "fwd", "", "xgrad", "", "", "", "wgrad", "", "", "", "auto");
-        println!("{:>18} | {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} | {:>7}", "", "direct", "gemm", "burn", "flip", "flip-g", "gemm", "burn", "grouped", "tiles", "gemm", "all");
+        println!("\n{:>18} | {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} {:>7} | {:>7}  picked (fwd / xgrad / wgrad, memory)", "layer (3x3x3)", "fwd", "", "xgrad", "", "", "", "wgrad", "", "", "", "", "auto");
+        println!("{:>18} | {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} | {:>7} {:>7} {:>7} {:>7} {:>7} | {:>7}", "", "direct", "gemm", "burn", "flip", "flip-g", "gemm", "burn", "grouped", "tiles", "gemm", "kernel", "all");
         // The network's own shapes: its first layer, then per level the
         // same-width layer and the two that change the width.
         let mut layers = vec![(1, base, cube)];
@@ -103,12 +104,17 @@ fn main() -> Result<()> {
             conv_grad::set_stock(false);
             let (direct, gemm) = (fwd("direct").unwrap_or(0.0), fwd("gemm"));
             conv_grad::force(Op::Forward, Some("direct"));
-            conv_grad::set_stock(true);
-            let burn_w = back(false);
-            let burn = (burn_w - direct, back(true) - burn_w);
-            conv_grad::set_stock(false);
+            // Burn's own gradients take minutes on the largest layers:
+            // TMV_BENCH_BURN=0 leaves them out.
+            let burn = slow.then(|| {
+                conv_grad::set_stock(true);
+                let burn_w = back(false);
+                let burn = (burn_w - direct, back(true) - burn_w);
+                conv_grad::set_stock(false);
+                burn
+            });
             let mut tiles = 0.0;
-            let wgrad = ["grouped", "tiles", "gemm"].map(|name| {
+            let wgrad = ["grouped", "tiles", "gemm", "kernel"].map(|name| {
                 conv_grad::force(Op::WeightGrad, Some(name));
                 let ms = back(false);
                 if name == "tiles" {
@@ -129,18 +135,19 @@ fn main() -> Result<()> {
             let name = |op: &str| chosen.iter().find(|(k, _)| k.starts_with(op)).map_or("first", |(_, c)| c.name);
             let mb = chosen.iter().map(|(_, c)| c.bytes).max().unwrap_or(0) >> 20;
             println!(
-                "{:>18} | {} {} | {} {} {} {} | {} {} {} {} | {:>7.2}  {} / {} / {}, {mb} MB",
+                "{:>18} | {} {} | {} {} {} {} | {} {} {} {} {} | {:>7.2}  {} / {} / {}, {mb} MB",
                 format!("{i}>{o} @{side} b{batch}"),
                 cell(Some(direct)),
                 cell(gemm),
-                cell(Some(burn.1)),
+                cell(burn.map(|b| b.1)),
                 cell(xgrad[0]),
                 cell(xgrad[1]),
                 cell(xgrad[2]),
-                cell(Some(burn.0)),
+                cell(burn.map(|b| b.0)),
                 cell(wgrad[0]),
                 cell(wgrad[1]),
                 cell(wgrad[2]),
+                cell(wgrad[3]),
                 auto,
                 name("fwd"),
                 name("xgrad"),
@@ -155,9 +162,15 @@ fn main() -> Result<()> {
         let t = Tensor::<5>::random([batch, 1, cube, cube, cube], normal, &dev);
         let (xa, ta) = (x.clone().autodiff(), t.autodiff());
         conv_grad::forget();
-        for row in ["burn gradients", "direct/flip/grouped", "auto"] {
+        // "auto, plain" is round 2: the picked forms, with the bias, the
+        // activation and the doubling as separate tensor operations.
+        for row in ["burn gradients", "direct/flip/grouped", "auto, plain", "auto"] {
+            if row == "burn gradients" && !slow {
+                continue;
+            }
             unforce();
             conv_grad::set_stock(row == "burn gradients");
+            conv_grad::set_fused(row == "auto");
             if row == "direct/flip/grouped" {
                 conv_grad::force(Op::Forward, Some("direct"));
                 conv_grad::force(Op::XGrad, Some("flip"));
@@ -190,6 +203,7 @@ fn main() -> Result<()> {
         }
         unforce();
         conv_grad::set_stock(false);
+        conv_grad::set_fused(true);
         println!("\nforms picked for the network (ms of each form when it was timed):\n{}", picked());
     }
     Ok(())

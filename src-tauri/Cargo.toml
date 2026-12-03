@@ -103,6 +103,9 @@ train-fusion = ["pro", "burn/fusion"]
 # Burn's kernel autotuning (off in the app builds), to measure its effect
 # (examples/conv_bench.rs).
 train-autotune = ["pro", "burn/autotune"]
+# CubeCL's CPU runtime, to run the GPU backends' own kernels in unit tests
+# on a machine without a GPU (src/conv_grad.rs).
+train-cpu = ["pro", "burn/cpu"]
 # MP4 recorder plugin (OpenH264, adds about 1 MB).
 recorder = ["desktop", "dep:openh264"]
 

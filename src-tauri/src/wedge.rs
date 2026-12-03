@@ -36,12 +36,11 @@ use burn::module::Module;
 use burn::nn::conv::{Conv3d, Conv3dConfig};
 use burn::nn::PaddingConfig3d;
 use burn::optim::{AdamConfig, GradientsParams};
-use burn::tensor::activation::leaky_relu;
 use burn::tensor::{Device, Tensor, TensorData};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::conv_grad::conv3d;
+use crate::conv_grad::{conv3d, conv3d_act, double};
 use crate::fft::Fft;
 use crate::image::OpenImage;
 
@@ -602,7 +601,7 @@ impl Block {
     }
 
     fn forward(&self, x: Tensor<5>) -> Tensor<5> {
-        leaky_relu(conv3d(&self.c2, leaky_relu(conv3d(&self.c1, x), 0.1)), 0.1)
+        conv3d_act(&self.c2, conv3d_act(&self.c1, x, 0.1), 0.1)
     }
 }
 
@@ -650,20 +649,11 @@ impl Net {
         }
         x = self.bottom.forward(x);
         for (r, b) in self.raise.iter().zip(&self.up) {
-            x = leaky_relu(conv3d(r, double(x)), 0.1);
+            x = conv3d_act(r, double(x), 0.1);
             x = b.forward(Tensor::cat(vec![x, skips.pop().unwrap()], 1));
         }
         input + conv3d(&self.head, x)
     }
-}
-
-/// [B, C, D, H, W] → [B, C, 2D, 2H, 2W], each voxel repeated.
-fn double(x: Tensor<5>) -> Tensor<5> {
-    let [b, c, d, h, w] = x.dims();
-    let x: Tensor<6> = x.reshape([b, c, d, h, w, 1]).repeat_dim(5, 2);
-    let x: Tensor<6> = x.reshape([b, c, d, h, 1, 2 * w]).repeat_dim(4, 2);
-    let x: Tensor<6> = x.reshape([b, c, d, 1, 2 * h, 2 * w]).repeat_dim(3, 2);
-    x.reshape([b, c, 2 * d, 2 * h, 2 * w])
 }
 
 // ---- Training ----
