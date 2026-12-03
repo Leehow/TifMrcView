@@ -165,6 +165,132 @@ pub fn project(vol: &[f32], w: usize, h: usize, z: usize, theta: f64, z_offset: 
     Ok(rows.concat())
 }
 
+/// Frequency bands (cycles/pixel) in which held-out views are compared.
+pub const HELD_BANDS: [(f64, f64); 4] = [(0.02, 0.05), (0.05, 0.1), (0.1, 0.2), (0.2, 0.35)];
+
+/// Measured views to score a volume against: aligned as the volume's
+/// reconstruction took its views (tilt axis along Y), [view][y][x].
+#[derive(Clone, Copy)]
+pub struct HeldViews<'a> {
+    pub views: &'a [f32],
+    pub w: usize,
+    pub h: usize,
+    /// Tilt of each view, degrees.
+    pub angles: &'a [f64],
+    /// Where the volume's middle section lies from the tilt axis, sections.
+    pub z_offset: f64,
+}
+
+/// How a volume's projections agree with measured views: per view and band
+/// of `HELD_BANDS` the sums Σ Re(P·Q*), Σ|P|², Σ|Q|² over the band's ring.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TiltScore {
+    pub angles: Vec<f64>,
+    pub sums: Vec<[[f64; 3]; HELD_BANDS.len()]>,
+}
+
+impl TiltScore {
+    fn of(s: &[f64; 3]) -> f64 {
+        s[0] / (s[1] * s[2]).sqrt().max(1e-30)
+    }
+
+    /// FRC of each view in band `b`.
+    pub fn per_view(&self, b: usize) -> Vec<f64> {
+        self.sums.iter().map(|s| Self::of(&s[b])).collect()
+    }
+
+    /// FRC of all views together, per band.
+    pub fn frc(&self) -> Vec<f64> {
+        (0..HELD_BANDS.len())
+            .map(|b| {
+                let mut t = [0f64; 3];
+                for s in &self.sums {
+                    for k in 0..3 {
+                        t[k] += s[b][k];
+                    }
+                }
+                Self::of(&t)
+            })
+            .collect()
+    }
+
+    /// Per band: how much `self` beats `base` (mean paired difference of
+    /// the views' FRC) and the standard error of that. The views must be
+    /// the same ones in the same order.
+    pub fn better(&self, base: &TiltScore) -> Vec<(f64, f64)> {
+        (0..HELD_BANDS.len())
+            .map(|b| {
+                let d: Vec<f64> = self.per_view(b).iter().zip(base.per_view(b)).map(|(x, y)| x - y).collect();
+                let n = d.len().max(1) as f64;
+                let mean = d.iter().sum::<f64>() / n;
+                let var = d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+                (mean, (var / n).sqrt())
+            })
+            .collect()
+    }
+
+    /// Both scores' sums added, view by view (the same views).
+    fn add(mut self, other: &TiltScore) -> TiltScore {
+        for (s, o) in self.sums.iter_mut().zip(&other.sums) {
+            for b in 0..HELD_BANDS.len() {
+                for k in 0..3 {
+                    s[b][k] += o[b][k];
+                }
+            }
+        }
+        self
+    }
+}
+
+/// Scores any volume [z][y][x] (`dims` = width, height, thickness) against
+/// measured views: it is projected along each view's tilt (`project`) and
+/// compared with the view by Fourier ring correlation, on the middle
+/// square of at most half the width, where the rays stay inside the slab.
+/// For views that were left out of everything the volume was made from,
+/// this measures what the volume says about directions it never saw (the
+/// missing wedge, when the views lie beyond the tilt range used).
+pub fn score_views(vol: &[f32], dims: [usize; 3], held: &HeldViews) -> anyhow::Result<TiltScore> {
+    let [w, h, z] = dims;
+    if held.w != w || held.h != h || held.views.len() != held.angles.len() * w * h || vol.len() != w * h * z {
+        anyhow::bail!("留出的视图与体积尺寸不一致");
+    }
+    let side = 1usize << (w / 2).min(h).max(2).ilog2();
+    let (x0, y0) = ((w - side) / 2, (h - side) / 2);
+    let crop = |src: &[f32]| -> Vec<f32> {
+        let v: Vec<f32> = (0..side * side).map(|i| src[(y0 + i / side) * w + x0 + i % side]).collect();
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        v.iter().map(|x| x - mean).collect()
+    };
+    let f = |i: usize| crate::motion::sum::freq(i, side) / side as f64;
+    let mut out = TiltScore { angles: held.angles.to_vec(), sums: vec![] };
+    for (k, &theta) in held.angles.iter().enumerate() {
+        let proj = project(vol, w, h, z, theta, held.z_offset)?;
+        let (p, q) = (fft3(&crop(&proj), [side, side, 1]), fft3(&crop(&held.views[k * w * h..(k + 1) * w * h]), [side, side, 1]));
+        let mut sums = [[0f64; 3]; HELD_BANDS.len()];
+        for i in 0..side * side {
+            let r = f(i % side).hypot(f(i / side));
+            if let Some(b) = HELD_BANDS.iter().position(|&(lo, hi)| (lo..hi).contains(&r)) {
+                sums[b][0] += p[i].0 * q[i].0 + p[i].1 * q[i].1;
+                sums[b][1] += p[i].0 * p[i].0 + p[i].1 * p[i].1;
+                sums[b][2] += q[i].0 * q[i].0 + q[i].1 * q[i].1;
+            }
+        }
+        out.sums.push(sums);
+    }
+    Ok(out)
+}
+
+/// Even/odd cross comparison: the result made from each half of the frames
+/// is scored against the same views of the *other* half, whose noise it
+/// never saw, and the two scores are pooled. With views left out of both
+/// results this is the held-out-tilt score free of any shared noise; with
+/// views that were used it still says how much of the measured signal a
+/// result kept (a per-tomogram trust report needs no second training then).
+pub fn score_halves(vols: [&[f32]; 2], dims: [usize; 3], held: [&HeldViews; 2]) -> anyhow::Result<TiltScore> {
+    Ok(score_views(vols[0], dims, held[1])?.add(&score_views(vols[1], dims, held[0])?))
+}
+
 /// Held-out projection score of an alignment (and CTF): views spread over
 /// the series are each left out, the rest reconstructed (phase-flipped WBP,
 /// quick) and projected along it, and the projection compared with the
