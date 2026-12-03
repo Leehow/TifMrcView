@@ -28,7 +28,34 @@ the headless commands for unattended batches.
 
 With MCP instead of a shell (`claude mcp add tifmrcview -- <binary> tmv mcp`,
 `codex mcp add tifmrcview -- <binary> tmv mcp`): tools `app_actions`,
-`app_call {action, args}` and `app_screenshot` do the same.
+`app_call {action, args}` and `app_screenshot` do the same; `tmv_run`,
+`tmv_job`, `tmv_jobs` and `tmv_help` run the headless commands as jobs.
+
+## Jobs: progress in the window, a record of every result
+
+Every headless processing command (`tmv tomo/sta/spa/ctf/denoise/membranes/
+labels/run`, from a terminal, a script or MCP `tmv_run`) keeps a job record:
+its command line, version, machine, progress, seconds per step, and at the
+end its result (numbers and output files). While TifMrcView Pro is open, its
+lower-right corner shows these jobs live with a 停止 button and, when one
+ends, buttons that open its outputs. So a long job need not be started with
+`tmv app`: start it headless and the user still watches it.
+
+```sh
+tmv jobs                         # running jobs and those of the last day
+tmv jobs --id ID --wait 600      # one job: waits up to 600 s for it to end
+tmv jobs --id ID --cancel        # stop it
+```
+
+How to analyse with them:
+- Look at intermediate results before the next step: `tmv look <output>`
+  (MCP `tmv_run command=look`) shows any slice of any output; the result
+  JSON holds the numbers (alignment residuals, CTF fits, FSC resolution,
+  particle counts). Decide from them, and say which numbers you used.
+- Report each result with its job id, so it can be traced and run again
+  (`tmv jobs --id ID` has the exact command line and version).
+- Never invent processing parameters; the program chooses them. A job that
+  ends `needs_choice` waits for the user's choice: show them the candidates.
 
 ## How to work
 

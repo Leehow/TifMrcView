@@ -11,6 +11,7 @@ window.TmvFeatures = {
     {"id": "membranes", "name": "膜、囊泡、微管分割", "app": "membranes", "cli": "membranes", "ui": {"ids": ["sec-labels", "lab-mem", "lab-mem-run"]}},
     {"id": "denoise", "name": "降噪", "app": "denoise", "cli": "denoise", "ui": {"button": "btn-denoise", "ids": ["denoise-panel", "dn-train", "dn-save-all"]}},
     {"id": "info", "name": "版本、显卡和模型", "app": "info", "cli": "info", "ui": {"ids": ["btn-settings"]}},
+    {"id": "jobs", "name": "命令行和 AI 助手的任务（进度、每步用时、结果、停止；可追溯）", "app": "jobs", "cli": "jobs", "ui": {"ids": ["agent-jobs"]}},
     {"id": "setup", "name": "准备模型（MemBrain-seg、SAM）", "app": "setup", "cli": "setup", "ui": {"ids": ["lab-sam-get"]}},
     {"id": "look", "name": "看清一层（带坐标网格的截图，给 agent 读坐标）", "app": "look", "cli": "look", "ui": {"ids": ["view"]}},
     {"id": "label-marks", "name": "按坐标做标签图层（点、轮廓、线 → mask）", "app": "labels", "cli": "labels", "ui": {"ids": ["sec-labels"]}},

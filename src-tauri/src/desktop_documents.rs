@@ -115,6 +115,35 @@ fn agent_info() -> serde_json::Value {
     })
 }
 
+/// The recorded `tmv` jobs (jobs.rs) the window shows: running ones and
+/// those that ended in the last `minutes`.
+#[tauri::command]
+async fn agent_jobs(minutes: Option<u64>) -> Vec<serde_json::Value> {
+    let recent = std::time::Duration::from_secs(minutes.unwrap_or(30) * 60);
+    tauri::async_runtime::spawn_blocking(move || crate::jobs::list(Some(recent)).into_iter().map(|mut v| {
+        // The window needs the outputs, not the whole result.
+        if let Some(o) = v.as_object_mut() {
+            o.remove("args");
+            if let Some(r) = o.get_mut("result").and_then(|r| r.as_object_mut()) {
+                r.retain(|k, _| matches!(k.as_str(), "ok" | "error" | "hint" | "needsChoice" | "open"));
+            }
+        }
+        v
+    }).collect()).await.unwrap_or_default()
+}
+
+/// One recorded job in full (`tmv jobs --id`).
+#[tauri::command]
+async fn agent_job(id: String) -> CmdResult<serde_json::Value> {
+    tauri::async_runtime::spawn_blocking(move || crate::jobs::get(&id, 15)).await.map_err(err)?.map_err(err)
+}
+
+/// Stops a running `tmv` job from the window.
+#[tauri::command]
+async fn agent_job_cancel(id: String) -> CmdResult<serde_json::Value> {
+    tauri::async_runtime::spawn_blocking(move || crate::jobs::cancel(&id)).await.map_err(err)?.map_err(err)
+}
+
 /// Puts a `tmv` command (a link to this app) where the shell finds it.
 #[tauri::command]
 fn agent_install_tmv() -> CmdResult<String> {

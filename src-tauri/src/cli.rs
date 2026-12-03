@@ -28,7 +28,7 @@ pub const VERSION: &str = match option_env!("TMV_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-const HELP: &str = r#"tmv — TifMrcView Pro command line (no window needed)
+pub(crate) const HELP: &str = r#"tmv — TifMrcView Pro command line (no window needed)
 
 USAGE
   tmv run <path>                 Detect what <path> is and run the right command
@@ -66,9 +66,15 @@ USAGE
                                  (pixels, z from 0; size: about how large the
                                  objects are; masks: whole masks made elsewhere)
   tmv info                       Version, GPU and models found
+  tmv jobs [--all] | --id ID [--wait S] [--cancel]
+                                 The recorded jobs (every tomo/sta/spa/ctf/…
+                                 run keeps one: command, version, machine,
+                                 progress, time per step, result and outputs);
+                                 the open Pro window shows the running ones
   tmv app [action] [key=value …] Drive the open TifMrcView Pro window: the user
                                  watches each step (tmv app --help)
-  tmv mcp                        The same as an MCP server on stdin/stdout
+  tmv mcp                        MCP server on stdin/stdout: the tmv commands
+                                 as background jobs, plus the open window
   tmv setup [--membrane membrain.ckpt] [--sam]
                                  Remember the MemBrain-seg model; download SAM 2.1
 
@@ -201,6 +207,10 @@ pub fn main(args: Vec<String>) -> i32 {
         }
     }
     let started = Instant::now();
+    // The shared record of this job (jobs.rs): the window and agents follow it.
+    if crate::jobs::RECORDED.contains(&cmd) {
+        crate::jobs::begin(cmd, &args[1..], opts.input.as_deref());
+    }
     // Held until this job ends.
     let _turn = if matches!(cmd, "run" | "tomo" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise" | "labels") { gpu_turn() } else { None };
     let result = match cmd {
@@ -214,6 +224,7 @@ pub fn main(args: Vec<String>) -> i32 {
         "labels" => labels(&opts),
         "look" => look(&opts),
         "info" => info(),
+        "jobs" => jobs(&opts),
         "setup" => setup(&opts),
         other => Err(anyhow!("unknown command `{other}` (see tmv --help)")),
     };
@@ -227,8 +238,12 @@ pub fn main(args: Vec<String>) -> i32 {
                 head.insert("version".into(), json!(VERSION));
                 head.insert("seconds".into(), json!((started.elapsed().as_secs_f64() * 10.0).round() / 10.0));
                 head.extend(std::mem::take(o));
+                if let Some(id) = crate::jobs::current_id() {
+                    head.insert("job".into(), json!(id));
+                }
                 v = Value::Object(head);
             }
+            crate::jobs::finish(&v);
             emit(&v, result_file(cmd, &opts));
             status
         }
@@ -243,6 +258,7 @@ fn fail(cmd: &str, e: &anyhow::Error, file: Option<PathBuf>) -> i32 {
     if let Some(h) = hint(&msg) {
         v["hint"] = json!(h);
     }
+    crate::jobs::finish(&v);
     emit(&v, file);
     1
 }
@@ -310,7 +326,7 @@ struct Opts {
 
 impl Opts {
     fn parse(args: &[String]) -> Result<Opts> {
-        const FLAGS: [&str; 6] = ["--sam", "--fresh", "--auto", "--kinds", "--membranes", "--only"];
+        const FLAGS: [&str; 8] = ["--sam", "--fresh", "--auto", "--kinds", "--membranes", "--only", "--cancel", "--all"];
         let mut o = Opts::default();
         let mut it = args.iter().peekable();
         while let Some(a) = it.next() {
@@ -388,6 +404,7 @@ impl Progress {
     }
 
     fn report(&self, stage: &str, done: usize, total: usize) {
+        crate::jobs::progress(stage, done, total);
         let tenth = if total > 0 { done * 10 / total } else { 0 };
         let mut last = self.last.lock().unwrap();
         let line = if total > 1 { format!("{stage} {done}/{total}") } else { stage.to_string() };
@@ -1476,6 +1493,24 @@ fn look(o: &Opts) -> Result<Value> {
     meta["png"] = json!(out);
     meta["open"] = json!(info.path);
     Ok(meta)
+}
+
+/// `tmv jobs`: the recorded jobs (jobs.rs), started here, by an agent or in
+/// the window's terminal: `tmv jobs [--all]` lists them, `tmv jobs --id ID
+/// [--wait S]` shows one (waiting up to S seconds for it to end),
+/// `tmv jobs --id ID --cancel` stops it.
+fn jobs(o: &Opts) -> Result<Value> {
+    let Some(id) = o.get("id") else {
+        let recent = if o.flag("all") { None } else { Some(Duration::from_secs(24 * 3600)) };
+        let list: Vec<Value> = crate::jobs::list(recent).iter().map(crate::jobs::brief).collect();
+        return Ok(json!({"folder": crate::jobs::dir(), "jobs": list}));
+    };
+    if o.flag("cancel") {
+        return Ok(json!({"cancelled": crate::jobs::cancel(id)?}));
+    }
+    let wait = o.number("wait")?.unwrap_or(0.0);
+    let v = if wait > 0.0 { crate::jobs::wait(id, Duration::from_secs_f64(wait))? } else { crate::jobs::get(id, 15)? };
+    Ok(json!({"job": v}))
 }
 
 /// `tmv labels IMAGE --marks marks.json`: label_marks.rs on the image's label map.

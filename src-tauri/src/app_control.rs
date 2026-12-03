@@ -13,7 +13,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -274,12 +274,31 @@ pub fn cli_app(args: &[String]) -> i32 {
     }
 }
 
-const MCP_INSTRUCTIONS: &str = "TifMrcView Pro (cryo-EM / microscopy viewer and processing) is open on the user's screen; these tools drive that window and the user watches every step. Start with app_actions (what the app offers) and app_call action=status. Work like a careful user: open the data, look (app_screenshot, action=ui lists the buttons and fields that are visible), then click/set the same controls a person would. Long jobs (reconstruction, STA, SPA) run in the window: use action=wait to follow them. Never invent processing parameters; the app chooses them. What to average or pick is the user's choice: show them the candidates and ask.";
+const MCP_INSTRUCTIONS: &str = "TifMrcView Pro: cryo-ET / cryo-EM processing (motion, CTF, tilt alignment, reconstruction, denoising, membranes, subtomogram averaging, single particles) and a viewer. Two ways in, one set of jobs:\n\
+1. tmv_run runs a processing command (tomo, sta, spa, ctf, denoise, membranes, labels, run) as a background job and returns its id; tmv_job follows it (progress, time per step, the result's numbers and output files, the log) and can cancel it; tmv_jobs lists jobs. Every job is recorded with its command line, version and machine, so results can be traced and made again; quote the job id when you report a result. If TifMrcView Pro is open on the user's screen, it shows these jobs and their progress live. tmv_run command=look renders any slice of any input or output (a PNG with a pixel grid) so you can inspect intermediate results before deciding the next step; command=info says the version and GPU. tmv_help explains every command and option.\n\
+2. app_* drive the open Pro window itself (open files, press its buttons, mark labels), the user watching every step: start with app_actions and app_call action=status.\n\
+Rules: never invent processing parameters (the program chooses them; pass only what the data needs, such as --pixel or --kv when a job says it lacks them). A job that ends in state needs_choice waits for the USER's choice (e.g. which STA card or SPA kind): show them the candidates and ask; never choose for them. Report numbers (residuals, FSC resolution, particle counts) as the result gives them.";
+
+const RUN_COMMANDS: [&str; 10] = ["tomo", "sta", "spa", "ctf", "denoise", "membranes", "labels", "run", "look", "info"];
 
 fn mcp_tools() -> Value {
     json!([
+        {"name": "tmv_help", "description": "The tmv command reference: every command, its options and what it writes.", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "tmv_run", "description": "Run a TifMrcView Pro processing command (tmv <command> <input> --option value …). Processing commands run as recorded background jobs: the answer comes when the job ends or after waitSeconds, with its id to follow with tmv_job. look and info answer at once (look returns the picture). The open Pro window shows running jobs live.", "inputSchema": {"type": "object", "properties": {
+            "command": {"type": "string", "enum": RUN_COMMANDS, "description": "tomo: tilt series → tomogram; sta: subtomogram averaging; spa: single particles; ctf; denoise; membranes; labels: marks → label layers; run: detect and process; look: picture of a slice; info: version and GPU"},
+            "input": {"type": "string", "description": "Absolute path of the input file or folder"},
+            "inputs": {"type": "array", "items": {"type": "string"}, "description": "More inputs (tmv sta takes several tomograms)"},
+            "options": {"type": "object", "description": "Options without the leading --, e.g. {\"for\": \"sta\", \"pixel\": 1.35} or {\"z\": 40, \"region\": \"100,100,300,300\"}; true for a flag such as {\"kinds\": true}", "additionalProperties": {"type": ["string", "number", "boolean"]}},
+            "waitSeconds": {"type": "number", "description": "How long to wait for a job to end before answering with its progress (default 30, at most 600)"}
+        }, "required": ["command"]}},
+        {"name": "tmv_job", "description": "One recorded job: state (running, done, failed, needs_choice, cancelled, stopped), current step and progress, seconds per step, the full result (numbers and intermediate/output files) and the last lines of its log. waitSeconds waits for it to end; cancel=true stops it.", "inputSchema": {"type": "object", "properties": {
+            "id": {"type": "string"},
+            "waitSeconds": {"type": "number", "description": "Wait up to this long for the job to end (at most 600)"},
+            "cancel": {"type": "boolean"}
+        }, "required": ["id"]}},
+        {"name": "tmv_jobs", "description": "Recorded jobs, newest first: running ones and those of the last day (all=true: the last 30 days), started by agents, in a terminal or by the user.", "inputSchema": {"type": "object", "properties": {"all": {"type": "boolean"}}}},
         {"name": "app_actions", "description": "List the actions the open TifMrcView Pro window offers, with their arguments. Starts the app if needed.", "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "app_call", "description": "Run one action in the TifMrcView Pro window (status, open, tabs, ui, click, set, wait, labels, screenshot, …; see app_actions). The user sees it happen.", "inputSchema": {"type": "object", "properties": {
+        {"name": "app_call", "description": "Run one action in the TifMrcView Pro window (status, open, tabs, ui, click, set, wait, labels, look, screenshot, …; see app_actions). The user sees it happen.", "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "description": "Action name from app_actions"},
             "args": {"type": "object", "description": "Arguments of the action"},
             "timeoutSeconds": {"type": "number", "description": "How long to wait for the answer (default 120)"}
@@ -288,16 +307,137 @@ fn mcp_tools() -> Value {
     ])
 }
 
+/// The PNG files an answer names (pictures for the agent to see).
 fn png_paths(v: &Value, out: &mut Vec<String>) {
     match v {
-        Value::String(s) if s.ends_with(".png") && s.contains("tifmrcview-agent") => out.push(s.clone()),
+        Value::String(s) if s.ends_with(".png") && Path::new(s).is_file() && !out.contains(s) => out.push(s.clone()),
         Value::Array(a) => a.iter().for_each(|x| png_paths(x, out)),
         Value::Object(o) => o.values().for_each(|x| png_paths(x, out)),
         _ => {}
     }
 }
 
+/// An MCP answer: the JSON as text, the pictures it names as images.
+fn answer(v: &Value, error: bool) -> Value {
+    let mut content = vec![json!({"type": "text", "text": serde_json::to_string_pretty(v).unwrap_or_default()})];
+    let mut pngs = Vec::new();
+    png_paths(v, &mut pngs);
+    for p in pngs.into_iter().take(3) {
+        if let Ok(bytes) = std::fs::read(&p) {
+            content.push(json!({"type": "image", "data": b64_encode(&bytes), "mimeType": "image/png"}));
+        }
+    }
+    json!({"content": content, "isError": error})
+}
+
+fn text_error(msg: impl std::fmt::Display) -> Value {
+    json!({"content": [{"type": "text", "text": msg.to_string()}], "isError": true})
+}
+
+/// The command line `tmv_run` stands for.
+fn run_args(args: &Value) -> Result<(String, Vec<String>)> {
+    let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+    if !RUN_COMMANDS.contains(&cmd) {
+        bail!("command must be one of {}", RUN_COMMANDS.join(", "));
+    }
+    let mut out = vec![cmd.to_string()];
+    if let Some(i) = args.get("input").and_then(Value::as_str) {
+        out.push(i.to_string());
+    }
+    if let Some(more) = args.get("inputs").and_then(Value::as_array) {
+        out.extend(more.iter().filter_map(Value::as_str).map(str::to_string));
+    }
+    if let Some(opts) = args.get("options").and_then(Value::as_object) {
+        for (k, v) in opts {
+            let k = k.trim_start_matches('-');
+            if k.is_empty() || k.contains(char::is_whitespace) {
+                bail!("option name `{k}`");
+            }
+            match v {
+                Value::Bool(true) => out.push(format!("--{k}")),
+                Value::Bool(false) | Value::Null => {}
+                Value::String(s) => out.extend([format!("--{k}"), s.clone()]),
+                other => out.extend([format!("--{k}"), other.to_string()]),
+            }
+        }
+    }
+    Ok((cmd.to_string(), out))
+}
+
+fn wait_arg(args: &Value, default: f64) -> Duration {
+    Duration::from_secs_f64(args.get("waitSeconds").and_then(Value::as_f64).unwrap_or(default).clamp(0.0, 600.0))
+}
+
+/// `tmv_run`: a recorded job in the background, or a quick command at once.
+fn mcp_run(args: &Value) -> Value {
+    let (cmd, argv) = match run_args(args) {
+        Ok(x) => x,
+        Err(e) => return text_error(e),
+    };
+    if !crate::jobs::RECORDED.contains(&cmd.as_str()) {
+        // look, info: quick, answered straight from their output.
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => return text_error(e),
+        };
+        let named_tmv = exe.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("tmv"));
+        let mut c = std::process::Command::new(exe);
+        if !named_tmv {
+            c.arg("tmv");
+        }
+        return match c.args(&argv).stdin(std::process::Stdio::null()).output() {
+            Ok(o) => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                match serde_json::from_str::<Value>(text.trim()) {
+                    Ok(v) => answer(&v, v.get("ok").and_then(Value::as_bool) != Some(true)),
+                    Err(_) => text_error(format!("{text}\n{}", String::from_utf8_lossy(&o.stderr))),
+                }
+            }
+            Err(e) => text_error(e),
+        };
+    }
+    match crate::jobs::spawn(&argv, "agent").and_then(|id| crate::jobs::wait(&id, wait_arg(args, 30.0))) {
+        Ok(v) => job_answer(v),
+        Err(e) => text_error(e),
+    }
+}
+
+/// A job record as an MCP answer (failed jobs are errors).
+fn job_answer(mut v: Value) -> Value {
+    let state = v["state"].as_str().unwrap_or("").to_string();
+    v["hint"] = json!(match state.as_str() {
+        "running" => "still running: call tmv_job with this id and waitSeconds to follow it",
+        "needs_choice" => "waiting for the user's choice: show them the candidates in the result and ask; then run again with their choice",
+        "done" => "done: result holds the numbers, outputs lists the files (tmv_run command=look input=<file> shows one)",
+        _ => "see result.error / logTail",
+    });
+    answer(&v, matches!(state.as_str(), "failed" | "stopped"))
+}
+
 fn mcp_tool(name: &str, args: &Value) -> Value {
+    match name {
+        "tmv_help" => return json!({"content": [{"type": "text", "text": crate::cli::HELP}]}),
+        "tmv_run" => return mcp_run(args),
+        "tmv_jobs" => {
+            let recent = if args.get("all").and_then(Value::as_bool) == Some(true) { None } else { Some(Duration::from_secs(24 * 3600)) };
+            let list: Vec<Value> = crate::jobs::list(recent).iter().map(crate::jobs::brief).collect();
+            return answer(&json!({"jobs": list}), false);
+        }
+        "tmv_job" => {
+            let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+            if args.get("cancel").and_then(Value::as_bool) == Some(true) {
+                return match crate::jobs::cancel(id) {
+                    Ok(v) => answer(&v, false),
+                    Err(e) => text_error(e),
+                };
+            }
+            return match crate::jobs::wait(id, wait_arg(args, 0.0)) {
+                Ok(v) => job_answer(v),
+                Err(e) => text_error(e),
+            };
+        }
+        _ => {}
+    }
     let (action, a, timeout) = match name {
         "app_actions" => ("help".to_string(), json!({}), 60),
         "app_screenshot" => ("screenshot".to_string(), json!({}), 60),
@@ -306,22 +446,11 @@ fn mcp_tool(name: &str, args: &Value) -> Value {
             args.get("args").cloned().unwrap_or(json!({})),
             args.get("timeoutSeconds").and_then(Value::as_f64).map(|t| t.max(1.0) as u64).unwrap_or(120),
         ),
-        _ => return json!({"content": [{"type": "text", "text": format!("unknown tool {name}")}], "isError": true}),
+        _ => return text_error(format!("unknown tool {name}")),
     };
-    let result = ensure_running(Duration::from_secs(60)).and_then(|_| call(&action, &a, Duration::from_secs(timeout)));
-    match result {
-        Ok(v) => {
-            let mut content = vec![json!({"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default()})];
-            let mut pngs = Vec::new();
-            png_paths(&v, &mut pngs);
-            for p in pngs.into_iter().take(3) {
-                if let Ok(bytes) = std::fs::read(&p) {
-                    content.push(json!({"type": "image", "data": b64_encode(&bytes), "mimeType": "image/png"}));
-                }
-            }
-            json!({"content": content, "isError": v.get("ok").and_then(Value::as_bool) != Some(true)})
-        }
-        Err(e) => json!({"content": [{"type": "text", "text": e.to_string()}], "isError": true}),
+    match ensure_running(Duration::from_secs(60)).and_then(|_| call(&action, &a, Duration::from_secs(timeout))) {
+        Ok(v) => answer(&v, v.get("ok").and_then(Value::as_bool) != Some(true)),
+        Err(e) => text_error(e),
     }
 }
 
@@ -692,6 +821,15 @@ mod tests {
         std::fs::write(&f, r#"{"layers":[]}"#).unwrap();
         assert_eq!(parse_value(&format!("@{}", f.display())), json!({"layers": []}));
         let _ = std::fs::remove_file(f);
+    }
+
+    #[test]
+    fn mcp_run_builds_the_command_line() {
+        let (cmd, argv) = run_args(&json!({"command": "tomo", "input": "/d/ts.mrc", "options": {"for": "sta", "pixel": 1.35, "fresh": true, "only": false}})).unwrap();
+        assert_eq!(cmd, "tomo");
+        assert_eq!(argv, ["tomo", "/d/ts.mrc", "--for", "sta", "--fresh", "--pixel", "1.35"]);
+        assert!(run_args(&json!({"command": "rm"})).is_err());
+        assert!(run_args(&json!({"command": "tomo", "options": {"a b": 1}})).is_err());
     }
 
     #[cfg(feature = "desktop")]

@@ -206,6 +206,16 @@ older flat project); without one it assumes -60 to 60
 and warns on stderr. Do not quote a resolution unless the user asks: report
 the particle count and let them judge the average and the two halves.
 
+### Job records
+
+Each run of `tmv tomo/sta/spa/ctf/denoise/membranes/labels/run` also keeps
+a job record on the machine it ran on (command line, version, host, progress,
+seconds per step, result and output files): `tmv jobs` lists them,
+`tmv jobs --id ID [--wait S]` shows one, `tmv jobs --id ID --cancel` stops
+it. Report results with their job id so they can be traced and run again.
+Through MCP (`ssh server tmv mcp` or the local app's `tmv mcp`), `tmv_run`
+starts a job in the background and `tmv_job` follows it.
+
 ## 6. Copy the results back and open them
 
 Copy back the files named in the JSON, or the whole job folder without the

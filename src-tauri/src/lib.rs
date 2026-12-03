@@ -118,6 +118,10 @@ pub mod look;
 #[cfg(feature = "pro")]
 pub mod label_marks;
 
+/// The shared record of tmv jobs (window, tmv jobs, tmv mcp).
+#[cfg(feature = "pro")]
+pub mod jobs;
+
 /// Agents driving the running app (tmv app, tmv mcp).
 #[cfg(feature = "pro")]
 pub mod app_control;
