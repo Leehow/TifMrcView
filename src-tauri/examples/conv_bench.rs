@@ -18,9 +18,7 @@
 //!                backward pass, "ours" is `conv_grad`'s
 //!   gemm f/w/x   Burn's implicit-GEMM kernels for the same three, where the
 //!                device has matrix instructions for f32 ("-" where not)
-//! With `--features train-autotune` "burn" is Burn's autotuned choice, with
-//! `--features train-fusion` the whole run goes through kernel fusion (and
-//! `conv_grad` is off: both rows then show Burn's gradients).
+//! With `--features train-autotune` "burn" is Burn's autotuned choice.
 use anyhow::Result;
 use burn::module::Module;
 use burn::nn::conv::{Conv3d, Conv3dConfig};
@@ -94,9 +92,8 @@ fn main() -> Result<()> {
     let (dev, backend) = tifmrcview_lib::classify::device();
     let ad = dev.clone().autodiff();
     println!(
-        "device {backend}: cube {cube}, base {base}, levels {levels}, batch {batch}, {reps} calls each{}{}",
-        if cfg!(feature = "train-autotune") { ", autotune on" } else { "" },
-        if cfg!(feature = "train-fusion") { ", fusion on" } else { "" }
+        "device {backend}: cube {cube}, base {base}, levels {levels}, batch {batch}, {reps} calls each{}",
+        if cfg!(feature = "train-autotune") { ", autotune on" } else { "" }
     );
     let normal = Distribution::Normal(0.0, 1.0);
 

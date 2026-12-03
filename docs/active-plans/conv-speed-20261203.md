@@ -3,7 +3,7 @@
 2026-12-03。给 leehowpc（WSL，RTX 5080）和 Mac（Metal）上的测试会话。
 代码在 `Leehow/TifMrcView` 分支 `claude/project-thread-uio9iy-conv`（基于 `claude/project-thread-uio9iy` @30db09a；不要合并、不要开 PR、不要动 main）。
 
-**本文的速度数字除"基线"一节外都没有在 GPU 上测过。** 云端没有 GPU：只验证了能编译、CPU 上新旧梯度逐元素一致、`wedge` 单元测试通过、小尺寸基准能跑通。下面的"预期"是读代码估出来的，以实测为准。
+**本文的速度数字除"基线"一节外都没有在 GPU 上测过。** 云端没有 GPU：只验证了能编译（`pro` 和 `train-autotune` 两种特性，Linux）、CPU 上新旧梯度逐元素一致、`wedge` 单元测试通过、小尺寸基准能跑通。下面的"预期"是读代码估出来的，以实测为准。
 
 ---
 
@@ -102,9 +102,7 @@ TMV_BENCH_CUBE=96 TMV_BENCH_BASE=32 TMV_BENCH_LEVELS=4 TMV_BENCH_BATCH=2 TMV_BEN
 # D. 上游 autotune 能做到多少（另一个 target 目录，再编译一次；首次运行要调优，慢）
 cargo build --release --no-default-features --features train-autotune --example conv_bench --target-dir target-autotune
 target-autotune/release/examples/conv_bench | tee ~/conv_bench_48_autotune.txt     # 跑两遍，报第二遍
-# 可选：fusion
-cargo build --release --no-default-features --features train-fusion --example conv_bench --target-dir target-fusion
-target-fusion/release/examples/conv_bench | tee ~/conv_bench_48_fusion.txt
+# （train-fusion 在这个分支上本来就编译不过：nad_eed_gpu.rs、motion/sum_gpu.rs 直接取 CubeBackend 原始张量，与本次改动无关，所以没有 fusion 这一项。）
 
 # E. 数值：训练结果没有变坏（CPU 单测，另需一次 debug 编译，约 3 分钟）
 cargo test --no-default-features --features pro --lib conv_grad
@@ -133,7 +131,7 @@ Metal 上要特别看：(1) 有没有核编译或执行报错（分组 2D 卷积
 1. 每台机器、每个后端：`conv_bench` 的完整输出（逐层表 + 整网三个数，burn / ours 两行）。
 2. `wedge_speed` 的 network 数：新、旧（`TMV_CONV_GRAD=burn`），cube 48 / 64 / 96；以及 host / card / equivariant。
 3. PyTorch 同一张表（f32；`--amp --channels-last`）。
-4. autotune 构建的 `conv_bench`（第二遍）、可选 fusion。
+4. autotune 构建的 `conv_bench`（第二遍）。
 5. 任何 panic / 核编译错误的原文、显存峰值（`nvidia-smi` 看一眼 96³ 那次）。
 6. 结论三个比值：ours / burn（整步）、ours / torch（整步）、fwd(ours) / fwd(torch)（逐层）。
 
@@ -144,5 +142,5 @@ Metal 上要特别看：(1) 有没有核编译或执行报错（分组 2D 卷积
 | "fwd" 列本身比 torch 慢 5 倍以上 | 直接卷积核是上限。CUDA：半精度（f16/bf16）激活 + f32 主权重，走 tensor core 的 implicit GEMM（`gemm` 列在 f32/CUDA 上是 "-"，要先做 f16 才有数；Metal 的 f16 支持要另查）。损失（DFT 矩阵乘）必须留在 f32 |
 | autotune 构建的 "burn" 行比 "ours" 快 | 看它选了什么（`wgrad_im2col` 还是 GEMM），把那个核固定调用（`burn_cubecl::kernel::conv` 的公开函数），仍然不全局开 autotune |
 | Metal 上 "gemm f" 明显快于 "fwd" | 前向和输入梯度在 Metal 上改走 `ConvStrategy::ImplicitGemm`（`membrane/dynunet.rs` 的 `metal_conv32` 已经这样做了一个形状） |
-| 整网的 fwd+back 远大于逐层之和 | 逐元素算子和 Adam 的小核：`leaky_relu` 合并成一个核、`double()` + 3³ 卷积改成低分辨率的相位分解卷积（少约 22% FLOPs）、或对训练图开 fusion |
+| 整网的 fwd+back 远大于逐层之和 | 逐元素算子和 Adam 的小核：`leaky_relu` 合并成一个核、`double()` + 3³ 卷积改成低分辨率的相位分解卷积（少约 22% FLOPs）（fusion 构建目前编译不过，要先修 `nad_eed_gpu.rs` / `motion/sum_gpu.rs`）|
 | "ours" 的 wgrad 在第一层（1→16）仍然慢 | 该层只有 5184 个线程；把 H 也并进 groups，或给它单独写一个核 |
