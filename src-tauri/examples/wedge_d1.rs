@@ -58,6 +58,9 @@ struct Data {
     tilts: Vec<f32>,
     pixel_a: f64,
     held: Option<Held>,
+    /// Some of the views the halves were made from (at most nine, spread
+    /// over the tilts): what a result kept of the measured signal.
+    used: Option<Held>,
     truth: Option<Vec<f32>>,
 }
 
@@ -93,9 +96,10 @@ fn from_views(name: &str, views: [&[f32]; 2], w: usize, h: usize, z: usize, angl
     let t0 = Instant::now();
     let halves = [wedge_d1::wbp(views[0], w, h, angles, &kept, z)?, wedge_d1::wbp(views[1], w, h, angles, &kept, z)?];
     println!("{name}: {w}×{h}×{z}, {} views kept, {} left out; two WBPs in {:.1} s", kept.len(), held.len(), t0.elapsed().as_secs_f64());
-    let pick = |src: &[f32]| -> Vec<f32> { held.iter().flat_map(|&v| src[v * w * h..(v + 1) * w * h].iter().copied()).collect() };
-    let held = (held.len() >= 2).then(|| Held { angles: held.iter().map(|&v| angles[v]).collect(), views: [pick(views[0]), pick(views[1])] });
-    Ok(Data { name: name.into(), dims: [w, h, z], halves, tilts: kept.iter().map(|&v| angles[v] as f32).collect(), pixel_a, held, truth })
+    let pick = |set: &[usize], src: &[f32]| -> Vec<f32> { set.iter().flat_map(|&v| src[v * w * h..(v + 1) * w * h].iter().copied()).collect() };
+    let some = |set: &[usize]| (set.len() >= 2).then(|| Held { angles: set.iter().map(|&v| angles[v]).collect(), views: [pick(set, views[0]), pick(set, views[1])] });
+    let spread: Vec<usize> = (0..9).map(|i| kept[i * (kept.len() - 1) / 8]).collect();
+    Ok(Data { name: name.into(), dims: [w, h, z], halves, tilts: kept.iter().map(|&v| angles[v] as f32).collect(), pixel_a, held: some(&held), used: some(&spread), truth })
 }
 
 fn load() -> Result<Data> {
@@ -135,7 +139,7 @@ fn load() -> Result<Data> {
                 bail!("halves {dims:?} and {dims2:?}, {} tilts", tilts.len());
             }
             println!("tomograms: {dims:?}, {:.2} Å/voxel, {} tilts {:.1}°..{:.1}°", px, tilts.len(), tilts.iter().cloned().fold(f32::MAX, f32::min), tilts.iter().cloned().fold(f32::MIN, f32::max));
-            Ok(Data { name: "tomograms".into(), dims, halves: [even, odd], tilts, pixel_a: px, held: None, truth: None })
+            Ok(Data { name: "tomograms".into(), dims, halves: [even, odd], tilts, pixel_a: px, held: None, used: None, truth: None })
         }
         other => bail!("TMV_D1_DATA: phantom, stacks or tomograms, not {other:?}"),
     }
@@ -154,23 +158,37 @@ fn measures(d: &Data, halves: [&[f32]; 2], input: Option<&quality::TiltScore>) -
         let t = wedge_d1::against_truth(&mean, truth, d.dims[0], &g);
         out.extend([("overall_corr".into(), t.overall_corr), ("missing_corr".into(), t.missing_corr), ("missing_power".into(), t.missing_power), ("unrelated_power".into(), t.unrelated_power)]);
     }
+    // Each half's result against the other half's views: those left out
+    // (what the result says about the wedge) and some of those used (what
+    // it kept of the measured signal).
+    let cross = |h: &Held| -> Result<quality::TiltScore> {
+        let views = |k: usize| quality::HeldViews { views: &h.views[k], w: d.dims[0], h: d.dims[1], angles: &h.angles, z_offset: 0.0 };
+        quality::score_halves(halves, d.dims, [&views(0), &views(1)])
+    };
     let mut score = None;
     if let Some(h) = &d.held {
-        let views = |k: usize| quality::HeldViews { views: &h.views[k], w: d.dims[0], h: d.dims[1], angles: &h.angles, z_offset: 0.0 };
-        // Each half's result against the other half's left-out views.
-        let s = quality::score_halves(halves, d.dims, [&views(0), &views(1)])?;
+        let s = cross(h)?;
+        let (mean, se) = s.wide_mean();
+        out.extend([("held_frc".to_string(), mean), ("held_frc_se".to_string(), se)]);
+        if let Some(base) = input {
+            let (gain, se) = s.wide_better(base);
+            out.extend([("held_gain".to_string(), gain), ("held_gain_se".to_string(), se)]);
+        }
         for (b, f) in s.frc().into_iter().enumerate() {
             out.push((format!("held_frc_{}-{}", quality::HELD_BANDS[b].0, quality::HELD_BANDS[b].1), f));
         }
-        if let Some(base) = input {
-            for (b, (gain, se)) in s.better(base).into_iter().enumerate() {
-                out.push((format!("held_gain_{}-{}", quality::HELD_BANDS[b].0, quality::HELD_BANDS[b].1), gain));
-                out.push((format!("held_gain_se_{}-{}", quality::HELD_BANDS[b].0, quality::HELD_BANDS[b].1), se));
-            }
-        }
         score = Some(s);
     }
+    if let Some(u) = &d.used {
+        let (mean, se) = cross(u)?.wide_mean();
+        out.extend([("used_frc".to_string(), mean), ("used_frc_se".to_string(), se)]);
+    }
     Ok((out, score))
+}
+
+/// Each left-out view's tilt and FRC over the wide band.
+fn per_view(s: &Option<quality::TiltScore>) -> Vec<(f64, f64)> {
+    s.as_ref().map(|s| s.angles.iter().copied().zip(s.wide_per_view()).collect()).unwrap_or_default()
 }
 
 fn show(m: &[(String, f64)]) -> String {
@@ -236,7 +254,8 @@ fn main() -> Result<()> {
     // The halves as they are: what every result is compared with.
     let (input, input_score) = measures(&d, [&d.halves[0], &d.halves[1]], None)?;
     println!("input (mean of the halves): {}", show(&input));
-    record(serde_json::json!({"data": d.name, "mode": "input", "measures": input.iter().cloned().collect::<std::collections::BTreeMap<_, _>>()}))?;
+    println!("  left-out views (tilt, FRC {:?}): {:.3?}", quality::HELD_WIDE, per_view(&input_score));
+    record(serde_json::json!({"data": d.name, "mode": "input", "measures": input.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "heldPerView": per_view(&input_score)}))?;
     let mean: Vec<f32> = d.halves[0].iter().zip(&d.halves[1]).map(|(a, b)| 0.5 * (a + b)).collect();
     save("input", &mean)?;
     if let Some(truth) = &d.truth {
@@ -253,13 +272,16 @@ fn main() -> Result<()> {
                     println!("  {} seed {seed}: step {step}/{steps} loss {loss:.5} at {:.0} s", mode.name(), t0.elapsed().as_secs_f64());
                 }
             })?;
-            let (mut m, _) = measures(&d, [&r.halves[0], &r.halves[1]], input_score.as_ref())?;
+            let (mut m, score) = measures(&d, [&r.halves[0], &r.halves[1]], input_score.as_ref())?;
             m.extend([("train_s".to_string(), r.fit.seconds), ("step_s".to_string(), r.fit.step_s), ("loss".to_string(), r.fit.loss as f64)]);
             println!("{} seed {seed}: {}", mode.name(), show(&m));
+            if score.is_some() {
+                println!("  left-out views (tilt, FRC): {:.3?}", per_view(&score));
+            }
             record(serde_json::json!({
                 "data": d.name, "mode": mode.name(), "seed": seed, "backend": backend, "refill": cfg.refill, "steps": cfg.steps, "cube": cfg.cube,
                 "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "omega": cfg.omega, "signal": cfg.signal,
-                "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights,
+                "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights, "heldPerView": per_view(&score),
             }))?;
             save(&format!("{}_s{seed}", mode.name()), &r.mean)?;
             rows.push((mode, seed, m));

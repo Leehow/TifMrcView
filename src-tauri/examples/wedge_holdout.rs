@@ -125,7 +125,8 @@ fn main() -> Result<()> {
             Some(g) => format!("{f:.3} ({:+.3}±{:.3})", g[b].0, g[b].1),
             None => format!("{f:.3}"),
         }).collect();
-        println!("  {name:<24} {}", cols.join("  "));
+        let (mean, se) = score.wide_mean();
+        println!("  {name:<24} {}   {:?}: {mean:.3}±{se:.3} per view {:.3?}", cols.join("  "), quality::HELD_WIDE, score.wide_per_view());
         if base.is_none() {
             base = Some(score);
         }

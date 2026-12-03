@@ -782,6 +782,10 @@ mod tests {
         let (gain, se) = truth.better(&recon)[2];
         assert!(gain > 0.0 && se.is_finite(), "{gain} {se}");
         assert_eq!(truth.per_view(2).len(), held.len());
+        // The wide band sums it up per view, with the same order.
+        assert_eq!(truth.wide_per_view().len(), held.len());
+        assert!(truth.wide_mean().0 > recon.wide_mean().0 && recon.wide_mean().0 > noise.wide_mean().0, "{:?} {:?}", truth.wide_mean(), recon.wide_mean());
+        assert!(truth.wide_better(&recon).0 > 0.0);
         // And against the truth itself, inside the wedge of the kept tilts.
         let g = Geometry { beam: 2, tilt: 1, max_tilt: 39.0, min_tilt: Some(-60.0) };
         let mean: Vec<f32> = halves[0].iter().zip(&halves[1]).map(|(a, b)| 0.5 * (a + b)).collect();
