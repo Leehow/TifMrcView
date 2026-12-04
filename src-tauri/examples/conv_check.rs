@@ -13,10 +13,9 @@
 //! relative to the largest value of Burn's, "BAD" above 1e-3 (below slope 1,
 //! the output only: see `check`).
 use anyhow::Result;
-use burn::module::Param;
 use burn::nn::conv::{Conv3d, Conv3dConfig};
 use burn::nn::PaddingConfig3d;
-use burn::optim::{AdamConfig, GradientsParams, Optimizer};
+use burn::optim::{AdamConfig, GradientsParams};
 use burn::tensor::{Device, Distribution, Tensor};
 use tifmrcview_lib::conv_grad::{self, Op};
 use tifmrcview_lib::wedge::Net;
@@ -233,7 +232,6 @@ fn main() -> Result<()> {
         let grads = (y.clone() * r.clone().autodiff()).sum().backward();
         (read(y.inner()), read(x.grad(&grads).unwrap()))
     };
-    let _ = Param::<Tensor<5>>::uninitialized; // keep Param import warning-free if unused
     conv_grad::set_stock(true);
     let want = run(&stepped);
     conv_grad::set_stock(false);
