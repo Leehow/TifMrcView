@@ -249,6 +249,10 @@ name = "conv_bench"
 required-features = ["pro"]
 
 [[example]]
+name = "conv_check"
+required-features = ["pro"]
+
+[[example]]
 name = "wedge_prepare"
 required-features = ["pro"]
 
