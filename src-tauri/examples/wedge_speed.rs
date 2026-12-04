@@ -14,7 +14,10 @@
 //!
 //! TMV_SPEED_CUBE 48, TMV_SPEED_BASE 16, TMV_SPEED_LEVELS 3, TMV_SPEED_BATCH 4,
 //! TMV_SPEED_STEPS 100, TMV_SPEED_COUNT 120, TMV_SPEED_EQUI 0 (2: the
-//! ICECREAM-style steps instead), TMV_SPEED_ONLY host|card|network.
+//! ICECREAM-style steps instead), TMV_SPEED_ONLY host|card|network,
+//! TMV_SPEED_REFILL 0 (1: the pipeline's refill steps, `TrainConfig::refill`,
+//! on pairs of cubes: batch 4 is 2 pairs, 4 cubes through the network).
+//! With TMV_WEDGE_PROFILE=1 the training prints where a step's time goes.
 use anyhow::Result;
 use burn::optim::GradientsParams;
 use burn::tensor::{Tensor, TensorData};
@@ -50,7 +53,8 @@ fn main() -> Result<()> {
     let tilts: Vec<f32> = (-20..=20).map(|i| i as f32 * 3.0).collect();
     let g = wedge::Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: Some(-60.0) };
     let equi: f32 = env("TMV_SPEED_EQUI", 0.0);
-    let cfg = wedge::TrainConfig { cube, base, levels, batch, count: env("TMV_SPEED_COUNT", 120), iterations: 1, steps, equivariant: equi, ..Default::default() };
+    let refill = env("TMV_SPEED_REFILL", 0) == 1;
+    let cfg = wedge::TrainConfig { cube, base, levels, batch, count: env("TMV_SPEED_COUNT", 120), iterations: 1, steps, equivariant: equi, refill, ..Default::default() };
 
     let halves = |legacy_step: bool| -> Result<f64> {
         let t0 = Instant::now();

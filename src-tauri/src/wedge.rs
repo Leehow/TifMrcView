@@ -338,6 +338,61 @@ pub(crate) fn turn_dev(x: Tensor<5>, r: &Rot) -> Tensor<5> {
     x
 }
 
+/// Where a training step's time goes, with TMV_WEDGE_PROFILE=1: each part
+/// is closed by a wait for the card, so the parts add up to a step (and the
+/// step is slower than without). Printed at the end of a training stretch.
+mod profile {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    pub(super) const PARTS: [&str; 7] = ["cubes from the bank", "refill guess (forward, no gradients)", "noise and fill", "turn, cut the wedge, targets", "network forward and loss", "backward", "optimiser"];
+    static ON: AtomicU8 = AtomicU8::new(0);
+    static SUMS: Mutex<([f64; 7], usize)> = Mutex::new(([0.0; 7], 0));
+
+    pub(super) fn on() -> bool {
+        match ON.load(Ordering::Relaxed) {
+            0 => {
+                let on = std::env::var("TMV_WEDGE_PROFILE").is_ok_and(|v| v.trim() == "1");
+                ON.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+                on
+            }
+            v => v == 1,
+        }
+    }
+
+    /// Waits for `dev`, adds the time since `t` to part `i`, restarts `t`.
+    pub(super) fn lap(dev: &burn::tensor::Device, i: usize, t: &mut Instant) {
+        if on() {
+            let _ = dev.sync();
+            SUMS.lock().unwrap().0[i] += t.elapsed().as_secs_f64();
+            *t = Instant::now();
+        }
+    }
+
+    pub(super) fn step_done() {
+        if on() {
+            SUMS.lock().unwrap().1 += 1;
+        }
+    }
+
+    pub(super) fn report() {
+        if !on() {
+            return;
+        }
+        let mut g = SUMS.lock().unwrap();
+        let (sums, steps) = (g.0, g.1.max(1));
+        let total: f64 = sums.iter().sum();
+        eprintln!("wedge profile: {} steps, {:.1} ms a step", g.1, 1e3 * total / steps as f64);
+        for (name, v) in PARTS.iter().zip(sums) {
+            if v > 0.0 {
+                eprintln!("  {name:<40} {:7.2} ms  {:4.1}%", 1e3 * v / steps as f64, 100.0 * v / total.max(1e-12));
+            }
+        }
+        *g = ([0.0; 7], 0);
+    }
+}
+
 /// Most bytes of training cubes kept on one card (both halves together);
 /// more than that and each step uploads its cubes instead.
 const BANK_BYTES: usize = 1 << 30;
@@ -1262,6 +1317,7 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
         let mm = 2 * m;
         // The second half of the picks says which noise, turned how.
         let (picks, noise_picks) = picks.split_at(m);
+        let mut t = std::time::Instant::now();
         let x: Tensor<5> = match &pc.bank {
             Some(bank) => Tensor::cat((0..2).flat_map(|h| picks.iter().map(move |&(i, _)| bank[h].cube(i))).collect(), 0),
             None => {
@@ -1269,7 +1325,9 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
                 Tensor::<5>::from_data(TensorData::new(y, [mm, 1, n, n, n]), &devs[k])
             }
         };
+        profile::lap(&devs[k], 0, &mut t);
         let guess = net.valid().forward(x.clone());
+        profile::lap(&devs[k], 1, &mut t);
         // Noise of one half: what the halves disagree on; the guess has
         // less, and is topped up.
         let spread = |t: &Tensor<5>| (t.clone().narrow(0, 0, m) - t.clone().narrow(0, m, m)).reshape([m, n3]).var(1);
@@ -1277,11 +1335,15 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
         let noise = pc.noise.as_ref().expect("noise for the refill");
         let z = Tensor::cat((0..mm).map(|j| { let (i, r) = noise_picks[j % m]; turn_dev(noise.cube((i + j) % noise.len()), &rots_ref[r]) }).collect(), 0);
         let filled = fill(x.reshape([mm, n, n, n]), (guess + z * short).reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n]);
+        profile::lap(&devs[k], 2, &mut t);
         let turned = Tensor::cat((0..mm).map(|j| turn_dev(filled.clone().narrow(0, j, 1), &rots_ref[picks[j % m].1])).collect(), 0);
         let input = spectral_cut(turned.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n]);
         let target = Tensor::cat(vec![turned.clone().narrow(0, m, m), turned.narrow(0, 0, m)], 0);
         let w = Tensor::cat((0..mm).map(|j| pc.w_rot[picks[j % m].1].clone()).collect(), 0).autodiff();
-        spectral_error((net.forward(input.autodiff()) - target.autodiff()) * pc.taper.clone().repeat_dim(0, mm), &pc.c, &pc.s, w) / (mm as f32 * norm1)
+        profile::lap(&devs[k], 3, &mut t);
+        let loss = spectral_error((net.forward(input.autodiff()) - target.autodiff()) * pc.taper.clone().repeat_dim(0, mm), &pc.c, &pc.s, w) / (mm as f32 * norm1);
+        profile::lap(&devs[k], 4, &mut t);
+        loss
     };
     // Steps on cube pairs (both halves of each): the refill, else ICECREAM's.
     let pair_loss: &(dyn Fn(&Net, Vec<(usize, usize)>, usize) -> Tensor<1> + Sync) = if cfg.refill { &refill_loss } else { &equi_loss };
@@ -1296,10 +1358,13 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
     let lazy = cards == 1 && !legacy;
     // One card: the loss stays there until `settle`; several: each card's
     // share is read as it finishes (`step_grads`).
-    fn one<P>(net: &Net, part: P, loss: &dyn Fn(&Net, P, usize) -> Tensor<1>, pending: &mut Vec<Tensor<1>>) -> GradientsParams {
+    fn one<P>(net: &Net, part: P, loss: &dyn Fn(&Net, P, usize) -> Tensor<1>, pending: &mut Vec<Tensor<1>>, dev: &Device) -> GradientsParams {
         let l = loss(net, part, 0);
         pending.push(l.clone().inner());
-        GradientsParams::from_grads(l.backward(), net)
+        let mut t = std::time::Instant::now();
+        let g = GradientsParams::from_grads(l.backward(), net);
+        profile::lap(dev, 5, &mut t);
+        g
     }
     let last = span.end;
     'outer: for k_all in span {
@@ -1314,7 +1379,7 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
                 let extra = |rng: &mut Rng, m: usize| -> Vec<(usize, usize)> { if cfg.refill { (0..m).map(|_| (rng.below(1 << 16), rng.below(rots.len()))).collect() } else { vec![] } };
                 if lazy {
                     let noise = extra(&mut rng, picks.len());
-                    one(&net, [picks, noise].concat(), pair_loss, &mut pending)
+                    one(&net, [picks, noise].concat(), pair_loss, &mut pending, &devs[0])
                 } else {
                     let mut parts = vec![];
                     let mut at = 0;
@@ -1330,7 +1395,7 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
             } else {
                 let picks: Vec<(usize, usize, usize)> = (0..batch).map(|_| (rng.below(origins.len()), rng.below(rots.len()), rng.below(2))).collect();
                 if lazy {
-                    one(&net, picks, &step_loss, &mut pending)
+                    one(&net, picks, &step_loss, &mut pending, &devs[0])
                 } else {
                     let mut parts = vec![];
                     let mut at = 0;
@@ -1345,7 +1410,10 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
                 }
             };
             let lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * k_all as f64 / total.max(1) as f64).cos()));
+            let mut t = std::time::Instant::now();
             net = opt.step(lr, net, grads);
+            profile::lap(&devs[0], 6, &mut t);
+            profile::step_done();
             if step % 5 == 4 || step + 1 == cfg.steps || k_all + 1 == last {
                 settle(&mut pending, &mut loss_avg, &mut seen);
                 progress(Progress { iteration: it + 1, iterations: cfg.iterations, step: step + 1, steps: cfg.steps, loss: loss_avg });
@@ -1369,6 +1437,7 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
         }
     }
     settle(&mut pending, &mut loss_avg, &mut seen);
+    profile::report();
     let (val, made) = match best {
         Some((sc, at, v)) => (Some((sc, at)), v),
         None => (None, net.valid()),
