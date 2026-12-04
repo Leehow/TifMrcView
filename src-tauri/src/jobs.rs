@@ -104,6 +104,8 @@ pub fn begin(cmd: &str, args: &[String], input: Option<&str>) {
         "version": crate::cli::VERSION,
         "host": hostname(),
         "pid": std::process::id(),
+        "cpus": std::thread::available_parallelism().map_or(0, |n| n.get()),
+        "load": load(),
         "by": std::env::var("TMV_JOB_BY").unwrap_or_else(|_| "terminal".into()),
         "log": std::env::var("TMV_JOB_ID").ok().and_then(|i| log_path(&i)),
         "started": now_ms(),
@@ -189,7 +191,7 @@ pub fn progress(stage: &str, done: usize, total: usize) {
             if let Some(last) = steps.last_mut() {
                 last["seconds"] = json!(((t - last["at"].as_f64().unwrap_or(0.0)) * 10.0).round() / 10.0);
             }
-            steps.push(json!({"name": step, "at": t}));
+            steps.push(json!({"name": step, "at": t, "load": load()}));
             new_step = true;
         }
     }
@@ -225,6 +227,7 @@ pub fn finish(result: &Value) {
     c.record["result"] = result.clone();
     c.record["outputs"] = json!(outputs(result));
     c.record["seconds"] = json!(t);
+    c.record["loadEnd"] = json!(load());
     c.record["ended"] = json!(now_ms());
     c.record["updated"] = json!(now_ms());
     let _ = write_atomic(&c.path, &c.record);
@@ -247,6 +250,23 @@ pub fn outputs(result: &Value) -> Vec<String> {
     let mut out = Vec::new();
     walk(result, &mut out);
     out
+}
+
+/// The machine's 1-minute load average (runnable processes), so a time
+/// measured while other work ran on the machine can be told apart from one
+/// on an idle machine (`cpus` beside it). None where the system does not say.
+fn load() -> Option<f64> {
+    #[cfg(unix)]
+    {
+        let mut l = [0f64; 3];
+        // SAFETY: getloadavg writes at most the 3 values asked for.
+        let n = unsafe { libc::getloadavg(l.as_mut_ptr(), 3) };
+        (n >= 1).then(|| (l[0] * 100.0).round() / 100.0)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 fn hostname() -> String {
