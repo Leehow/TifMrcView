@@ -134,7 +134,48 @@ fn kernel(template: &[f32], n: usize, mask: &[f32], wedge: &[f32], r: &Mat, k: u
 /// As `search::search`, on `dev`. The template is an n³ cube (n even); the
 /// kernel is its middle, as wide as the mask.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn search(
+    dev: &Device,
+    v: &[f32],
+    dims: [usize; 3],
+    template: &[f32],
+    n: usize,
+    radius: f64,
+    tilts: [f64; 2],
+    turns: &[Mat],
+    allowed: Option<&[bool]>,
+    tick: &(dyn Fn(usize, usize) + Sync),
+) -> Result<Found> {
+    // Another program (or job) can hold the card's memory for a while: wait
+    // for it and search again rather than stop the run (never skip a step).
+    let mut waited = 0;
+    loop {
+        match crate::ctf_gpu::guarded(|| search_once(dev, v, dims, template, n, radius, tilts, turns, allowed, tick)) {
+            Ok(r) => return r,
+            Err(e) if waited < OOM_WAITS && out_of_memory(&format!("{e:#}")) => {
+                waited += 1;
+                eprintln!("template search: the GPU is out of memory ({e:#}); waiting a minute for it to free up ({waited}/{OOM_WAITS})");
+                for _ in 0..60 {
+                    check_cancel()?;
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// How many minutes a search waits for GPU memory before it gives up.
+const OOM_WAITS: usize = 240;
+
+fn out_of_memory(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("out of memory") || m.contains("out of device memory") || m.contains("outofmemory")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_once(
     dev: &Device,
     v: &[f32],
     dims: [usize; 3],
