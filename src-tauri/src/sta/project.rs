@@ -3656,6 +3656,12 @@ pub fn run_places(
     let mut spare: Option<super::refine::Aligned> = None;
     let mut final_voxel = voxel;
     let mut tilted_kept = false;
+    if fine {
+        // Say it when the tilt images cannot be used: the average then rests on the tomogram alone.
+        for s in sources.iter().filter(|s| s.series.is_none()) {
+            eprintln!("sta: {}: no tilt series or alignment found beside it, so the average is made from the tomogram only (not from the tilt images); give the tomogram that tmv tomo wrote, with its .tomo.json", s.path);
+        }
+    }
     if fine && sources.iter().all(|s| s.series.is_some()) {
         let n = (out.map.len() as f64).cbrt().round() as usize;
         match from_tilts(sources, &cuts, &out.poses, n, voxel, diameter_a, &sym, None, false, progress) {
