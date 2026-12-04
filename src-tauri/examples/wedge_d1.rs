@@ -182,7 +182,7 @@ fn measures(d: &Data, halves: [&[f32]; 2], input: Option<&quality::TiltScore>) -
     // (what the result says about the wedge) and some of those used (what
     // it kept of the measured signal).
     let cross = |h: &Held| -> Result<quality::TiltScore> {
-        let views = |k: usize| quality::HeldViews { views: &h.views[k], w: d.dims[0], h: d.dims[1], angles: &h.angles, z_offset: 0.0 };
+        let views = |k: usize| quality::HeldViews { views: &h.views[k], w: d.dims[0], h: d.dims[1], angles: &h.angles, z_offset: 0.0, y_slope: 0.0 };
         quality::score_halves(halves, d.dims, [&views(0), &views(1)])
     };
     let mut score = None;

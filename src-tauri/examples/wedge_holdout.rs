@@ -138,7 +138,7 @@ fn main() -> Result<()> {
     // (`quality::score_views`, shared with the pipeline and the D1 bench).
     let held_angles: Vec<f64> = held.iter().map(|&v| angles[v]).collect();
     let held_views: Vec<f32> = held.iter().flat_map(|&v| views[v * w * h..(v + 1) * w * h].iter().copied()).collect();
-    let measured = quality::HeldViews { views: &held_views, w, h, angles: &held_angles, z_offset: 0.0 };
+    let measured = quality::HeldViews { views: &held_views, w, h, angles: &held_angles, z_offset: 0.0, y_slope: 0.0 };
     println!("\nFRC with the measured left-out views (cycles/px bands {:?}); after ±: gain over WBP per view and its standard error:", quality::HELD_BANDS);
     let mut base: Option<quality::TiltScore> = None;
     for (name, vol) in &methods {

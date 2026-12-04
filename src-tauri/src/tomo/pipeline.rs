@@ -745,9 +745,22 @@ fn trust_of(c: &CheckData, out: [&[f32]; 2], shape: [usize; 3], steps: [usize; 2
         low_frc_restored,
         restored_low,
         steps,
-        confidence_map: None,
         line,
+        ..Default::default()
     })
+}
+
+/// Puts the check by place into `t` and its one number into the line.
+fn record_map(t: &mut super::dataset::WedgeTrust, m: &crate::wedge::TrustMap, path: String) {
+    let (free, seen) = (m.median(false), m.median(true));
+    t.confidence_map = Some(path);
+    t.map_side = m.side;
+    t.map_offset = m.offset;
+    t.map_corr = free.map(|(c, _)| c as f64);
+    t.map_corr_seen = seen.map(|(c, _)| c as f64);
+    if let Some((c, k)) = free.or(seen) {
+        t.line.push_str(&format!("；楔内自检 {c:.2}（{k} 块{}）", if free.is_some() { "未参加训练" } else { "，都参加过训练" }));
+    }
 }
 
 /// One tomogram: the IsoNet method with a σ1 pre-smooth (noise is not
@@ -787,6 +800,7 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
         }
     };
     let mut trust: Option<super::dataset::WedgeTrust> = None;
+    let mut map: Option<crate::wedge::TrustMap> = None;
     // With even/odd halves one network denoises and fills the wedge
     // (Noise2Noise across the halves); else the IsoNet method on the one.
     let trained = (|| -> Result<_> { Ok(match (&src.halves, req.single) {
@@ -819,11 +833,15 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
                         Ok(restore)
                     };
                     let check = crate::wedge::Check { even: &c.halves[0], odd: &c.halves[1], tilts: &c.tilts, score: &mut score };
-                    crate::wedge::train_halves_and_apply_on(dev, true, &a, &b, shape, &tilts, &cfg, Some(check), tick)?.0
+                    let (out, fit) = crate::wedge::train_halves_and_apply_on(dev, true, &a, &b, shape, &tilts, &cfg, Some(check), tick)?;
+                    map = fit.map;
+                    out
                 }
                 Err(reason) => {
                     trust = Some(super::dataset::WedgeTrust { line: format!("缺失楔补偿：未做留出倾转验证（{reason}）"), reason: Some(reason), restored_low: true, ..Default::default() });
-                    crate::wedge::train_halves_and_apply_on(dev, true, &a, &b, shape, &tilts, &cfg, None, tick)?.0
+                    let (out, fit) = crate::wedge::train_halves_and_apply_on(dev, true, &a, &b, shape, &tilts, &cfg, None, tick)?;
+                    map = fit.map;
+                    out
                 }
             };
             (out, shape, px, method)
@@ -845,6 +863,13 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
     crate::live::show_section("缺失楔补偿：中间层", &out, shape, shape[2] / 2, &[]);
     let path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_wedge", stem_suffix(&src.path, &d.stack)));
     output::write_mrc(&path, &out, shape, px, false)?;
+    if let (Some(m), Some(t)) = (map, trust.as_mut()) {
+        let map_path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_wedge_trust", stem_suffix(&src.path, &d.stack)));
+        // Boxes with nothing to compare hold 0: no evidence either way.
+        let values: Vec<f32> = m.corr.iter().map(|c| if c.is_finite() { *c } else { 0.0 }).collect();
+        output::write_mrc(&map_path, &values, m.boxes, px * m.side as f64, false)?;
+        record_map(t, &m, map_path);
+    }
     let note = trust.as_ref().map(|t| t.line.clone());
     d.add_tomogram(Tomogram { path: path.clone(), kind: "wedge".into(), method: method.into(), halves: None, trust, ..src });
     d.save()?;
@@ -1054,6 +1079,12 @@ mod wedge_acceptance {
         assert!(t.base_frc > 0.2 && t.used_base_frc > t.base_frc, "{t:?}");
         assert!(t.line.starts_with("缺失楔补偿：留出倾转验证 FRC ") && t.line.contains("（WBP "), "{}", t.line);
         assert_eq!(made.note.as_deref(), Some(t.line.as_str()));
+        // The check by place: one value per 16³ box, in an MRC beside the result.
+        let map = t.confidence_map.as_ref().expect("a map of the check by place");
+        let (values, dims, _) = load(map).unwrap();
+        assert_eq!((dims, t.map_side, t.map_offset), ([2, 2, 1], 16, [0, 0, 0]));
+        assert!(values.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)), "{values:?}");
+        assert!(t.map_corr.or(t.map_corr_seen).is_some() && t.line.contains("楔内自检"), "{t:?}");
         // Kept with the dataset.
         let again = Dataset::open(&d.stack, angles.len(), None).unwrap();
         assert_eq!(again.tomograms.last().unwrap().trust.as_ref().unwrap().line, t.line);

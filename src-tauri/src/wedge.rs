@@ -999,6 +999,10 @@ pub struct HalvesFit {
     /// Steps run, of `iterations × steps`.
     pub steps: usize,
     pub cards: usize,
+    /// Corners of the training cubes (side `TrainConfig::cube`).
+    pub origins: Vec<[isize; 3]>,
+    /// The check by place, made by `train_halves_and_apply_on`.
+    pub map: Option<TrustMap>,
 }
 
 /// Constant tensors of the halves training on one card.
@@ -1369,7 +1373,7 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
         Some((sc, at, v)) => (Some((sc, at)), v),
         None => (None, net.valid()),
     };
-    Ok((net, HalvesFit { net: made, loss: loss_avg, val, history, steps: ran, cards }))
+    Ok((net, HalvesFit { net: made, loss: loss_avg, val, history, steps: ran, cards, origins, map: None }))
 }
 
 /// `out` with its lowest measured frequencies (half power at |k| = `half`
@@ -1579,7 +1583,10 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
         Some((net, at)) => (Some(net), at),
         None => (None, 0),
     };
-    let fit = halves_stretch(&gpus.devs, &a, &b, &g, tilts, cfg, start, from..total, &mut progress)?.1;
+    let mut fit = halves_stretch(&gpus.devs, &a, &b, &g, tilts, cfg, start, from..total, &mut progress)?.1;
+    // Too small a tomogram for one box, or a cancelled map: the result
+    // goes on without it.
+    fit.map = trust_map(&gpus.devs[0], &fit.net, &a, &b, &g, tilts, cfg.cube, &fit.origins).ok().flatten();
     if all_cards && !split {
         gpus = crate::multi_gpu::gpus(dev);
     }
@@ -1616,6 +1623,123 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
 /// Half power (cycles/voxel) of the measured low frequencies taken from the
 /// data after the halves network ([`restore_low`]).
 pub const LOW_HALF: f32 = 0.04;
+
+// ---- Trust by place ----
+
+/// Band of the check by place, cycles/voxel: from where shapes show to
+/// where little but noise is left (as `quality::HELD_WIDE` for the views).
+pub const MAP_BAND: (f32, f32) = (0.05, 0.25);
+
+/// Rotations the check by place turns each box by.
+const MAP_TURNS: usize = 4;
+
+/// How well the network gives back, box by box, components the other half
+/// measured but its input was not shown (design §5.2): each box of one
+/// half is turned so that measured components fall in the series' wedge,
+/// the wedge is cut out, and the network's guess there is compared with
+/// the other half turned alike, on just those components. Where the
+/// specimen's structures come in many orientations this estimates how far
+/// the filled wedge is right at that place; a low value marks a place
+/// whose filling is not backed by data (a structure seen in one
+/// orientation only, or too little signal). Boxes mostly covered by
+/// training cubes may score high from training alone (`seen`).
+#[derive(Clone, Debug)]
+pub struct TrustMap {
+    /// Boxes along X, Y, Z.
+    pub boxes: [usize; 3],
+    /// Side of a box and the corner of the first, voxels.
+    pub side: usize,
+    pub offset: [usize; 3],
+    /// Per box, [z][y][x]: the correlation (−1…1) of the guess with the
+    /// other half's components; NaN where those were empty.
+    pub corr: Vec<f32>,
+    /// Per box: more than half of it inside some training cube.
+    pub seen: Vec<bool>,
+}
+
+impl TrustMap {
+    /// Median correlation over boxes the training did not cover (else all),
+    /// and how many boxes that is.
+    pub fn median(&self, seen: bool) -> Option<(f32, usize)> {
+        let mut v: Vec<f32> = self.corr.iter().zip(&self.seen).filter(|(c, &s)| c.is_finite() && s == seen).map(|(&c, _)| c).collect();
+        if v.is_empty() {
+            return None;
+        }
+        v.sort_by(f32::total_cmp);
+        Some((v[v.len() / 2], v.len()))
+    }
+}
+
+/// The check by place of `net` on the standardised halves `a`, `b`, in
+/// boxes of side `side` (the training cube); None when the tomogram is
+/// thinner than one box. Each box is scored both ways round (even → odd,
+/// odd → even) under `MAP_TURNS` rotations.
+#[allow(clippy::too_many_arguments)]
+pub fn trust_map(dev: &Device, net: &Net, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], side: usize, trained: &[[isize; 3]]) -> Result<Option<TrustMap>> {
+    let n = side;
+    if a.n != b.n || a.n.iter().any(|&d| d < n) || !n.is_multiple_of(net.align()) {
+        return Ok(None);
+    }
+    let boxes: [usize; 3] = std::array::from_fn(|k| a.n[k] / n);
+    let offset: [usize; 3] = std::array::from_fn(|k| (a.n[k] - boxes[k] * n) / 2);
+    let spectral = Spectral::new(n, g);
+    let keep = tilt_mask(n, g, tilts);
+    let all = rotations(g);
+    let turns: Vec<Rot> = (0..MAP_TURNS.min(all.len())).map(|i| all[i * all.len() / MAP_TURNS.min(all.len())]).collect();
+    let f = |i: usize| if i <= n / 2 { i as f32 } else { i as f32 - n as f32 };
+    // Per turn: the components scored, measured in the turned target, cut
+    // from the input, inside the band.
+    let picks: Vec<Vec<usize>> = turns.iter().map(|r| {
+        let target = turn_mask(&keep, n, r);
+        (0..n * n * n).filter(|&i| {
+            let radius = (f(i % n).powi(2) + f((i / n) % n).powi(2) + f(i / (n * n)).powi(2)).sqrt() / n as f32;
+            target[i] > 0.0 && keep[i] == 0.0 && (MAP_BAND.0..MAP_BAND.1).contains(&radius)
+        }).collect()
+    }).collect();
+    // No taper: it would spread measured components into the ones scored
+    // (an identity network, which guesses nothing there, scored −0.04).
+    let spectrum = |v: &[f32]| -> (Vec<f32>, Vec<f32>) {
+        let mut re = v.to_vec();
+        let mut im = vec![0f32; re.len()];
+        fft3(&spectral.fft, n, &mut re, &mut im, false);
+        (re, im)
+    };
+    let count = boxes[0] * boxes[1] * boxes[2];
+    let (mut corr, mut seen) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    let n3 = n * n * n;
+    for bz in 0..boxes[2] {
+        for by in 0..boxes[1] {
+            for bx in 0..boxes[0] {
+                if CANCEL.load(Ordering::SeqCst) {
+                    bail!("已取消");
+                }
+                let o = [offset[0] + bx * n, offset[1] + by * n, offset[2] + bz * n];
+                let corner = o.map(|v| v as isize);
+                let halves = [a.cube(corner, [n; 3]), b.cube(corner, [n; 3])];
+                // Inputs: each turn, each half, wedge cut out.
+                let jobs: Vec<(usize, usize)> = (0..turns.len()).flat_map(|t| (0..2).map(move |h| (t, h))).collect();
+                let inputs: Vec<Vec<f32>> = jobs.par_iter().map(|&(t, h)| spectral.filter(&turns[t].apply(&halves[h], n), &keep)).collect();
+                let x = Tensor::<5>::from_data(TensorData::new(inputs.concat(), [jobs.len(), 1, n, n, n]), dev);
+                let out: Vec<f32> = net.forward(x).into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let sums: Vec<[f64; 3]> = jobs.par_iter().enumerate().map(|(j, &(t, h))| {
+                    let (p_re, p_im) = spectrum(&out[j * n3..(j + 1) * n3]);
+                    let (q_re, q_im) = spectrum(&turns[t].apply(&halves[1 - h], n));
+                    picks[t].iter().fold([0f64; 3], |s, &i| {
+                        let (pr, pi, qr, qi) = (p_re[i] as f64, p_im[i] as f64, q_re[i] as f64, q_im[i] as f64);
+                        [s[0] + pr * qr + pi * qi, s[1] + pr * pr + pi * pi, s[2] + qr * qr + qi * qi]
+                    })
+                }).collect();
+                let s = sums.iter().fold([0f64; 3], |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
+                // Nothing guessed there (an identity network) scores 0, not
+                // the correlation of rounding errors.
+                corr.push(if s[2] <= 0.0 { f32::NAN } else if s[1] <= 1e-8 * s[2] { 0.0 } else { (s[0] / (s[1] * s[2]).sqrt()) as f32 });
+                let overlap = |t: &[isize; 3]| (0..3).map(|k| (t[k] + n as isize).min(corner[k] + n as isize) - t[k].max(corner[k])).map(|d| d.max(0) as f64).product::<f64>();
+                seen.push(trained.iter().any(|t| overlap(t) > 0.5 * n3 as f64));
+            }
+        }
+    }
+    Ok(Some(TrustMap { boxes, side: n, offset, corr, seen }))
+}
 
 // ---- Applying ----
 
@@ -2106,6 +2230,31 @@ mod tests {
         let cfg = TrainConfig { equivariant: 2.0, equi_from: 0.5, ..cfg };
         let out = train_halves_and_apply(&dev, &a, &b, truth.n, &tilts, &cfg, |_| {}).unwrap();
         assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    /// The check by place: one value per box; a network that guesses
+    /// nothing in the wedge (the untrained one is the identity) scores 0;
+    /// boxes inside a training cube are marked.
+    #[test]
+    fn trust_map_scores_each_box() {
+        let dev = Device::flex();
+        let n = 16;
+        let dims = [40, 36, 18];
+        let noise = |seed: u64| -> Vol { Vol { n: dims, v: crate::bigbuf::Buf::from_fn(dims.iter().product(), |i| { let h = (i as u64 ^ seed).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (h >> 40) as f32 / (1u64 << 24) as f32 - 0.5 }) } };
+        let (a, b) = (noise(5), noise(77));
+        let g = Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: None };
+        let tilts: Vec<f32> = (-20..=20).map(|i| i as f32 * 3.0).collect();
+        let net = Net::new(4, 2, &dev);
+        let m = trust_map(&dev, &net, &a, &b, &g, &tilts, n, &[[4, 2, 1], [100, 0, 0]]).unwrap().expect("a map");
+        assert_eq!((m.boxes, m.side, m.offset), ([2, 2, 1], 16, [4, 2, 1]));
+        assert_eq!(m.corr.len(), 4);
+        assert!(m.corr.iter().all(|c| c.abs() < 1e-3), "{:?}", m.corr);
+        assert_eq!(m.seen, vec![true, false, false, false]);
+        assert_eq!(m.median(true).map(|x| x.1), Some(1));
+        assert_eq!(m.median(false).map(|x| x.1), Some(3));
+        // Thinner than one box: no map.
+        let thin = Vol { n: [40, 36, 8], v: crate::bigbuf::Buf::zeros(40 * 36 * 8) };
+        assert!(trust_map(&dev, &net, &thin, &thin, &g, &tilts, n, &[]).unwrap().is_none());
     }
 
     /// The pipeline's training: each input's wedge refilled with the

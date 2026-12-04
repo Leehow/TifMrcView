@@ -136,9 +136,17 @@ pub struct WedgeTrust {
     pub restored_low: bool,
     /// Training steps done when the check was made, of how many.
     pub steps: [usize; 2],
-    /// Not made yet: a map of the trust by position (design §5.2, the
-    /// agreement on components cut out on purpose, by place).
+    /// The check by place (`wedge::trust_map`, design §5.2): an MRC of
+    /// one value per box, the correlation of the network's guess with
+    /// components the other half measured that its input lacked. Box k
+    /// along an axis covers voxels `map_offset + k·map_side` onward.
     pub confidence_map: Option<String>,
+    pub map_side: usize,
+    pub map_offset: [usize; 3],
+    /// Median of the map over boxes the training cubes did not cover, and
+    /// over those they did (which may score high from training alone).
+    pub map_corr: Option<f64>,
+    pub map_corr_seen: Option<f64>,
     /// The line shown to the user.
     pub line: String,
 }
