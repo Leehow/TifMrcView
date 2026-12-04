@@ -122,6 +122,10 @@ pub mod label_marks;
 #[cfg(feature = "pro")]
 pub mod jobs;
 
+/// The table of every tmv option and metric (tmv params).
+#[cfg(feature = "pro")]
+pub mod params;
+
 /// Agents driving the running app (tmv app, tmv mcp).
 #[cfg(feature = "pro")]
 pub mod app_control;
