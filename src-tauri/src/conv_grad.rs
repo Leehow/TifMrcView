@@ -35,6 +35,11 @@
 //! winner (`choices` lists them). Nothing is timed on the CPU of the unit
 //! tests: there the first form of each list runs.
 //!
+//! The CubeCL kernels of this module (the `kernel` weight gradient, the
+//! fused leaky ReLU and doubling) run only with TMV_CONV_KERNELS=1: on an
+//! RTX 5080 they gave wrong results. Every form timed on a GPU is checked
+//! against the first of its list before it can be kept (`TOLERANCE`).
+//!
 //! `TMV_CONV_GRAD=burn` (or `set_stock`) gives Burn's own backward pass back;
 //! `TMV_CONV_FWD`, `TMV_CONV_XGRAD`, `TMV_CONV_WGRAD` (or `force`) name one
 //! form for every layer. `examples/conv_bench.rs` times them all.
@@ -448,6 +453,22 @@ mod cube {
         Cube::float_empty(shape, &like.device, burn::tensor::FloatDType::F32)
     }
 
+    /// Whether this module's own CubeCL kernels run: only with
+    /// TMV_CONV_KERNELS=1. On an RTX 5080 (CUDA) they gave wrong results
+    /// and the training around them went wrong too, though they match on
+    /// CubeCL's CPU runtime; until that is understood, Burn's operations.
+    fn kernels() -> bool {
+        static ON: AtomicU8 = AtomicU8::new(0);
+        match ON.load(Ordering::Relaxed) {
+            0 => {
+                let on = std::env::var("TMV_CONV_KERNELS").is_ok_and(|v| v.trim() == "1");
+                ON.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+                on
+            }
+            v => v == 1,
+        }
+    }
+
     /// Sizes each element-wise kernel was checked at, and whether it is
     /// still used: on its first call at a size, its result is compared with
     /// the tensor operations' (`deviation`); one that differs is not used
@@ -485,7 +506,7 @@ mod cube {
             true
         }
         fn kernel_weight_grad(x: CubeTensor, grad: CubeTensor, weight: Shape, stride: usize, pad: usize) -> Option<CubeTensor> {
-            if x.dtype != DType::F32 || grad.dtype != DType::F32 {
+            if !kernels() || x.dtype != DType::F32 || grad.dtype != DType::F32 {
                 return None;
             }
             let [n, ci, d, h, w] = x.meta.shape().dims();
@@ -507,7 +528,7 @@ mod cube {
             Some(Cube::float_permute(sum, &[4, 3, 0, 1, 2]))
         }
         fn leaky(x: CubeTensor, slope: f32) -> CubeTensor {
-            if x.dtype != DType::F32 {
+            if !kernels() || x.dtype != DType::F32 {
                 return Cube::leaky_relu(x, slope.into());
             }
             let x = into_contiguous(x);
@@ -520,7 +541,7 @@ mod cube {
             }, || Cube::leaky_relu(x.clone(), slope.into()))
         }
         fn leaky_grad(y: CubeTensor, grad: CubeTensor, slope: f32) -> CubeTensor {
-            if y.dtype != DType::F32 || grad.dtype != DType::F32 {
+            if !kernels() || y.dtype != DType::F32 || grad.dtype != DType::F32 {
                 return leaky_grad_plain::<Cube>(y, grad, slope);
             }
             let (y, grad) = (into_contiguous(y), into_contiguous(grad));
@@ -533,7 +554,7 @@ mod cube {
             }, || leaky_grad_plain::<Cube>(y.clone(), grad.clone(), slope))
         }
         fn double(x: CubeTensor) -> CubeTensor {
-            if x.dtype != DType::F32 {
+            if !kernels() || x.dtype != DType::F32 {
                 return double_plain::<Cube>(x);
             }
             let [b, c, d, h, w] = x.meta.shape().dims();
@@ -546,7 +567,7 @@ mod cube {
             }, || double_plain::<Cube>(x.clone()))
         }
         fn halve(grad: CubeTensor) -> CubeTensor {
-            if grad.dtype != DType::F32 {
+            if !kernels() || grad.dtype != DType::F32 {
                 return halve_plain::<Cube>(grad);
             }
             let [b, c, d, h, w] = grad.meta.shape().dims();
@@ -1147,6 +1168,11 @@ mod tests {
     #[cfg(feature = "train-cpu")]
     #[test]
     fn kernels_match_on_cubecls_cpu() {
+        // The kernels are off unless asked for.
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var("TMV_CONV_KERNELS", "1")
+        };
         let (flex, cube) = (Device::flex(), Device::cpu());
         let normal = Distribution::Normal(0.0, 1.0);
         let read = |t: Tensor<5>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
