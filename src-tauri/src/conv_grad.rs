@@ -125,6 +125,9 @@ pub struct Choice {
     pub name: &'static str,
     pub ms: Vec<(&'static str, f64)>,
     pub bytes: usize,
+    /// Forms left out because their result differed from the first form's
+    /// (`TOLERANCE`), and by how much.
+    pub off: Vec<(&'static str, f64)>,
 }
 
 static CHOICES: Mutex<BTreeMap<String, Choice>> = Mutex::new(BTreeMap::new());
@@ -445,6 +448,38 @@ mod cube {
         Cube::float_empty(shape, &like.device, burn::tensor::FloatDType::F32)
     }
 
+    /// Sizes each element-wise kernel was checked at, and whether it is
+    /// still used: on its first call at a size, its result is compared with
+    /// the tensor operations' (`deviation`); one that differs is not used
+    /// again in this process.
+    static CHECKED: Mutex<BTreeMap<(&'static str, usize), bool>> = Mutex::new(BTreeMap::new());
+
+    fn checked(name: &'static str, len: usize, ours: impl FnOnce() -> CubeTensor, plain: impl FnOnce() -> CubeTensor) -> CubeTensor {
+        let known = {
+            let c = CHECKED.lock().unwrap();
+            if c.iter().any(|((n, _), ok)| *n == name && !ok) {
+                Some(false)
+            } else {
+                c.get(&(name, len)).copied()
+            }
+        };
+        match known {
+            Some(true) => ours(),
+            Some(false) => plain(),
+            None => {
+                let want = plain();
+                let got = ours();
+                let d = deviation::<Cube>(&want, &got);
+                let ok = d <= TOLERANCE;
+                if !ok {
+                    eprintln!("conv_grad: kernel {name} off by {d:.1e} at {len} values; the tensor operations are used instead");
+                }
+                CHECKED.lock().unwrap().insert((name, len), ok);
+                if ok { got } else { want }
+            }
+        }
+    }
+
     impl Algo for Cube {
         fn tunes() -> bool {
             true
@@ -476,20 +511,26 @@ mod cube {
                 return Cube::leaky_relu(x, slope.into());
             }
             let x = into_contiguous(x);
-            let out = fresh(&x, x.meta.shape().clone());
-            let (count, dim) = grid(out.meta.shape().num_elements());
-            tmv_leaky::launch(&x.client, count, dim, buffer(&x), buffer(&out), slope);
-            out
+            let len = x.meta.shape().num_elements();
+            checked("tmv_leaky", len, || {
+                let out = fresh(&x, x.meta.shape().clone());
+                let (count, dim) = grid(len);
+                tmv_leaky::launch(&x.client, count, dim, buffer(&x), buffer(&out), slope);
+                out
+            }, || Cube::leaky_relu(x.clone(), slope.into()))
         }
         fn leaky_grad(y: CubeTensor, grad: CubeTensor, slope: f32) -> CubeTensor {
             if y.dtype != DType::F32 || grad.dtype != DType::F32 {
                 return leaky_grad_plain::<Cube>(y, grad, slope);
             }
             let (y, grad) = (into_contiguous(y), into_contiguous(grad));
-            let out = fresh(&y, y.meta.shape().clone());
-            let (count, dim) = grid(out.meta.shape().num_elements());
-            tmv_leaky_grad::launch(&y.client, count, dim, buffer(&y), buffer(&grad), buffer(&out), slope);
-            out
+            let len = y.meta.shape().num_elements();
+            checked("tmv_leaky_grad", len, || {
+                let out = fresh(&y, y.meta.shape().clone());
+                let (count, dim) = grid(len);
+                tmv_leaky_grad::launch(&y.client, count, dim, buffer(&y), buffer(&grad), buffer(&out), slope);
+                out
+            }, || leaky_grad_plain::<Cube>(y.clone(), grad.clone(), slope))
         }
         fn double(x: CubeTensor) -> CubeTensor {
             if x.dtype != DType::F32 {
@@ -497,10 +538,12 @@ mod cube {
             }
             let [b, c, d, h, w] = x.meta.shape().dims();
             let x = into_contiguous(x);
-            let out = fresh(&x, Shape::new([b, c, 2 * d, 2 * h, 2 * w]));
-            let (count, dim) = grid(out.meta.shape().num_elements());
-            tmv_double::launch(&x.client, count, dim, buffer(&x), buffer(&out), d, h, w);
-            out
+            checked("tmv_double", b * c * d * h * w, || {
+                let out = fresh(&x, Shape::new([b, c, 2 * d, 2 * h, 2 * w]));
+                let (count, dim) = grid(out.meta.shape().num_elements());
+                tmv_double::launch(&x.client, count, dim, buffer(&x), buffer(&out), d, h, w);
+                out
+            }, || double_plain::<Cube>(x.clone()))
         }
         fn halve(grad: CubeTensor) -> CubeTensor {
             if grad.dtype != DType::F32 {
@@ -508,10 +551,12 @@ mod cube {
             }
             let [b, c, d, h, w] = grad.meta.shape().dims();
             let grad = into_contiguous(grad);
-            let out = fresh(&grad, Shape::new([b, c, d / 2, h / 2, w / 2]));
-            let (count, dim) = grid(out.meta.shape().num_elements());
-            tmv_halve::launch(&grad.client, count, dim, buffer(&grad), buffer(&out), d / 2, h / 2, w / 2);
-            out
+            checked("tmv_halve", b * c * d * h * w, || {
+                let out = fresh(&grad, Shape::new([b, c, d / 2, h / 2, w / 2]));
+                let (count, dim) = grid(out.meta.shape().num_elements());
+                tmv_halve::launch(&grad.client, count, dim, buffer(&grad), buffer(&out), d / 2, h / 2, w / 2);
+                out
+            }, || halve_plain::<Cube>(grad.clone()))
         }
         fn gemm_forward(x: CubeTensor, weight: CubeTensor, bias: Option<CubeTensor>, options: ConvOptions<3>) -> Option<CubeTensor> {
             if !has(&x) {
@@ -532,6 +577,43 @@ mod cube {
             conv_weight_backward::<3>(x, grad, weight, options, ConvStrategy::ImplicitGemm).ok()
         }
     }
+}
+
+/// Largest difference a form may have from the first form of its list
+/// (Burn's direct convolution, or forms made of it), relative to the
+/// largest value of that one's result. TF32-like matrix units land near
+/// 1e-4; a wrong kernel lands near 1.
+pub const TOLERANCE: f64 = 1e-3;
+
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    let mut f = std::pin::pin!(f);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// The one value of a one-element tensor, read back (NaN if it cannot be).
+fn scalar<B: Backend>(t: FloatTensor<B>) -> f64 {
+    block_on(B::float_into_data(t)).ok().and_then(|d| d.convert::<f32>().try_into_vec::<f32>().ok()).and_then(|v| v.first().copied()).map_or(f64::NAN, |v| v as f64)
+}
+
+/// How far `got` is from `want`: the largest difference over the largest
+/// value of `want`; infinite for another shape or values that are not
+/// finite (summed, so a NaN anywhere shows).
+fn deviation<B: Backend>(want: &FloatTensor<B>, got: &FloatTensor<B>) -> f64 {
+    if want.shape() != got.shape() {
+        return f64::INFINITY;
+    }
+    let diff = B::float_abs(B::float_sub(want.clone(), got.clone()));
+    let (worst, total, scale) = (scalar::<B>(B::float_max(diff.clone())), scalar::<B>(B::float_sum(diff)), scalar::<B>(B::float_max(B::float_abs(want.clone()))));
+    if !(worst.is_finite() && total.is_finite() && scale.is_finite()) {
+        return f64::INFINITY;
+    }
+    worst / scale.max(1e-30)
 }
 
 type Form<'a, B> = (&'static str, Box<dyn Fn() -> Option<FloatTensor<B>> + 'a>);
@@ -558,7 +640,9 @@ fn pick<B: Backend>(op: Op, tunes: bool, key: impl FnOnce() -> String, bytes: &d
         return named(name).unwrap_or_else(first);
     }
     let mut best: Option<(f64, &'static str, FloatTensor<B>)> = None;
-    let mut ms = vec![];
+    let (mut ms, mut off) = (vec![], vec![]);
+    // The first form's result: what the others must give too.
+    let mut want: Option<FloatTensor<B>> = None;
     for (name, f) in &forms {
         // Once to compile the kernel, then twice on the clock.
         if f().is_none() || B::sync(device).is_err() {
@@ -570,6 +654,17 @@ fn pick<B: Backend>(op: Op, tunes: bool, key: impl FnOnce() -> String, bytes: &d
             continue;
         }
         let took = t.elapsed().as_secs_f64() * 500.0;
+        match &want {
+            None => want = Some(out.clone()),
+            Some(w) => {
+                let d = deviation::<B>(w, &out);
+                if !(d <= TOLERANCE) {
+                    eprintln!("conv_grad: {name} left out for {}: off by {d:.1e}", key);
+                    off.push((*name, d));
+                    continue;
+                }
+            }
+        }
         ms.push((*name, took));
         if best.as_ref().is_none_or(|b| took < b.0) {
             best = Some((took, name, out));
@@ -577,7 +672,7 @@ fn pick<B: Backend>(op: Op, tunes: bool, key: impl FnOnce() -> String, bytes: &d
     }
     match best {
         Some((_, name, out)) => {
-            CHOICES.lock().unwrap().insert(key, Choice { name, ms, bytes: bytes(name) });
+            CHOICES.lock().unwrap().insert(key, Choice { name, ms, bytes: bytes(name), off });
             ran(name, out)
         }
         None => first(),
@@ -1092,22 +1187,27 @@ mod tests {
                     Some(one(1.0))
                 })),
                 ("missing", Box::new(|| None)),
+                // Fastest of all, but wrong: left out.
+                ("wrong", Box::new(|| Some(one(1.5)))),
                 ("fast", Box::new(|| {
                     calls.set(calls.get() + 1);
-                    Some(one(3.0))
+                    Some(one(1.0 + 1e-5))
                 })),
             ]
         };
         let key = || "test the_fastest_form_is_kept".to_string();
         // Not timed: the first form. Timed: each once to warm and twice on
-        // the clock, the fastest kept; afterwards only that one runs.
+        // the clock, checked against the first, the fastest kept;
+        // afterwards only that one runs.
         assert_eq!(read(pick::<Flex>(Op::Forward, false, key, &|_| 0, &device, forms())), 1.0);
-        assert_eq!(read(pick::<Flex>(Op::Forward, true, key, &|_| 7, &device, forms())), 3.0);
+        assert_eq!(read(pick::<Flex>(Op::Forward, true, key, &|_| 7, &device, forms())), 1.0 + 1e-5);
         assert_eq!(calls.get(), 3);
-        assert_eq!(read(pick::<Flex>(Op::Forward, true, key, &|_| 7, &device, forms())), 3.0);
+        assert_eq!(read(pick::<Flex>(Op::Forward, true, key, &|_| 7, &device, forms())), 1.0 + 1e-5);
         assert_eq!(calls.get(), 4);
         let kept = choices().into_iter().find(|(k, _)| *k == key()).unwrap().1;
         assert_eq!((kept.name, kept.bytes, kept.ms.len()), ("fast", 7, 2));
+        assert_eq!(kept.off.iter().map(|o| o.0).collect::<Vec<_>>(), vec!["wrong"]);
+        assert!((kept.off[0].1 - 0.5).abs() < 1e-6);
     }
 
     #[test]

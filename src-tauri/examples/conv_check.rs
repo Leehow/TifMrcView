@@ -12,6 +12,10 @@
 //! TMV_CHECK_SCALE 1 (spread of the inputs; large values show precision
 //! loss sooner). Prints one line per layer and form: the largest error of
 //! each result relative to the largest value of Burn's, "BAD" above 1e-3.
+//! A forced form runs unchecked; "auto" and the network show what training
+//! gets, where forms that disagree with the first of their list are left
+//! out (`conv_grad::TOLERANCE`) and so are element-wise kernels that
+//! disagree with the tensor operations.
 use anyhow::Result;
 use burn::nn::conv::{Conv3d, Conv3dConfig};
 use burn::nn::PaddingConfig3d;
@@ -135,7 +139,8 @@ fn main() -> Result<()> {
         println!("network round {round}: out {e0:.1e} xgrad {e1:.1e}{}", if e0.max(e1) > 1e-3 { "  BAD" } else { "" });
     }
     for (key, c) in conv_grad::choices() {
-        println!("  picked {:<10} for {key}", c.name);
+        let off: Vec<String> = c.off.iter().map(|(n, d)| format!("{n} {d:.1e}")).collect();
+        println!("  picked {:<10} for {key}{}", c.name, if off.is_empty() { String::new() } else { format!("  (left out: {})", off.join(", ")) });
     }
     println!("{bad} results off by more than 1e-3");
     Ok(())
