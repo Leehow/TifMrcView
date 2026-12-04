@@ -205,6 +205,42 @@ pub fn progress(stage: &str, done: usize, total: usize) {
     }
 }
 
+/// What step `step` (its name in `steps`: "第 k/N 步") found: one plain
+/// sentence for a person (`summary`, several joined by a new line) and the
+/// numbers for an agent (`metrics`, an object keyed by `id`). Also printed
+/// on stderr, so a terminal or log shows each step's finding as it ends.
+/// Nothing is recorded (or printed) outside a recorded job.
+pub fn note(step: &str, id: &str, summary: &str, metrics: &Value) {
+    let mut g = current().lock().unwrap();
+    let Some(c) = g.as_mut() else { return };
+    let t = (c.started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    apply_note(&mut c.record, step, id, summary, metrics, t);
+    c.record["updated"] = json!(now_ms());
+    let _ = write_atomic(&c.path, &c.record);
+    c.last_write = Instant::now();
+    drop(g);
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        eprint!("\r\x1b[2K");
+    }
+    eprintln!("{summary}");
+}
+
+fn apply_note(record: &mut Value, step: &str, id: &str, summary: &str, metrics: &Value, t: f64) {
+    let Some(steps) = record["steps"].as_array_mut() else { return };
+    if !steps.iter().any(|s| s["name"] == step) {
+        steps.push(json!({"name": step, "at": t}));
+    }
+    let s = steps.iter_mut().rev().find(|s| s["name"] == step).unwrap();
+    s["summary"] = match s["summary"].as_str() {
+        Some(old) if !old.is_empty() => json!(format!("{old}\n{summary}")),
+        _ => json!(summary),
+    };
+    if !s["metrics"].is_object() {
+        s["metrics"] = json!({});
+    }
+    s["metrics"][id] = metrics.clone();
+}
+
 /// Ends the record with the result the command printed (`ok` false: failed;
 /// `needsChoice`: waiting for the user's choice).
 pub fn finish(result: &Value) {
@@ -367,6 +403,10 @@ pub fn brief(v: &Value) -> Value {
             b.insert(k.into(), x.clone());
         }
     }
+    // What the newest step that has one found.
+    if let Some(t) = v["steps"].as_array().and_then(|s| s.iter().rev().find_map(|s| s["summary"].as_str())) {
+        b.insert("summary".into(), json!(t));
+    }
     if let Some(e) = v.pointer("/result/error") {
         b.insert("error".into(), e.clone());
     }
@@ -500,6 +540,25 @@ mod tests {
         assert!(!valid_id("../x"));
         assert!(!valid_id("a/b"));
         assert!(!valid_id(""));
+    }
+
+    #[test]
+    fn notes_join_the_step_they_belong_to_and_round_trip() {
+        let mut r = json!({"steps": [{"name": "第 1/5 步", "at": 0.0}, {"name": "第 3/5 步", "at": 4.0}]});
+        apply_note(&mut r, "第 3/5 步", "select", "精对齐：比较了 3 个候选", &json!({"sigma": 2.0}), 9.0);
+        apply_note(&mut r, "第 3/5 步", "level", "定位：厚度约 300", &json!({"thickness": 300}), 9.5);
+        apply_note(&mut r, "第 2/5 步", "ctf", "CTF：x", &json!({}), 5.0);
+        assert_eq!(r["steps"][1]["summary"], "精对齐：比较了 3 个候选\n定位：厚度约 300");
+        assert_eq!(r["steps"][1]["metrics"]["level"]["thickness"], 300);
+        assert_eq!(r["steps"][2]["name"], "第 2/5 步");
+        // A record survives writing and reading back.
+        let f = std::env::temp_dir().join(format!("tmv-note-{}.json", std::process::id()));
+        write_atomic(&f, &r).unwrap();
+        let back: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        assert_eq!(back, r);
+        let _ = std::fs::remove_file(f);
+        let b = brief(&back);
+        assert_eq!(b["summary"], "CTF：x");
     }
 
     #[test]

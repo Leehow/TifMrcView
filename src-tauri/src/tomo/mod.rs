@@ -13,6 +13,7 @@ pub mod deconv;
 pub mod export;
 pub mod geometry;
 pub mod model;
+pub mod notes;
 pub mod output;
 pub mod pipeline;
 pub mod quality;
