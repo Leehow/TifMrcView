@@ -1496,7 +1496,22 @@ pub trait ConvGrad: Backend {
     }
 }
 
+/// Without gradients (the refill's guess, applying the network, the check
+/// by place) the same forms as in training: the trait's defaults would be
+/// Burn's direct convolution and separate activation and doubling, two to
+/// three times slower on a 5080.
 impl ConvGrad for Cube {
+    fn conv3d_grad(x: FloatTensor<Self>, weight: FloatTensor<Self>, bias: FloatTensor<Self>, stride: usize, pad: usize, slope: f32) -> FloatTensor<Self> {
+        let y = forward::<Self>(x, weight, bias, stride, pad);
+        if slope == 1.0 {
+            y
+        } else {
+            <Self as Algo>::leaky(y, slope)
+        }
+    }
+    fn double3d(x: FloatTensor<Self>) -> FloatTensor<Self> {
+        <Self as Algo>::double(x)
+    }
     fn cat3d(a: FloatTensor<Self>, b: FloatTensor<Self>) -> FloatTensor<Self> {
         <Self as Algo>::cat_channels(a, b)
     }
@@ -1541,7 +1556,7 @@ impl<B: Algo, C: CheckpointStrategy> ConvGrad for Autodiff<B, C> {
                 let out = act(forward::<B>(xp.clone(), wp.clone(), bp, stride, pad));
                 prep.finish((xp, wp, (slope != 1.0).then(|| out.clone()), bias_shape, stride, pad, slope), out)
             }
-            OpsKind::UnTracked(prep) => prep.finish(act(B::conv3d(x.into_primitive(), weight.into_primitive(), Some(bias.into_primitive()), options(stride, pad)))),
+            OpsKind::UnTracked(prep) => prep.finish(act(forward::<B>(x.into_primitive(), weight.into_primitive(), bias.into_primitive(), stride, pad))),
         }
     }
 

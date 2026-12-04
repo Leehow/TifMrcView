@@ -18,6 +18,7 @@ use burn::nn::PaddingConfig3d;
 use burn::optim::GradientsParams;
 use burn::tensor::{Device, Distribution, Tensor};
 use tifmrcview_lib::conv_grad::{self, Op};
+use burn::module::Module;
 use tifmrcview_lib::wedge::Net;
 
 fn env<T: std::str::FromStr>(key: &str, default: T) -> T {
@@ -251,6 +252,16 @@ fn main() -> Result<()> {
             ""
         };
         println!("network round {round}: out {e0:.1e} xgrad {e1:.1e}{note}");
+    }
+    // Without gradients (the refill's guess, applying, the check by place):
+    // the network on the plain backend.
+    let valid = stepped.valid();
+    for round in 0..2 {
+        let e = rel(&want.0, &read(valid.forward(x.clone())));
+        if e > 1e-3 {
+            bad += 1;
+        }
+        println!("network, no gradients, round {round}: out {e:.1e}{}", if e > 1e-3 { "  BAD" } else { "" });
     }
     for (key, c) in conv_grad::choices() {
         let off: Vec<String> = c.off.iter().map(|(n, d)| format!("{n} {d:.1e}")).collect();
