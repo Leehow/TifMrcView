@@ -35,6 +35,18 @@ USAGE
   tmv tomo <tilt-series|.mdoc>   One-click cryo-ET reconstruction
         [--for display|sta|survey | --steps align,n2n,wedge,flat,binN] [--pixel Å]
                                  (--pixel is needed when the file does not say its pixel size)
+        [--patch 5x5:400] [--axis °] [--exclude 0,1,40|none]
+        [--ctf-res 30,5] [--defocus 5000,80000] [--bin N] [--thickness N]
+        [--z-offset N] [--method sart|sirt|wbp] [--iterations N] [--lambda x]
+        [--n2n-steps N]          Settings to use instead of the program's own
+                                 choice (for tuning; one series only). The
+                                 result's "settings" lists every value used,
+                                 given or chosen; "selection" the scores of the
+                                 cross-validated choices. --exclude gives ALL
+                                 views left out (sections from 0); a given
+                                 --patch or --exclude is not chosen again.
+                                 Ranges and defocus in Å; thickness and
+                                 z-offset in output voxels.
   tmv sta <tilt-series|tomogram> [MORE …]
                                  Subtomogram averaging: makes the cards, then STOPS
         [--pick N | --points marks.json | --marks marks.json [--size small|medium|large]
@@ -626,6 +638,66 @@ fn run(o: &Opts) -> Result<Value> {
     Ok(v)
 }
 
+/// The settings `tmv tomo` takes instead of choosing them (`auto::Tune`):
+/// for an agent tuning a run. Each is reported back, given or chosen, in the
+/// result's `settings`.
+fn tune_opts(o: &Opts) -> Result<crate::tomo::auto::Tune> {
+    use crate::tomo::{auto::Tune, recon::Method, track::PatchConfig};
+    fn pair(o: &Opts, key: &str) -> Result<Option<[f64; 2]>> {
+        o.get(key)
+            .map(|s| {
+                let v: Vec<f64> = s.split([',', ':']).map(|x| x.trim().parse::<f64>()).collect::<Result<_, _>>().ok().filter(|v: &Vec<f64>| v.len() == 2).with_context(|| format!("--{key} {s}: give two numbers, e.g. 30,5"))?;
+                Ok([v[0], v[1]])
+            })
+            .transpose()
+    }
+    fn whole(o: &Opts, key: &str) -> Result<Option<usize>> {
+        o.get(key).map(|s| s.parse::<usize>().ok().filter(|v| *v > 0).with_context(|| format!("--{key}: `{s}` is not a whole number above 0"))).transpose()
+    }
+    let patch = o
+        .get("patch")
+        .map(|s| {
+            // NXxNY:SIZE, e.g. 5x5:400
+            let bad = || format!("--patch {s}: give columns x rows : size in pixels, e.g. 5x5:400");
+            let (grid, size) = s.split_once(':').with_context(bad)?;
+            let (nx, ny) = grid.split_once(['x', 'X', '*']).with_context(bad)?;
+            let n = |t: &str| t.trim().parse::<usize>().ok().with_context(bad);
+            Ok::<_, anyhow::Error>(PatchConfig { nx: n(nx)?, ny: n(ny)?, size: n(size)? })
+        })
+        .transpose()?;
+    let exclude = o
+        .get("exclude")
+        .map(|s| match s.trim() {
+            "" | "none" => Ok(vec![]),
+            s => s.split(',').map(|z| z.trim().parse::<usize>().ok().with_context(|| format!("--exclude {s}: give section numbers from 0, e.g. 0,1,40 (none: use every view)"))).collect(),
+        })
+        .transpose()?;
+    let method = o
+        .get("method")
+        .map(|m| match m.to_ascii_lowercase().as_str() {
+            "wbp" => Ok(Method::Wbp),
+            "sirt" => Ok(Method::Sirt),
+            "sart" => Ok(Method::Sart),
+            _ => bail!("--method {m}: use wbp, sirt or sart"),
+        })
+        .transpose()?;
+    let real = |key: &str| -> Result<Option<f64>> { o.get(key).map(|s| s.parse::<f64>().ok().filter(|v| v.is_finite()).with_context(|| format!("--{key}: `{s}` is not a number"))).transpose() };
+    Ok(Tune {
+        patch,
+        axis: real("axis")?,
+        exclude,
+        ctf_res: pair(o, "ctf-res")?,
+        defocus: pair(o, "defocus")?,
+        bin: whole(o, "bin")?,
+        thickness: whole(o, "thickness")?,
+        z_offset: real("z-offset")?,
+        method,
+        iterations: whole(o, "iterations")?,
+        lambda: o.number("lambda")?.map(|v| v as f32),
+        n2n_steps: whole(o, "n2n-steps")?,
+    })
+}
+
 /// `tmv tomo`: motion correction (from an mdoc), then the one-click
 /// reconstruction of `tomo::auto` for the chosen purpose.
 fn tomo(o: &Opts) -> Result<Value> {
@@ -643,8 +715,12 @@ fn tomo(o: &Opts) -> Result<Value> {
         None => purpose,
     };
     let pixel = o.number("pixel")?;
+    let tune = tune_opts(o)?;
     let progress = Progress::new();
     let report = |s: &str, i: usize, n: usize| progress.report(s, i, n);
+    if !tune.is_empty() && Path::new(input).is_dir() {
+        bail!("settings such as --patch or --thickness are for one tilt series: give its stack or .mdoc, not a folder");
+    }
     // A folder: every tilt series in it, first the quick pass (movies,
     // a look at the views, alignment, a quick tomogram), then the
     // tomograms asked for of the series worth it.
@@ -689,7 +765,7 @@ fn tomo(o: &Opts) -> Result<Value> {
         eprintln!("note: no MemBrain-seg model set, membranes are skipped (tmv setup --membrane <file.ckpt>)");
     }
     let (dev, backend) = device();
-    let req = auto::AutoReq { pixel_a: pixel, purpose, fresh: o.flag("fresh"), membranes: o.flag("membranes") };
+    let req = auto::AutoReq { pixel_a: pixel, purpose, fresh: o.flag("fresh"), membranes: o.flag("membranes"), tune };
     let r = crate::ctf_gpu::guarded(|| auto::run(dev, &mut d, &req, &report))??;
     progress.done();
     let mut v = serde_json::to_value(&r)?;
@@ -1796,6 +1872,25 @@ mod tests {
 
     use super::*;
     use crate::sta::auto::{auto_pick, input_stamps, range_of, sta_label, stale, InputStamp, Plan};
+
+    #[test]
+    fn tuning_settings_parse_and_bad_ones_are_refused() {
+        use crate::tomo::{recon::Method, track::PatchConfig};
+        let args = |a: &[&str]| Opts::parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        let t = tune_opts(&args(&["--patch", "5x4:400", "--exclude", "0, 40", "--ctf-res=30,5", "--defocus", "5000:80000", "--thickness", "300", "--method", "SIRT", "--iterations", "8", "--lambda", "0.3", "--z-offset", "-12", "--n2n-steps", "3000", "--bin", "4", "--axis", "-85.5"])).unwrap();
+        assert_eq!(t.patch, Some(PatchConfig { nx: 5, ny: 4, size: 400 }));
+        assert_eq!(t.exclude, Some(vec![0, 40]));
+        assert_eq!(t.ctf_res, Some([30.0, 5.0]));
+        assert_eq!(t.defocus, Some([5000.0, 80000.0]));
+        assert_eq!((t.thickness, t.iterations, t.n2n_steps, t.bin), (Some(300), Some(8), Some(3000), Some(4)));
+        assert_eq!(t.method, Some(Method::Sirt));
+        assert_eq!((t.lambda, t.z_offset, t.axis), (Some(0.3), Some(-12.0), Some(-85.5)));
+        assert_eq!(tune_opts(&args(&["--exclude", "none"])).unwrap().exclude, Some(vec![]));
+        assert!(tune_opts(&args(&[])).unwrap().is_empty());
+        for bad in [["--patch", "5x5"], ["--exclude", "a"], ["--ctf-res", "30"], ["--method", "fbp"], ["--thickness", "0"]] {
+            assert!(tune_opts(&args(&bad)).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn options_parse() {

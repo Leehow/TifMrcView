@@ -150,6 +150,59 @@ pub struct AutoReq {
     /// picked the model). Not by default: it takes several times as long as
     /// everything before it, and has its own button.
     pub membranes: bool,
+    /// Settings given instead of the ones the program would choose: for an
+    /// agent tuning the run (command line and MCP only; the window has no
+    /// such knobs). Anything left out is chosen as usual.
+    pub tune: Tune,
+}
+
+/// Settings of a run that the program otherwise chooses itself. Each one
+/// given replaces that choice; the result's `settings` reports every value
+/// the run used, given or chosen, so the next try can change one of them.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Tune {
+    /// Patch tracking layout: the cross-validated choice of layout
+    /// (精对齐) is then skipped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch: Option<super::track::PatchConfig>,
+    /// Starting tilt-axis angle (°) for the alignment search.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis: Option<f64>,
+    /// The views (section numbers from 0) left out, all of them: the
+    /// program's own choice (unusable views, 精对齐's exclusions) is then
+    /// not made. Empty: every view is used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<Vec<usize>>,
+    /// CTF fit: lowest and highest resolution (Å) and defocus range (Å).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctf_res: Option<[f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defocus: Option<[f64; 2]>,
+    /// Output binning (any purpose).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bin: Option<usize>,
+    /// Tomogram thickness (output voxels) and depth offset of its centre.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thickness: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub z_offset: Option<f64>,
+    /// Reconstruction method, iterations and relaxation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<recon::Method>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iterations: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lambda: Option<f32>,
+    /// Noise2Noise training steps (display tomograms; STA's look tomogram).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n2n_steps: Option<usize>,
+}
+
+impl Tune {
+    pub fn is_empty(&self) -> bool {
+        *self == Tune::default()
+    }
 }
 
 #[derive(Serialize)]
@@ -181,6 +234,13 @@ pub struct AutoResult {
     pub thickness: usize,
     pub residual: f64,
     pub defocus_um: f64,
+    /// Every setting the run used, given (`tune`) or chosen: patch layout,
+    /// starting axis, views left out, CTF ranges, binning, thickness, depth
+    /// offset, reconstruction method, iterations, relaxation, N2N steps.
+    pub settings: Tune,
+    /// The settings that were given instead of chosen (empty: none).
+    #[serde(skip_serializing_if = "Tune::is_empty")]
+    pub tuned: Tune,
     pub ms: f64,
 }
 
@@ -224,8 +284,18 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     let sta = req.purpose == Purpose::Sta;
     let st = req.purpose.steps();
     let membranes = req.membranes && !sta && st.clear() && crate::membrane::model_path().is_some();
-    let bin = match st.bin.filter(|b| super::validate_bin(*b).is_ok()) {
-        Some(b) if req.purpose != Purpose::Survey && req.purpose != Purpose::Sta => b,
+    let tune = &req.tune;
+    if let Some(b) = tune.bin {
+        super::validate_bin(b)?;
+    }
+    if let Some(p) = tune.patch {
+        p.validate(w, h)?;
+    }
+    if let Some(z) = tune.exclude.as_ref().and_then(|e| e.iter().find(|z| **z >= img.info().size_z)) {
+        bail!("exclude: there is no view {z} (sections 0…{})", img.info().size_z - 1);
+    }
+    let bin = match tune.bin.or(st.bin).filter(|b| super::validate_bin(*b).is_ok()) {
+        Some(b) if tune.bin.is_some() || (req.purpose != Purpose::Survey && req.purpose != Purpose::Sta) => b,
         _ => output_bin(w, h, px, req.purpose.voxel()),
     };
     let halves = (sta || st.denoise || st.wedge) && d.even.is_some() && d.odd.is_some();
@@ -258,15 +328,28 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         d.alignment = None;
         d.ctf = None;
     }
+    // A given CTF range or patch layout: the saved fit or tracks were made
+    // with other ones (or the program's), so they are made again.
+    if tune.ctf_res.is_some() || tune.defocus.is_some() {
+        d.ctf = None;
+    }
+    if tune.patch.is_some_and(|p| d.alignment.as_ref().is_none_or(|a| a.patch != p)) || tune.axis.is_some() {
+        d.alignment = None;
+    }
+    let [res_low_a, res_high_a] = tune.ctf_res.unwrap_or([30.0, (2.5 * px).max(5.0)]);
+    let [df_min_a, df_max_a] = tune.defocus.unwrap_or([5000.0, 80000.0]);
+    if !(res_low_a > res_high_a && res_high_a > 0.0 && df_max_a > df_min_a && df_min_a >= 0.0) {
+        bail!("ctf-res must be low > high > 0 Å and defocus min < max (Å)");
+    }
     let params = crate::ctf::Params {
         voltage_kv: d.optics.kv,
         cs_mm: d.optics.cs_mm,
         amp_contrast: d.optics.amplitude,
         pixel_a: px,
-        res_low_a: 30.0,
-        res_high_a: (2.5 * px).max(5.0),
-        df_min_a: 5000.0,
-        df_max_a: 80000.0,
+        res_low_a,
+        res_high_a,
+        df_min_a,
+        df_max_a,
         max_astig_a: 2000.0,
         phase: false,
         backend: None,
@@ -279,7 +362,15 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     }
     // The views left out before anything is measured on them: the ones
     // that show nothing usable, and the user's own choice.
-    let out = super::triage::excluded(d);
+    let out = match &tune.exclude {
+        Some(e) => {
+            let mut e = e.clone();
+            e.sort_unstable();
+            e.dedup();
+            e
+        }
+        None => super::triage::excluded(d),
+    };
     if d.angles.len() - out.len() < 3 {
         bail!("能用的图不到三张，无法重构");
     }
@@ -306,11 +397,11 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     if fresh_alignment {
         d.fine_aligned = None;
     }
-    let align_req = super::AlignReq { token: 0, c: 0, t: 0, angles: d.angles.clone(), start: None, step: None, axis: d.axis_hint, bin: 0, sweep: true, patch: None, excluded: out, groups: None, previous: None };
+    let align_req = super::AlignReq { token: 0, c: 0, t: 0, angles: d.angles.clone(), start: None, step: None, axis: tune.axis.or(d.axis_hint), bin: 0, sweep: true, patch: tune.patch, excluded: out, groups: None, previous: None };
     match (d.alignment.is_none(), d.ctf.is_none()) {
         // With the acquisition's axis known, the CTF does not wait for the
         // alignment: both run at once (the CTF on a copy of the dataset).
-        (true, true) if d.axis_hint.is_some() => {
+        (true, true) if d.axis_hint.is_some() || tune.axis.is_some() => {
             let mut copy = d.clone();
             let (a, c) = std::thread::scope(|s| {
                 let c = s.spawn(|| pipeline::ctf(&mut copy, &params, 512, &stage(2)));
@@ -343,20 +434,25 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         done.push("精对齐".to_string());
     } else if st.fine_align {
         done.push("精对齐".to_string());
-        let (chosen, batches) = super::select::choose_patches(&img, d, d.alignment.as_ref().unwrap(), &stage(3))?;
-        if batches.iter().any(|b| b.kept.is_some()) {
-            d.alignment = Some(chosen);
-            moved = true;
-            d.save()?;
+        // A layout or set of views given by the caller is not chosen again.
+        if tune.patch.is_none() {
+            let (chosen, batches) = super::select::choose_patches(&img, d, d.alignment.as_ref().unwrap(), &stage(3))?;
+            if batches.iter().any(|b| b.kept.is_some()) {
+                d.alignment = Some(chosen);
+                moved = true;
+                d.save()?;
+            }
+            selection.extend(batches);
         }
-        selection.extend(batches);
-        let (picked, batches) = super::select::exclude_views(&img, d, d.alignment.as_ref().unwrap(), &stage(3))?;
-        if batches.iter().any(|b| b.kept.is_some()) {
-            d.alignment = Some(picked);
-            moved = true;
-            d.save()?;
+        if tune.exclude.is_none() {
+            let (picked, batches) = super::select::exclude_views(&img, d, d.alignment.as_ref().unwrap(), &stage(3))?;
+            if batches.iter().any(|b| b.kept.is_some()) {
+                d.alignment = Some(picked);
+                moved = true;
+                d.save()?;
+            }
+            selection.extend(batches);
         }
-        selection.extend(batches);
         // Views this left out are the program's choice like the others:
         // shown to the user, who may take them back.
         let mut noted = false;
@@ -418,8 +514,17 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         moved = true;
         d.save()?;
     }
-    let thickness = place.thickness;
-    let params = recon::Params { thickness, method: recon::Method::Sart, iterations: 3, lambda: 0.5, z_offset: place.z_offset, y_slope: place.y_slope, ..Default::default() };
+    let thickness = tune.thickness.unwrap_or(place.thickness);
+    if !(8..=4096).contains(&thickness) {
+        bail!("thickness {thickness}: use 8…4096 output voxels");
+    }
+    let z_offset = tune.z_offset.unwrap_or(place.z_offset);
+    let (method, iterations, lambda) = (tune.method.unwrap_or(recon::Method::Sart), tune.iterations.unwrap_or(3).clamp(1, 200), tune.lambda.unwrap_or(0.5));
+    if !(lambda > 0.0 && lambda <= 2.0) {
+        bail!("lambda {lambda}: use a value in (0, 2]");
+    }
+    let n2n_steps = tune.n2n_steps.unwrap_or(1000).clamp(10, 100_000);
+    let params = recon::Params { thickness, method, iterations, lambda, z_offset, y_slope: place.y_slope, ..Default::default() };
     let step = pipeline::ReconStep { bin, params, halves, phase_flip: true, ctf_3d: false, label: None };
     let made = pipeline::reconstruct(d, &step, &stage(4))?;
     let raw = made.paths[0].clone();
@@ -430,7 +535,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     if req.purpose == Purpose::Sta {
         check_cancel()?;
         let (s5, s6, s7) = (stage(5), stage(6), stage(7));
-        look = clear_companion(dev, d, &step, &raw, [&s5, &s6, &s7])?;
+        look = clear_companion(dev, d, &step, &raw, n2n_steps, [&s5, &s6, &s7])?;
     }
     let mut path = raw.clone();
     let mut relion = None;
@@ -441,7 +546,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         if n2n {
             check_cancel()?;
             k += 1;
-            path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(path), steps: 1000 }, &stage(k))?.paths.remove(0);
+            path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(path), steps: n2n_steps }, &stage(k))?.paths.remove(0);
             done.push("N2N 降噪".to_string());
         }
         check_cancel()?;
@@ -466,7 +571,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
                         // Denoising was left to the wedge step: done now instead.
                         if st.denoise && wedge_denoises {
                             check_cancel()?;
-                            path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(raw.clone()), steps: 1000 }, &stage(k))?.paths.remove(0);
+                            path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(raw.clone()), steps: n2n_steps }, &stage(k))?.paths.remove(0);
                             path = pipeline::deconvolve(d, Some(&path), &stage(k))?.paths.remove(0);
                             done.push("N2N 降噪".to_string());
                         }
@@ -511,7 +616,22 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     let mut heard = heard.into_inner().unwrap();
     heard.sort_by_key(|e| e.0);
     let timings = heard.iter().map(|e| (e.1.clone(), e.3.duration_since(e.2).as_secs_f64())).collect();
-    Ok(AutoResult { path, raw, look, relion, labels, note, done, timings, selection, levelled: [tilt_offset, place.y_slope.atan().to_degrees()], bin, thickness, residual: a.residual, defocus_um: sorted[sorted.len() / 2] / 1e4, ms: now.elapsed().as_secs_f64() * 1e3 })
+    let used = d.alignment.as_ref().unwrap_or(&a);
+    let settings = Tune {
+        patch: Some(used.patch),
+        axis: Some(used.axis),
+        exclude: Some(out_now(d)),
+        ctf_res: Some([res_low_a, res_high_a]),
+        defocus: Some([df_min_a, df_max_a]),
+        bin: Some(bin),
+        thickness: Some(thickness),
+        z_offset: Some(z_offset),
+        method: Some(method),
+        iterations: Some(iterations),
+        lambda: Some(lambda),
+        n2n_steps: Some(n2n_steps),
+    };
+    Ok(AutoResult { path, raw, look, relion, labels, note, done, timings, selection, levelled: [tilt_offset, place.y_slope.atan().to_degrees()], bin, thickness, residual: a.residual, defocus_um: sorted[sorted.len() / 2] / 1e4, settings, tuned: tune.clone(), ms: now.elapsed().as_secs_f64() * 1e3 })
 }
 
 /// The tag in the file names of the look tomogram and what is made from it
@@ -571,11 +691,12 @@ fn clear_companion(
     d: &mut Dataset,
     raw_step: &pipeline::ReconStep,
     raw: &str,
+    n2n_steps: usize,
     progress: [pipeline::Progress; 3],
 ) -> Result<Option<Look>> {
     let Some((made, mut look)) = reconstruct_look(d, raw_step, progress[0])? else { return Ok(None) };
     check_cancel()?;
-    let path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(made), steps: 1000 }, progress[1])?.paths.remove(0);
+    let path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(made), steps: n2n_steps }, progress[1])?.paths.remove(0);
     check_cancel()?;
     look.path = pipeline::deconvolve(d, Some(&path), progress[2])?.paths.remove(0);
     attach_look(d, raw, &look)?;

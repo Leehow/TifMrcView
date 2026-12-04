@@ -77,6 +77,7 @@ ssh HOST 'cd ~/tmv-jobs/NAME && nohup ~/.local/bin/tmv COMMAND INPUT [OPTIONS] >
 | … for subtomogram averaging | `tmv tomo ts.mrc --for sta` (adds a RELION 5 folder and a clear `"look"` tomogram) |
 | … just a quick look | `tmv tomo ts.mrc --for survey` |
 | … only some processing steps | `tmv tomo ts.mrc --steps align,n2n,wedge,flat` (any of them; `none` = fast: about 18 Å voxels, 9 Å once align/n2n/wedge is asked for; add `bin1`…`bin16` to choose the binning yourself) |
+| … tune one series (an agent trying settings) | `tmv tomo ts.mrc --for sta --patch 5x5:400 --exclude 0,40 --thickness 300 --method sart --iterations 5 …` — see "Tuning a reconstruction" below |
 | Average a particle from tomograms (subtomogram averaging) | `tmv sta ts.mrc` or `tmv sta ts_sart3_b2_flip.mrc [more.mrc …]` makes the cards and stops; the user chooses, then `--pick N` (step 5) |
 | Membranes, vesicles, microtubules of a tomogram | `tmv membranes tomo.mrc` |
 | Single-particle reconstruction | `tmv spa FOLDER` (see step 5) |
@@ -115,6 +116,28 @@ Follow progress: `ssh HOST 'tail -n 5 ~/tmv-jobs/NAME/tmv.log'`. Check every
 few minutes, more rarely for long jobs; `pgrep -f "tmv "` tells whether it is
 still running. A second tmv job on the same GPU waits for the first to finish
 by itself (two at once run out of GPU memory); it says so in its log.
+
+
+## Tuning a reconstruction
+
+Normally the program chooses every setting itself, judging each choice by
+how well a tomogram without some views predicts those views. To try other
+settings on one tilt series (not a folder), give them to `tmv tomo`; anything
+not given is still chosen as usual:
+
+- `--patch 5x5:400` patch-tracking layout (columns x rows : size in pixels)
+- `--axis °` starting tilt-axis angle
+- `--exclude 0,1,40` ALL views left out (section numbers from 0); `none` uses every view
+- `--ctf-res 30,5` and `--defocus 5000,80000` CTF fit range and defocus search (Å)
+- `--bin N`, `--thickness N`, `--z-offset N` (output voxels)
+- `--method sart|sirt|wbp`, `--iterations N`, `--lambda x`
+- `--n2n-steps N` Noise2Noise training steps
+
+The result's `"settings"` lists every value the run used (given or chosen),
+`"tuned"` the ones that were given, `"selection"` the scores of the program's
+cross-validated choices, plus `"residual"`, `"thickness"` and `"timings"`;
+the job record (`tmv jobs --id ID`) keeps the command line. Change one setting
+per try and compare. Settings that change the alignment or CTF make them again.
 
 ## 5. Read the result
 
