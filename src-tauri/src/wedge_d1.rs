@@ -1083,7 +1083,7 @@ mod tests {
         let pick = |src: &[f32]| -> Vec<f32> { held.iter().flat_map(|&v| src[v * n * n..(v + 1) * n * n].iter().copied()).collect() };
         let (even, odd, clean) = (pick(&ph.views[0]), pick(&ph.views[1]), pick(&ph.clean));
         fn views<'a>(v: &'a [f32], angles: &'a [f64], n: usize) -> quality::HeldViews<'a> {
-            quality::HeldViews { views: v, w: n, h: n, angles, z_offset: 0.0 }
+            quality::HeldViews { views: v, w: n, h: n, angles, z_offset: 0.0, y_slope: 0.0 }
         }
         // The truth projects onto its own clean views.
         let exact = quality::score_views(&ph.truth, [n; 3], &views(&clean, &angles, n)).unwrap();

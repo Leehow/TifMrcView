@@ -183,6 +183,36 @@ pub struct HeldViews<'a> {
     pub angles: &'a [f64],
     /// Where the volume's middle section lies from the tilt axis, sections.
     pub z_offset: f64,
+    /// The volume's slope along Y (`recon::Params::y_slope`), 0 for none.
+    pub y_slope: f64,
+}
+
+/// Rows of a tomogram made with a slope along Y (`recon::Params::y_slope`):
+/// the margin at each side of the level volume, thicker by both, that its
+/// rows were cut from, and each row's first section in that volume.
+pub fn slope_rows(h: usize, y_slope: f64) -> (usize, Vec<isize>) {
+    let half = (y_slope.abs() * h.saturating_sub(1) as f64 / 2.0).ceil() as usize;
+    let centre = (h as f64 - 1.0) / 2.0;
+    (half, (0..h).map(|y| half as isize + (y_slope * (y as f64 - centre)).round() as isize).collect())
+}
+
+/// A tomogram [z][y][x] made with `y_slope` put back into the level volume
+/// its rows were cut from (zero where no row reaches), and that volume's
+/// thickness: what projects like the measured views.
+pub fn unslope(vol: &[f32], w: usize, h: usize, z: usize, y_slope: f64) -> (Vec<f32>, usize) {
+    let (half, start) = slope_rows(h, y_slope);
+    let deep = z + 2 * half;
+    let mut out = vec![0f32; w * h * deep];
+    for (y, &s) in start.iter().enumerate() {
+        for k in 0..z {
+            let d = k as isize + s;
+            if (0..deep as isize).contains(&d) {
+                let dst = (d as usize * h + y) * w;
+                out[dst..dst + w].copy_from_slice(&vol[(k * h + y) * w..(k * h + y + 1) * w]);
+            }
+        }
+    }
+    (out, deep)
 }
 
 /// How a volume's projections agree with measured views: per view and band
@@ -294,6 +324,8 @@ pub fn score_views(vol: &[f32], dims: [usize; 3], held: &HeldViews) -> anyhow::R
         v.iter().map(|x| x - mean).collect()
     };
     let f = |i: usize| crate::motion::sum::freq(i, side) / side as f64;
+    let level = (held.y_slope != 0.0).then(|| unslope(vol, w, h, z, held.y_slope));
+    let (vol, z) = level.as_ref().map_or((vol, z), |(v, d)| (&v[..], *d));
     let mut out = TiltScore { angles: held.angles.to_vec(), sums: vec![], wide: vec![] };
     for (k, &theta) in held.angles.iter().enumerate() {
         let proj = project(vol, w, h, z, theta, held.z_offset)?;

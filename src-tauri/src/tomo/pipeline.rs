@@ -152,6 +152,7 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
             halves: None,
             look: None,
             z_offset: (req.params.y_slope == 0.0).then_some(req.params.z_offset),
+            sloped: (req.params.y_slope != 0.0).then_some([req.params.z_offset, req.params.y_slope]),
             trust: None,
         });
     }
@@ -257,12 +258,10 @@ fn sheared(
     progress: &(dyn Fn(&str, usize, usize) + Sync),
 ) -> Result<String> {
     let p = how.params;
-    let span = p.y_slope.abs() * (h - 1) as f64 / 2.0;
-    let half = span.ceil() as usize;
+    let (half, starts) = super::quality::slope_rows(h, p.y_slope);
     let params = recon::Params { thickness: p.thickness + 2 * half, y_slope: 0.0, ..p.clone() };
     let inner = Build { alignment: how.alignment, bin: how.bin, params: &params, ctf: how.ctf, ctf_3d: how.ctf_3d };
-    let centre = (h as f64 - 1.0) / 2.0;
-    let start = |y: usize| half as isize + (p.y_slope * (y as f64 - centre)).round() as isize;
+    let start = |y: usize| starts[y];
     let t = p.thickness as isize;
     build(&inner, stack, w, h, angles, &mut |y0, n, z0, nz, block| {
         for r in 0..n {
@@ -627,6 +626,7 @@ struct CheckData {
     w: usize,
     h: usize,
     z_offset: f64,
+    y_slope: f64,
     /// What the halves were reconstructed with.
     base: String,
 }
@@ -638,7 +638,11 @@ struct CheckData {
 /// the check cannot be made for this tomogram.
 fn check_data(d: &Dataset, src: &Tomogram, shape: [usize; 3], progress: Progress) -> Result<std::result::Result<CheckData, String>> {
     let (Some(even), Some(odd)) = (&d.even, &d.odd) else { return Ok(Err("没有奇偶帧半叠层".into())) };
-    let Some(z_offset) = src.z_offset else { return Ok(Err("断层沿 Y 做过倾斜展平，不能投影回倾转图像".into())) };
+    let (z_offset, y_slope) = match (src.z_offset, src.sloped) {
+        (Some(z), _) => (z, 0.0),
+        (None, Some([z, slope])) => (z, slope),
+        _ => return Ok(Err("断层的深度位置没有记下，不能投影回倾转图像".into())),
+    };
     let Some(a) = d.alignment.as_ref() else { return Ok(Err("没有对齐".into())) };
     // Positions among the views used, by tilt.
     let kept: Vec<usize> = (0..a.views.len()).filter(|&i| !a.views[i].excluded).collect();
@@ -660,7 +664,7 @@ fn check_data(d: &Dataset, src: &Tomogram, shape: [usize; 3], progress: Progress
     }
     let angle = |j: usize| a.views[kept[j]].refined();
     let sart = src.method.starts_with("sart");
-    let params = recon::Params { thickness: src.thickness, z_offset, ..if sart { recon::Params { method: recon::Method::Sart, iterations: 3, lambda: 0.5, ..Default::default() } } else { Default::default() } };
+    let params = recon::Params { thickness: src.thickness, z_offset, y_slope, ..if sart { recon::Params { method: recon::Method::Sart, iterations: 3, lambda: 0.5, ..Default::default() } } else { Default::default() } };
     let (mut halves, mut held_views, mut used_views, mut size) = (vec![], vec![], vec![], (0, 0));
     for (k, path) in [even, odd].into_iter().enumerate() {
         check_cancel()?;
@@ -695,6 +699,7 @@ fn check_data(d: &Dataset, src: &Tomogram, shape: [usize; 3], progress: Progress
         w: size.0,
         h: size.1,
         z_offset,
+        y_slope,
         base: if sart { "SART" } else { "WBP" }.into(),
     }))
 }
@@ -705,7 +710,7 @@ fn check_data(d: &Dataset, src: &Tomogram, shape: [usize; 3], progress: Progress
 fn trust_of(c: &CheckData, out: [&[f32]; 2], shape: [usize; 3], steps: [usize; 2]) -> Result<super::dataset::WedgeTrust> {
     use super::quality::{score_halves, HeldViews};
     fn views<'a>(c: &CheckData, b: &'a KeptBack, k: usize) -> HeldViews<'a> {
-        HeldViews { views: &b.views[k], w: c.w, h: c.h, angles: &b.angles, z_offset: c.z_offset }
+        HeldViews { views: &b.views[k], w: c.w, h: c.h, angles: &b.angles, z_offset: c.z_offset, y_slope: c.y_slope }
     }
     let cross = |vols: [&[f32]; 2], b: &KeptBack| score_halves(vols, shape, [&views(c, b, 0), &views(c, b, 1)]);
     let base = [&c.halves[0][..], &c.halves[1][..]];
@@ -888,7 +893,7 @@ mod layout {
         // An unlisted existing file is kept: the next gets _2; a listed one is replaced.
         std::fs::write(&full, b"x").unwrap();
         assert_eq!(output_path(&d, TOMOGRAMS, "wbp_b4"), dir.path().join("2_tomograms/ts_wbp_b4_2.mrc").to_string_lossy());
-        d.tomograms.push(Tomogram { path: full.clone(), kind: "full".into(), bin: 4, thickness: 1, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, trust: None });
+        d.tomograms.push(Tomogram { path: full.clone(), kind: "full".into(), bin: 4, thickness: 1, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None });
         assert_eq!(output_path(&d, TOMOGRAMS, "wbp_b4"), full);
     }
 
@@ -957,6 +962,44 @@ mod wedge_acceptance {
             assert!(saved.halves.is_none());
             let restored = Dataset::open(&d.stack, 5, None).unwrap();
             assert_eq!(restored.tomograms.last().unwrap().path, made.paths[0]);
+        }
+    }
+
+    /// A tomogram made with a slope along Y, put back level, is the level
+    /// reconstruction it was cut from: what the check of the wedge filling
+    /// projects to compare with the views kept back.
+    #[test]
+    fn a_sloped_tomogram_puts_back_into_its_level_volume() {
+        use super::super::quality::{slope_rows, unslope};
+        let (n, z) = (24usize, 8usize);
+        let angles: Vec<f64> = (-6..=6).map(|i| i as f64 * 10.0).collect();
+        let mut seed = 3u64;
+        let stack: Vec<f32> = (0..n * n * angles.len()).map(|_| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5 }).collect();
+        let views: Vec<serde_json::Value> = angles.iter().enumerate().map(|(i, a)| serde_json::json!({
+            "fileIndex":i,"angle":a,"residual":0.0,"shift":[0.0,0.0],"mag":1.0,"rotation":0.0,"tilt":a,"cc":1.0,"contours":0,"flagged":false,"excluded":false
+        })).collect();
+        let a: super::super::Alignment = serde_json::from_value(serde_json::json!({
+            "width":n,"height":n,"bin":1,"axis":0.0,"patch":{"nx":2,"ny":2,"size":16},"residual":0.0,"quality":"test","views":views,"tracks":{"observations":[],"points":0,"cc":[],"counts":[]},"ms":0.0
+        })).unwrap();
+        let slope = 0.15;
+        let (half, starts) = slope_rows(n, slope);
+        assert!(half > 0 && starts.iter().all(|&s| (0..=2 * half as isize).contains(&s)));
+        let make = |thickness: usize, y_slope: f64| {
+            let params = recon::Params { thickness, y_slope, z_offset: 1.5, ..Default::default() };
+            volume(&Build { alignment: &a, bin: 1, params: &params, ctf: None, ctf_3d: false }, stack.clone(), n, n, &angles).unwrap()
+        };
+        let (sloped, level) = (make(z, slope), make(z + 2 * half, 0.0));
+        let (back, deep) = unslope(&sloped, n, n, z, slope);
+        assert_eq!(deep, z + 2 * half);
+        let scale = level.iter().fold(0f32, |m, v| m.max(v.abs()));
+        for y in 0..n {
+            for k in 0..deep {
+                let inside = (starts[y]..starts[y] + z as isize).contains(&(k as isize));
+                for x in 0..n {
+                    let (got, want) = (back[(k * n + y) * n + x], if inside { level[(k * n + y) * n + x] } else { 0.0 });
+                    assert!((got - want).abs() <= 1e-4 * scale, "y {y} section {k} x {x}: {got} vs {want}");
+                }
+            }
         }
     }
 
