@@ -147,33 +147,46 @@ impl Doc {
     }
 }
 pub fn resolve(mdoc: &Path, movie: &str, folder: Option<&Path>) -> Option<PathBuf> {
-    if let Some(index)=crate::acquisition::active(){let paths=index.candidates(movie);return(paths.len()==1).then(||paths[0].clone());}
-    let parent = mdoc.parent()?;
+    match lookup(mdoc, movie, folder) {
+        Ok(p) => Some(p),
+        Err(_) => None,
+    }
+}
+
+/// Where a movie named in the mdoc is: the nearest place that has it wins
+/// (the given folder, then the mdoc's folder and its subfolders, then the
+/// folder above and its subfolders), so copies of a dataset side by side do
+/// not hide each other. Two different files at the same distance are not
+/// guessed between. The error says which of the two went wrong.
+pub fn lookup(mdoc: &Path, movie: &str, folder: Option<&Path>) -> std::result::Result<PathBuf, String> {
+    if let Some(index)=crate::acquisition::active(){let paths=index.candidates(movie);return if paths.len()==1{Ok(paths[0].clone())}else if paths.is_empty(){Err("Movie file does not exist".into())}else{Err(format!("{} files named {} were found; give the folder that holds the right one",paths.len(),basename(movie)))};}
+    let parent = mdoc.parent().ok_or("Movie file does not exist")?;
     let name = basename(movie);
     if name.is_empty() {
-        return None;
+        return Err("Movie file does not exist".into());
     }
-    let mut dirs = vec![parent.to_path_buf()];
+    let mut dirs: Vec<PathBuf> = folder.map(Path::to_path_buf).into_iter().collect();
+    dirs.push(parent.to_path_buf());
     if let Some(p) = parent.parent() {
         dirs.push(p.to_path_buf());
     }
-    if let Some(p) = folder {
-        dirs.insert(0, p.to_path_buf());
-    }
-    let mut found = std::collections::BTreeSet::new();
     for d in dirs {
         let mut candidates = vec![d.clone()];
         if let Ok(entries) = std::fs::read_dir(&d) {
             candidates.extend(entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && e.path().is_dir()))).take(128).map(|e| e.path()));
         }
+        let mut found = std::collections::BTreeSet::new();
         for dir in candidates {
             let p = dir.join(name);
             if p.is_file() { if let Ok(p) = p.canonicalize() { found.insert(p); } }
         }
+        match found.len() {
+            0 => continue,
+            1 => return Ok(found.into_iter().next().unwrap()),
+            n => return Err(format!("{n} files named {name} were found in {}; give the folder that holds the right one", d.display())),
+        }
     }
-    if found.len() == 1 { return found.into_iter().next(); }
-
-    None
+    Err("Movie file does not exist".into())
 }
 
 /// The gain reference beside the movies, when there is exactly one: a
@@ -472,7 +485,7 @@ pub fn run(
             continue;
         }
         if movies[i].is_none() {
-            r.skipped = Some("Movie file does not exist".into());
+            r.skipped = Some(lookup(Path::new(&req.mdoc), &doc.views[i].movie, req.folder.as_deref().map(Path::new)).err().unwrap_or_else(|| "Movie file does not exist".into()));
             plan.push((r, None));
             continue;
         }
@@ -799,8 +812,12 @@ mod remote_resolution_tests {
         std::fs::create_dir_all(&metadata).unwrap();std::fs::create_dir_all(&frames).unwrap();
         let mdoc=metadata.join("series.mdoc");std::fs::write(&mdoc,"").unwrap();let movie=frames.join("frame.eer");std::fs::write(&movie,"x").unwrap();
         assert_eq!(resolve(&mdoc,r"Z:\old\frame.eer",None),Some(movie.canonicalize().unwrap()));
-        std::fs::write(metadata.join("frame.eer"),"other").unwrap();
+        let copy=d.path().join("copy");std::fs::create_dir_all(&copy).unwrap();std::fs::write(copy.join("frame.eer"),"other").unwrap();
         assert_eq!(resolve(&mdoc,"frame.eer",None),None,"ambiguous inputs must not silently pick the first");
+        assert!(lookup(&mdoc,"frame.eer",None).unwrap_err().starts_with("2 files named frame.eer"));
+        // A movie beside the mdoc is the nearest one: copies elsewhere do not hide it.
+        std::fs::write(metadata.join("frame.eer"),"mine").unwrap();
+        assert_eq!(resolve(&mdoc,"frame.eer",None),Some(metadata.join("frame.eer").canonicalize().unwrap()));
     }
 
 }
