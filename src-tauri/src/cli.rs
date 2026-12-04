@@ -238,7 +238,10 @@ pub fn main(args: Vec<String>) -> i32 {
         crate::jobs::begin(cmd, &args[1..], opts.input.as_deref());
     }
     // Held until this job ends.
-    let _turn = if matches!(cmd, "run" | "tomo" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise" | "labels") { gpu_turn() } else { None };
+    // Steps that only read or edit the dataset (help, report, pick, take)
+    // answer at once, even while another job holds the GPU.
+    let no_gpu = cmd == "tomo" && matches!(opts.get("step"), Some("help" | "report" | "pick" | "take"));
+    let _turn = if !no_gpu && matches!(cmd, "run" | "tomo" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise" | "labels") { gpu_turn() } else { None };
     let result = match cmd {
         "run" => run(&opts),
         "tomo" => tomo(&opts),
