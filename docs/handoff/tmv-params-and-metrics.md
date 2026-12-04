@@ -29,7 +29,7 @@ rows with no flag are `--req` only).
 Built in `tomo/notes.rs` from values the code already has, on top of
 `auto::report(&Dataset)` (series + views) and `AutoResult`.
 - Per step in the job record: `steps[i].summary` (one sentence per note,
-  Chinese like the progress lines) and `steps[i].metrics` (object keyed by
+  in English; an agent translates it from the metrics if the user wants another language) and `steps[i].metrics` (object keyed by
   note id: align, ctf, select, level, reconstruct, n2n, wedge, export).
 - Result JSON: `stepMetrics` {id: metrics}, `summaries` [ {step, id, text} ].
 - stderr: each summary is printed when its step ends (CLI jobs only).

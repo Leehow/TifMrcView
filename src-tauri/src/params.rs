@@ -111,7 +111,7 @@ pub static PARAMS: &[Param] = &[
     Param { name: "for", step: "run", kind: Kind::Choice, value: "display|sta|survey", default: "display", choices: &["display", "sta", "survey"], audience: Everyone,
         effect: "What the tomogram is for: display = clearest picture (denoised, missing wedge filled), sta = full detail plus a RELION 5 folder, survey = quick look.", ..BASE },
     Param { name: "steps", step: "run", kind: Kind::List, value: "align,n2n,wedge,flat,binN", default: "all of them", auto: "all steps of the purpose", audience: Everyone,
-        effect: "Run only these steps of the window's 「三维重构」: align (fine alignment), n2n (Noise2Noise), wedge (missing wedge), flat (lay the specimen flat), none = fast, bin1..bin16 = the binning.", ..BASE },
+        effect: "Run only these steps of the window's 3D reconstruction tool: align (fine alignment), n2n (Noise2Noise), wedge (missing wedge), flat (lay the specimen flat), none = fast, bin1..bin16 = the binning.", ..BASE },
     Param { name: "pixel", step: "align", kind: Kind::Real, value: "Å", unit: "Å", min: Some(0.01), max: Some(1000.0), audience: Everyone, settings: false,
         auto: "the pixel size in the file or its .mdoc", effect: "Pixel size of the raw data; needed only when the file does not say it.", ..BASE },
     Param { name: "fresh", step: "align", kind: Kind::Flag, value: "", default: "off", audience: Everyone,
@@ -125,7 +125,7 @@ pub static PARAMS: &[Param] = &[
         auto: "the specimen's extent found on a quick bin-8 tomogram, plus a margin", effect: "Depth of the tomogram; too thin cuts the specimen, too thick wastes time and memory.", req: Some(("reconstruct", "params.thickness")), ..BASE },
     // ---- tmv tomo: for agents (tuning) ----
     Param { name: "patch", step: "align", kind: Kind::Patch, value: "5x5:400", unit: "columns x rows : px", audience: Agent, settings: true,
-        auto: "the layout whose tomogram scores best on held-out views (精对齐), else the alignment's own", effect: "Patch-tracking layout of the alignment; a given layout is not chosen again by the held-out search.", req: Some(("align", "patch")), ..BASE },
+        auto: "the layout whose tomogram scores best on held-out views (fine alignment), else the alignment's own", effect: "Patch-tracking layout of the alignment; a given layout is not chosen again by the held-out search.", req: Some(("align", "patch")), ..BASE },
     Param { name: "axis", step: "align", kind: Kind::Real, value: "°", unit: "°", min: Some(-180.0), max: Some(180.0), audience: Agent, settings: true,
         auto: "the acquisition's axis (mdoc) or a sweep of angles", effect: "Starting tilt-axis angle of the alignment search.", req: Some(("align", "axis")), ..BASE },
     Param { name: "exclude", step: "align", kind: Kind::List, value: "0,1,40|none", unit: "sections from 0", audience: Agent, settings: true,

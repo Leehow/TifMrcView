@@ -329,19 +329,19 @@ pub fn report(d: &Dataset) -> serde_json::Value {
     let fit = median(d.ctf.as_ref().map_or(vec![], |c| c.tilts.iter().filter(|t| used.contains(&t.z) && !t.estimated).map(|t| t.fit_res).collect()));
     let mut summary = vec![];
     if let Some(a) = a {
-        summary.push(format!("Alignment: mean residual {:.2} px ({}), tilt axis {:.1}°, {}×{} patches of {} px", a.residual, a.quality, a.axis, a.patch.nx, a.patch.ny, a.patch.size));
+        summary.push(format!("Alignment: mean residual {:.2} px ({}), tilt axis {:.1}°, tracked in {}x{} patches of {} px", a.residual, a.quality, a.axis, a.patch.nx, a.patch.ny, a.patch.size));
     } else {
         summary.push("Not aligned yet".to_string());
     }
-    summary.push(if left.is_empty() { format!("All {n} views used") } else { format!("{}/{n} views used; left out {}", used.len(), left.join(", ")) });
+    summary.push(if left.is_empty() { format!("All {n} views used") } else { format!("{} of {n} views used; left out: {}", used.len(), left.join(", ")) });
     match (df, fit) {
-        (Some(df), Some(fit)) => summary.push(format!("Median defocus {df:.2} µm, CTF fitted to about {fit:.1} Å")),
+        (Some(df), Some(fit)) => summary.push(format!("Median defocus {df:.2} µm, CTF fit reaches about {fit:.1} Å")),
         (Some(df), None) => summary.push(format!("Median defocus {df:.2} µm")),
         _ => summary.push("CTF not measured yet".to_string()),
     }
     if let Some(v) = &d.verdict {
-        let what = if !v.usable { "not usable" } else if v.attention { "usable, worth a look" } else { "usable" };
-        summary.push(format!("Series: {what}{}", v.reason.as_deref().map_or(String::new(), |r| format!(" ({})", super::triage::english(r)))));
+        let what = if !v.usable { "not usable" } else if v.attention { "usable, but take a look" } else { "usable" };
+        summary.push(format!("Overall: {what}{}", v.reason.as_ref().map_or(String::new(), |r| format!(" ({})", super::triage::english(r)))));
     }
     json!({
         "summary": summary,
