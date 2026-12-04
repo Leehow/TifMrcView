@@ -401,3 +401,21 @@ done
 - 7.2 的 `trust.frc` 应当明显高于 `trust.baseFrc`（`passed` 为 true），并且**低于或接近** 7.3 的数（它是下界）。如果 `trust.frc` 反而高出很多，或者 `passed` 为 false 而 7.3 明显优于 WBP，说明验证方案本身有问题，原样报上来。
 - 显存：11–20 GB 一档在 5080 上若超过 14 GB 或报显存不足，报峰值，不要自己改配置。
 - 其他后端（Metal、Vulkan）这次不测；训练步只用了普通的张量运算（矩阵乘、轴置换、镜像、cat），和 4.1 冒烟里的模式 a 是同一套。
+
+## 8. When leehowpc is back (2026-12-04, f9058fb)
+
+Rebuild at f9058fb before resuming the queue. Two changes need a GPU run:
+
+1. **Check on levelled tomograms.** The default TS_01 run (Y-levelled) used
+   to say "断层沿 Y 做过倾斜展平…" and skip the check. Now it should report
+   "留出倾转验证 FRC x.xx（SART y.yy）". Compare with the §7.3 held-out
+   numbers (product 0.738, WBP 0.362); the default run keeps back fewer,
+   less steep views, so expect a higher FRC than 0.738.
+2. **Check by place** (`wedge::trust_map`, `<name>_wedge_trust.mrc`).
+   Record its time (host FFTs, one box per cube side), the medians
+   `mapCorr` and `mapCorrSeen` in the dataset's trust record, and look at
+   the map beside an XZ slice: low boxes should sit on empty ice or on
+   structures in one orientation (flat membranes), not on the VLPs. On
+   `phantom_shapes`, the non-round objects should score lower than the
+   round ones. If `mapCorrSeen` is far above `mapCorr`, the training
+   memorises its cubes and the map must use unseen boxes only.
