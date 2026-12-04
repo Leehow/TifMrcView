@@ -19,6 +19,11 @@
 //!   TMV_D1_PROBE 100 every so many steps, the share of the loss's gradient
 //!                    that lies in the wedge of the network's input (0: off)
 //!   TMV_D1_OUT       directory for volumes, XZ sections and d1.jsonl
+//!   TMV_D1_SCORE     "EVEN.mrc,ODD.mrc": also score another program's
+//!                    results for the two halves (e.g. IsoNet2 run on the
+//!                    <data>_even/_odd.mrc this bench writes to TMV_D1_OUT),
+//!                    recorded as mode TMV_D1_SCORE_NAME (default external);
+//!                    TMV_D1_MODE=none skips the training
 //!   TMV_D1_MAP 0     side of the boxes of the check by place
 //!                    (`wedge::trust_map`; 0: off): map_median, and per class
 //!                    of phantom_shapes <class>_map
@@ -231,7 +236,7 @@ fn save_xz(path: &str, vol: &[f32], [w, h, z]: [usize; 3]) -> Result<()> {
 
 fn main() -> Result<()> {
     let d = load()?;
-    let modes: Vec<Mode> = std::env::var("TMV_D1_MODE").unwrap_or_else(|_| "a,b".into()).split(',').map(Mode::parse).collect::<Result<_>>()?;
+    let modes: Vec<Mode> = std::env::var("TMV_D1_MODE").unwrap_or_else(|_| "a,b".into()).split(',').filter(|m| *m != "none").map(Mode::parse).collect::<Result<_>>()?;
     let seeds: Vec<u64> = list("TMV_D1_SEEDS", "1,2,3");
     let base = Config {
         steps: env("TMV_D1_STEPS", 3000),
@@ -285,6 +290,26 @@ fn main() -> Result<()> {
     save("input", &mean)?;
     if let Some(truth) = &d.truth {
         save("truth", truth)?;
+    }
+    // The halves themselves, for another program to run on.
+    save("even", &d.halves[0])?;
+    save("odd", &d.halves[1])?;
+    if let Ok(paths) = std::env::var("TMV_D1_SCORE") {
+        let name = std::env::var("TMV_D1_SCORE_NAME").unwrap_or_else(|_| "external".into());
+        let vols: Vec<Vec<f32>> = paths.split(',').map(|p| -> Result<Vec<f32>> {
+            let (v, dims, _) = pipeline::load(p.trim())?;
+            if dims != d.dims {
+                bail!("{p}: {dims:?}, the data {:?}", d.dims);
+            }
+            Ok(v)
+        }).collect::<Result<_>>()?;
+        let (even, odd) = match &vols[..] { [one] => (one, one), [a, b] => (a, b), _ => bail!("TMV_D1_SCORE: one or two paths") };
+        let (m, score) = measures(&d, [even, odd], input_score.as_ref())?;
+        println!("{name}: {}", show(&m));
+        if score.is_some() {
+            println!("  left-out views (tilt, FRC): {:.3?}", per_view(&score));
+        }
+        record(serde_json::json!({"data": d.name, "mode": name, "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "heldPerView": per_view(&score)}))?;
     }
 
     let mut rows: Vec<(Mode, u64, Vec<(String, f64)>)> = vec![];
