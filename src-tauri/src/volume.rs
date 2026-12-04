@@ -77,7 +77,7 @@ pub fn volume(img: &Arc<OpenImage>, req: &VolumeReq) -> Result<Vec<u8>> {
     let info = img.info();
     let (w, h, d) = (info.width, info.height, info.size_z);
     if d < 2 {
-        bail!("这张图只有一层，没有三维数据");
+        bail!("This image has a single slice, so there is no 3D data");
     }
     let (f, fz) = factors(w, h, d, req.max_voxels);
     let (ow, oh, od) = (w.div_ceil(f), h.div_ceil(f), d.div_ceil(fz));

@@ -144,12 +144,12 @@ pub(super) fn band_line(vals: &dyn Values, dims: (usize, usize, usize), z: usize
     let (w, h, _) = dims;
     let slice_z = z;
     if centre.len() < 2 {
-        return Ok(Outcome::Rough("这一笔太短，看不出膜的走向，先保留你画的样子".into()));
+        return Ok(Outcome::Rough("This stroke is too short to show the membrane direction; kept as drawn".into()));
     }
     let width = (2.0 * hw).max(3.0);
     let line = resample(&centre, 1.0);
     if line.len() < 8 {
-        return Ok(Outcome::Rough("这一笔太短，看不出膜的走向，先保留你画的样子".into()));
+        return Ok(Outcome::Rough("This stroke is too short to show the membrane direction; kept as drawn".into()));
     }
     // Smooth the hand's wobble so the normals do not cross, then resample.
     let k = gauss_kernel((width / 2.0).max(2.0));
@@ -158,7 +158,7 @@ pub(super) fn band_line(vals: &dyn Values, dims: (usize, usize, usize), z: usize
     let c = resample(&xs.iter().zip(&ys).map(|(&x, &y)| [x, y]).collect::<Vec<_>>(), 1.0);
     let s_len = c.len();
     if s_len < 8 {
-        return Ok(Outcome::Rough("这一笔太短，看不出膜的走向，先保留你画的样子".into()));
+        return Ok(Outcome::Rough("This stroke is too short to show the membrane direction; kept as drawn".into()));
     }
     let normals: Vec<[f32; 2]> = (0..s_len)
         .map(|i| {
@@ -232,7 +232,7 @@ pub(super) fn band_line(vals: &dyn Values, dims: (usize, usize, usize), z: usize
             }
         }
     }
-    let Some((m1, sigma, sign, mut r1)) = best else { return Ok(Outcome::Rough("这一笔太细了".into())) };
+    let Some((m1, sigma, sign, mut r1)) = best else { return Ok(Outcome::Rough("This stroke is too thin".into())) };
     // Positions on a line found already are out of bounds.
     let blocked: Vec<bool> = (0..s_len * t_len)
         .map(|i| {
@@ -293,7 +293,7 @@ pub(super) fn band_line(vals: &dyn Values, dims: (usize, usize, usize), z: usize
     }
     let found = runs(&|s| grown[s]);
     if found.is_empty() {
-        return Ok(Outcome::Rough("在你涂的地方附近没找到清楚的膜，先保留你画的样子".into()));
+        return Ok(Outcome::Rough("No clear membrane found near where you painted; kept as drawn".into()));
     }
     let on_line = |s: usize| found.iter().any(|&(a, b)| s >= a && s <= b);
 
@@ -345,7 +345,7 @@ pub(super) fn band_line(vals: &dyn Values, dims: (usize, usize, usize), z: usize
         })
         .collect();
     if keep_runs.is_empty() {
-        return Ok(Outcome::Rough("在你涂的地方附近没找到清楚的膜，先保留你画的样子".into()));
+        return Ok(Outcome::Rough("No clear membrane found near where you painted; kept as drawn".into()));
     }
 
     // Thickness: full width at half depth of the aligned profile, less our blur.
@@ -396,7 +396,7 @@ pub(super) fn band_line(vals: &dyn Values, dims: (usize, usize, usize), z: usize
             closed,
         });
     }
-    let Some(lines) = tmp.slice(0) else { return Ok(Outcome::Rough("没找到膜".into())) };
+    let Some(lines) = tmp.slice(0) else { return Ok(Outcome::Rough("No membrane found".into())) };
     let mut mask: Vec<bool> = lines.iter().map(|&v| v == 1).collect();
 
     // The paint of the stretches without a clear line stays as painted.
@@ -426,7 +426,7 @@ pub(super) fn band_line(vals: &dyn Values, dims: (usize, usize, usize), z: usize
             }
         }
     }
-    let note = if kept > 0 { "有一段附近没找到清楚的膜，那一段保留了你画的样子".to_string() } else { String::new() };
+    let note = if kept > 0 { "No clear membrane found near one segment; that segment was kept as drawn".to_string() } else { String::new() };
     Ok(Outcome::Done(mask, marks, note))
 }
 
@@ -458,6 +458,6 @@ pub(super) fn membrane2(vals: &dyn Values, dims: (usize, usize, usize), z: usize
             return Ok(Outcome::Done(mask, marks, note1));
         }
     }
-    Ok(Outcome::Done(m1, marks1, "只找到一层清楚的膜，先按单层画".into()))
+    Ok(Outcome::Done(m1, marks1, "Only one clear membrane layer found; drawn as a single layer".into()))
 }
 

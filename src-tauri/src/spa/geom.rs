@@ -154,9 +154,9 @@ pub fn symmetry(name: &str) -> anyhow::Result<Vec<Mat>> {
     let s = name.trim().to_ascii_uppercase();
     let fold = |s: &str| s[1..].parse::<usize>().ok().filter(|&n| (1..=60).contains(&n));
     let gens: Vec<Mat> = match s.chars().next() {
-        Some('C') => vec![axis_angle([0.0, 0.0, 1.0], 360.0 / fold(&s).ok_or_else(|| anyhow::anyhow!("对称性无效：{name}"))? as f64)],
+        Some('C') => vec![axis_angle([0.0, 0.0, 1.0], 360.0 / fold(&s).ok_or_else(|| anyhow::anyhow!("Invalid symmetry: {name}"))? as f64)],
         Some('D') => {
-            let n = fold(&s).ok_or_else(|| anyhow::anyhow!("对称性无效：{name}"))?;
+            let n = fold(&s).ok_or_else(|| anyhow::anyhow!("Invalid symmetry: {name}"))?;
             vec![axis_angle([0.0, 0.0, 1.0], 360.0 / n as f64), axis_angle([1.0, 0.0, 0.0], 180.0)]
         }
         Some('T') if s == "T" => vec![axis_angle([0.0, 0.0, 1.0], 180.0), axis_angle([1.0, 1.0, 1.0], 120.0)],
@@ -165,7 +165,7 @@ pub fn symmetry(name: &str) -> anyhow::Result<Vec<Mat>> {
             let phi = (1.0 + 5f64.sqrt()) / 2.0;
             vec![axis_angle([0.0, 0.0, 1.0], 180.0), axis_angle([1.0, 1.0, 1.0], 120.0), axis_angle([0.0, 1.0, phi], 72.0)]
         }
-        _ => anyhow::bail!("对称性无效：{name}（可用 C1、Cn、Dn、T、O、I）"),
+        _ => anyhow::bail!("Invalid symmetry: {name} (use C1, Cn, Dn, T, O, I)"),
     };
     let mut group = vec![IDENTITY];
     loop {

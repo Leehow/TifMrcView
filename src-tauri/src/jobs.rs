@@ -184,6 +184,7 @@ pub fn progress(stage: &str, done: usize, total: usize) {
     let mut g = current().lock().unwrap();
     let Some(c) = g.as_mut() else { return };
     let step = stage.split(" · ").next().unwrap_or(stage).trim().to_string();
+    let (index, label) = crate::tomo::steps::parse(stage).unwrap_or((0, ""));
     let t = (c.started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
     let mut new_step = false;
     if let Some(steps) = c.record["steps"].as_array_mut() {
@@ -191,7 +192,8 @@ pub fn progress(stage: &str, done: usize, total: usize) {
             if let Some(last) = steps.last_mut() {
                 last["seconds"] = json!(((t - last["at"].as_f64().unwrap_or(0.0)) * 10.0).round() / 10.0);
             }
-            steps.push(json!({"name": step, "at": t, "load": load()}));
+            // `index` is the k of "Step k/N", `id` the stable name of the step when it is a known one.
+            steps.push(json!({"name": step, "index": index, "label": label, "id": crate::tomo::steps::id_of(label), "at": t, "load": load()}));
             new_step = true;
         }
     }
@@ -205,16 +207,16 @@ pub fn progress(stage: &str, done: usize, total: usize) {
     }
 }
 
-/// What step `step` (its name in `steps`: "第 k/N 步") found: one plain
+/// What step number `index` (the k of "Step k/N") found: one plain
 /// sentence for a person (`summary`, several joined by a new line) and the
 /// numbers for an agent (`metrics`, an object keyed by `id`). Also printed
 /// on stderr, so a terminal or log shows each step's finding as it ends.
 /// Nothing is recorded (or printed) outside a recorded job.
-pub fn note(step: &str, id: &str, summary: &str, metrics: &Value) {
+pub fn note(index: usize, id: &str, summary: &str, metrics: &Value) {
     let mut g = current().lock().unwrap();
     let Some(c) = g.as_mut() else { return };
     let t = (c.started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-    apply_note(&mut c.record, step, id, summary, metrics, t);
+    apply_note(&mut c.record, index, id, summary, metrics, t);
     c.record["updated"] = json!(now_ms());
     let _ = write_atomic(&c.path, &c.record);
     c.last_write = Instant::now();
@@ -225,12 +227,12 @@ pub fn note(step: &str, id: &str, summary: &str, metrics: &Value) {
     eprintln!("{summary}");
 }
 
-fn apply_note(record: &mut Value, step: &str, id: &str, summary: &str, metrics: &Value, t: f64) {
+fn apply_note(record: &mut Value, index: usize, id: &str, summary: &str, metrics: &Value, t: f64) {
     let Some(steps) = record["steps"].as_array_mut() else { return };
-    if !steps.iter().any(|s| s["name"] == step) {
-        steps.push(json!({"name": step, "at": t}));
+    if !steps.iter().any(|s| s["index"] == index) {
+        steps.push(json!({"name": format!("Step {index}"), "index": index, "at": t}));
     }
-    let s = steps.iter_mut().rev().find(|s| s["name"] == step).unwrap();
+    let s = steps.iter_mut().rev().find(|s| s["index"] == index).unwrap();
     s["summary"] = match s["summary"].as_str() {
         Some(old) if !old.is_empty() => json!(format!("{old}\n{summary}")),
         _ => json!(summary),
@@ -366,7 +368,7 @@ fn settle(mut v: Value) -> Value {
 
 /// One job, with its log's last lines when it has a log.
 pub fn get(id: &str, log_lines: usize) -> Result<Value> {
-    let mut v = settle(read(id).ok_or_else(|| anyhow!("没有这个任务：{id}"))?);
+    let mut v = settle(read(id).ok_or_else(|| anyhow!("no such job: {id}"))?);
     if log_lines > 0 {
         if let Some(text) = log_path(id).and_then(|p| std::fs::read(p).ok()) {
             let text = String::from_utf8_lossy(&text);
@@ -415,15 +417,15 @@ pub fn brief(v: &Value) -> Value {
 
 /// Stops a running job of this machine (its whole process group on Unix).
 pub fn cancel(id: &str) -> Result<Value> {
-    let path = record_path(id).ok_or_else(|| anyhow!("没有这个任务：{id}"))?;
-    let mut v = read(id).ok_or_else(|| anyhow!("没有这个任务：{id}"))?;
+    let path = record_path(id).ok_or_else(|| anyhow!("no such job: {id}"))?;
+    let mut v = read(id).ok_or_else(|| anyhow!("no such job: {id}"))?;
     if settle(v.clone())["state"] != "running" {
-        bail!("任务 {id} 没有在运行（{}）", v["state"].as_str().unwrap_or("?"));
+        bail!("job {id} is not running ({})", v["state"].as_str().unwrap_or("?"));
     }
     if v["host"].as_str() != Some(hostname().as_str()) {
-        bail!("任务 {id} 在另一台机器（{}）上运行", v["host"].as_str().unwrap_or("?"));
+        bail!("job {id} runs on another machine ({})", v["host"].as_str().unwrap_or("?"));
     }
-    let pid = v["pid"].as_u64().context("任务没有记下进程号")? as u32;
+    let pid = v["pid"].as_u64().context("the job did not record its process id")? as u32;
     v["cancelled"] = json!(true);
     let _ = write_atomic(&path, &v);
     kill(pid)?;
@@ -458,14 +460,14 @@ fn kill(pid: u32) -> Result<()> {
         use std::os::windows::process::CommandExt;
         let ok = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).creation_flags(0x0800_0000).status().map(|s| s.success()).unwrap_or(false);
         if !ok {
-            bail!("没能停止进程 {pid}");
+            bail!("could not stop process {pid}");
         }
         return Ok(());
     }
     #[allow(unreachable_code)]
     {
         let _ = pid;
-        bail!("这个系统上不能停止任务")
+        bail!("jobs cannot be stopped on this system")
     }
 }
 
@@ -473,7 +475,7 @@ fn kill(pid: u32) -> Result<()> {
 /// The job outlives whoever started it (an agent's session may end first).
 pub fn spawn(args: &[String], by: &str) -> Result<String> {
     let id = new_id();
-    let log = log_path(&id).context("没有放任务记录的文件夹")?;
+    let log = log_path(&id).context("there is no folder for job records")?;
     std::fs::create_dir_all(log.parent().unwrap())?;
     let exe = std::env::current_exe()?;
     let named_tmv = exe.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("tmv"));
@@ -499,7 +501,7 @@ pub fn spawn(args: &[String], by: &str) -> Result<String> {
         // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
         cmd.creation_flags(0x0000_0008 | 0x0000_0200 | 0x0800_0000);
     }
-    let mut child = cmd.spawn().context("没能启动 tmv")?;
+    let mut child = cmd.spawn().context("could not start tmv")?;
     // Reap it when it ends, so it leaves no zombie while this process lives.
     std::thread::spawn(move || {
         let _ = child.wait();
@@ -511,7 +513,7 @@ pub fn spawn(args: &[String], by: &str) -> Result<String> {
 /// at all, just after `spawn`).
 pub fn wait(id: &str, wait: Duration) -> Result<Value> {
     if !valid_id(id) {
-        bail!("没有这个任务：{id}");
+        bail!("no such job: {id}");
     }
     let start = Instant::now();
     loop {
@@ -544,13 +546,13 @@ mod tests {
 
     #[test]
     fn notes_join_the_step_they_belong_to_and_round_trip() {
-        let mut r = json!({"steps": [{"name": "第 1/5 步", "at": 0.0}, {"name": "第 3/5 步", "at": 4.0}]});
-        apply_note(&mut r, "第 3/5 步", "select", "精对齐：比较了 3 个候选", &json!({"sigma": 2.0}), 9.0);
-        apply_note(&mut r, "第 3/5 步", "level", "定位：厚度约 300", &json!({"thickness": 300}), 9.5);
-        apply_note(&mut r, "第 2/5 步", "ctf", "CTF：x", &json!({}), 5.0);
-        assert_eq!(r["steps"][1]["summary"], "精对齐：比较了 3 个候选\n定位：厚度约 300");
+        let mut r = json!({"steps": [{"name": "Step 1/5", "index": 1, "at": 0.0}, {"name": "Step 3/5", "index": 3, "at": 4.0}]});
+        apply_note(&mut r, 3, "select", "Fine alignment: compared 3 candidates", &json!({"sigma": 2.0}), 9.0);
+        apply_note(&mut r, 3, "level", "Placement: thickness about 300", &json!({"thickness": 300}), 9.5);
+        apply_note(&mut r, 2, "ctf", "CTF: x", &json!({}), 5.0);
+        assert_eq!(r["steps"][1]["summary"], "Fine alignment: compared 3 candidates\nPlacement: thickness about 300");
         assert_eq!(r["steps"][1]["metrics"]["level"]["thickness"], 300);
-        assert_eq!(r["steps"][2]["name"], "第 2/5 步");
+        assert_eq!(r["steps"][2]["index"], 2);
         // A record survives writing and reading back.
         let f = std::env::temp_dir().join(format!("tmv-note-{}.json", std::process::id()));
         write_atomic(&f, &r).unwrap();
@@ -558,7 +560,7 @@ mod tests {
         assert_eq!(back, r);
         let _ = std::fs::remove_file(f);
         let b = brief(&back);
-        assert_eq!(b["summary"], "CTF：x");
+        assert_eq!(b["summary"], "CTF: x");
     }
 
     #[test]

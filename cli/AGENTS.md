@@ -135,7 +135,7 @@ not given is still chosen as usual:
 
 The result's `"settings"` lists every value the run used (given or chosen),
 `"tuned"` the ones that were given, `"selection"` the scores of the program's
-cross-validated choices, plus `"residual"`, `"thickness"` and `"timings"`;
+cross-validated choices, plus `"residual"`, `"thickness"` and `"timings"` (seconds per step, named by the stable step ids listed in `tmv params --json` under `"steps"`: align, ctf, preview, tiles, views, level, reconstruct, n2n, denoise, deconv, wedge, membranes, export), and `"done"` (ids of the optional steps that ran: fine_align, flatten, n2n, wedge, wedge_n2n);
 the job record (`tmv jobs --id ID`) keeps the command line. Change one setting
 per try and compare. Settings that change the alignment or CTF make them again.
 
@@ -234,7 +234,7 @@ the halves disagree at a zero of the contrast transfer and agree again behind
 it. `"resolutionA"` is then the dip and `"signalA"` is where they last agree
 (finer; the data holds that much); both are steady from run to run. (`"kinds"` and `"distinct"`
 are left out; they belong to the blob search.) Progress on stderr counts the
-steps of the whole run ("第 k/N 步 · …"); a line per trial says what each card gave,
+steps of the whole run ("Step k/N · …"); a line per trial says what each card gave,
 and one says which card was taken and where the others are when `--auto` picks a card itself, and the last
 line gives the resolution, the particle count and where `average.mrc` is.
 The tilt range comes

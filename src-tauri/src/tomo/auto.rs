@@ -289,7 +289,7 @@ pub fn report(d: &Dataset) -> serde_json::Value {
         let excluded = v.map_or_else(|| c.is_some_and(|c| c.bad.is_some()), |v| v.excluded);
         let why = match d.picks.get(&z) {
             Some(false) => Some("left out by the user".to_string()),
-            _ => c.and_then(|c| c.bad.as_deref().map(super::triage::english)),
+            _ => c.and_then(|c| c.bad.clone()),
         };
         if excluded {
             left.push(format!("{:+.0}°{}", d.angles[z], why.as_ref().map_or(String::new(), |w| format!(" ({w})"))));
@@ -341,7 +341,7 @@ pub fn report(d: &Dataset) -> serde_json::Value {
     }
     if let Some(v) = &d.verdict {
         let what = if !v.usable { "not usable" } else if v.attention { "usable, but take a look" } else { "usable" };
-        summary.push(format!("Overall: {what}{}", v.reason.as_ref().map_or(String::new(), |r| format!(" ({})", super::triage::english(r)))));
+        summary.push(format!("Overall: {what}{}", v.reason.as_ref().map_or(String::new(), |r| format!(" ({r})"))));
     }
     json!({
         "summary": summary,
@@ -394,11 +394,11 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     }
     let px = match d.optics.pixel_a.or_else(|| img.info().pixel_size.is_some().then(|| crate::align::pixel_a(img.info()))) {
         Some(p) => p,
-        None => bail!("不知道像素大小：请填写像素大小（Å）"),
+        None => bail!("pixel size unknown: give the pixel size (Å) with --pixel"),
     };
     d.optics.pixel_a = Some(px);
     if d.angles.len() != img.info().size_z || d.angles.len() < 3 {
-        bail!("没有找到倾转角（.mdoc / .tlt / .rawtlt），请在高级设置里给出起始角和步长");
+        bail!("no tilt angles found (.mdoc / .tlt / .rawtlt): give the start angle and step in the advanced settings");
     }
     // Membranes are segmented at the end of a display tomogram when the
     // user has picked the MemBrain-seg model (the app asks beforehand).
@@ -439,10 +439,10 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
             let mut h = heard.lock().unwrap();
             match h.iter_mut().find(|e| e.0 == k) {
                 Some(e) => e.3 = now,
-                None => h.push((k, label.split(['：', ' ']).next().unwrap_or(label).to_string(), now, now)),
+                None => h.push((k, super::steps::id_of(label).map_or_else(|| label.split([':', ' ']).next().unwrap_or(label).to_string(), str::to_string), now, now)),
             }
             drop(h);
-            progress(&format!("第 {k}/{total} 步 · {label}"), i, n)
+            progress(&format!("Step {k}/{total} · {label}"), i, n)
         }
     };
     if req.fresh {
@@ -458,7 +458,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         d.alignment = None;
     }
     let notes = super::notes::Notes::default();
-    let say = |k: usize, id: &str, n: (String, serde_json::Value)| notes.emit(&format!("第 {k}/{total} 步"), id, n);
+    let say = |k: usize, id: &str, n: (String, serde_json::Value)| notes.emit(k, id, n);
     let sel = {
         let d = super::select::Cfg::default();
         super::select::Cfg { candidates: tune.select_candidates.unwrap_or(d.candidates), bin: tune.select_bin.unwrap_or(d.bin), sigma: tune.select_sigma.unwrap_or(d.sigma), held: tune.select_held.unwrap_or(d.held) }
@@ -508,7 +508,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         None => super::triage::excluded(d),
     };
     if d.angles.len() - out.len() < 3 {
-        bail!("能用的图不到三张，无法重构");
+        bail!("fewer than three usable views: cannot reconstruct");
     }
     // Whether the views' geometry changes in this run: older tomograms then
     // no longer sit on the alignment (`stale`).
@@ -521,7 +521,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         if have != out {
             let grown = have.iter().all(|z| out.contains(z));
             let again = super::AlignReq { token: 0, c: 0, t: 0, angles: d.angles.clone(), start: None, step: None, axis: Some(a.axis), bin: a.bin, sweep: false, patch: Some(a.patch), excluded: out.clone(), groups: None, previous: grown.then_some(a) };
-            d.alignment = Some(super::align(&img, &again, &|i, n| stage(1)("倾转对齐", i, n))?);
+            d.alignment = Some(super::align(&img, &again, &|i, n| stage(1)(super::steps::ALIGN, i, n))?);
             d.aligned = None;
             moved = true;
             d.fine_aligned = None;
@@ -541,8 +541,8 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
             let mut copy = d.clone();
             let (a, c) = std::thread::scope(|s| {
                 let c = s.spawn(|| pipeline::ctf(&mut copy, &params, ctf_tile, &stage(2)));
-                let a = super::align(&img, &align_req, &|i, n| stage(1)("倾转对齐", i, n));
-                (a, c.join().unwrap_or_else(|_| Err(anyhow::anyhow!("CTF 拟合线程崩溃"))))
+                let a = super::align(&img, &align_req, &|i, n| stage(1)(super::steps::ALIGN, i, n));
+                (a, c.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the CTF fit thread crashed"))))
             });
             d.alignment = Some(a?);
             d.ctf = Some(c?);
@@ -550,7 +550,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         }
         (need_align, need_ctf) => {
             if need_align {
-                d.alignment = Some(super::align(&img, &align_req, &|i, n| stage(1)("倾转对齐", i, n))?);
+                d.alignment = Some(super::align(&img, &align_req, &|i, n| stage(1)(super::steps::ALIGN, i, n))?);
                 d.save()?;
             }
             check_cancel()?;
@@ -572,9 +572,9 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     let mut done = vec![];
     let out_now = |d: &Dataset| -> Vec<usize> { d.alignment.as_ref().map(|a| a.views.iter().filter(|v| v.excluded).map(|v| v.file_index).collect()).unwrap_or_default() };
     if st.fine_align && d.fine_aligned.as_ref() == Some(&out_now(d)) {
-        done.push("精对齐".to_string());
+        done.push("fine_align".to_string());
     } else if st.fine_align {
-        done.push("精对齐".to_string());
+        done.push("fine_align".to_string());
         // A layout or set of views given by the caller is not chosen again.
         if tune.patch.is_none() {
             let (chosen, batches) = super::select::choose_patches(&img, d, d.alignment.as_ref().unwrap(), &stage(3), &sel)?;
@@ -600,7 +600,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         for v in d.alignment.as_ref().unwrap().views.iter().filter(|v| v.excluded) {
             if let Some(c) = d.checks.iter_mut().find(|c| c.z == v.file_index).filter(|c| c.bad.is_none()) {
                 if !d.picks.contains_key(&v.file_index) {
-                    c.bad = Some("和其他图对不齐，去掉后断层图更清楚".into());
+                    c.bad = Some("does not line up with the other views; the tomogram is clearer without it".into());
                     noted = true;
                 }
             }
@@ -621,7 +621,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     // series aligned (played as a film, the specimen turns about a still axis).
     if fresh_alignment || d.aligned.as_ref().is_none_or(|p| !std::path::Path::new(p).exists()) {
         let small = [4usize, 8, 16].into_iter().find(|b| w.max(h) / b <= 1024).unwrap_or(16);
-        let (views, sw, sh, _) = output::aligned(&img, d.alignment.as_ref().unwrap(), small, 0, 0, &|i, n| stage(3)("对齐预览", i, n))?;
+        let (views, sw, sh, _) = output::aligned(&img, d.alignment.as_ref().unwrap(), small, 0, 0, &|i, n| stage(3)(super::steps::PREVIEW, i, n))?;
         let name = format!("{}_aligned.mrc", std::path::Path::new(&d.stack).file_stem().and_then(|s| s.to_str()).unwrap_or("stack"));
         let file = crate::project_dirs::output_file(&d.stack, crate::project_dirs::TOMOGRAMS, &name).to_string_lossy().into_owned();
         output::write_mrc(&file, &views, [sw, sh, views.len() / (sw * sh)], px * small as f64, false)?;
@@ -647,7 +647,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     let how = if !st.flatten { Flatten::No } else if sta { Flatten::TiltOnly } else { Flatten::Both };
     let place = level_as(&img, &mut leveled, px, bin, how, &stage(3))?;
     if st.flatten && !sta {
-        done.push("自动展平".to_string());
+        done.push("flatten".to_string());
     }
     // The alignment's own offset, so a rerun on an alignment levelled before
     // still reports how far the specimen was turned (this run adds none).
@@ -692,7 +692,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
             check_cancel()?;
             k += 1;
             path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(path), steps: n2n_steps }, &stage(k))?.paths.remove(0);
-            done.push("N2N 降噪".to_string());
+            done.push("n2n".to_string());
             say(k, "n2n", super::notes::n2n(n2n_steps, None));
         }
         check_cancel()?;
@@ -709,19 +709,19 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
                     if paired {
                         path = pipeline::deconvolve(d, Some(&path), &stage(k))?.paths.remove(0);
                     }
-                    done.push(if paired && st.denoise { "去缺失楔（同时降噪）" } else { "去缺失楔" }.to_string());
+                    done.push(if paired && st.denoise { "wedge_n2n" } else { "wedge" }.to_string());
                     say(k, "wedge", super::notes::wedge(true, paired && st.denoise, None));
                 }
                 Err(e) => match e.downcast_ref::<pipeline::TooSlow>() {
                     Some(slow) => {
-                        note = Some(format!("这台电脑的 GPU 补缺失楔约需 {:.1} 小时，已跳过（可在高级设置⑤里单独运行）", slow.projected_s / 3600.0));
-                        notes.emit(&format!("第 {k}/{total} 步"), "wedge", super::notes::wedge(false, false, Some(slow.projected_s / 3600.0)));
+                        note = Some(format!("this computer's GPU needs about {:.1} hours for the missing-wedge step, so it was skipped (it can be run on its own in the advanced settings, step 5)", slow.projected_s / 3600.0));
+                        notes.emit(k, "wedge", super::notes::wedge(false, false, Some(slow.projected_s / 3600.0)));
                         // Denoising was left to the wedge step: done now instead.
                         if st.denoise && wedge_denoises {
                             check_cancel()?;
                             path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(raw.clone()), steps: n2n_steps }, &stage(k))?.paths.remove(0);
                             path = pipeline::deconvolve(d, Some(&path), &stage(k))?.paths.remove(0);
-                            done.push("N2N 降噪".to_string());
+                            done.push("n2n".to_string());
                         }
                     }
                     None => return Err(e),
@@ -747,7 +747,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         std::fs::create_dir_all(parent)?;
         let name = stack.file_stem().and_then(|s| s.to_str()).unwrap_or("stack");
         let k = if look.is_some() { 8 } else { 5 };
-        super::export::run(d, "relion5", &parent.to_string_lossy(), 1, &|i, n| stage(k)("导出 RELION 5", i, n))?;
+        super::export::run(d, "relion5", &parent.to_string_lossy(), 1, &|i, n| stage(k)(super::steps::EXPORT, i, n))?;
         relion = Some(parent.join(format!("{name}_relion5")).to_string_lossy().into_owned());
         say(k, "export", super::notes::export("relion5", d.angles.len() - out_now(d).len(), relion.as_deref().unwrap_or("")));
     }
@@ -978,7 +978,7 @@ pub fn level_as(
     let mut round = 0;
     let (vol, w, h) = loop {
         check_cancel()?;
-        let (stack, w, h, angles) = output::aligned(img, a, probe, 0, 0, &|i, n| progress("估计厚度和倾斜", i, n))?;
+        let (stack, w, h, angles) = output::aligned(img, a, probe, 0, 0, &|i, n| progress(super::steps::LEVEL, i, n))?;
         let params = recon::Params { thickness: depth, y_slope, ..Default::default() };
         let how = pipeline::Build { alignment: a, bin: probe, params: &params, ctf: None, ctf_3d: false };
         let vol = pipeline::volume(&how, stack, w, h, &angles)?;

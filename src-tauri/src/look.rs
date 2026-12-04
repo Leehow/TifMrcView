@@ -129,7 +129,7 @@ fn plane(img: &Arc<OpenImage>, labels: Option<&Labels>, axis: Axis, at: usize) -
     let info = img.info();
     let (w, h, d) = (info.width, info.height, info.size_z);
     if at >= axis.count(w, h, d) {
-        bail!("{}={at} 超出范围（0–{}）", axis.axes().2, axis.count(w, h, d).saturating_sub(1));
+        bail!("{}={at} is out of range (0-{})", axis.axes().2, axis.count(w, h, d).saturating_sub(1));
     }
     let values = crate::labels::ChannelValues { img: img.clone(), c: 0, t: 0 };
     if axis == Axis::Xy {

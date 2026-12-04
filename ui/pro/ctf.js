@@ -346,7 +346,7 @@
       $("ctf-out").textContent = `${res.fits.length} 层 · ${res.backend} · ${(res.ms / 1000).toFixed(1)} s`;
       $("ctf-out").classList.add("dim");
     } catch (e) {
-      $("ctf-out").textContent = String(e).includes("已取消") ? "已取消" : "拟合失败：" + e;
+      $("ctf-out").textContent = /Cancelled|已取消/.test(String(e)) ? "已取消" : "拟合失败：" + e;
     } finally {
       un();
       SER.busy = false;

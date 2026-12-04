@@ -111,7 +111,7 @@ fn file(p: &Project) -> PathBuf {
 }
 
 pub fn load(p: &Project) -> Result<Found> {
-    serde_json::from_slice(&std::fs::read(file(p)).context("还没有按例子找颗粒")?).context("examples.json")
+    serde_json::from_slice(&std::fs::read(file(p)).context("Find-by-examples has not been run yet")?).context("examples.json")
 }
 
 pub fn save(p: &Project, f: &Found) -> Result<()> {
@@ -132,7 +132,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 pub fn examples_of(p: &Project, ticked: &[(String, u16)]) -> Result<Vec<Example>> {
     let mut out = vec![];
     for (image, label) in ticked {
-        let Some(mic) = p.mics.iter().position(|m| &m.path == image) else { bail!("{image} 不是这个工程的显微图") };
+        let Some(mic) = p.mics.iter().position(|m| &m.path == image) else { bail!("{image} is not a micrograph of this project") };
         for o in crate::sta::layers::painted(image, &[*label])? {
             if o.half >= 2.0 {
                 out.push(Example { mic, x: o.centre[0], y: o.centre[1], radius: o.half });
@@ -140,7 +140,7 @@ pub fn examples_of(p: &Project, ticked: &[(String, u16)]) -> Result<Vec<Example>
         }
     }
     if out.is_empty() {
-        bail!("勾选的图层上没有涂到颗粒");
+        bail!("No particles are painted on the ticked layers");
     }
     Ok(out)
 }
@@ -384,7 +384,7 @@ fn otsu(v: &[f32]) -> f32 {
 /// `negatives`). Places the user marked in `before` keep their mark.
 pub fn find(p: &Project, examples: Vec<Example>, negatives: Vec<Example>, before: Option<&Found>, progress: Progress) -> Result<Found> {
     if examples.is_empty() {
-        bail!("还没有例子");
+        bail!("No examples yet");
     }
     let px = p.optics.pixel_a;
     let radius = median(examples.iter().map(|e| e.radius).collect());
@@ -423,7 +423,7 @@ pub fn find(p: &Project, examples: Vec<Example>, negatives: Vec<Example>, before
     let mut mics: Vec<Vec<Place>> = vec![vec![]; nmics];
     for m in 0..nmics {
         check_cancel()?;
-        progress("按例子找颗粒", m, nmics);
+        progress("Finding particles by examples", m, nmics);
         if p.mics[m].excluded {
             continue;
         }
@@ -504,7 +504,7 @@ pub fn find(p: &Project, examples: Vec<Example>, negatives: Vec<Example>, before
             .map(|&(s, x, y)| Place { x: ((x as f64 + 0.5) * f as f64) as f32, y: ((y as f64 + 0.5) * f as f64) as f32, score: s, neg: neg(y * n + x), user: 0 })
             .collect();
     }
-    progress("按例子找颗粒", nmics, nmics);
+    progress("Finding particles by examples", nmics, nmics);
     // Places the user marked before keep their mark (the nearest place within a radius, or as clicked).
     if let Some(b) = before {
         let r2 = (radius * radius) as f32;
@@ -554,7 +554,7 @@ pub fn again(p: &Project, f: &Found, progress: Progress) -> Result<Found> {
 pub fn click(f: &mut Found, mic: usize, x: f32, y: f32) -> Result<()> {
     let cutoff = f.cutoff;
     let r = f.radius_px() as f32;
-    let list = f.mics.get_mut(mic).context("没有这张显微图")?;
+    let list = f.mics.get_mut(mic).context("No such micrograph")?;
     let near = list
         .iter_mut()
         .filter(|q| (q.x - x).powi(2) + (q.y - y).powi(2) <= r * r)
@@ -572,7 +572,7 @@ pub fn use_found(p: &mut Project, f: &Found) -> Result<usize> {
     let picks: Vec<Vec<[f32; 3]>> = f.mics.iter().map(|l| l.iter().filter(|q| q.kept(f.cutoff)).map(|q| [q.x, q.y, q.score.max(0.0)]).collect()).collect();
     let n: usize = picks.iter().map(Vec::len).sum();
     if n == 0 {
-        bail!("一个颗粒也没有留下");
+        bail!("No particles were left");
     }
     for (m, l) in p.mics.iter_mut().zip(&picks) {
         m.picks = l.len();
@@ -593,7 +593,7 @@ pub fn step(p: &mut Project, step: &str, v: &serde_json::Value, progress: Progre
             let f = if v.get("again").and_then(|b| b.as_bool()).unwrap_or(false) {
                 again(p, &load(p)?, progress)?
             } else {
-                let ticked: Vec<(String, u16)> = serde_json::from_value(v["ticked"].clone()).context("勾选的图层")?;
+                let ticked: Vec<(String, u16)> = serde_json::from_value(v["ticked"].clone()).context("ticked layers")?;
                 find(p, examples_of(p, &ticked)?, vec![], None, progress)?
             };
             save(p, &f)?;
@@ -603,7 +603,7 @@ pub fn step(p: &mut Project, step: &str, v: &serde_json::Value, progress: Progre
             let f = load(p)?;
             serde_json::json!(use_found(p, &f)?)
         }
-        other => bail!("未知步骤 {other}"),
+        other => bail!("Unknown step {other}"),
     })
 }
 

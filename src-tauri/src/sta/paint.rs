@@ -162,7 +162,7 @@ pub fn seeds_of(m: &Mark, size_a: f64) -> Result<(usize, Arc<Vec<Seed>>)> {
 
 /// The error a run gives when a membrane mark has no seeds.
 pub fn nothing_touched() -> anyhow::Error {
-    anyhow::anyhow!("这一笔没有碰到分割出的膜：请先在这张断层图上自动找膜，并把笔画在膜上")
+    anyhow::anyhow!("this stroke did not touch a segmented membrane: first find membranes automatically on this tomogram, and draw the stroke on a membrane")
 }
 
 /// The runs `[y, x0, x1)` (x1 excluded) of the voxels the membrane mark
@@ -222,7 +222,7 @@ pub fn status(tomogram: &str) -> Result<Value> {
 /// vesicles, seconds}.
 pub fn segment(tomogram: &str, progress: &(dyn Fn(&str, usize, usize) + Sync)) -> Result<Value> {
     let Some(model) = crate::membrane::model_path() else {
-        bail!("还没有膜分割模型：请先在标签面板的「自动分割膜」里载入一次权重");
+        bail!("no membrane segmentation model yet: first load the weights once in the label panel under \"Auto-segment membranes\"");
     };
     let (r, _) = crate::classify::on_device(|dev| crate::membrane::segment_file(dev, &model, tomogram, progress))?;
     Ok(json!({ "ready": mask_of(tomogram)?.is_some(), "voxels": r.voxels, "components": r.components, "vesicles": r.vesicles.len(), "seconds": r.seconds }))

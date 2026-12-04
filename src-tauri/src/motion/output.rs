@@ -31,7 +31,7 @@ pub fn write(
     mut plane: impl FnMut(usize) -> Result<Vec<f32>>,
 ) -> Result<()> {
     if w == 0 || h == 0 || n == 0 {
-        bail!("空电影输出");
+        bail!("Empty movie output");
     }
     let part = PathBuf::from(format!("{path}.motion-part"));
     let file = OpenOptions::new()
@@ -46,7 +46,7 @@ pub fn write(
         check_cancel()?;
         let v = plane(i)?;
         if v.len() != w * h || v.iter().any(|x| !x.is_finite()) {
-            bail!("电影输出尺寸或值无效");
+            bail!("Invalid movie output size or values");
         }
         for x in &v {
             let x = *x as f64;
@@ -116,7 +116,7 @@ impl Sections {
     /// Opens the stack to go on with (`keep`, when it `fits`), else starts it.
     pub fn open(path: &str, w: usize, h: usize, n: usize, px: f64, keep: bool) -> Result<Self> {
         if w == 0 || h == 0 || n == 0 {
-            bail!("空电影输出");
+            bail!("Empty movie output");
         }
         let keep = keep && Self::fits(path, w, h, n);
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(!keep).open(path)?;
@@ -131,7 +131,7 @@ impl Sections {
     pub fn write(&mut self, i: usize, v: &[f32]) -> Result<[f64; 4]> {
         use rayon::prelude::*;
         if i >= self.n || v.len() != self.w * self.h || v.par_iter().any(|x| !x.is_finite()) {
-            bail!("电影输出尺寸或值无效");
+            bail!("Invalid movie output size or values");
         }
         let (lo, hi, sum, sum2) = v
             .par_chunks(1 << 16)
@@ -155,7 +155,7 @@ impl Sections {
             let done = std::thread::spawn(move || -> Result<()> {
                 for (at, bytes) in read {
                     // In pieces, retried when the system is short of memory.
-                    crate::bigbuf::write_at(&file, &bytes, at).context("写出运动校正后的倾转序列")?;
+                    crate::bigbuf::write_at(&file, &bytes, at).context("Cannot write the motion-corrected tilt series")?;
                     // Start writing to disk now, not when `finish` syncs a
                     // whole series out of the page cache.
                     #[cfg(target_os = "linux")]
@@ -171,7 +171,7 @@ impl Sections {
         if self.behind.as_ref().unwrap().send.send((at, bytes)).is_err() {
             // The writer stopped: its error says why.
             self.drain()?;
-            bail!("电影输出写入线程已停止");
+            bail!("Movie output writer thread has stopped");
         }
         Ok([lo, hi, sum, sum2])
     }
@@ -180,13 +180,13 @@ impl Sections {
     pub fn drain(&mut self) -> Result<()> {
         let Some(Behind { send, done }) = self.behind.take() else { return Ok(()) };
         drop(send);
-        done.join().map_err(|_| anyhow::anyhow!("电影输出写入线程崩溃"))?
+        done.join().map_err(|_| anyhow::anyhow!("Movie output writer thread crashed"))?
     }
 
     pub fn read(&mut self, i: usize) -> Result<Vec<f32>> {
         self.drain()?;
         if i >= self.n {
-            bail!("电影输出层号无效");
+            bail!("Invalid movie output layer index");
         }
         let mut bytes = vec![0u8; self.w * self.h * 4];
         crate::bigbuf::read_at(&self.file, &mut bytes, 1024 + (i * self.w * self.h) as u64 * 4)?;
@@ -235,7 +235,7 @@ pub fn protect(input: &str, output: &str) -> Result<()> {
         .zip(Path::new(output).canonicalize().ok())
         .is_some_and(|(a, b)| a == b)
     {
-        bail!("不能覆盖输入电影");
+        bail!("Cannot overwrite the input movie");
     }
     Ok(())
 }
@@ -319,7 +319,7 @@ fn png_pair(
             .map(|v| ((v - lo) / (hi - lo).max(1e-20) * 255.0).clamp(0.0, 255.0) as u8)
             .collect();
         image::GrayImage::from_raw(w as u32, h as u32, bytes)
-            .ok_or_else(|| anyhow::anyhow!("PNG 尺寸无效"))?
+            .ok_or_else(|| anyhow::anyhow!("Invalid PNG size"))?
             .save(format!("{target}.{name}.png"))?;
     }
     Ok(())

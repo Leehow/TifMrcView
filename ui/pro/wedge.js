@@ -211,7 +211,7 @@
     } catch (e) {
       W.model = previousModel;
       clearPreviews();
-      $("wg-model").textContent = String(e).includes("已取消") ? "已取消训练" : "训练失败：" + e;
+      $("wg-model").textContent = /Cancelled|已取消/.test(String(e)) ? "已取消训练" : "训练失败：" + e;
     } finally {
       un();
       unLive();
@@ -429,7 +429,7 @@
       $("wg-saved-name").textContent = path.split(/[\\/]/).pop();
       $("wg-saved").hidden = false;
     } catch (e) {
-      status(String(e).includes("已取消") ? "已取消" : "保存失败：" + e);
+      status(/Cancelled|已取消/.test(String(e)) ? "已取消" : "保存失败：" + e);
     } finally {
       un();
       W.saving = false;

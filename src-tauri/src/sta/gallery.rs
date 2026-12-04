@@ -92,7 +92,7 @@ pub fn tiles(path: &str) -> Vec<Tile> {
                 let look = look_of(Some(&d), &raw, &|_| {}).map(|l| l.path);
                 let open = open_name.as_ref().is_some_and(|n| Path::new(&raw).file_name() == Some(n) || look.as_ref().is_some_and(|l| Path::new(l).file_name() == Some(n)));
                 let (status, reason) = if tilt_range(&d).is_none() {
-                    ("unusable", Some("缺倾斜角：不知道这张断层图是从哪些角度重建的".to_string()))
+                    ("unusable", Some("missing tilt angles: it is not known from which angles this tomogram was reconstructed".to_string()))
                 } else if look.is_some() {
                     ("ready", None)
                 } else {
@@ -101,7 +101,7 @@ pub fn tiles(path: &str) -> Vec<Tile> {
                 out.push(Tile { name: name_of(&raw), raw: Some(raw), look, stack: stack.clone(), status, reason, open });
             }
             if !any {
-                let reason = if full.is_empty() { None } else { Some("重建出的断层图文件找不到了".to_string()) };
+                let reason = if full.is_empty() { None } else { Some("the reconstructed tomogram file cannot be found".to_string()) };
                 out.push(Tile { name: name_of(&d.stack), raw: None, look: None, stack, status: if full.is_empty() { "notBuilt" } else { "unusable" }, reason, open: false });
             }
         }
@@ -210,8 +210,8 @@ pub fn thumbnail(file: &str) -> Result<(PathBuf, usize)> {
     let img = pipeline::open(file)?;
     let (v, w, h) = coarse(&img, section, THUMB)?;
     let grey = grey_of(&v, grey_range(&v));
-    std::fs::create_dir_all(&dir).with_context(|| format!("无法创建 {}", dir.display()))?;
-    ::image::GrayImage::from_raw(w as u32, h as u32, grey).context("thumbnail")?.save(&png).with_context(|| format!("无法写入 {}", png.display()))?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    ::image::GrayImage::from_raw(w as u32, h as u32, grey).context("thumbnail")?.save(&png).with_context(|| format!("cannot write {}", png.display()))?;
     std::fs::write(&note, serde_json::to_vec(&Stamp { len: meta.len(), modified, section })?)?;
     Ok((png, section))
 }
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(got, [("05_sart.mrc", "ready", true), ("06_sart.mrc", "noLook", false), ("07.mrc", "notBuilt", false), ("08.mrc", "unusable", false), ("09.st", "notBuilt", false)]);
         assert_eq!(t[0].shown(), Some(p("05_look.mrc").as_str()));
         assert_eq!(t[1].shown(), Some(p("06_sart.mrc").as_str()));
-        assert!(t[3].reason.as_deref().is_some_and(|r| r.contains("找不到")));
+        assert!(t[3].reason.as_deref().is_some_and(|r| r.contains("cannot be found")));
         assert_eq!(t[4].stack.as_deref(), Some(p("09.st").as_str()));
         // A folder works as well as a file of it; then nothing is open.
         assert_eq!(tiles(&dir.to_string_lossy()).iter().filter(|x| x.open).count(), 0);

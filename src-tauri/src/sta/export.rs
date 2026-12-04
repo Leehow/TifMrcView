@@ -35,7 +35,7 @@ fn parse_csv(text: &str) -> Result<Vec<Row>> {
         }
         // Columns in order: tomogram,x,y,z,rot,tilt,psi,score,half,blob,strength,darkest
         let tomogram = cols[11].to_string();
-        let parse = |i: usize| -> Result<f64> { cols[i].parse::<f64>().with_context(|| format!("颗粒表数字无效: {}", cols[i])) };
+        let parse = |i: usize| -> Result<f64> { cols[i].parse::<f64>().with_context(|| format!("invalid number in the particle table: {}", cols[i])) };
         let half: usize = cols[3].parse().unwrap_or(1).clamp(1, 2);
         rows.push(Row {
             tomogram,
@@ -50,7 +50,7 @@ fn parse_csv(text: &str) -> Result<Vec<Row>> {
         });
     }
     if rows.is_empty() {
-        bail!("颗粒表里没有颗粒");
+        bail!("the particle table has no particles");
     }
     Ok(rows)
 }
@@ -65,7 +65,7 @@ fn tomo_name(path: &str) -> String {
 /// - `format == "both"` -> both files
 pub fn export(result_dir: &Path, dest_dir: &Path, format: &str) -> Result<Vec<String>> {
     let csv_path = result_dir.join("particles.csv");
-    let text = std::fs::read_to_string(&csv_path).with_context(|| format!("找不到颗粒表 {}", csv_path.display()))?;
+    let text = std::fs::read_to_string(&csv_path).with_context(|| format!("cannot find the particle table {}", csv_path.display()))?;
     let rows = parse_csv(&text)?;
     let sta_meta: serde_json::Value = std::fs::read(result_dir.join("sta.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let fallback_voxel = sta_meta["voxelA"].as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
@@ -85,7 +85,7 @@ pub fn export(result_dir: &Path, dest_dir: &Path, format: &str) -> Result<Vec<St
         });
     }
 
-    std::fs::create_dir_all(dest_dir).with_context(|| format!("无法创建导出目录 {}", dest_dir.display()))?;
+    std::fs::create_dir_all(dest_dir).with_context(|| format!("cannot create the export folder {}", dest_dir.display()))?;
     let mut written = vec![];
 
     if format == "relion" || format == "both" {
@@ -188,7 +188,7 @@ pub fn export(result_dir: &Path, dest_dir: &Path, format: &str) -> Result<Vec<St
     }
 
     if written.is_empty() {
-        bail!("不支持的导出格式：{format}");
+        bail!("unsupported export format: {format}");
     }
     Ok(written)
 }

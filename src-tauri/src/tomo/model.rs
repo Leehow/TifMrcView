@@ -137,7 +137,7 @@ fn solve_dense(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Vec<f64> {
 pub fn solve(tr: &Tracks, angles: &[f64], axis: f64, groups: Groups) -> Result<Solution> {
     let n = angles.len();
     if n < 3 || tr.observations.len() < 12 {
-        bail!("投影模型观测不足");
+        bail!("not enough observations for the projection model");
     }
     let zero = (0..n).min_by(|&a, &b| angles[a].abs().total_cmp(&angles[b].abs())).unwrap();
     // Group index of each view for each shared parameter; the zero view's group is fixed.

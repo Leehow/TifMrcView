@@ -277,7 +277,7 @@ pub fn follow(read: Reader, dims: [usize; 3], painted: &[Painted], tilt_max_deg:
 
 fn stop(cancel: &(dyn Fn() -> bool + Sync)) -> Result<()> {
     if cancel() {
-        bail!("已取消");
+        bail!("Cancelled");
     }
     Ok(())
 }
@@ -309,11 +309,11 @@ impl Paint {
         let (mut lo, mut hi) = ([usize::MAX; 2], [0usize; 2]);
         for p in painted {
             if p.z >= nz {
-                bail!("涂的那一层不在文件里");
+                bail!("the painted layer is not in the file");
             }
             for m in [&p.take, &p.erase] {
                 if !m.is_empty() && m.len() != nx * ny {
-                    bail!("涂的范围和文件大小不一致");
+                    bail!("the painted area does not match the file size");
                 }
                 for (i, _) in m.iter().enumerate().filter(|(_, v)| **v) {
                     let (x, y) = (i % nx, i / nx);
@@ -323,7 +323,7 @@ impl Paint {
             }
         }
         if lo[0] == usize::MAX {
-            bail!("还没有涂");
+            bail!("nothing painted yet");
         }
         let rect = [lo[0], lo[1], hi[0] - lo[0] + 1, hi[1] - lo[1] + 1];
         let mut layers: Vec<Layer> = Vec::new();
@@ -366,7 +366,7 @@ impl Paint {
             }
         }
         if width <= 0.0 {
-            bail!("还没有涂");
+            bail!("nothing painted yet");
         }
         Ok(Paint { file, rect, layers, width, length: length.max(width) })
     }
@@ -542,7 +542,7 @@ impl Selection {
     /// Fills in what follows from the sections shown. `used` is the range
     /// of sections used (all when None).
     fn of(engine: Engine, paint: &Paint, shown: Vec<(usize, Runs)>, used: Option<[usize; 2]>, ends: [End; 2], e: f64) -> Result<Selection> {
-        let (Some(first), Some(last)) = (shown.first(), shown.last()) else { bail!("没有选到东西") };
+        let (Some(first), Some(last)) = (shown.first(), shown.last()) else { bail!("nothing was selected") };
         let z = [first.0, last.0];
         let used = used.unwrap_or(z);
         let (mut lo, mut hi) = ([usize::MAX; 2], [0usize; 2]);
@@ -561,7 +561,7 @@ impl Selection {
             }
         }
         if n == 0 {
-            bail!("没有选到东西");
+            bail!("nothing was selected");
         }
         let centre = [sum[0] / n as f64, sum[1] / n as f64, sum[2] / n as f64];
         let mut far = 0f64;
@@ -683,7 +683,7 @@ impl Selection {
 
     pub fn load(path: &std::path::Path) -> Result<Selection> {
         let bytes = std::fs::read(path)?;
-        serde_json::from_slice(&bytes).with_context(|| format!("读不了 {}", path.display()))
+        serde_json::from_slice(&bytes).with_context(|| format!("cannot read {}", path.display()))
     }
 }
 
@@ -732,7 +732,7 @@ impl Block {
                 stop(cancel)?;
                 let s = read(self.origin[2] + k * b + dz, [self.origin[0], self.origin[1], nx * b, ny * b])?;
                 if s.len() != nx * b * ny * b {
-                    bail!("读到的范围不对");
+                    bail!("the range read is wrong");
                 }
                 for (y, row) in plane.chunks_mut(nx).enumerate() {
                     for dy in 0..b {
@@ -1958,7 +1958,7 @@ mod tests {
         let read = cropped(|z| Ok(v[z * 64 * 64..(z + 1) * 64 * 64].to_vec()), 64);
         let steps = AtomicUsize::new(0);
         let err = follow(&read, N, &paint, Some(60.0), true, &|| steps.fetch_add(1, Ordering::Relaxed) > 100, &|_, _| {}).unwrap_err();
-        assert_eq!(err.to_string(), "已取消");
+        assert_eq!(err.to_string(), "Cancelled");
         let last = AtomicUsize::new(0);
         follow(&read, N, &paint, Some(60.0), true, &|| false, &|done, total| {
             assert!(done <= total);

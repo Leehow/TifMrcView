@@ -122,7 +122,7 @@ fn local_gpu(_: &Projector, _: &Half) -> Option<Gpu> {
 fn local(c: &Coeffs, offs: &[[f32; 2]], proj: &Projector, gpu: Option<&Gpu>, half: &Half, deltas: &[Mat], ratio: f32, parts: &mut [Particle], chunk: &[usize]) {
     let k = c.k;
     let s = offs.len();
-    #[cfg(feature="pro")] let mut fallback = "GPU 局部搜索工作区初始化失败或无可用 GPU".to_string();
+    #[cfg(feature="pro")] let mut fallback = "GPU local search workspace failed to initialise or no usable GPU".to_string();
     #[cfg(feature = "pro")]
     if let Some(g) = gpu {
         let d = deltas.len();
@@ -136,7 +136,7 @@ fn local(c: &Coeffs, offs: &[[f32; 2]], proj: &Projector, gpu: Option<&Gpu>, hal
             .collect();
         let searched = crate::ctf_gpu::guarded(|| g.search(c, s, &rots, d));
         if let Ok(Ok(ref found)) = searched {
-            crate::compute::report("单颗粒局部姿态搜索", "GPU", None);
+            crate::compute::report("SPA local pose search", "GPU", None);
             for (j, &i) in chunk.iter().enumerate() {
                 let (di, si, sc) = found[j];
                 let a = geom::angles(&rots[j * d + di]);
@@ -148,9 +148,9 @@ fn local(c: &Coeffs, offs: &[[f32; 2]], proj: &Projector, gpu: Option<&Gpu>, hal
             }
             return;
         }
-        fallback = format!("GPU 局部搜索失败：{searched:?}");
+        fallback = format!("GPU local search failed: {searched:?}");
     }
-    #[cfg(feature="pro")] crate::compute::report("单颗粒局部姿态搜索", "CPU", Some(fallback));
+    #[cfg(feature="pro")] crate::compute::report("SPA local pose search", "CPU", Some(fallback));
     #[cfg(not(feature = "pro"))]
     let _ = gpu;
     let found: Vec<(Mat, usize, f32)> = chunk
@@ -346,7 +346,7 @@ pub fn fit_map(v: &[f32], [w, h, d]: [usize; 3], px_in: f64, b: usize, px: f64) 
 /// The ab initio model at the working box (`box_px`, Fourier-cropped).
 pub fn initial(stack: &Stack, parts: &mut [Particle], ids: &[usize], optics: &Optics, diameter_a: f64, p: &InitialParams, progress: Progress) -> Result<Map> {
     if ids.len() < 50 {
-        bail!("颗粒太少（至少 50 个）");
+        bail!("Too few particles (at least 50)");
     }
     let b = stack.b;
     let px = stack.pixel_a;
@@ -406,7 +406,7 @@ pub fn initial(stack: &Stack, parts: &mut [Particle], ids: &[usize], optics: &Op
         acc.scale(0.85);
         acc.add(&fresh);
         model = volume_from(&acc, bw, pxw, res, mask_r);
-        progress("初始模型", it + 1, iters + 2);
+        progress("Initial model", it + 1, iters + 2);
     }
     // Two passes at the final resolution over up to 3000 particles (the
     // refinement after it searches every particle globally again; over all
@@ -430,7 +430,7 @@ pub fn initial(stack: &Stack, parts: &mut [Particle], ids: &[usize], optics: &Op
         }
         acc.symmetrize(&sym);
         model = volume_from(&acc, bw, pxw, res_end, mask_r);
-        progress("初始模型", iters + pass + 1, iters + 2);
+        progress("Initial model", iters + pass + 1, iters + 2);
     }
     Ok(Map { b: bw, px: pxw, v: model })
 }
@@ -511,7 +511,7 @@ pub struct Refined {
 /// resampled). The final maps are at the stack's box and pixel.
 pub fn refine(stack: &Stack, parts: &mut [Particle], ids: &[usize], optics: &Optics, diameter_a: f64, start: &Map, p: &RefineParams, progress: Progress) -> Result<Refined> {
     if ids.len() < 20 {
-        bail!("颗粒太少（至少 20 个）");
+        bail!("Too few particles (at least 20)");
     }
     let b = stack.b;
     let px = stack.pixel_a;
@@ -623,9 +623,9 @@ pub fn refine(stack: &Stack, parts: &mut [Particle], ids: &[usize], optics: &Opt
                 next = ahead;
                 clamp_shifts(parts, chunk, max_shift);
                 let c = coeffs_from(stack, &fts, parts, chunk, optics, &full, &noise, &[]);
-                #[cfg(feature="pro")] crate::compute::cpu_stage("单颗粒三维傅里叶累积", "CPU 合并粒子贡献与半图，GPU 负责批量姿态搜索");
+                #[cfg(feature="pro")] crate::compute::cpu_stage("SPA 3D Fourier accumulation", "CPU merges particle contributions and half maps; GPU does the batched pose search");
                 insert(&mut acc, &c, &full, parts, chunk);
-                progress("三维精修", it * 2000 + hi * 1000 + (ci + 1) * 512 * 1000 / total.max(1), iters * 2000 + 1000);
+                progress("3D refinement", it * 2000 + hi * 1000 + (ci + 1) * 512 * 1000 / total.max(1), iters * 2000 + 1000);
             }
             acc.symmetrize(&sym);
             accs.push(acc);
@@ -737,7 +737,7 @@ pub fn refine(stack: &Stack, parts: &mut [Particle], ids: &[usize], optics: &Opt
         parts[i].euler = e;
         parts[i].shift = sh;
     }
-    progress("三维精修 · 最终重构", iters * 2000, iters * 2000 + 1000);
+    progress("3D refinement · final reconstruction", iters * 2000, iters * 2000 + 1000);
     let pad = volume::pad_for(b);
     let full = Half::new(b, b as f64 / 2.0 - 1.0);
     let mut finals = vec![];

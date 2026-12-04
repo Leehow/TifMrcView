@@ -65,7 +65,7 @@ USAGE
                                  [x,y,z] on an object is a click of the smart
                                  selection tool, polygons are filled, strokes painted
                                  → <image>.labels.tif, the layers the app's Labels brush
-                                 shows. marks.json: {"layers": [{"name": "膜",
+                                 shows. marks.json: {"layers": [{"name": "membrane",
                                  "color": [r,g,b], "points": [[x,y,z],…], "size": px,
                                  "polygons": [{"z": z, "pts": [[x,y],…]}],
                                  "strokes": [{"z": z, "pts": […], "radius": px}],
@@ -93,7 +93,7 @@ USAGE
   tomogram is for: display (default: clearest picture, denoised, missing
   wedge filled; --membranes also segments membranes), sta (subtomogram averaging:
   full detail + RELION 5 folder), survey (quick look). --steps instead
-  runs only the ticked steps of the app's 「三维重构」 (any of align =
+  runs only the ticked steps of the app's 3D reconstruction tool (any of align =
   fine alignment, n2n = Noise2Noise, wedge = missing wedge, flat = lay the
   specimen flat; none = fast; bin1..bin16 = the binning instead of
   the program's choice).
@@ -137,7 +137,7 @@ USAGE
   resolution; average_raw.mrc: as averaged; half1.mrc, half2.mrc, particles.csv,
   sta.json). With --auto, when no card gave an average it also stops with exit
   status 2 and the trials in the JSON: look at the cards, then rerun with --pick N.
-  Progress counts the steps of the whole run ("第 k/N 步"). The JSON has
+  Progress counts the steps of the whole run ("Step k/N · …"; tmv params --json lists the step ids). The JSON has
   trials (per card: ok, reason, particles, agreement, fsc), resolutionA, particles, fsc, diameterA (1.33 × the card's size, as
   diameterFrom "card" says), searched ("look" or "raw": the tomogram the template
   was searched on) with searchVoxelA, ctfLimited (true when the FSC has a dip
@@ -307,15 +307,15 @@ fn fail(cmd: &str, e: &anyhow::Error, file: Option<PathBuf>) -> i32 {
 
 /// What to do about the common errors, for whoever reads the JSON.
 fn hint(msg: &str) -> Option<&'static str> {
-    if msg.contains("像素大小和电压") {
+    if msg.contains("pixel size and voltage") || msg.contains("pixel size and acceleration voltage") {
         Some("pass the pixel size of the raw data and the acceleration voltage: --pixel <Å> --kv <kV>")
-    } else if msg.contains("像素大小") || msg.contains("pixel size") {
+    } else if msg.contains("pixel size") {
         Some("pass the pixel size of the raw data with --pixel <Å>")
-    } else if msg.contains("电压") {
+    } else if msg.contains("voltage") {
         Some("pass the acceleration voltage with --kv <kV>")
     } else if msg.contains("MemBrain") || msg.contains("membrane model") {
         Some("download a MemBrain-seg checkpoint (.ckpt) from https://github.com/teamtomo/membrain-seg, then: tmv setup --membrane <file.ckpt>")
-    } else if msg.contains("倾转角") {
+    } else if msg.contains("tilt angle") {
         Some("put the .mdoc (or IMOD .tlt/.rawtlt) with the same name beside the tilt series")
     } else {
         None
@@ -534,7 +534,7 @@ pub(crate) fn gpu_turn() -> Option<GpuTurn> {
       let which:String=mask.chars().filter(char::is_ascii_alphanumeric).collect();names.push(if which.is_empty(){"tifmrcview-gpu.lock".into()}else{format!("tifmrcview-gpu-{which}.lock")});
     }
     names.sort();names.dedup();let mut files=vec![];
-    for name in names{files.push(take_turn(&std::env::temp_dir().join(name),&||eprintln!("等待该 GPU 的已有任务释放资源"))?);}
+    for name in names{files.push(take_turn(&std::env::temp_dir().join(name),&||eprintln!("waiting for the jobs already using this GPU to release it"))?);}
     let card=selected.map(|g|g.uuid.clone());
     if let Some(c)=&card{crate::resources::HELD_HERE.lock().unwrap_or_else(|e|e.into_inner()).push(c.clone());}
     Some(GpuTurn{_files:files,card})
@@ -830,7 +830,7 @@ fn tomo_step(o: &Opts, stack: &str, step: &str) -> Result<Value> {
         "report" => Value::Null,
         "align" => {
             let r: crate::tomo::AlignReq = serde_json::from_value(req).map_err(bad)?;
-            let a = crate::tomo::align(&img, &r, &|i, n| report("倾转对齐", i, n))?;
+            let a = crate::tomo::align(&img, &r, &|i, n| report(crate::tomo::steps::ALIGN, i, n))?;
             let mut angles = vec![0.0; a.views.len()];
             for v in &a.views {
                 angles[v.file_index] = v.angle;
@@ -876,7 +876,7 @@ fn tomo_step(o: &Opts, stack: &str, step: &str) -> Result<Value> {
             };
             std::fs::create_dir_all(&dir)?;
             let bin = req["bin"].as_u64().unwrap_or(1) as usize;
-            json!({"files": crate::tomo::export::run(&d, &format, &dir, bin, &|i, n| report("导出", i, n))?})
+            json!({"files": crate::tomo::export::run(&d, &format, &dir, bin, &|i, n| report(crate::tomo::steps::EXPORT, i, n))?})
         }
         "pick" => {
             let z = req["z"].as_u64().context("--req for pick: give {\"z\": section, \"keep\": true|false|null}")? as usize;
@@ -990,8 +990,8 @@ fn tomo(o: &Opts) -> Result<Value> {
     }
     // The app's note points at its own advanced settings; say it for here.
     if let Some(note) = &r.note {
-        if note.contains("缺失楔") {
-            let hours = note.split("约需").nth(1).and_then(|t| t.trim().split(' ').next()).unwrap_or("?");
+        if note.contains("missing-wedge") {
+            let hours = note.split("needs about ").nth(1).and_then(|t| t.trim().split(' ').next()).unwrap_or("?");
             v["note"] = json!(format!("missing-wedge filling skipped: this GPU would need about {hours} h for it (a faster GPU does it automatically)"));
         }
     }
@@ -1077,7 +1077,7 @@ fn trial_line(t: &crate::sta::project::Trial) -> String {
         let runs = if t.runs_on() { "; it runs on beyond the box (a line, a layer or an edge)" } else { "" };
         let long = t.elongation.map_or(String::new(), |e| format!(", elongation {e:.2}"));
         format!("tmv sta: card {} as a template: {} particles, agreement {:.4}{long}{runs}", t.card, t.particles, t.strength)
-    } else if t.reason.as_deref().is_some_and(|r| r.contains("分不出两群")) {
+    } else if t.reason.as_deref().is_some_and(|r| r.contains("do not fall into two groups")) {
         format!("tmv sta: card {} as a template: no group of particles stands out", t.card)
     } else {
         format!("tmv sta: card {} as a template: failed ({})", t.card, t.reason.as_deref().unwrap_or("unknown"))
@@ -1571,9 +1571,9 @@ fn spa_project(o: &Opts) -> Result<crate::spa::project::Project> {
     }
     let no_pixel = !p.optics_found.pixel || p.optics.pixel_a <= 0.0;
     match (no_pixel, !p.optics_found.kv) {
-        (true, true) => bail!("不知道像素大小和电压（文件和配置文件里都没有）"),
-        (true, false) => bail!("不知道像素大小（文件和配置文件里都没有）"),
-        (false, true) => bail!("不知道电压（文件和配置文件里都没有）"),
+        (true, true) => bail!("pixel size and voltage are unknown (neither the file nor the config file has them)"),
+        (true, false) => bail!("pixel size is unknown (neither the file nor the config file has it)"),
+        (false, true) => bail!("voltage is unknown (neither the file nor the config file has it)"),
         _ => {}
     }
     if changed {
@@ -1777,9 +1777,9 @@ fn denoise(o: &Opts) -> Result<Value> {
                 pic[y * ww..][..cw].copy_from_slice(&crop[y * cw..][..cw]);
                 pic[y * ww + cw + gap..][..cw].copy_from_slice(&out[y * cw..][..cw]);
             }
-            crate::live::show(&format!("降噪：左 原图 · 右 降噪后（第 {step} 步）"), ww, ch, &pic, &[]);
+            crate::live::show(&format!("Denoising: original on the left, denoised on the right (step {step})"), ww, ch, &pic, &[]);
         };
-        crate::ctf_gpu::guarded(|| dl::train_live(dev, &pairs, w, h, Mode::N2v, &cfg, |s, n, _| progress.report("训练降噪网络", s, n), &mut snapshot))?
+        crate::ctf_gpu::guarded(|| dl::train_live(dev, &pairs, w, h, Mode::N2v, &cfg, |s, n, _| progress.report("Training the denoising network", s, n), &mut snapshot))?
     })?;
     *MODEL.lock().unwrap() = Some(std::sync::Arc::new(Learned { net, mode: Mode::N2v, mean, std, loss, source: info.name.clone(), bin: 1 }));
     let p = Path::new(input);
@@ -1788,7 +1788,7 @@ fn denoise(o: &Opts) -> Result<Value> {
     let out = p.with_file_name(format!("{stem}_denoised.mrc")).to_string_lossy().into_owned();
     let params: crate::denoise::Params = serde_json::from_value(json!({ "method": "learned", "strength": 1.0 }))?;
     let req = crate::denoise::SaveReq { token: 1, zs: vec![], c: 0, t: 0, path: out.clone(), params };
-    crate::denoise::save(&img, &req, &|i, n| progress.report("降噪", i, n))?;
+    crate::denoise::save(&img, &req, &|i, n| progress.report("Denoising", i, n))?;
     progress.done();
     let mut v = json!({ "output": out, "slices": nz, "trainedOn": k, "loss": loss, "backend": backend, "open": out });
     if corr.abs() > 0.15 {
@@ -1848,7 +1848,7 @@ fn look(o: &Opts) -> Result<Value> {
     Ok(meta)
 }
 
-const STA_LIVE_TITLE: &str = "子断层平均：正在得到的平均（正中的三个截面）";
+const STA_LIVE_TITLE: &str = "Subtomogram averaging: the average so far (three central sections)";
 
 /// An STA round's average as the window draws it, for the open window
 /// watching this job (live.rs → jobs.rs), at most every 350 ms.
@@ -2011,7 +2011,7 @@ mod tests {
         // tick of each round (1/1656) again and again.
         let mut ticks = vec![];
         for round in 1..=10 {
-            let stage = format!("第 2/5 步 · 分类 第 {round}/10 轮 210 Å");
+            let stage = format!("Step 2/5 · classify round {round}/10 210 Å");
             let start = 25.0 + 35.0 * (round - 1) as f64;
             for d in 1..=1656 {
                 ticks.push((start + 10.0 * d as f64 / 1656.0, stage.clone(), d, 1656));
@@ -2020,7 +2020,7 @@ mod tests {
         let ticks: Vec<_> = ticks.iter().map(|(t, s, d, n)| (*t, s.as_str(), *d, *n)).collect();
         let lines = logged(&ticks);
         for round in 1..=10 {
-            let mine: Vec<&String> = lines.iter().filter(|l| l.contains(&format!("第 {round}/10 轮"))).collect();
+            let mine: Vec<&String> = lines.iter().filter(|l| l.contains(&format!("round {round}/10"))).collect();
             assert!(mine.len() >= 3 && mine.iter().any(|l| l.ends_with("1656/1656")), "round {round}: {mine:?}");
             let dones: std::collections::BTreeSet<&str> = mine.iter().map(|l| l.rsplit(' ').next().unwrap()).collect();
             assert!(dones.len() >= 3, "{mine:?}");
@@ -2091,32 +2091,32 @@ mod tests {
     fn sta_steps_are_counted_over_the_whole_run() {
         let plan = |cards, trials| Plan { cards, trials, average: true };
         // With cards and trials: find, cut and classify (both under step 2), the trials, search, coarse and fine alignment.
-        let labels = ["找颗粒", "裁出颗粒 210 Å", "分类 第 3/10 轮 210 Å", "试跑卡片 2/9", "搜索 1/2", "粗对齐 第 1/3 轮", "裁出更细的颗粒", "精细对齐 第 2/3 轮"];
+        let labels = ["finding particles", "cutting particles 210 Å", "classify round 3/10 210 Å", "trial card 2/9", "search 1/2", "coarse align round 1/3", "cutting finer particles", "fine align round 2/3"];
         let all: Vec<String> = labels.iter().map(|l| sta_label(l, plan(true, true))).collect();
         assert_eq!(
             all,
             [
-                "第 1/6 步 · 找颗粒",
-                "第 2/6 步 · 裁出颗粒 210 Å",
-                "第 2/6 步 · 分类 第 3/10 轮 210 Å",
-                "第 3/6 步 · 试跑卡片 2/9",
-                "第 4/6 步 · 搜索 1/2",
-                "第 5/6 步 · 粗对齐 第 1/3 轮",
-                "第 6/6 步 · 裁出更细的颗粒",
-                "第 6/6 步 · 精细对齐 第 2/3 轮"
+                "Step 1/6 · finding particles",
+                "Step 2/6 · cutting particles 210 Å",
+                "Step 2/6 · classify round 3/10 210 Å",
+                "Step 3/6 · trial card 2/9",
+                "Step 4/6 · search 1/2",
+                "Step 5/6 · coarse align round 1/3",
+                "Step 6/6 · cutting finer particles",
+                "Step 6/6 · fine align round 2/3"
             ]
         );
         // Cards made, one picked: no trials step.
-        assert_eq!(sta_label("搜索 1/2", plan(true, false)), "第 3/5 步 · 搜索 1/2");
+        assert_eq!(sta_label("search 1/2", plan(true, false)), "Step 3/5 · search 1/2");
         // Cards reused, trials run.
-        assert_eq!(sta_label("试跑卡片 1/9", plan(false, true)), "第 1/4 步 · 试跑卡片 1/9");
-        assert_eq!(sta_label("搜索 1/2", plan(false, true)), "第 2/4 步 · 搜索 1/2");
+        assert_eq!(sta_label("trial card 1/9", plan(false, true)), "Step 1/4 · trial card 1/9");
+        assert_eq!(sta_label("search 1/2", plan(false, true)), "Step 2/4 · search 1/2");
         // Everything reused: only the last three.
-        assert_eq!(sta_label("搜索 1/1", plan(false, false)), "第 1/3 步 · 搜索 1/1");
-        assert_eq!(sta_label("粗对齐 第 3/3 轮", plan(false, false)), "第 2/3 步 · 粗对齐 第 3/3 轮");
-        assert_eq!(sta_label("精细对齐 第 1/3 轮", plan(false, false)), "第 3/3 步 · 精细对齐 第 1/3 轮");
+        assert_eq!(sta_label("search 1/1", plan(false, false)), "Step 1/3 · search 1/1");
+        assert_eq!(sta_label("coarse align round 3/3", plan(false, false)), "Step 2/3 · coarse align round 3/3");
+        assert_eq!(sta_label("fine align round 1/3", plan(false, false)), "Step 3/3 · fine align round 1/3");
         // Not a step of this command: unchanged.
-        assert_eq!(sta_label("起始模型 第 1/6 轮", plan(true, true)), "起始模型 第 1/6 轮");
+        assert_eq!(sta_label("starting model round 1/6", plan(true, true)), "starting model round 1/6");
     }
 
     use super::*;
@@ -2217,7 +2217,7 @@ mod tests {
         crate::sta::project::Trial {
             card,
             ok: strength.is_some(),
-            reason: strength.is_none().then(|| "没有找到明显像模板的颗粒（40 个候选的分数分不出两群）".to_string()),
+            reason: strength.is_none().then(|| "no particle clearly like the template was found (40 candidates: the scores do not fall into two groups)".to_string()),
             particles: 100,
             candidates: 200,
             fsc: vec![],
@@ -2249,8 +2249,8 @@ mod tests {
         assert_eq!(trial_line(&trial(3, Some(0.02736))), "tmv sta: card 3 as a template: 100 particles, agreement 0.0274");
         assert_eq!(trial_line(&trial(2, None)), "tmv sta: card 2 as a template: no group of particles stands out");
         let mut other = trial(2, None);
-        other.reason = Some("只找到 3 个颗粒，太少了".into());
-        assert_eq!(trial_line(&other), "tmv sta: card 2 as a template: failed (只找到 3 个颗粒，太少了)");
+        other.reason = Some("only 3 particles found, too few".into());
+        assert_eq!(trial_line(&other), "tmv sta: card 2 as a template: failed (only 3 particles found, too few)");
     }
 
     #[test]
@@ -2359,7 +2359,7 @@ mod tests {
 
     #[test]
     fn errors_come_as_json_with_hints() {
-        assert!(hint("不知道像素大小").is_some());
+        assert!(hint("pixel size is unknown").is_some());
         assert!(hint("no MemBrain-seg membrane model set up").is_some());
         assert_eq!(main(vec!["nonsense".into()]), 1);
         assert_eq!(main(vec!["--version".into()]), 0);

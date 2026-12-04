@@ -173,13 +173,13 @@ pub fn train_live(
     labels.sort_unstable();
     labels.dedup();
     if labels.len() < 2 {
-        bail!("先在几层上画出至少两种标签（比如物体和背景），再训练");
+        bail!("Draw at least two labels (such as object and background) on a few slices before training");
     }
     let classes = labels.len();
     // Patch side: a multiple of ALIGN that fits the slice.
     let p = (cfg.patch.min(w).min(h) / ALIGN * ALIGN).max(ALIGN);
     if w < ALIGN || h < ALIGN {
-        bail!("图像太小");
+        bail!("Image too small");
     }
     let data: Vec<(Vec<f32>, Vec<i64>, Vec<f32>)> = slices
         .iter()
@@ -198,7 +198,7 @@ pub fn train_live(
     let mut shot = std::time::Instant::now();
     for step in 0..cfg.steps {
         if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
-            bail!("已取消");
+            bail!("Cancelled");
         }
         let (mut xs, mut ts, mut ms) = (vec![], vec![], vec![]);
         for _ in 0..cfg.batch {

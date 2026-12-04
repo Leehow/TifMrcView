@@ -1446,7 +1446,7 @@ fn clicks_near_particles_make_a_card_of_the_particle() {
         // Eighteen copies can split into classes too small for a card: then the message asks for more clicks.
         Err(e) => {
             eprintln!("two clicks: {e:#}");
-            assert!(format!("{e:#}").contains("多点几个"), "{e:#}");
+            assert!(format!("{e:#}").contains("click a few more"), "{e:#}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1461,9 +1461,9 @@ fn clicks_on_empty_places_or_too_few_are_refused() {
     // Between the two layers of copies (z 24..29 and 70..75) and clear of every column.
     let empty: Vec<(usize, [f64; 3])> = (0..6).map(|i| (0, [41.0 + 38.0 * (i % 3) as f64, 41.0 + 38.0 * (i / 3) as f64, 48.0])).collect();
     let e = format!("{:#}", card_from_points(&sources, &empty, &out, &|_, _, _| {}, &|_| {}).unwrap_err());
-    assert!(e.contains("没有找到颗粒"), "{e}");
+    assert!(e.contains("no particles found"), "{e}");
     let few = format!("{:#}", card_from_points(&sources, &empty[..MIN_POINTS - 1], "/nonexistent/marked", &|_, _, _| {}, &|_| {}).unwrap_err());
-    assert!(few.contains("没有找到颗粒"), "{few}");
+    assert!(few.contains("no particles found"), "{few}");
     assert!(!std::path::Path::new(&out).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -298,7 +298,7 @@ pub fn json_for(command: Option<&str>, metrics: bool) -> Value {
         return json!({"metrics": rows, "where": "job record steps[i].metrics and result.stepMetrics (keyed by step); per-view numbers of the series are in result.report.views"});
     }
     let rows: Vec<Value> = PARAMS.iter().filter(|p| all || command == Some(p.command)).map(row_json).collect();
-    json!({"params": rows, "how": "tmv <command> --name value; in MCP tmv_run options {name: value}; every value used comes back in result.settings and the given ones in result.tuned"})
+    json!({"params": rows, "steps": crate::tomo::steps::STEPS.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>(), "how": "tmv <command> --name value; in MCP tmv_run options {name: value}; every value used comes back in result.settings and the given ones in result.tuned"})
 }
 
 pub fn command_known(c: &str) -> bool {

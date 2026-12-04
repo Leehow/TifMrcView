@@ -423,10 +423,10 @@ fn invert(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
 pub fn eds(req: &EdsReq) -> Result<EdsResult> {
     let n = req.values.len();
     if n < 16 || !(req.step > 0.0) {
-        bail!("谱太短或能量刻度不对");
+        bail!("Spectrum too short or energy scale invalid");
     }
     if !(req.e0_kv > 0.0) {
-        bail!("需要加速电压");
+        bail!("Accelerating voltage is required");
     }
     let e0 = req.e0_kv * 1e3;
     let en = |i: f64| req.start + i * req.step;
@@ -493,7 +493,7 @@ pub fn eds(req: &EdsReq) -> Result<EdsResult> {
         for s in &req.elements {
             match element(s.trim()) {
                 Some(el) => chosen.push(el),
-                None => bail!("不认识的元素：{s}"),
+                None => bail!("Unknown element: {s}"),
             }
         }
     }
@@ -555,7 +555,7 @@ pub fn eds(req: &EdsReq) -> Result<EdsResult> {
         let me = main_line(&family_lines(el, fam, e0, lo.max(150.0), hi)).map_or(0.0, |m| m.0);
         let given = req.k.iter().find(|(e, _)| e.eq_ignore_ascii_case(el.sym)).map(|k| k.1);
         if given.is_none() && !req.k.is_empty() {
-            bail!("k 因子要么都给，要么都不给：缺 {}", el.sym);
+            bail!("Give k factors for all elements or for none: missing {}", el.sym);
         }
         // Theoretical k relative to Fe K (Si K below 7.1 kV), the usual references.
         let reference = theoretical_k(element("Fe").unwrap(), "K", e0).or_else(|| theoretical_k(element("Si").unwrap(), "K", e0)).unwrap_or(1.0);
@@ -778,7 +778,7 @@ fn measure_edge(req: &EelsReq, e: &[f64], label: &str, onset: f64) -> Option<Eel
 pub fn eels(req: &EelsReq) -> Result<EelsResult> {
     let n = req.values.len();
     if n < 16 || !(req.step > 0.0) {
-        bail!("谱太短或能量刻度不对");
+        bail!("Spectrum too short or energy scale invalid");
     }
     let e: Vec<f64> = (0..n).map(|i| req.start + i as f64 * req.step).collect();
     let (lo, hi) = (e[0], e[n - 1]);
@@ -843,17 +843,17 @@ pub fn eels(req: &EelsReq) -> Result<EelsResult> {
     } else {
         for lab in &req.edges {
             let mut it = lab.split_whitespace();
-            let (Some(sym), Some(shell)) = (it.next(), it.next()) else { bail!("边要写成「元素 壳层」，如 C K、Fe L3：{lab}") };
-            let Some(el) = element(sym) else { bail!("不认识的元素：{sym}") };
+            let (Some(sym), Some(shell)) = (it.next(), it.next()) else { bail!("An edge must be written as \"element shell\", e.g. C K, Fe L3: {lab}") };
+            let Some(el) = element(sym) else { bail!("Unknown element: {sym}") };
             let shell = shell.to_ascii_uppercase();
             let shell = if shell == "L" || shell == "L23" { "L3".to_string() } else if shell == "M" || shell == "M45" { "M5".to_string() } else { shell };
-            let Some((onset, _)) = edge(el, &shell) else { bail!("{sym} 没有 {shell} 边") };
+            let Some((onset, _)) = edge(el, &shell) else { bail!("{sym} has no {shell} edge") };
             let label = format!("{} {}", el.sym, shell);
             let table = table_onset(&label, onset);
             let onset = refine_onset(req, &sm, table).unwrap_or(table);
             match measure_edge(req, &e, &label, onset) {
                 Some(m) => edges.push(m),
-                None => bail!("{lab} 的边前窗口不在谱里"),
+                None => bail!("The pre-edge window of {lab} is outside the spectrum"),
             }
         }
     }

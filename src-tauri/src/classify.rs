@@ -141,10 +141,10 @@ pub fn on_device<T>(f: impl Fn(&Device) -> Result<T>) -> Result<(T, &'static str
         match crate::ctf_gpu::guarded(|| f(&dev)) {
             Ok(Ok(v)) => return Ok((v, name)),
             Ok(Err(e)) => return Err(e),
-            Err(e) => { eprintln!("classifier: {e}; using the CPU"); crate::compute::report("GPU 计算后端", "CPU", Some(format!("GPU 执行失败：{e:#}"))); },
+            Err(e) => { eprintln!("classifier: {e}; using the CPU"); crate::compute::report("GPU compute backend", "CPU", Some(format!("GPU run failed: {e:#}"))); },
         }
     }
-    if name == "CPU" { crate::compute::report("GPU 计算后端", "CPU", Some(crate::compute::no_gpu())); }
+    if name == "CPU" { crate::compute::report("GPU compute backend", "CPU", Some(crate::compute::no_gpu())); }
     Ok((f(&Device::flex())?, "CPU"))
 }
 
@@ -220,7 +220,7 @@ impl Forest {
             bail!("no training samples");
         }
         if classes < 2 {
-            bail!("先用画笔在图上标几笔，至少两种标签");
+            bail!("Paint a few strokes on the image first, with at least two labels");
         }
         // Candidate thresholds: quantiles of each feature.
         let cuts: Vec<Vec<f32>> = (0..features)
@@ -523,16 +523,16 @@ impl Classifier {
         if !(2..=4096).contains(&self.labels.len()) || self.labels.len() != f.classes || f.features != FEATURES || f.trees.is_empty() || f.trees.len() > 512
             || !self.labels.windows(2).all(|w| w[0] < w[1]) || self.labels[0] == 0 || !self.lo.is_finite() || !self.hi.is_finite()
             || !f.oob_accuracy.is_finite() {
-            bail!("分类器模型结构无效");
+            bail!("Invalid classifier model structure");
         }
         for tree in &f.trees {
             if tree.nodes.is_empty() || tree.depth > 64 || tree.leaves.is_empty() || tree.leaves.len() % f.classes != 0
-                || tree.leaves.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) { bail!("分类树模型无效"); }
+                || tree.leaves.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) { bail!("Invalid classification tree model"); }
             for (i, node) in tree.nodes.iter().enumerate() {
                 if node.feature == LEAF {
-                    if (node.left as usize + 1).checked_mul(f.classes).is_none_or(|n| n > tree.leaves.len()) { bail!("分类树叶节点越界"); }
+                    if (node.left as usize + 1).checked_mul(f.classes).is_none_or(|n| n > tree.leaves.len()) { bail!("Classification tree leaf index out of range"); }
                 } else if node.feature as usize >= f.features || !node.threshold.is_finite()
-                    || [node.left, node.right].iter().any(|&n| n as usize <= i || n as usize >= tree.nodes.len()) { bail!("分类树节点越界或循环"); }
+                    || [node.left, node.right].iter().any(|&n| n as usize <= i || n as usize >= tree.nodes.len()) { bail!("Classification tree node out of range or looping"); }
             }
         }
         Ok(())
@@ -556,7 +556,7 @@ pub fn train(dev: &Device, slices: &[(Vec<f32>, &[u16])], w: usize, h: usize, lo
     labels.sort_unstable();
     labels.dedup();
     if labels.len() < 2 {
-        bail!("先用画笔在图上标几笔，至少两种标签");
+        bail!("Paint a few strokes on the image first, with at least two labels");
     }
     let class_of = |v: u16| labels.binary_search(&v).ok();
     // Sample positions per class across slices (evenly thinned past MAX_PER_CLASS).

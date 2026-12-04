@@ -46,7 +46,7 @@ pub fn spawn_readers<'scope, 'env, T: Send + 'env>(
             if check_cancel().is_err() || stopped.load(SeqCst) {
                 break;
             }
-            let prepared = path.to_str().context("电影路径编码无效").and_then(|path| prepare(path, None, scratch, 0, 0, 0, p, vec![], &|_, _, _| {}));
+            let prepared = path.to_str().context("Invalid movie path encoding").and_then(|path| prepare(path, None, scratch, 0, 0, 0, p, vec![], &|_, _, _| {}));
             if send.send((i, prepared.map(wrap))).is_err() {
                 break;
             }
@@ -88,7 +88,7 @@ pub fn each(
                 if let Some(p) = ready.remove(&i) {
                     break p;
                 }
-                let (at, p) = read.recv().map_err(|_| anyhow::anyhow!("已取消"))?;
+                let (at, p) = read.recv().map_err(|_| anyhow::anyhow!("Cancelled"))?;
                 ready.insert(at, p);
             };
             let corrected = prepared.and_then(|m| finish(m, None, p, &|stage, a, b| progress(&format!("{label} · {stage}"), a, b)));

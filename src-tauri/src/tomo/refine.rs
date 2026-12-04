@@ -66,7 +66,7 @@ pub fn refine(
         let mut moves: Vec<(usize, [f64; 2])> = Vec::new();
         for (j, &k) in kept.iter().enumerate() {
             check_cancel()?;
-            progress(&format!("精修对齐 第 {}/{} 轮", round + 1, rounds), j, kept.len());
+            progress(&format!("Refining alignment, round {}/{}", round + 1, rounds), j, kept.len());
             let mut rest = a.clone();
             rest.views[k].excluded = true;
             let others: Vec<f32> = kept.iter().enumerate().filter(|(i, _)| *i != j).flat_map(|(i, _)| stack[i * w * h..(i + 1) * w * h].iter().copied()).collect();

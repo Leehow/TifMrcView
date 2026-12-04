@@ -233,7 +233,7 @@ pub fn binned(path: &str, voxel_a: f64) -> Result<(Vec<f32>, [usize; 3], f64, us
     let bin = ((voxel_a / px).round() as usize).max(1);
     let (w, h, nz) = (info.width / bin, info.height / bin, info.size_z / bin);
     if w < BOX || h < BOX || nz < 4 {
-        bail!("断层图太小：{}", path);
+        bail!("the tomogram is too small: {}", path);
     }
     let mut out = vec![0f32; w * h * nz];
     let scale = 1.0 / (bin * bin * bin) as f32;
@@ -569,7 +569,7 @@ fn find_kinds(sources: &[Source], progress: Progress) -> Result<Vec<Kind>> {
     let mut all: Vec<Blob> = vec![];
     let mut profiles: Vec<Profile> = LADDER.iter().map(|d| Profile::new(*d)).collect();
     for (i, s) in sources.iter().enumerate() {
-        progress("找颗粒", i, sources.len());
+        progress("finding particles", i, sources.len());
         let Searched { blobs: found, v, dims, voxel, .. } = search_one(&s.path)?;
         // Strongest first: the first of each size give its profile.
         profiles.par_iter_mut().enumerate().for_each(|(k, profile)| {
@@ -580,7 +580,7 @@ fn find_kinds(sources: &[Source], progress: Progress) -> Result<Vec<Kind>> {
         });
         all.extend(found);
     }
-    progress("找颗粒", sources.len(), sources.len());
+    progress("finding particles", sources.len(), sources.len());
     Ok(kinds(&all, SEARCH_VOXEL, &profiles))
 }
 
@@ -603,7 +603,7 @@ fn without_gold(cuts: &mut Vec<Cut>, size: f64, voxel_a: f64) {
 pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress: Progress, live: Live) -> Result<Report> {
     let started = Instant::now();
     if sources.is_empty() {
-        bail!("没有断层图");
+        bail!("no tomogram");
     }
     // 1. Kinds.
     let kinds = find_kinds(sources, progress)?;
@@ -641,7 +641,7 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
     let mut cuts: Vec<Cut> = vec![];
     let mut voxel_a = size / SPAN;
     for (i, s) in sources.iter().enumerate() {
-        progress("裁出颗粒", i, sources.len());
+        progress("cutting particles", i, sources.len());
         let (v, dims, voxel, bin) = binned(&s.path, size / SPAN)?;
         voxel_a = voxel;
         // Blobs again at this sampling, at the one size: centres are finer.
@@ -657,11 +657,11 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
             }
         }
     }
-    progress("裁出颗粒", sources.len(), sources.len());
+    progress("cutting particles", sources.len(), sources.len());
     let candidates = cuts.len();
     without_gold(&mut cuts, size, voxel_a);
     if cuts.len() < 20 {
-        bail!("这种尺寸的颗粒只找到 {} 个，太少了", cuts.len());
+        bail!("only {} particles of this size were found, too few", cuts.len());
     }
     let opts = super::options::load(Path::new(out_dir));
     let sym = super::options::symmetry_group(Path::new(out_dir));
@@ -687,7 +687,7 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
         let turn = axis_angle([rng.gauss(), rng.gauss(), rng.gauss()], 360.0 * rng.unit());
         let rotations: Vec<_> = grid(30.0).iter().map(|r| mul(r, &turn)).collect();
         let shift = (radius / 2.0).ceil().max(2.0) as usize;
-        let placed = engine.global(&rest, &model, &rotations, shift, &|a, b| progress("放置全部颗粒", a, b))?;
+        let placed = engine.global(&rest, &model, &rotations, shift, &|a, b| progress("placing all particles", a, b))?;
         poses.extend(placed);
     }
     let halves = halves_of(&cuts);
@@ -705,7 +705,7 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
 #[allow(clippy::too_many_arguments)]
 fn save(report: &mut Report, sources: &[Source], cuts: &[Cut], out: &super::refine::Aligned, out_dir: &str, size: f64, voxel_a: f64, started: Instant) -> Result<()> {
     // Results.
-    std::fs::create_dir_all(out_dir).with_context(|| format!("无法创建 {out_dir}"))?;
+    std::fs::create_dir_all(out_dir).with_context(|| format!("cannot create {out_dir}"))?;
     let file = |name: &str| Path::new(out_dir).join(name).to_string_lossy().into_owned();
     let n = (out.map.len() as f64).cbrt().round() as usize;
     let shape = [n, n, n];
@@ -1258,12 +1258,12 @@ pub fn cards(sources: &[Source], out_dir: &str, progress: Progress, live: Live) 
 /// given (the same scores as on the CPU, `cc_gpu`).
 pub fn cards_on(dev: Option<&burn::tensor::Device>, sources: &[Source], out_dir: &str, progress: Progress, live: Live) -> Result<Vec<Card>> {
     if sources.is_empty() {
-        bail!("没有断层图");
+        bail!("no tomogram");
     }
     let kinds = find_kinds(sources, progress)?;
     let mut sizes: Vec<&Kind> = kinds.iter().filter(|k| k.count >= CARD_BLOBS && k.diameter_a >= CARD_SIZE).collect();
     sizes.sort_by(|a, b| a.diameter_a.total_cmp(&b.diameter_a));
-    std::fs::create_dir_all(out_dir).with_context(|| format!("无法创建 {out_dir}"))?;
+    std::fs::create_dir_all(out_dir).with_context(|| format!("cannot create {out_dir}"))?;
     let file = |name: &str| Path::new(out_dir).join(name).to_string_lossy().into_owned();
     let wedges: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(BOX, s.tilts[0], s.tilts[1])).collect();
     let mut found: Vec<(Card, Vec<f32>)> = vec![];
@@ -1306,7 +1306,7 @@ fn kind_cuts(sources: &[Source], size: f64, progress: Progress) -> Result<(Vec<C
     let mut cuts: Vec<Cut> = vec![];
     let mut voxel_a = size / SPAN;
     for (i, s) in sources.iter().enumerate() {
-        progress(&format!("裁出颗粒 {size} Å"), i, sources.len());
+        progress(&format!("cutting particles {size} Å"), i, sources.len());
         let (v, dims, voxel, bin) = binned(&s.path, size / SPAN)?;
         voxel_a = voxel;
         let found = blobs(&v, dims, &[size / voxel], true, LOOSE_Z)?;
@@ -1324,7 +1324,7 @@ fn kind_cuts(sources: &[Source], size: f64, progress: Progress) -> Result<(Vec<C
             }
         }
     }
-    progress(&format!("裁出颗粒 {size} Å"), sources.len(), sources.len());
+    progress(&format!("cutting particles {size} Å"), sources.len(), sources.len());
     Ok((cuts, voxel_a))
 }
 
@@ -1348,10 +1348,10 @@ fn card_of_examples(sources: &[Source], place: &[(usize, [f64; 3])], size: f64, 
     cuts.truncate(FIRST);
     let marked: Vec<bool> = cuts.iter().map(clicked).collect();
     if !marked.iter().any(|m| *m) {
-        bail!("点的位置上没有找到颗粒，请点在颗粒中心，或再多点几个");
+        bail!("no particles found at the clicked places: click at the centre of a particle, or click a few more");
     }
     if cuts.len() < CARD_MEMBERS {
-        bail!("这种大小的东西在断层图里只找到 {} 个，太少了；请多点几个（至少 {MIN_POINTS} 个）", cuts.len());
+        bail!("only {} things of this size were found in the tomograms, too few; click a few more (at least {MIN_POINTS})", cuts.len());
     }
     let wedges: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(BOX, s.tilts[0], s.tilts[1])).collect();
     let particles: Vec<Vec<f32>> = cuts.iter().map(|c| c.cube.clone()).collect();
@@ -1360,9 +1360,9 @@ fn card_of_examples(sources: &[Source], place: &[(usize, [f64; 3])], size: f64, 
     let kind_progress = |s: &str, a: usize, b: usize| progress(&format!("{s} {size} Å"), a, b);
     let classes = coarse_classes(None, &set, sources, 3, &kind_progress, live)?;
     let hits = |c: &Class| c.members.iter().filter(|i| marked[**i]).count();
-    let class = classes.iter().max_by_key(|c| (hits(c), c.members.len())).context("没有对齐出平均")?;
+    let class = classes.iter().max_by_key(|c| (hits(c), c.members.len())).context("no average was aligned")?;
     if hits(class) == 0 || class.members.len() < CARD_MEMBERS {
-        bail!("和你点的同类的只找到 {} 个，太少了；请多点几个（至少 {MIN_POINTS} 个）", class.members.len());
+        bail!("only {} of the same kind as the ones you clicked were found, too few; click a few more (at least {MIN_POINTS})", class.members.len());
     }
     Ok(class_card(&set, class, size, measured_a, voxel_a))
 }
@@ -1397,13 +1397,13 @@ pub const MIN_POINTS: usize = 4;
 /// ids cannot collide; `run_template` takes the card by its cube and size.
 pub fn card_from_points(sources: &[Source], points: &[(usize, [f64; 3])], out_dir: &str, progress: Progress, live: Live) -> Result<Card> {
     if sources.is_empty() {
-        bail!("没有断层图");
+        bail!("no tomogram");
     }
     if points.is_empty() {
-        bail!("请先在颗粒上点 2 到 3 个作例子");
+        bail!("first click 2 to 3 particles as examples");
     }
     if let Some((s, _)) = points.iter().find(|(s, _)| *s >= sources.len()) {
-        bail!("点所在的断层图（第 {} 张）不在要平均的断层图里", s + 1);
+        bail!("the tomogram of the click (number {}) is not among the tomograms to average", s + 1);
     }
     // Where each click goes (raw voxels), and the blob it voted with.
     let mut place: Vec<[f64; 3]> = points.iter().map(|p| p.1).collect();
@@ -1411,7 +1411,7 @@ pub fn card_from_points(sources: &[Source], points: &[(usize, [f64; 3])], out_di
     let mut profiles: Vec<Profile> = LADDER.iter().map(|d| Profile::new(*d)).collect();
     let tomograms: Vec<usize> = (0..sources.len()).filter(|i| points.iter().any(|p| p.0 == *i)).collect();
     for (n, &i) in tomograms.iter().enumerate() {
-        progress("找颗粒", n, tomograms.len());
+        progress("finding particles", n, tomograms.len());
         let Searched { blobs: found, v, dims, voxel, bin } = search_one(&sources[i].path)?;
         let half = (bin as f64 - 1.0) / 2.0;
         for (k, (_, raw)) in points.iter().enumerate().filter(|(_, p)| p.0 == i) {
@@ -1431,16 +1431,16 @@ pub fn card_from_points(sources: &[Source], points: &[(usize, [f64; 3])], out_di
             }
         }
     }
-    progress("找颗粒", tomograms.len(), tomograms.len());
+    progress("finding particles", tomograms.len(), tomograms.len());
     if votes.is_empty() {
-        bail!("点的位置上没有找到颗粒，请点在颗粒中心");
+        bail!("no particles found at the clicked places: click at the centre of a particle");
     }
     votes.sort_unstable();
     let ladder = votes[votes.len() / 2];
     let size = LADDER[ladder];
     let measured_a = profiles[ladder].diameter().unwrap_or(size);
     let write = |mut card: Card, average: Vec<f32>| -> Result<Card> {
-        std::fs::create_dir_all(out_dir).with_context(|| format!("无法创建 {out_dir}"))?;
+        std::fs::create_dir_all(out_dir).with_context(|| format!("cannot create {out_dir}"))?;
         card.path = Path::new(out_dir).join("card.mrc").to_string_lossy().into_owned();
         output::write_mrc(&card.path, &average, [BOX; 3], card.voxel_a, false)?;
         std::fs::write(Path::new(out_dir).join("card.json"), serde_json::to_string_pretty(&card)?)?;
@@ -1457,7 +1457,7 @@ pub fn card_from_points(sources: &[Source], points: &[(usize, [f64; 3])], out_di
     let mut wedge_of: Vec<usize> = vec![];
     let mut voxel_a = size / SPAN;
     for (n, &i) in tomograms.iter().enumerate() {
-        progress(&format!("裁出颗粒 {size} Å"), n, tomograms.len());
+        progress(&format!("cutting particles {size} Å"), n, tomograms.len());
         let (v, dims, voxel, bin) = binned(&sources[i].path, size / SPAN)?;
         voxel_a = voxel;
         for (k, _) in points.iter().enumerate().filter(|(_, p)| p.0 == i) {
@@ -1469,14 +1469,14 @@ pub fn card_from_points(sources: &[Source], points: &[(usize, [f64; 3])], out_di
             }
         }
     }
-    progress(&format!("裁出颗粒 {size} Å"), tomograms.len(), tomograms.len());
+    progress(&format!("cutting particles {size} Å"), tomograms.len(), tomograms.len());
     if particles.len() < MIN_POINTS {
-        bail!("点的位置里能用的只有 {} 个（太靠近断层图边缘的不能用），至少要 {MIN_POINTS} 个", particles.len());
+        bail!("only {} of the clicked places are usable (those too close to the edge of the tomogram cannot be used), at least {MIN_POINTS} needed", particles.len());
     }
     let wedges: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(BOX, s.tilts[0], s.tilts[1])).collect();
     let set = Set { n: BOX, particles: &particles, wedges: &wedges, wedge_of: &wedge_of, radius: 0.8 * size / voxel_a };
     let kind_progress = |s: &str, a: usize, b: usize| progress(&format!("{s} {size} Å"), a, b);
-    let class = coarse_classes(None, &set, sources, 1, &kind_progress, live)?.into_iter().next().context("没有对齐出平均")?;
+    let class = coarse_classes(None, &set, sources, 1, &kind_progress, live)?.into_iter().next().context("no average was aligned")?;
     let (card, average) = class_card(&set, &class, size, measured_a, voxel_a);
     write(card, average)
 }
@@ -1738,7 +1738,7 @@ pub fn trials(
     for (k, card) in cards.iter().take(total).enumerate() {
         check_cancel()?;
         let started = Instant::now();
-        let label = format!("试跑卡片 {}/{total}", k + 1);
+        let label = format!("trial card {}/{total}", k + 1);
         let (cube, voxel) = read_card(&card.path)?;
         let dir = Path::new(out_dir).join(format!("card_{}", card.id)).to_string_lossy().into_owned();
         let inner = |_: &str, a: usize, b: usize| progress(&label, a, b);
@@ -1883,7 +1883,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
         start = Some((l.model, l.poses));
     } else {
         for (i, s) in sources.iter().enumerate() {
-            progress("裁出颗粒", i, sources.len());
+            progress("cutting particles", i, sources.len());
             if !drawn.iter().any(|d| d.source == i) {
                 continue;
             }
@@ -1902,9 +1902,9 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
             }
         }
     }
-    progress("裁出颗粒", sources.len(), sources.len());
+    progress("cutting particles", sources.len(), sources.len());
     if cuts.len() < 20 {
-        bail!("画出的范围里只取到 {} 个位置，太少了", cuts.len());
+        bail!("only {} places were taken from the drawn area, too few", cuts.len());
     }
     let wedges: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(BOX, s.tilts[0], s.tilts[1])).collect();
     let radius = 0.8 * size_a / voxel_a;
@@ -1947,7 +1947,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
     let mut taken: Vec<Option<Cut>> = cuts.into_iter().map(Some).collect();
     let mut cuts: Vec<Cut> = keep.iter().map(|i| taken[*i].take().expect("each place once")).collect();
     if cuts.len() < 4 {
-        bail!("合并重复位置后只剩 {} 个颗粒", cuts.len());
+        bail!("only {} particles remain after merging duplicate places", cuts.len());
     }
     assign_halves(&mut cuts);
     let opts = super::options::load(Path::new(out_dir));
@@ -2076,9 +2076,9 @@ struct Saved {
 
 fn saved(sources: &[Source], dir: &str) -> Result<Saved> {
     let dir = Path::new(dir);
-    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("sta.json")).with_context(|| format!("{} 里没有平均结果", dir.display()))?)?;
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("sta.json")).with_context(|| format!("{} has no average result", dir.display()))?)?;
     let same = |a: &str, b: &str| a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(x, y)| x == y);
-    let text = std::fs::read_to_string(dir.join("particles.csv")).context("读不到颗粒表")?;
+    let text = std::fs::read_to_string(dir.join("particles.csv")).context("cannot read the particle table")?;
     let mut rows = vec![];
     for line in text.lines().skip(1) {
         // The tomogram's path may hold commas: the numbers are the last eleven fields.
@@ -2086,8 +2086,8 @@ fn saved(sources: &[Source], dir: &str) -> Result<Saved> {
         if f.len() < 12 {
             continue;
         }
-        let n = |k: usize| f[k].trim().parse::<f64>().with_context(|| format!("颗粒表里有读不懂的一行：{line}"));
-        let Some(source) = sources.iter().position(|s| same(&s.path, f[11])) else { bail!("平均里用到的断层图不在这次选的里面：{}", f[11]) };
+        let n = |k: usize| f[k].trim().parse::<f64>().with_context(|| format!("a line of the particle table cannot be understood: {line}"));
+        let Some(source) = sources.iter().position(|s| same(&s.path, f[11])) else { bail!("a tomogram used in the average is not among the ones selected this time: {}", f[11]) };
         rows.push(Row {
             source,
             at: [n(10)?, n(9)?, n(8)?],
@@ -2102,9 +2102,9 @@ fn saved(sources: &[Source], dir: &str) -> Result<Saved> {
     let number = |key: &str| report[key].as_f64();
     let fsc = report["fsc"].as_array().map_or(0, |a| a.len());
     if fsc < 3 {
-        bail!("平均结果不完整");
+        bail!("the average result is incomplete");
     }
-    Ok(Saved { rows, size_a: number("diameterA").context("平均结果不完整")?, voxel_a: number("voxelA").context("平均结果不完整")?, n: 2 * (fsc - 1), resolution_a: number("resolutionA") })
+    Ok(Saved { rows, size_a: number("diameterA").context("the average result is incomplete")?, voxel_a: number("voxelA").context("the average result is incomplete")?, n: 2 * (fsc - 1), resolution_a: number("resolutionA") })
 }
 
 /// Where a row lies on a tomogram's grid of `bin`: the voxel its cube is
@@ -2134,7 +2134,7 @@ pub fn kinds_of(sources: &[Source], dir: &str, progress: Progress) -> Result<ser
             continue;
         }
         check_cancel()?;
-        progress("裁出颗粒", s, sources.len());
+        progress("cutting particles", s, sources.len());
         let (v, dims, got, bin) = binned(&sources[s].path, want)?;
         voxel = got;
         for (i, row) in saved.rows.iter().enumerate().filter(|(_, r)| r.source == s) {
@@ -2146,7 +2146,7 @@ pub fn kinds_of(sources: &[Source], dir: &str, progress: Progress) -> Result<ser
             }
         }
     }
-    progress("裁出颗粒", sources.len(), sources.len());
+    progress("cutting particles", sources.len(), sources.len());
     let wedges: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(BOX, s.tilts[0], s.tilts[1])).collect();
     let wedge_of: Vec<usize> = row_of.iter().map(|i| saved.rows[*i].source).collect();
     let radius = (0.5 * saved.size_a / voxel + 2.0).min(BOX as f64 / 2.0 - 3.0);
@@ -2155,7 +2155,7 @@ pub fn kinds_of(sources: &[Source], dir: &str, progress: Progress) -> Result<ser
     let found = super::kinds::kinds(&set, &poses, shell, progress)?;
     let out = Path::new(dir).join("kinds");
     let _ = std::fs::remove_dir_all(&out);
-    std::fs::create_dir_all(&out).with_context(|| format!("无法创建 {}", out.display()))?;
+    std::fs::create_dir_all(&out).with_context(|| format!("cannot create {}", out.display()))?;
     let mut list = vec![];
     for (k, kind) in found.iter().flat_map(|f| f.kinds.iter()).enumerate() {
         let map = out.join(format!("kind_{}.mrc", k + 1)).to_string_lossy().into_owned();
@@ -2177,7 +2177,7 @@ pub fn keep_kinds(sources: &[Source], dir: &str, keep: &[usize], progress: Progr
     use super::average::Sum;
     let started = Instant::now();
     let saved = saved(sources, dir)?;
-    let listed: serde_json::Value = serde_json::from_slice(&std::fs::read(Path::new(dir).join("kinds").join("kinds.json")).context("还没有分过种类")?)?;
+    let listed: serde_json::Value = serde_json::from_slice(&std::fs::read(Path::new(dir).join("kinds").join("kinds.json")).context("no kinds have been separated yet")?)?;
     let mut rows: Vec<usize> = listed["kinds"]
         .as_array()
         .into_iter()
@@ -2193,7 +2193,7 @@ pub fn keep_kinds(sources: &[Source], dir: &str, keep: &[usize], progress: Progr
     let (first, second) = (of_half(1), of_half(2));
     let order: Vec<usize> = first.iter().zip(&second).flat_map(|(a, b)| [*a, *b]).collect();
     if order.len() < 4 {
-        bail!("选中的种类里颗粒太少（{} 个）", rows.len());
+        bail!("too few particles in the chosen kinds ({})", rows.len());
     }
     let n = saved.n;
     let empty = || [Sum::new(n), Sum::new(n)];
@@ -2238,7 +2238,7 @@ pub fn keep_kinds(sources: &[Source], dir: &str, keep: &[usize], progress: Progr
             sums[0].merge(&part[0]);
             sums[1].merge(&part[1]);
             done += chunk.len();
-            progress("平均选中的种类", done, order.len());
+            progress("averaging the chosen kinds", done, order.len());
         }
     }
     let halves = [sums[0].finish(), sums[1].finish()];
@@ -2351,7 +2351,7 @@ fn refined(sources: &[Source], cuts: &[Cut], out: &super::refine::Aligned, radiu
     if fold < 2 || sym.len() > 1 {
         return Ok(Some((aligned, false)));
     }
-    progress("按对称性平均", 0, fold);
+    progress("averaging by symmetry", 0, fold);
     let mut sums = [Sum::new(n), Sum::new(n)];
     for k in 0..fold {
         check_cancel()?;
@@ -2361,7 +2361,7 @@ fn refined(sources: &[Source], cuts: &[Cut], out: &super::refine::Aligned, radiu
         for (half, sum) in sums.iter_mut().enumerate() {
             sum.merge(&set.average(&turned, |i| (halves_id[i] & 1) as usize == half));
         }
-        progress("按对称性平均", k + 1, fold);
+        progress("averaging by symmetry", k + 1, fold);
     }
     let halves = [sums[0].finish(), sums[1].finish()];
     let fsc = crate::spa::post::fsc(&halves[0], &halves[1], n, radius + 2.0);
@@ -2456,7 +2456,7 @@ fn finer(sources: &[Source], cuts: &[Cut], out: &super::refine::Aligned, radius:
             sums[0].merge(&part[0]);
             sums[1].merge(&part[1]);
             done += chunk.len();
-            progress("精细平均", done, kept.len());
+            progress("fine averaging", done, kept.len());
         }
     }
     let halves = [sums[0].finish(), sums[1].finish()];
@@ -2549,7 +2549,7 @@ fn on_surfaces(sources: &[Source], drawn: &[Drawn], size_a: f64, probe: bool, pr
     let mut found: Option<flat::Lattice> = None;
     let used: Vec<usize> = (0..sources.len()).filter(|i| drawn.iter().any(|d| d.source == *i)).collect();
     for (step, &i) in used.iter().enumerate() {
-        progress("找准膜面", step, used.len());
+        progress("locating the membrane surface", step, used.len());
         check_cancel()?;
         let h = hold(&mut held, sources, i, size_a / SPAN)?;
         let radius = 0.8 * size_a / h.voxel;
@@ -2564,7 +2564,7 @@ fn on_surfaces(sources: &[Source], drawn: &[Drawn], size_a: f64, probe: bool, pr
         seeds[i] = on_layer;
         scale[i] = (h.bin, h.voxel);
     }
-    progress("找准膜面", used.len(), used.len());
+    progress("locating the membrane surface", used.len(), used.len());
     // No pattern at this sampling, or a faint one: a pattern finer or
     // coarser than the sampling shows, and a faint ring may be the noise of
     // a few sections. The samplings beside this one are looked at as well,
@@ -2596,7 +2596,7 @@ fn on_surfaces(sources: &[Source], drawn: &[Drawn], size_a: f64, probe: bool, pr
     let mut origin: Vec<(usize, flat::Patch)> = vec![];
     let mut radius = 0.8 * size_a / scale[used[0]].1;
     for (step, &i) in used.iter().enumerate() {
-        progress("裁出颗粒", step, used.len());
+        progress("cutting particles", step, used.len());
         check_cancel()?;
         let h = hold(&mut held, sources, i, size_a / SPAN)?;
         radius = 0.8 * size_a / h.voxel;
@@ -2609,9 +2609,9 @@ fn on_surfaces(sources: &[Source], drawn: &[Drawn], size_a: f64, probe: bool, pr
             }
         }
     }
-    progress("裁出颗粒", used.len(), used.len());
+    progress("cutting particles", used.len(), used.len());
     if cubes.len() < 20 {
-        bail!("画出的范围里只取到 {} 个位置，太少了", cubes.len());
+        bail!("only {} places were taken from the drawn area, too few", cubes.len());
     }
     let band = (1.5 * BOX as f64 / lattice.period).min(BOX as f64 / 2.0 - 3.0);
     let slide = (0.5 * lattice.period).ceil() as usize + 1;
@@ -2636,7 +2636,7 @@ fn on_surfaces(sources: &[Source], drawn: &[Drawn], size_a: f64, probe: bool, pr
     let mut poses: Vec<Pose> = vec![];
     let apart = 0.5 * lattice.period;
     for (step, &i) in used.iter().enumerate() {
-        progress("放回原图", step, used.len());
+        progress("placing back into the tomogram", step, used.len());
         check_cancel()?;
         let of: Vec<usize> = (0..origin.len()).filter(|k| origin[*k].0 == i).collect();
         let at: Vec<[f64; 3]> = of.iter().map(|k| origin[*k].1.lift(found[*k].t)).collect();
@@ -2656,9 +2656,9 @@ fn on_surfaces(sources: &[Source], drawn: &[Drawn], size_a: f64, probe: bool, pr
             poses.push(Pose { r, t: std::array::from_fn(|d| p[d] - c[d] as f64), score: found[k].score });
         }
     }
-    progress("放回原图", used.len(), used.len());
+    progress("placing back into the tomogram", used.len(), used.len());
     if cuts.len() < 20 {
-        bail!("画出的范围里只取到 {} 个位置，太少了", cuts.len());
+        bail!("only {} places were taken from the drawn area, too few", cuts.len());
     }
     let voxel_a = scale[used[0]].1;
     let wedges: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(BOX, s.tilts[0], s.tilts[1])).collect();
@@ -3084,7 +3084,7 @@ pub(super) fn cube_fits(dims: [usize; 3], c: [usize; 3], n: usize) -> bool {
 pub fn find_template(dev: &burn::tensor::Device, sources: &[Source], template: &[f32], voxel_a: f64, diameter_a: f64, trial: bool, progress: Progress) -> Result<Found> {
     use super::search::{beyond_chance, cutoff, peaks};
     if sources.is_empty() {
-        bail!("没有断层图");
+        bail!("no tomogram");
     }
     assert_eq!(template.len(), BOX * BOX * BOX);
     let turns = grid(30.0);
@@ -3097,7 +3097,7 @@ pub fn find_template(dev: &burn::tensor::Device, sources: &[Source], template: &
         let g = SearchGrid::of(s, template, voxel_a, diameter_a, trial)?;
         voxel = g.voxel_a;
         searched.push((g.look.is_some(), g.search_voxel_a));
-        let stage = format!("搜索 {}/{}", i + 1, sources.len());
+        let stage = format!("search {}/{}", i + 1, sources.len());
         let found = super::search_gpu::search(dev, &g.coarse, g.cdims, &g.small, g.small_n, g.radius, s.tilts, &turns, Some(&g.mask), &|a, b| progress(&stage, a, b))?;
         // Particles do not overlap, but may touch.
         for p in peaks(&found, 1.8 * g.radius, MOST) {
@@ -3130,7 +3130,7 @@ pub fn find_template(dev: &burn::tensor::Device, sources: &[Source], template: &
         for (i, s) in sources.iter().enumerate() {
             check_cancel()?;
             let g = SearchGrid::of(s, template, voxel_a, diameter_a, trial)?;
-            let stage = format!("搜索对照 {}/{}", i + 1, sources.len());
+            let stage = format!("search control {}/{}", i + 1, sources.len());
             by_chance.extend(chance(dev, &g.coarse, g.cdims, &g.mask, &g.small, g.small_n, g.radius, s.tilts, &turns, &|a, b| progress(&stage, a, b))?);
         }
         noise = by_chance.iter().map(|c| c.0).reduce(f32::max);
@@ -3313,8 +3313,8 @@ pub fn run_template(
     let Some(limit) = found.limit else {
         let best = found.places.first().map_or(0.0, |p| p.score);
         match found.noise {
-            Some(noise) => bail!("没有找到明显像模板的颗粒（{} 个候选的分数分不出两群，也不比在打乱的图里碰巧得到的分数高：最高 {best:.3}，碰巧的最高 {noise:.3}）", found.places.len()),
-            None => bail!("没有找到明显像模板的颗粒（{} 个候选的分数分不出两群）", found.places.len()),
+            Some(noise) => bail!("no particle clearly like the template was found ({} candidates: the scores do not fall into two groups, and are no higher than scores reached by chance in scrambled maps: best {best:.3}, best by chance {noise:.3})", found.places.len()),
+            None => bail!("no particle clearly like the template was found ({} candidates: the scores do not fall into two groups)", found.places.len()),
         }
     };
     let keep: Vec<Place> = found.places.iter().filter(|p| p.score >= limit).take(MOST).copied().collect();
@@ -3371,7 +3371,7 @@ const AROUND_MOST: usize = 100;
 /// few have surroundings to cut.
 #[allow(clippy::too_many_arguments)]
 fn by_surroundings(dev: &burn::tensor::Device, sources: &[Source], cuts: &[Cut], poses: &[Pose], voxel_a: f64, diameter_a: f64, by: f64, progress: Progress, live: Live) -> Result<Option<(Vec<Cut>, Vec<Pose>, Vec<f32>, f64)>> {
-    let label = |s: &str, a: usize, b: usize| progress(&format!("连周围一起 · {s}"), a, b);
+    let label = |s: &str, a: usize, b: usize| progress(&format!("with surroundings: {s}"), a, b);
     // The wide cubes: per cut, the cube and its centre in source voxels.
     let mut wide: Vec<Option<(Vec<f32>, [f64; 3])>> = cuts.iter().map(|_| None).collect();
     let mut wide_bin = vec![1usize; sources.len()];
@@ -3381,7 +3381,7 @@ fn by_surroundings(dev: &burn::tensor::Device, sources: &[Source], cuts: &[Cut],
             continue;
         }
         check_cancel()?;
-        label("裁出周围", i, sources.len());
+        label("cutting surroundings", i, sources.len());
         let (v, dims, got, bin) = binned(&s.path, voxel_a * by)?;
         wide_voxel = got;
         wide_bin[i] = bin;
@@ -3435,7 +3435,7 @@ fn by_surroundings(dev: &burn::tensor::Device, sources: &[Source], cuts: &[Cut],
             continue;
         }
         check_cancel()?;
-        label("按周围重新裁出", i, sources.len());
+        label("re-cutting by surroundings", i, sources.len());
         let (v, dims, _, bin) = binned(&s.path, voxel_a)?;
         for (n, k) in with.iter().enumerate().filter(|(_, k)| cuts[**k].source == i) {
             let p = &settled[n];
@@ -3486,7 +3486,7 @@ pub fn run_places(
     let places = if places.len() > opts.max_particles { &places[..opts.max_particles] } else { places };
     let (mut cuts, poses) = cut_places(sources, found, places)?;
     if cuts.len() < found.fewest() {
-        bail!("只找到 {} 个，太少了（至少要 {} 个）", cuts.len(), found.fewest());
+        bail!("only {} found, too few (at least {} needed)", cuts.len(), found.fewest());
     }
     assign_halves(&mut cuts);
     let wedges: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(BOX, s.tilts[0], s.tilts[1])).collect();
@@ -3495,7 +3495,7 @@ pub fn run_places(
     let wedge_of: Vec<usize> = cuts.iter().map(|c| c.source).collect();
     let set = Set { n: BOX, particles: &particles, wedges: &wedges, wedge_of: &wedge_of, radius };
     // Told apart in the labels when there are two passes.
-    let first_pass = |s: &str, a: usize, b: usize| progress(&if fine { s.replacen("对齐", "粗对齐", 1) } else { s.to_string() }, a, b);
+    let first_pass = |s: &str, a: usize, b: usize| progress(&if fine { s.replacen("align", "coarse align", 1) } else { s.to_string() }, a, b);
     // Places found from circled examples start from their own average at
     // the orientations the search gave: the template there is one cube cut
     // around one example, as noisy as any particle, and aligning hundreds
@@ -3536,7 +3536,7 @@ pub fn run_places(
             let own = set2.average(&start2, |_| true).finish();
             let measured = body(&own, BOX, whole).map_or(circled_a, |d| (d * voxel).clamp(0.5 * circled_a, circled_a));
             let set2 = Set { radius: (0.5 * measured / voxel + 2.0).min(BOX as f64 / 2.0 - 3.0), ..set2 };
-            let out2 = super::refine::align_halves_on(Some(dev), &set2, [&own, &own], &start2, &halves2, &sym, &|s: &str, a: usize, b: usize| first_pass(&format!("连周围一起 · {s}"), a, b), live)?;
+            let out2 = super::refine::align_halves_on(Some(dev), &set2, [&own, &own], &start2, &halves2, &sym, &|s: &str, a: usize, b: usize| first_pass(&format!("with surroundings: {s}"), a, b), live)?;
             let agree = |a: &super::refine::Aligned| strength(&crate::spa::post::fsc(&a.halves[0], &a.halves[1], BOX, whole + 2.0), voxel);
             let (direct, wide) = (agree(&out), agree(&out2));
             let better = wide > direct;
@@ -3546,7 +3546,7 @@ pub fn run_places(
                 cuts.len(),
                 if better { "one by the surroundings" } else { "one as circled" }
             );
-            std::fs::create_dir_all(out_dir).with_context(|| format!("无法创建 {out_dir}"))?;
+            std::fs::create_dir_all(out_dir).with_context(|| format!("cannot create {out_dir}"))?;
             output::write_mrc(&Path::new(out_dir).join("around.mrc").to_string_lossy(), &around, [BOX, BOX, BOX], around_voxel, false)?;
             if better {
                 cuts = cuts2;
@@ -3571,7 +3571,7 @@ pub fn run_places(
                 continue;
             }
             check_cancel()?;
-            progress("裁出更细的颗粒", i, sources.len());
+            progress("cutting finer particles", i, sources.len());
             let (v, dims, got, bin) = binned(&s.path, want)?;
             for (c, p) in cuts.iter_mut().zip(&out.poses).filter(|(c, _)| c.source == i) {
                 // The particle's centre in source voxels, then in these.
@@ -3625,7 +3625,7 @@ pub fn run_places(
         };
         let half_refs = [resample_half(&out.halves[0]), resample_half(&out.halves[1])];
         let set = Set { n, particles: &big, wedges: &wedges, wedge_of: &wedge_of, radius };
-        out = super::refine::align_halves_on(Some(dev), &set, [&half_refs[0], &half_refs[1]], &start, &fine_halves, &sym, &|s: &str, a: usize, b: usize| progress(&s.replacen("对齐", "精细对齐", 1), a, b), live)?;
+        out = super::refine::align_halves_on(Some(dev), &set, [&half_refs[0], &half_refs[1]], &start, &fine_halves, &sym, &|s: &str, a: usize, b: usize| progress(&s.replacen("align", "fine align", 1), a, b), live)?;
     }
     let mut report = Report {
         kinds: vec![],
@@ -3810,7 +3810,7 @@ fn from_tilts(
             .collect();
         check_cancel()?;
         let file = s.series.as_ref().unwrap();
-        let mut d: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(file).with_context(|| format!("无法读取 {file}"))?)?;
+        let mut d: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(file).with_context(|| format!("cannot read {file}"))?)?;
         // The folder may have been moved: then the stack is beside the dataset.
         if !Path::new(&d.stack).is_file() {
             if let (Some(dir), Some(name)) = (Path::new(file).parent(), Path::new(&d.stack).file_name()) {
@@ -3819,15 +3819,15 @@ fn from_tilts(
             }
         }
         let name = Path::new(&s.path).file_name();
-        let Some(t) = d.tomograms.iter().find(|t| Path::new(&t.path).file_name() == name).cloned() else { bail!("{file} 里没有 {} 的记录", s.path) };
+        let Some(t) = d.tomograms.iter().find(|t| Path::new(&t.path).file_name() == name).cloned() else { bail!("{file} has no record of {}", s.path) };
         let info = pipeline::open(&s.path)?;
         let dims = [info.info().width, info.info().height, info.info().size_z];
-        let Some(px) = d.optics.pixel_a else { bail!("不知道像素大小") };
+        let Some(px) = d.optics.pixel_a else { bail!("the pixel size is not known") };
         let bin = (voxel / px).round().max(1.0) as usize;
         if (bin as f64 * px / voxel - 1.0).abs() > 0.01 {
-            bail!("倾斜图像的像素（{px:.3} Å）凑不成平均图的体素（{voxel:.3} Å）");
+            bail!("the pixel size of the tilt images ({px:.3} Å) does not fit the voxel size of the average ({voxel:.3} Å)");
         }
-        let label = format!("从倾斜图像平均 {}/{}", i + 1, sources.len());
+        let label = format!("averaging from tilt images {}/{}", i + 1, sources.len());
         // Views twice as fine as the average where they can be: see `Series::fold`.
         // (Not when the finer views do not fit in memory.)
         let open = |fold: usize| Series::open(&d, &t, dims, bin / fold, fold, &|a, b| progress(&label, a, b));
@@ -3865,11 +3865,11 @@ fn from_tilts(
             let moved: Vec<String> = series.views.iter().zip(&found).map(|(v, f)| format!("{:.0}°:{:+.1},{:+.1}", v.theta, f.shift[0] * series.pixel_a, f.shift[1] * series.pixel_a)).collect();
             eprintln!("sta:   view shifts (Å): {}", moved.join(" "));
         }
-        sums.add(&series, &particles, &|a, _| progress("从倾斜图像平均", before + a, total))?;
+        sums.add(&series, &particles, &|a, _| progress("averaging from tilt images", before + a, total))?;
         before += particles.len();
     }
     if sums.count < 4 {
-        bail!("颗粒太少");
+        bail!("too few particles");
     }
     let radius = (0.5 * diameter_a / voxel + 2.0).min(n as f64 / 2.0 - 3.0);
     let (map, halves, fsc) = sums.finish_sym(radius + 2.0, sym);
@@ -3923,7 +3923,7 @@ mod card_tests {
     }
 
     fn failed(card: usize) -> Trial {
-        Trial { card, ok: false, reason: Some("没有找到明显像模板的颗粒".into()), particles: 0, candidates: 0, fsc: vec![], voxel_a: 10.0, strength: 0.0, seconds: 1.0, elongation: None }
+        Trial { card, ok: false, reason: Some("no particle clearly like the template was found".into()), particles: 0, candidates: 0, fsc: vec![], voxel_a: 10.0, strength: 0.0, seconds: 1.0, elongation: None }
     }
 
     #[test]

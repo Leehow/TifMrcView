@@ -26,11 +26,11 @@ pub fn read(path: &Path) -> Result<Volume> {
 
 pub fn parse(b: &[u8]) -> Result<Volume> {
     if b.len() < 352 {
-        bail!("NIfTI 文件太短");
+        bail!("NIfTI file is too short");
     }
     let le = i32::from_le_bytes(b[0..4].try_into().unwrap()) == 348;
     if !le && i32::from_be_bytes(b[0..4].try_into().unwrap()) != 348 {
-        bail!("不是 NIfTI-1 文件");
+        bail!("Not a NIfTI-1 file");
     }
     let i16_at = |o: usize| {
         let a = [b[o], b[o + 1]];
@@ -47,7 +47,7 @@ pub fn parse(b: &[u8]) -> Result<Volume> {
     }
     for a in 3..rank {
         if i16_at(42 + 2 * a) > 1 {
-            bail!("只支持三维单通道 NIfTI");
+            bail!("Only 3D single-channel NIfTI is supported");
         }
     }
     let dtype = i16_at(70);
@@ -60,9 +60,9 @@ pub fn parse(b: &[u8]) -> Result<Volume> {
         4 | 512 => 2,
         8 | 16 | 768 => 4,
         64 => 8,
-        _ => bail!("不支持的 NIfTI 数据类型 {dtype}"),
+        _ => bail!("Unsupported NIfTI data type {dtype}"),
     };
-    let data = b.get(off..off + count * size).ok_or_else(|| anyhow::anyhow!("NIfTI 数据不完整"))?;
+    let data = b.get(off..off + count * size).ok_or_else(|| anyhow::anyhow!("NIfTI data is incomplete"))?;
     let w = |c: &[u8]| -> [u8; 8] {
         let mut a = [0u8; 8];
         if le {

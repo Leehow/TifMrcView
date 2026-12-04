@@ -51,7 +51,7 @@ struct Rd<'a> {
 impl<'a> Rd<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.p + n > self.b.len() {
-            bail!("模型文件被截断");
+            bail!("Model file is truncated");
         }
         let s = &self.b[self.p..self.p + n];
         self.p += n;
@@ -81,10 +81,10 @@ const OBJ_OPEN: u32 = 1 << 3;
 const OBJ_SCAT: u32 = 1 << 9;
 
 pub fn load(path: &Path) -> Result<Model> {
-    let bytes = std::fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
+    let bytes = std::fs::read(path).with_context(|| format!("Cannot read {}", path.display()))?;
     let mut r = Rd { b: &bytes, p: 0 };
     if r.take(4)? != b"IMOD" {
-        bail!("不是 IMOD 模型文件");
+        bail!("Not an IMOD model file");
     }
     r.take(4)?; // version, e.g. "V1.2"
     let name = r.text(128)?;
@@ -166,7 +166,7 @@ fn read_chunks(r: &mut Rd<'_>, objects: &mut Vec<Object>) -> Result<()> {
                 // Every other chunk is an id followed by its byte count.
                 let n = r.i32()?;
                 if n < 0 {
-                    bail!("模型文件格式无法识别");
+                    bail!("Unrecognised model file format");
                 }
                 r.take(n as usize)?;
             }

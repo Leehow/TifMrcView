@@ -59,7 +59,7 @@ pub static CANCEL: AtomicBool = AtomicBool::new(false);
 
 fn check_cancel() -> Result<()> {
     if CANCEL.load(Ordering::SeqCst) {
-        bail!("已取消");
+        bail!("Cancelled");
     }
     Ok(())
 }
@@ -82,7 +82,7 @@ pub fn model_path() -> Option<PathBuf> {
 /// Remembers `path` as the model after checking that it loads.
 pub fn choose(path: &Path, dev: &Device) -> Result<()> {
     load(path, dev)?;
-    let f = choice_file().ok_or_else(|| anyhow!("找不到存放设置的文件夹"))?;
+    let f = choice_file().ok_or_else(|| anyhow!("Cannot find the settings folder"))?;
     std::fs::create_dir_all(f.parent().unwrap())?;
     std::fs::write(f, path.to_string_lossy().as_bytes())?;
     Ok(())
@@ -139,7 +139,7 @@ pub fn load(path: &Path, dev: &Device) -> Result<Model> {
     match ext.as_str() {
         "ckpt" | "pt" | "pth" => Ok(Model::MemBrain(dynunet::load(path, dev)?)),
         "safetensors" => Ok(Model::Own(load_own(path, dev)?)),
-        _ => bail!("膜分割模型应是 MemBrain-seg 的 .ckpt 文件"),
+        _ => bail!("The membrane segmentation model should be a MemBrain-seg .ckpt file"),
     }
 }
 
@@ -150,9 +150,9 @@ pub fn load_own(path: &Path, dev: &Device) -> Result<MemNet> {
     if is_half(path)? {
         store = store.with_from_adapter(burn_store::HalfPrecisionAdapter::new());
     }
-    let r = net.load_from(&mut store).map_err(|e| anyhow!("读取膜分割模型失败：{e:?}"))?;
+    let r = net.load_from(&mut store).map_err(|e| anyhow!("Failed to read the membrane segmentation model: {e:?}"))?;
     if !r.missing.is_empty() {
-        bail!("膜分割模型不完整（缺 {} 个参数）", r.missing.len());
+        bail!("The membrane segmentation model is incomplete ({} parameters missing)", r.missing.len());
     }
     Ok(net)
 }
@@ -163,7 +163,7 @@ pub fn save(net: &MemNet, path: &Path, half: bool) -> Result<()> {
     if half {
         store = store.with_to_adapter(burn_store::HalfPrecisionAdapter::new());
     }
-    net.save_into(&mut store).map_err(|e| anyhow!("保存模型失败：{e:?}"))
+    net.save_into(&mut store).map_err(|e| anyhow!("Failed to save the model: {e:?}"))
 }
 
 // ---- Resampling ----
@@ -322,7 +322,7 @@ fn score_patches(dev: &Device, net: &Model, v: &[f32], n: [usize; 3], pass: Pass
     let _clear_busy = ClearBusy;
     let t0 = Instant::now();
     if !WINDOW.is_multiple_of(net.align()) {
-        bail!("模型的窗口对齐不符");
+        bail!("The model's window alignment does not match");
     }
     let official = matches!(pass, Pass::Official | Pass::Copies(_));
     let side = [patch; 3];
@@ -445,10 +445,10 @@ fn score_patches(dev: &Device, net: &Model, v: &[f32], n: [usize; 3], pass: Pass
                         Ok(r) => r,
                         // The copies already finished are a result.
                         Err(e) if c >= 1 => {
-                            cut_short = Some(format!("膜分割在第 {}/{copies} 遍中途计算失败（窗口 {}/{}），用的是前 {c} 遍的结果：{e:#}", c + 1, done + 1, windows * copies));
+                            cut_short = Some(format!("Membrane segmentation failed partway through pass {}/{copies} (window {}/{}); using the result of the first {c} passes: {e:#}", c + 1, done + 1, windows * copies));
                             break 'copies;
                         }
-                        Err(e) => return Err(e).with_context(|| format!("膜分割计算失败（窗口 {}/{}），结果未保存", done + 1, windows * copies)),
+                        Err(e) => return Err(e).with_context(|| format!("Membrane segmentation failed (window {}/{}); result not saved", done + 1, windows * copies)),
                     };
                     let r = if patch < WINDOW { resample_linear(&r, [WINDOW; 3], side, false) } else { r };
                     let value = |x: usize, y: usize, z: usize| {
@@ -535,7 +535,7 @@ fn read_window(forward: impl FnOnce() -> Result<TensorData>) -> Result<Vec<f32>>
     let data = crate::ctf_gpu::guarded(forward)??;
     let values: Vec<f32> = data.convert::<f32>().try_into_vec().map_err(|e| anyhow!("{e:?}"))?;
     if values.iter().any(|v| !v.is_finite()) {
-        bail!("膜分割产生了非有限数值");
+        bail!("Membrane segmentation produced non-finite values");
     }
     Ok(values)
 }
@@ -627,14 +627,14 @@ fn physical_patch(pixel_a: f32) -> usize {
 /// voxel).
 pub fn segment(dev: &Device, net: &Model, values: &[f32], n: [usize; 3], pixel_a: f32, pass: Pass, progress: &mut dyn FnMut(Progress)) -> Result<Segmentation> {
     if values.len() != n[0] * n[1] * n[2] {
-        bail!("体数据大小和尺寸不符");
+        bail!("Volume data size does not match its dimensions");
     }
     if !(pixel_a.is_finite() && pixel_a > 0.5) {
-        bail!("需要像素大小（Å）");
+        bail!("The pixel size (Å) is needed");
     }
     let m = grid_at(n, pixel_a);
     if m.iter().any(|&k| k < 8) {
-        bail!("体积太小：按 10 Å 体素算每边不到 8 个");
+        bail!("Volume too small: fewer than 8 voxels per side at 10 Å voxels");
     }
     // MemBrain's rescale-patches operates on the native grid: normalize the
     // original tomogram once, FFT-resize each physical patch to 160³, and
@@ -777,23 +777,23 @@ pub fn segment_file(dev: &Device, model: &Path, image: &str, progress: &(dyn Fn(
 pub fn segment_file_pass(dev: &Device, model: &Path, image: &str, pass: Pass, progress: &(dyn Fn(&str, usize, usize) + Sync)) -> Result<FileResult> {
     let now = Instant::now();
     CANCEL.store(false, Ordering::SeqCst);
-    progress("膜分割：读取", 0, 1);
+    progress("Membrane segmentation: reading", 0, 1);
     let (v, shape, px) = crate::tomo::pipeline::load(image)?;
     if shape[2] < 8 {
-        bail!("膜分割需要三维断层（至少 8 层）");
+        bail!("Membrane segmentation needs a 3D tomogram (at least 8 slices)");
     }
     if (px - 1.0).abs() < 1e-6 {
-        bail!("文件里没有像素大小，无法换算到 10 Å 体素");
+        bail!("The file has no pixel size, so it cannot be resampled to 10 Å voxels");
     }
     let net = load(model, dev)?;
-    crate::live::show_section("膜分割：中间层", &v, shape, shape[2] / 2, &[]);
-    let seg = segment(dev, &net, &v, shape, px as f32, pass, &mut |p| progress("膜分割", p.done, p.total))?;
-    crate::live::show_section("膜分割：中间层", &v, shape, shape[2] / 2, &seg.mask);
-    progress("膜分割：微管", 0, 1);
+    crate::live::show_section("Membrane segmentation: middle slice", &v, shape, shape[2] / 2, &[]);
+    let seg = segment(dev, &net, &v, shape, px as f32, pass, &mut |p| progress("Membrane segmentation", p.done, p.total))?;
+    crate::live::show_section("Membrane segmentation: middle slice", &v, shape, shape[2] / 2, &seg.mask);
+    progress("Membrane segmentation: microtubules", 0, 1);
     let fils = crate::filaments::find(&v, shape, px as f32);
     let tubes = crate::filaments::mask(&fils, shape, px as f32);
     drop(v);
-    progress("膜分割：囊泡", 0, 1);
+    progress("Membrane segmentation: vesicles", 0, 1);
     let (labels, vesicles) = write_labels_found(image, shape, &seg.mask, Some(&tubes), px as f32)?;
     let summary = format!("{image}.membranes.json");
     let vesicles_csv = format!("{image}.vesicles.csv");
@@ -969,12 +969,12 @@ mod tests {
         let (part, stats) = score(&dev, &net, &v, n, Pass::Official, &mut |_| {}).unwrap();
         assert_eq!(stats.copies, 1);
         let why = stats.cut_short.expect("said");
-        assert!(why.contains("第 2/8 遍") && why.contains("前 1 遍"), "{why}");
+        assert!(why.contains("pass 2/8") && why.contains("first 1 passes"), "{why}");
         assert_eq!(part, whole);
         FAIL_AT.with(|f| f.set(Some(0)));
         let failed = score(&dev, &net, &v, n, Pass::Official, &mut |_| {});
         FAIL_AT.with(|f| f.set(None));
-        assert!(format!("{:#}", failed.err().expect("an error")).contains("结果未保存"));
+        assert!(format!("{:#}", failed.err().expect("an error")).contains("result not saved"));
     }
 
     /// `score` draws what each window found into the live map (`live`) and

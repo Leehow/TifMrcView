@@ -28,11 +28,11 @@ pub struct MrcSource {
 
 impl MrcSource {
     pub fn open(path: &Path) -> Result<MrcSource> {
-        let file = File::open(path).with_context(|| format!("无法打开 {}", path.display()))?;
+        let file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
         // SAFETY: read-only mapping; see TiffSource::open.
         let mmap = unsafe { Mmap::map(&file)? };
         if mmap.len() < 1024 {
-            bail!("MRC 文件头不完整");
+            bail!("MRC header is incomplete");
         }
         // Machine stamp at byte 212: 0x44 0x41/0x44 = little, 0x11 0x11 = big.
         let mut little = mmap[212] != 0x11;
@@ -54,7 +54,7 @@ impl MrcSource {
         let (cx, cy, cz) = (rf(40), rf(44), rf(48));
         let nsymbt = rd(92, little).max(0) as usize;
         if nx <= 0 || ny <= 0 || nz <= 0 {
-            bail!("MRC 尺寸无效: {nx}x{ny}x{nz}");
+            bail!("Invalid MRC size: {nx}x{ny}x{nz}");
         }
         // IMOD flags: bit 0 set means mode-0 bytes are signed.
         let imod = rd(152, little) == 1146047817;
@@ -67,14 +67,14 @@ impl MrcSource {
             6 => DType::U16,
             101 => DType::U8,
             3 | 4 => DType::F32,
-            _ => bail!("不支持的 MRC mode {mode}"),
+            _ => bail!("Unsupported MRC mode {mode}"),
         };
         let (w, h, d) = (nx as usize, ny as usize, nz as usize);
         let data_offset = 1024 + nsymbt;
         let plane_bytes = mrc_plane_bytes(mode, w, h);
         let available = mmap.len().saturating_sub(data_offset) / plane_bytes.max(1);
         if available == 0 {
-            bail!("MRC 数据被截断");
+            bail!("MRC data is truncated");
         }
         let depth = d.min(available);
         let px = |c: f32, m: i32| if m > 0 && c > 0.0 { c as f64 / m as f64 } else { 0.0 };
@@ -206,10 +206,10 @@ impl Source for MrcSource {
             {
                 // One lock per file, never shared between movie readers. Keep
                 // the original file descriptor (no reopen/path replacement race).
-                let mut file = self.movie_file.lock().map_err(|_| anyhow::anyhow!("MRC 读取锁失效"))?;
+                let mut file = self.movie_file.lock().map_err(|_| anyhow::anyhow!("MRC read lock is poisoned"))?;
                 file.seek(SeekFrom::Start(start as u64))?;
                 for block in bytes.chunks_mut(8 << 20) {
-                    file.read_exact(block).context("MRC 电影数据读取失败或被截断")?;
+                    file.read_exact(block).context("MRC movie data read failed or is truncated")?;
                 }
             }
             self.decode_page(&bytes)

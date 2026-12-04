@@ -530,16 +530,16 @@ pub fn fit_spectrum(log: &[f32], n: usize, p: &Params) -> Result<Fit> {
 /// Checks the parameters for an n × n spectrum; returns the fitting band in FFT pixels.
 fn check_params(n: usize, p: &Params) -> Result<[f64; 2]> {
     if !(p.pixel_a > 0.0) || !(p.voltage_kv > 0.0) {
-        bail!("需要像素大小和加速电压");
+        bail!("need the pixel size and acceleration voltage");
     }
     if p.df_max_a <= p.df_min_a || p.df_min_a < 0.0 {
-        bail!("离焦范围不对");
+        bail!("Defocus range is invalid");
     }
     let nyq = n as f64 / 2.0;
     let to_px = |res: f64| n as f64 * p.pixel_a / res;
     let band = [to_px(p.res_low_a).max(2.0), to_px(p.res_high_a).min(nyq * 0.98)];
     if band[1] - band[0] < 4.0 {
-        bail!("拟合范围太窄：低分辨率限要大于高分辨率限，且高分辨率限不能小于 2 倍像素（{:.2} Å）", 2.0 * p.pixel_a);
+        bail!("Fit range too narrow: the low-resolution limit must exceed the high-resolution limit, and the high-resolution limit cannot be below 2 pixels ({:.2} Å)", 2.0 * p.pixel_a);
     }
     Ok(band)
 }
@@ -808,7 +808,7 @@ pub fn fit_stack(img: &Arc<OpenImage>, req: &StackReq, progress: &(dyn Fn(usize,
     let nz = img.info().size_z;
     let zs: Vec<usize> = if req.zs.is_empty() { (0..nz).collect() } else { req.zs.iter().copied().filter(|&z| z < nz).collect() };
     if zs.is_empty() {
-        bail!("没有可拟合的层");
+        bail!("No slices to fit");
     }
     CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
     let (mut fits, backend, ms) = fit_slices(img, &zs, req.c, req.t, req.region, req.n, &req.params, progress)?;
@@ -906,7 +906,7 @@ pub(crate) fn fit_images(imgs: &[Arc<OpenImage>], want_n: usize, params: &Params
     let Some(first) = imgs.first() else { return Ok((vec![], String::new())) };
     let (w, h) = (first.info().width, first.info().height);
     if imgs.iter().any(|i| (i.info().width, i.info().height) != (w, h)) {
-        bail!("显微图大小不一致");
+        bail!("Micrograph sizes differ");
     }
     let planes: Vec<(&Arc<OpenImage>, usize)> = imgs.iter().map(|i| (i, 0)).collect();
     let (fits, backend, _) = fit_planes(&planes, 0, 0, [0.0, 0.0, w as f64, h as f64], want_n, params, progress)?;
@@ -926,13 +926,13 @@ fn fit_planes(
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<(Vec<Fit>, String, f64)> {
     let start = std::time::Instant::now();
-    let info = planes.first().context("没有可拟合的图")?.0.info();
+    let info = planes.first().context("No images to fit")?.0.info();
     let x0 = r[0].max(0.0).floor() as usize;
     let y0 = r[1].max(0.0).floor() as usize;
     let x1 = ((r[0] + r[2]).ceil() as usize).min(info.width);
     let y1 = ((r[1] + r[3]).ceil() as usize).min(info.height);
     if x1 <= x0 || y1 <= y0 {
-        bail!("区域在图像外");
+        bail!("Area is outside the image");
     }
     let region = [x0, y0, x1 - x0, y1 - y0];
     // Bad parameters fail here, before any GPU work.
@@ -943,7 +943,7 @@ fn fit_planes(
         let mut out = Vec::with_capacity(planes.len());
         for (i, &(img, z)) in planes.iter().enumerate() {
             if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
-                bail!("已取消");
+                bail!("Cancelled");
             }
             let info = img.info();
             let (page, sample) = info.locate(c, z, t);
@@ -984,17 +984,17 @@ fn fit_planes(
             });
             match tried.and_then(|r| r) {
                 Ok(f) => {
-                    let backend = if all { (*name).into() } else { format!("{name} 谱 + CPU 拟合") };
-                    crate::compute::report("CTF 频谱与网格拟合", "GPU", Some("精细参数优化与诊断由 CPU 完成".into()));
+                    let backend = if all { (*name).into() } else { format!("{name} spectrum + CPU fit") };
+                    crate::compute::report("CTF spectrum and grid fit", "GPU", Some("Fine parameter refinement and diagnostics run on the CPU".into()));
                     return Ok((f, backend, start.elapsed().as_secs_f64() * 1e3));
                 }
                 Err(e) if CANCEL.load(std::sync::atomic::Ordering::SeqCst) => return Err(e),
-                Err(e) => { eprintln!("CTF on {name} failed, using the CPU: {e:#}");crate::compute::report("CTF", "CPU", Some(format!("GPU 执行失败：{e:#}"))); },
+                Err(e) => { eprintln!("CTF on {name} failed, using the CPU: {e:#}");crate::compute::report("CTF", "CPU", Some(format!("GPU run failed: {e:#}"))); },
             }
         }
     }
     #[cfg(feature="pro")]
-    if params.backend.as_deref()==Some("cpu") || crate::ctf_gpu::device().is_none(){crate::compute::report("CTF","CPU",Some(if params.backend.as_deref()==Some("cpu"){"指定 CPU 后端".into()}else{crate::compute::no_gpu()}));}
+    if params.backend.as_deref()==Some("cpu") || crate::ctf_gpu::device().is_none(){crate::compute::report("CTF","CPU",Some(if params.backend.as_deref()==Some("cpu"){"CPU backend requested".into()}else{crate::compute::no_gpu()}));}
     let fits = done(spectra(None)?, &CpuGrid)?;
     Ok((fits, "CPU".into(), start.elapsed().as_secs_f64() * 1e3))
 }

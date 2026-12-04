@@ -67,7 +67,7 @@ fn by_section(a: &Alignment) -> Vec<&View> {
 }
 
 pub fn imod(d: &Dataset, dir: &str) -> Result<Vec<String>> {
-    let Some(a) = d.alignment.as_ref() else { bail!("先完成倾转对齐") };
+    let Some(a) = d.alignment.as_ref() else { bail!("finish tilt alignment first") };
     let name = stem(d);
     let folder = PathBuf::from(dir).join(&name);
     std::fs::create_dir_all(&folder)?;
@@ -112,7 +112,7 @@ pub fn imod(d: &Dataset, dir: &str) -> Result<Vec<String>> {
 }
 
 pub fn table(d: &Dataset, dir: &str) -> Result<Vec<String>> {
-    let Some(a) = d.alignment.as_ref() else { bail!("先完成倾转对齐") };
+    let Some(a) = d.alignment.as_ref() else { bail!("finish tilt alignment first") };
     let px = d.optics.pixel_a.unwrap_or(1.0);
     let mut text = String::from("section,tilt_nominal_deg,tilt_refined_deg,excluded,shift_x_px,shift_y_px,shift_x_A,shift_y_A,axis_deg,rotation_deg,magnification,residual_px,defocus1_A,defocus2_A,astigmatism_angle_deg,ctf_fit_resolution_A\n");
     for v in by_section(a) {
@@ -145,7 +145,7 @@ pub fn table(d: &Dataset, dir: &str) -> Result<Vec<String>> {
 }
 
 pub fn aligned(d: &Dataset, dir: &str, bin: usize, progress: &(dyn Fn(usize, usize) + Sync)) -> Result<Vec<String>> {
-    let Some(a) = d.alignment.as_ref() else { bail!("先完成倾转对齐") };
+    let Some(a) = d.alignment.as_ref() else { bail!("finish tilt alignment first") };
     let img = super::pipeline::open(&d.stack)?;
     let px = d.optics.pixel_a.unwrap_or_else(|| super::output::pixel_a(&img));
     let (data, w, h, angles) = super::output::aligned(&img, a, bin, 0, 0, progress)?;
@@ -180,8 +180,8 @@ fn star(block: &str, labels: &[&str], rows: &[Vec<String>]) -> String {
 }
 
 pub fn relion5(d: &Dataset, dir: &str, progress: &(dyn Fn(usize, usize) + Sync)) -> Result<Vec<String>> {
-    let Some(a) = d.alignment.as_ref() else { bail!("先完成倾转对齐") };
-    let Some(px) = d.optics.pixel_a else { bail!("先在 CTF 一步填上像素大小") };
+    let Some(a) = d.alignment.as_ref() else { bail!("finish tilt alignment first") };
+    let Some(px) = d.optics.pixel_a else { bail!("set the pixel size in the CTF step first") };
     let name = stem(d);
     let root = PathBuf::from(dir).join(format!("{name}_relion5"));
     std::fs::create_dir_all(root.join("frames"))?;
@@ -286,7 +286,7 @@ pub fn run(d: &Dataset, format: &str, dir: &str, bin: usize, progress: &(dyn Fn(
         "imod" => imod(d, dir),
         "aligned" => aligned(d, dir, bin, progress),
         "table" => table(d, dir),
-        _ => bail!("不支持的导出格式：{format}"),
+        _ => bail!("unsupported export format: {format}"),
     }
 }
 

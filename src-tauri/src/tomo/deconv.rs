@@ -143,7 +143,7 @@ fn cpu_in(vol: &mut [f32], shape: [usize; 3], pixel_a: f64, defocus_a: f64, opti
         let path = scratch.join(format!(".deconv-{}-{}.spectrum", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
         let f = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
         f.set_len(spectrum)?;
-        crate::compute::report("反卷积", "CPU", Some(format!("可用内存 {:.1} GB 不够放下 {:.1} GB 频谱，改为分块经由临时文件计算", free as f64 / 1e9, spectrum as f64 / 1e9)));
+        crate::compute::report("Deconvolution", "CPU", Some(format!("available memory {:.1} GB cannot hold the {:.1} GB spectrum, computing in blocks through temporary files", free as f64 / 1e9, spectrum as f64 / 1e9)));
         Store::File(f, path)
     };
     // Rows of y per block in pass 2, so that all blocks in flight fit.
@@ -374,10 +374,10 @@ pub(crate) fn cpu_reference(vol: &mut [f32], [w, h, z]: [usize; 3], pixel_a: f64
 pub(crate) fn deconvolve(vol:&mut [f32],shape:[usize;3],pixel:f64,df:f64,optics:&Optics,scratch:&std::path::Path)->anyhow::Result<()>{
  if let Some((dev,_))=crate::ctf_gpu::device(){
   match crate::ctf_gpu::guarded(|| gpu(vol,shape,pixel,df,optics,dev)).and_then(|r|r){
-   Ok(v)=>{vol.copy_from_slice(&v);crate::compute::report("反卷积 FFT 与滤波","GPU",None);return Ok(());}
-   Err(e)=>{super::check_cancel()?;crate::compute::report("反卷积","CPU",Some(format!("GPU 执行失败：{e:#}")));}
+   Ok(v)=>{vol.copy_from_slice(&v);crate::compute::report("Deconvolution FFT and filtering","GPU",None);return Ok(());}
+   Err(e)=>{super::check_cancel()?;crate::compute::report("Deconvolution","CPU",Some(format!("GPU run failed: {e:#}")));}
   }
- }else{crate::compute::report("反卷积","CPU",Some(crate::compute::no_gpu()));}
+ }else{crate::compute::report("Deconvolution","CPU",Some(crate::compute::no_gpu()));}
  cpu(vol,shape,pixel,df,optics,scratch)
 }
 fn gpu(vol: &[f32], [w,h,z]: [usize;3], pixel: f64, df: f64, o: &Optics, dev: &burn::tensor::Device) -> anyhow::Result<Vec<f32>> {
@@ -387,7 +387,7 @@ fn gpu(vol: &[f32], [w,h,z]: [usize;3], pixel: f64, df: f64, o: &Optics, dev: &b
  // Keep the complete FFT chain resident. Budget includes FFT workspace and
  // filter temporaries; insufficient VRAM uses CPU rather than six PCIe trips.
  let available=crate::resources::gpu_available_bytes();
- anyhow::ensure!((count as u64).saturating_mul(48) < available*85/100,"完整 GPU FFT 与滤波预计需 {:.1} GB，可用显存 {:.1} GB；选择 CPU，避免分轴反复传输",count as f64*48./1e9,available as f64/1e9);
+ anyhow::ensure!((count as u64).saturating_mul(48) < available*85/100,"full GPU FFT and filtering needs about {:.1} GB, free GPU memory is {:.1} GB; using CPU to avoid repeated per-axis transfers",count as f64*48./1e9,available as f64/1e9);
  let mean=(vol.par_iter().map(|&v|v as f64).sum::<f64>()/vol.len() as f64) as f32;
  let mut padded=vec![0.;count];
  for k in 0..z { for y in 0..h { for x in 0..w {padded[(k*ny+y)*nx+x]=vol[(k*h+y)*w+x]-mean;} } }
@@ -405,7 +405,7 @@ fn gpu(vol: &[f32], [w,h,z]: [usize;3], pixel: f64, df: f64, o: &Optics, dev: &b
  re=re*gain.clone();im=im*gain;
  for (axis,n) in [(2,nx),(1,ny),(0,nz)] { super::check_cancel()?;let(r,m)=burn::signal::cfft(re,im.neg(),axis,None);re=r.div_scalar(n as f32);im=m.div_scalar(-(n as f32)); }
  let re=crate::motion::sum_gpu::download(re);
- anyhow::ensure!(re.iter().all(|v|v.is_finite()),"GPU FFT 返回非有限值");
+ anyhow::ensure!(re.iter().all(|v|v.is_finite()),"GPU FFT returned non-finite values");
  let mut out=vec![0.;vol.len()];for k in 0..z{for y in 0..h{out[(k*h+y)*w..][..w].copy_from_slice(&re[(k*ny+y)*nx..][..w]);}}
  Ok(out)
 }

@@ -333,7 +333,7 @@ fn filled(vals: &dyn Values, dims: (usize, usize, usize), z: usize, paint: &[boo
 
 pub(super) fn ball(vals: &dyn Values, dims: (usize, usize, usize), z: usize, paint: &[bool]) -> Result<Outcome> {
     let (mask, mark, ok) = filled(vals, dims, z, paint, true)?;
-    let note = if ok { String::new() } else { "没找到清楚的边界，保留了你画的样子（边缘修圆）".into() };
+    let note = if ok { String::new() } else { "No clear boundary found; kept as drawn (edges rounded)".into() };
     Ok(Outcome::Done(mask, mark.into_iter().collect(), note))
 }
 
@@ -341,7 +341,7 @@ pub(super) fn ball(vals: &dyn Values, dims: (usize, usize, usize), z: usize, pai
 
 pub(super) fn free(vals: &dyn Values, dims: (usize, usize, usize), z: usize, paint: &[bool]) -> Result<Outcome> {
     let (mask, _, ok) = filled(vals, dims, z, paint, false)?;
-    let note = if ok { String::new() } else { "没找到清楚的边界，保留了你画的样子（边缘修圆）".into() };
+    let note = if ok { String::new() } else { "No clear boundary found; kept as drawn (edges rounded)".into() };
     Ok(Outcome::Done(mask, vec![], note))
 }
 
@@ -415,7 +415,7 @@ pub(super) fn particles(vals: &dyn Values, dims: (usize, usize, usize), z: usize
         marks.extend(mark);
         kept += usize::from(!ok);
     }
-    let note = if kept == pieces.len() { "没找到清楚的颗粒边界，保留了你画的样子（边缘修圆）".to_string() } else { String::new() };
+    let note = if kept == pieces.len() { "No clear particle boundary found; kept as drawn (edges rounded)".to_string() } else { String::new() };
     Ok(Outcome::Done(mask, marks, note))
 }
 
@@ -442,7 +442,7 @@ pub(super) fn shell(vals: &dyn Values, dims: (usize, usize, usize), z: usize, pa
     let Some(ct) = snap(vals, dims, z, &filled_paint, &bl2, Boundary::Line, 1.5)? else { return Ok(Outcome::Rough(String::new())) };
     let a = area(&ct.pts);
     if ct.strength < 1.0 || a < 0.4 * bl2.n as f32 || a > 2.5 * bl2.n as f32 {
-        return Ok(Outcome::Rough("没找到清楚的空心球的膜，先保留你画的样子".into()));
+        return Ok(Outcome::Rough("No clear hollow-sphere membrane found; kept as drawn".into()));
     }
     let mut ring: Vec<[f32; 2]> = ct.pts.clone();
     ring.push(ring[0]);

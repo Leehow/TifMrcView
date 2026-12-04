@@ -137,7 +137,7 @@ pub fn analyze(img: &Arc<OpenImage>, req: &Req) -> Result<Result2> {
             let x1 = ((r[0] + r[2]).ceil() as usize).min(p.w);
             let y1 = ((r[1] + r[3]).ceil() as usize).min(p.h);
             if x1 <= x0 + 8 || y1 <= y0 + 8 {
-                bail!("区域太小");
+                bail!("Region too small");
             }
             [x0, y0, x1 - x0, y1 - y0]
         }
@@ -162,7 +162,7 @@ pub fn analyze(img: &Arc<OpenImage>, req: &Req) -> Result<Result2> {
 /// The whole analysis on a w × h image (region coordinates).
 pub fn run(raw: &[f32], w: usize, h: usize, req: &Req) -> Result<Result2> {
     if raw.iter().any(|v| !v.is_finite()) {
-        bail!("图里有 NaN 或无穷大的值");
+        bail!("The image contains NaN or infinite values");
     }
     let mut v = raw.to_vec();
     if req.smooth > 0.0 {
@@ -175,7 +175,7 @@ pub fn run(raw: &[f32], w: usize, h: usize, req: &Req) -> Result<Result2> {
     }
     let (min, max) = v.iter().fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
     if !(max > min) {
-        bail!("图是平的，找不到颗粒");
+        bail!("The image is flat; no particles can be found");
     }
     let hist = histogram(&v, min, max, 256);
     let (threshold, dark) = match req.threshold {

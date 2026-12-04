@@ -63,34 +63,6 @@ pub struct Verdict {
     pub attention: bool,
 }
 
-/// A view's or series' reason (`ViewCheck::bad`, `Verdict::reason`, which
-/// the window shows in its own language) in English, for the command line
-/// and agents. Text it does not know is passed on as it is.
-pub fn english(reason: &str) -> String {
-    // The numbers in the text, in order (e.g. "12", "350").
-    let nums: Vec<&str> = reason.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).filter(|t| !t.is_empty() && t.chars().any(|c| c.is_ascii_digit())).collect();
-    let n = |i: usize| nums.get(i).copied().unwrap_or("?");
-    if let Some(rest) = reason.strip_prefix("0° 附近的图不能用：") {
-        return format!("views near 0° unusable: {}", english(rest));
-    }
-    match reason {
-        "没有信号" => "no signal".into(),
-        "和相邻的图对不上（跟踪丢了）" => "does not match its neighbour (tracking lost)".into(),
-        "看不到 Thon 环（可能拍糊了）" => "no Thon rings (probably blurred)".into(),
-        "和其他图对不齐，去掉后断层图更清楚" => "does not align with the others; the tomogram is clearer without it".into(),
-        "用户去掉" => "left out by the user".into(),
-        "已去掉" => "left out".into(),
-        r if r.starts_with("被挡住了") => format!("{}% of the field blocked", n(0)),
-        r if r.starts_with("太暗") => format!("too dark: {}% of the expected brightness", n(0)),
-        r if r.starts_with("漂移太大") => format!("too much drift ({} Å)", n(0)),
-        r if r.starts_with("能用的图只有") => format!("only {} usable views", n(0)),
-        r if r.contains("张里能用的只有") => format!("only {} of {} views usable", n(1), n(0)),
-        r if r.starts_with("能用的倾角范围只有") => format!("usable tilt range only {}°", n(0)),
-        r if r.starts_with("去掉了") => format!("{} views left out", n(0)),
-        r => r.to_string(),
-    }
-}
-
 /// Blocks along each side for `measure`.
 const BLOCKS: usize = 16;
 /// A block darker than this fraction of the view's bright level is opaque:
@@ -188,17 +160,17 @@ pub fn judge(checks: &mut [ViewCheck]) -> Verdict {
     for (i, c) in checks.iter_mut().enumerate() {
         c.relative = model.as_ref().map(|m| brightness[i] / m[i]).filter(|r| r.is_finite());
         c.bad = if c.mean <= 0.0 {
-            Some("没有信号".into())
+            Some("no signal".into())
         } else if c.dark > SHADOWED {
-            Some(format!("被挡住了 {:.0}%", c.dark * 100.0))
+            Some(format!("blocked {:.0}%", c.dark * 100.0))
         } else if c.relative.is_some_and(|r| r < DIM) {
-            Some(format!("太暗，只有预期亮度的 {:.0}%", c.relative.unwrap() * 100.0))
+            Some(format!("too dark, only {:.0}% of the expected brightness", c.relative.unwrap() * 100.0))
         } else if c.jump.is_some_and(|j| j > JUMP) {
-            Some("和相邻的图对不上（跟踪丢了）".into())
+            Some("does not match the neighbouring views (tracking lost)".into())
         } else if c.drift_a.is_some_and(|d| d > (8.0 * drift).max(60.0)) {
-            Some(format!("漂移太大（{:.0} Å）", c.drift_a.unwrap()))
+            Some(format!("too much drift ({:.0} Å)", c.drift_a.unwrap()))
         } else if c.angle.abs() <= 30.0 && ring.zip(c.fit_res_a).is_some_and(|(m, r)| !r.is_finite() || r > 2.5 * m.max(8.0)) {
-            Some("看不到 Thon 环（可能拍糊了）".into())
+            Some("no Thon rings visible (possibly blurred)".into())
         } else {
             None
         };
@@ -216,20 +188,20 @@ pub fn verdict(checks: &[ViewCheck], out: &[usize]) -> Verdict {
     let (lo, hi) = good.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |m, c| (m.0.min(c.angle), m.1.max(c.angle)));
     let no = |reason: String| Verdict { usable: false, reason: Some(reason), attention: false };
     if good.len() < 3 {
-        return no(format!("能用的图只有 {} 张", good.len()));
+        return no(format!("only {} usable views", good.len()));
     }
     if !low.is_empty() && low.iter().all(|c| c.bad.is_some() || out.contains(&c.z)) {
-        let why = low.iter().find_map(|c| c.bad.clone()).unwrap_or_else(|| "已去掉".into());
-        return no(format!("0° 附近的图不能用：{why}"));
+        let why = low.iter().find_map(|c| c.bad.clone()).unwrap_or_else(|| "left out".into());
+        return no(format!("views near 0° are not usable: {why}"));
     }
     if 2 * good.len() < n || good.len() < 9 {
-        return no(format!("{n} 张里能用的只有 {} 张", good.len()));
+        return no(format!("only {} of {n} views are usable", good.len()));
     }
     if hi - lo < 60.0 {
-        return no(format!("能用的倾角范围只有 {:.0}°", hi - lo));
+        return no(format!("the usable tilt range is only {:.0}°", hi - lo));
     }
     if dropped > 4.max(n * 15 / 100) {
-        return Verdict { usable: true, reason: Some(format!("去掉了 {dropped} 张")), attention: true };
+        return Verdict { usable: true, reason: Some(format!("{dropped} views left out")), attention: true };
     }
     Verdict { usable: true, reason: None, attention: false }
 }
@@ -368,10 +340,8 @@ mod tests {
         let v = judge(&mut c);
         let bad: Vec<f64> = c.iter().filter(|c| c.bad.is_some()).map(|c| c.angle).collect();
         assert_eq!(bad, [-24.0, 51.0, 54.0, 57.0, 60.0]);
-        assert!(c[12].bad.as_ref().unwrap().contains("太暗"), "{:?}", c[12].bad);
-        assert!(c[40].bad.as_ref().unwrap().contains("挡住"));
-        assert!(english(c[12].bad.as_ref().unwrap()).starts_with("too dark: "), "{}", english(c[12].bad.as_ref().unwrap()));
-        assert!(english(c[40].bad.as_ref().unwrap()).ends_with("% of the field blocked"));
+        assert!(c[12].bad.as_ref().unwrap().contains("too dark"), "{:?}", c[12].bad);
+        assert!(c[40].bad.as_ref().unwrap().contains("blocked"));
         assert_eq!(v, Verdict { usable: true, reason: None, attention: false });
     }
 

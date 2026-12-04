@@ -444,13 +444,13 @@ impl State {
     /// added → below again.
     pub fn toggle(&mut self, i: usize) -> Result<()> {
         if i >= self.total() {
-            bail!("没有第 {i} 个");
+            bail!("there is no number {i}");
         }
         // A place "find again" took out comes back by a click (the click is
         // an "added"), one it brought in goes by a click (a "removed").
         let list = match self.state_of(i) {
-            Shown::Off => bail!("这个不在你标的形状上"),
-            Shown::GroupOff => bail!("这一组没有勾选"),
+            Shown::Off => bail!("this one is not on a shape you marked"),
+            Shown::GroupOff => bail!("this group is not ticked"),
             Shown::Kept | Shown::Removed | Shown::TaughtIn => &mut self.edits.removed,
             Shown::Below | Shown::Added | Shown::TaughtOut => &mut self.edits.added,
         };
@@ -470,8 +470,8 @@ impl State {
     /// since every orientation is tried again before the average (`run_places`).
     /// `pos` is in the open file's voxels.
     pub fn add_at(&mut self, open: &str, pos: [f64; 3]) -> Result<usize> {
-        const NONE: &str = "这里没有找到像例子的东西";
-        let frame = self.frame(open).context("这张断层图不在找出的断层图里")?;
+        const NONE: &str = "nothing like the examples was found here";
+        let frame = self.frame(open).context("this tomogram is not among the tomograms searched")?;
         let source = frame.source;
         let r = self.radius_raw(source).context(NONE)?;
         let at = Self::to_raw(&frame, pos);
@@ -488,7 +488,7 @@ impl State {
         let i = match best {
             Some((i, _, _)) => *i,
             None if self.found.frames.is_empty() => bail!(NONE),
-            None if near.iter().any(|(_, s, _)| Self::counts(*s)) => bail!("这里已经有一个了"),
+            None if near.iter().any(|(_, s, _)| Self::counts(*s)) => bail!("there is already one here"),
             None => {
                 let px = self.pixels.get(source).copied().filter(|p| *p > 0.0).context(NONE)?;
                 let places = &self.found.places;
@@ -510,7 +510,7 @@ impl State {
     /// Why the tomograms cannot be taken as the ones searched (None: the same).
     pub fn stale(&self) -> Option<String> {
         let now = input_stamps(self.inputs.iter().map(String::as_str));
-        auto::stale(Some(&self.stamps), &now).map(|_| "断层图变了，请重新找".to_string())
+        auto::stale(Some(&self.stamps), &now).map(|_| "the tomograms changed: search again".to_string())
     }
 
     /// Seconds an average of `n` particles takes, about.
@@ -525,7 +525,7 @@ pub fn path_of(dir: &Path) -> PathBuf {
 
 /// Saves the state (written to a side file and renamed, so a crash leaves the old one).
 pub fn save(dir: &Path, s: &State) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("无法创建 {}", dir.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let tmp = dir.join(format!("{FILE}.tmp"));
     std::fs::write(&tmp, serde_json::to_vec(s)?)?;
     std::fs::rename(&tmp, path_of(dir))?;
@@ -725,7 +725,7 @@ pub struct GroupEdit {
 pub fn set_review(dir: &Path, open: &str, edit: &Edit) -> Result<Value> {
     // Edits read the file, change it and write it back: one at a time.
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let mut s = load(dir).context("这里还没有找出的结果")?;
+    let mut s = load(dir).context("no found result here yet")?;
     let limit = super::options::load(dir).max_particles;
     apply_with_limit(&mut s, open, edit, limit)?;
     save(dir, &s)?;
@@ -772,7 +772,7 @@ pub fn kept_places_up_to(s: &State, limit: usize) -> Result<Vec<Place>> {
     }
     let kept = s.kept_up_to(limit);
     if kept.len() < s.found.fewest() {
-        bail!("保留的只有 {} 个，至少要 {} 个", kept.len(), s.found.fewest());
+        bail!("only {} kept, at least {} needed", kept.len(), s.found.fewest());
     }
     Ok(kept.into_iter().map(|i| s.found.places[i]).collect())
 }
@@ -809,7 +809,7 @@ pub(super) fn events<R>(emit: Emit, b64: &(dyn Fn(&[u8]) -> String + Sync), f: i
 }
 
 fn out_of(inputs: &[String], out: &str) -> Result<PathBuf> {
-    let Some(first) = inputs.first() else { bail!("请先选择断层图") };
+    let Some(first) = inputs.first() else { bail!("select a tomogram first") };
     Ok(if out.is_empty() { auto::default_out(first) } else { PathBuf::from(out) })
 }
 
@@ -822,7 +822,7 @@ fn search_and_save(root: &Path, dir: &Path, card: sp::Card, inputs: Vec<String>,
     let diameter = sp::template_diameter(&card);
     let found = crate::ctf_gpu::guarded(|| sp::find_template(dev, sources, &cube, voxel, diameter, false, progress))??;
     if found.places.is_empty() {
-        bail!("没有找到像例子的东西");
+        bail!("nothing like the examples was found");
     }
     let looks = sources.iter().map(|s| s.look.clone()).collect();
     let pixels = sources.iter().map(|s| sp::pixel_of(&s.path).unwrap_or(0.0)).collect();
@@ -841,7 +841,7 @@ pub fn find_card(inputs: &[String], pick: usize, out: &str, device: Device, emit
     events(emit, b64, |progress, live, note| {
         let sources: Vec<sp::Source> = inputs.iter().map(|i| resolve_tomogram(i, note).source()).collect();
         let cards = auto::find(&sources, &out, device, progress, live, note)?;
-        let card = cards.iter().find(|c| c.id == pick).with_context(|| format!("没有第 {pick} 张卡片（共 {} 张）", cards.len()))?.clone();
+        let card = cards.iter().find(|c| c.id == pick).with_context(|| format!("there is no card number {pick} ({} cards)", cards.len()))?.clone();
         let route = Route { kind: "card".into(), card: Some(card.id), points: None, only: false };
         let state = search_and_save(&out, &out, card, inputs.clone(), &sources, route, device, progress)?;
         Ok(review_value(&state, &out, &inputs[0]))
@@ -855,7 +855,7 @@ pub fn find_own(inputs: &[String], out: &str, device: Device, emit: Emit, b64: &
     let inputs = raw_inputs(inputs)?;
     let out = out_of(&inputs, out)?;
     let dir = own_dir(&out);
-    let mut card = own_card(&dir).context("请先选一张现成的密度图")?;
+    let mut card = own_card(&dir).context("first choose a ready-made density map")?;
     card.path = dir.join("card.mrc").to_string_lossy().into_owned();
     events(emit, b64, |progress, _live, note| {
         let sources: Vec<sp::Source> = inputs.iter().map(|i| resolve_tomogram(i, note).source()).collect();
@@ -876,7 +876,7 @@ pub fn find_points(inputs: &[String], marks: &[Mark], out: &str, device: Device,
         let (inputs, sources) = marks::without_looks(&inputs, sources);
         let points = marks::points_of(marks, &inputs, &sources)?;
         if points.is_empty() {
-            bail!("请先在颗粒上点 1 到 3 个作例子");
+            bail!("first click 1 to 3 particles as examples");
         }
         let card = sp::card_from_points(&sources, &points, &dir.to_string_lossy(), progress, live)?;
         note(Note::Marked { clicked: points.len(), members: card.members, size_a: card.measured_a });
@@ -913,7 +913,7 @@ fn circled_review(inputs: &[String], marks: &[Mark], out: &str, device: Option<D
         let (inputs, sources) = marks::without_looks(&inputs, sources);
         let examples = marks::examples_in(marks, &inputs, &sources, Some(&out))?;
         if examples.is_empty() {
-            bail!("请先涂（或圈）出 2 到 3 个要找的东西作例子");
+            bail!("first paint (or circle) 2 to 3 of the things to find as examples");
         }
         let device_given = device.is_none();
         let c = match device {
@@ -923,7 +923,7 @@ fn circled_review(inputs: &[String], marks: &[Mark], out: &str, device: Option<D
             }
             None => circled::given(&sources, &examples)?,
         };
-        std::fs::create_dir_all(&dir).with_context(|| format!("无法创建 {}", dir.display()))?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
         let path = dir.join("card.mrc").to_string_lossy().into_owned();
         crate::tomo::output::write_mrc(&path, &c.template, [BOX; 3], c.found.voxel_a, false)?;
         let (compact, elongation, blobs, offset) = sp::shape(&c.template, BOX, 0.5 * c.diameter_a / c.found.voxel_a);
@@ -951,11 +951,11 @@ fn circled_review(inputs: &[String], marks: &[Mark], out: &str, device: Option<D
         state.by_others = c.by_others;
         state.filter = shapes_filter(&out, &state);
         save(&dir, &state)?;
-        progress("画出找到的", 0, 1);
+        progress("drawing the found ones", 0, 1);
         if let Err(e) = write_tiles(&dir, &state, &sources) {
             eprintln!("sta: the pictures of the places could not be written: {e:#}");
         }
-        progress("画出找到的", 1, 1);
+        progress("drawing the found ones", 1, 1);
         Ok(review_value(&state, &dir, &inputs[0]))
     })
 }
@@ -982,15 +982,15 @@ fn write_tiles(dir: &Path, s: &State, sources: &[sp::Source]) -> Result<()> {
 /// Writes the pictures of the places `ids` of `s`.
 fn write_tiles_of(dir: &Path, s: &State, sources: &[sp::Source], ids: &[usize]) -> Result<()> {
     let folder = dir.join("tiles");
-    std::fs::create_dir_all(&folder).with_context(|| format!("无法创建 {}", folder.display()))?;
+    std::fs::create_dir_all(&folder).with_context(|| format!("cannot create {}", folder.display()))?;
     let places: Vec<(usize, [f64; 3], f64)> = ids.iter().filter_map(|i| Some((s.found.places.get(*i)?.source, s.found.places[*i].at(), s.radius_of(*i)?))).collect();
     if places.len() != ids.len() {
-        bail!("没有像素大小");
+        bail!("no pixel size");
     }
     let side = circled::TILE as u32;
     for (i, grey) in ids.iter().zip(circled::tiles(sources, &places, circled::TILE_SPAN * s.found.wide)?) {
         if let Some(grey) = grey {
-            ::image::GrayImage::from_raw(side, side, grey).context("tile")?.save(tile_path(dir, *i)).with_context(|| format!("无法写入 {}", tile_path(dir, *i).display()))?;
+            ::image::GrayImage::from_raw(side, side, grey).context("tile")?.save(tile_path(dir, *i)).with_context(|| format!("cannot write {}", tile_path(dir, *i).display()))?;
         }
     }
     Ok(())
@@ -1002,7 +1002,7 @@ fn write_tiles_of(dir: &Path, s: &State, sources: &[sp::Source], ids: &[usize]) 
 pub fn tile(dir: &Path, i: usize) -> Result<Vec<u8>> {
     let png = tile_path(dir, i);
     if !png.is_file() {
-        let s = load(dir).context("这里还没有找出的结果")?;
+        let s = load(dir).context("no found result here yet")?;
         if i < s.total() && s.edits.added.contains(&i) {
             let sources: Vec<sp::Source> = s.inputs.iter().map(|i| resolve_tomogram(i, &|_| {}).source()).collect();
             write_tiles_of(dir, &s, &sources, &[i])?;
@@ -1016,7 +1016,7 @@ pub fn tile(dir: &Path, i: usize) -> Result<Vec<u8>> {
 /// into `dir`. Returns what the ordinary run of that route returns, so the
 /// workspace shows it as it does today.
 pub fn average_found(dir: &Path, device: Device, emit: Emit, b64: &(dyn Fn(&[u8]) -> String + Sync)) -> Result<Value> {
-    let s = load(dir).context("这里还没有找出的结果")?;
+    let s = load(dir).context("no found result here yet")?;
     let limit = super::options::load(dir).max_particles;
     let places = kept_places_up_to(&s, limit)?;
     let (removed, added) = s.changes();
@@ -1065,7 +1065,7 @@ pub fn dir_of(out: &str, which: &str) -> Result<PathBuf> {
         "marked" => Ok(Path::new(out).join(MARKED)),
         CIRCLED => Ok(Path::new(out).join(CIRCLED)),
         OWN => Ok(own_dir(Path::new(out))),
-        _ => bail!("which 应为 card、marked、circled 或 own"),
+        _ => bail!("which must be card, marked, circled or own"),
     }
 }
 
@@ -1144,7 +1144,7 @@ pub fn own_map(inputs: &[String], map: &str, out: &str, b64: &dyn Fn(&[u8]) -> S
     let (size, modified_ns) = stamp_of(map);
     let name = Path::new(map).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| map.to_string());
     std::fs::write(dir.join(OWN_FILE), serde_json::to_vec(&OwnFile { map: map.to_string(), name, size, modified_ns, assumed })?)?;
-    own_value(&dir, b64).context("无法保存这张密度图")
+    own_value(&dir, b64).context("cannot save this density map")
 }
 
 /// `auto::result_pick` (which lists the map route, `out/own`, too).
@@ -1308,8 +1308,8 @@ pub(super) fn cubes_of(sources: &[sp::Source], found: &Found, src: usize, idx: &
 /// Judges the places of `dir`'s `found.json` again by what the user kept and
 /// dropped and saves the two lists; returns the review of `open`.
 pub fn find_again(dir: &Path, open: &str, emit: Emit, b64: &(dyn Fn(&[u8]) -> String + Sync)) -> Result<Value> {
-    const NEED: &str = "先去掉几个不要的，再按这个";
-    let s = load(dir).context("这里还没有找出的结果")?;
+    const NEED: &str = "remove a few you do not want first, then use this";
+    let s = load(dir).context("no found result here yet")?;
     if let Some(why) = s.stale() {
         bail!(why);
     }
@@ -1324,7 +1324,7 @@ pub fn find_again(dir: &Path, open: &str, emit: Emit, b64: &(dyn Fn(&[u8]) -> St
         let mut t = taught::Taught::new(BOX, radius);
         // First every kept and dropped cube, one tomogram at a time; then every cube to judge.
         for src in 0..n {
-            progress("重新判断：看你留下和去掉的", src, 2 * n);
+            progress("re-judging: looking at what you kept and removed", src, 2 * n);
             for (i, cube) in cubes_of(&sources, &s.found, src, &[plan.kept.as_slice(), plan.dropped.as_slice()].concat())? {
                 t.learn(&cube, plan.kept.binary_search(&i).is_ok());
             }
@@ -1334,7 +1334,7 @@ pub fn find_again(dir: &Path, open: &str, emit: Emit, b64: &(dyn Fn(&[u8]) -> St
         }
         let mut likes: Vec<Option<taught::Likes>> = vec![None; s.total()];
         for src in 0..n {
-            progress("重新判断：逐个比较", n + src, 2 * n);
+            progress("re-judging: comparing one by one", n + src, 2 * n);
             for (i, cube) in cubes_of(&sources, &s.found, src, &[plan.kept.as_slice(), plan.below.as_slice()].concat())? {
                 let member = plan.kept.binary_search(&i).is_ok().then_some(true);
                 likes[i] = Some(t.likes(&cube, member));
@@ -1351,14 +1351,14 @@ pub fn find_again(dir: &Path, open: &str, emit: Emit, b64: &(dyn Fn(&[u8]) -> St
             plan.below.iter().filter(|i| belongs[**i] == Some(true)).count(),
             plan.below.len()
         );
-        progress("重新判断：逐个比较", 2 * n, 2 * n);
+        progress("re-judging: comparing one by one", 2 * n, 2 * n);
         // Edits made meanwhile are kept: read again, change only the lists.
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let mut now = load(dir).context("这里还没有找出的结果")?;
+        let mut now = load(dir).context("no found result here yet")?;
         now.judge(&belongs);
         save(dir, &now)
     })?;
-    let s = load(dir).context("这里还没有找出的结果")?;
+    let s = load(dir).context("no found result here yet")?;
     Ok(review_value(&s, dir, open))
 }
 
@@ -1512,7 +1512,7 @@ mod tests {
         let off = |t: &crate::spa::geom::Mat| distance(t, &crate::sta::IDENTITY);
         assert!(turns.iter().all(|t| off(t) >= off(&turns[p.turn])));
         // Another click there: one is there already.
-        assert_eq!(s.add_at("/t/b.mrc", [403.0, 301.0, 201.0]).unwrap_err().to_string(), "这里已经有一个了");
+        assert_eq!(s.add_at("/t/b.mrc", [403.0, 301.0, 201.0]).unwrap_err().to_string(), "there is already one here");
         // Clicked on (`toggle`), it is not kept any more, and a click there brings it back, no second one.
         s.toggle(i).unwrap();
         assert!(!s.kept().contains(&i));
@@ -1532,7 +1532,7 @@ mod tests {
         assert_eq!(s.state_of(41), Shown::Added);
         // It is kept now: another click there finds nothing else near.
         let err = s.add_at("/t/b.mrc", [at[0] + 5.0, at[1], at[2]]).unwrap_err().to_string();
-        assert_eq!(err, "这里没有找到像例子的东西");
+        assert_eq!(err, "nothing like the examples was found here");
         // Far from everything.
         assert!(s.add_at("/t/b.mrc", [5000.0, 5000.0, 5000.0]).is_err());
         // A removed place comes back by a click.
@@ -1609,14 +1609,14 @@ mod tests {
         s.stamps = input_stamps(s.inputs.iter().map(String::as_str));
         s.set_keep(19);
         let err = kept_places(&s).unwrap_err().to_string();
-        assert_eq!(err, "保留的只有 19 个，至少要 20 个");
+        assert_eq!(err, "only 19 kept, at least 20 needed");
         s.set_keep(30);
         assert_eq!(kept_places(&s).unwrap().len(), 30);
         s.toggle(0).unwrap();
         for i in 1..11 {
             s.toggle(i).unwrap();
         }
-        assert_eq!(kept_places(&s).unwrap_err().to_string(), "保留的只有 19 个，至少要 20 个");
+        assert_eq!(kept_places(&s).unwrap_err().to_string(), "only 19 kept, at least 20 needed");
         // Adding brings it back to 20.
         s.toggle(55).unwrap();
         assert_eq!(kept_places(&s).unwrap().len(), 20);
@@ -1634,8 +1634,8 @@ mod tests {
         assert!(s.stale().is_none());
         assert!(kept_places(&s).is_ok());
         std::fs::write(&tomo, b"abcdef").unwrap();
-        assert_eq!(s.stale().as_deref(), Some("断层图变了，请重新找"));
-        assert_eq!(kept_places(&s).unwrap_err().to_string(), "断层图变了，请重新找");
+        assert_eq!(s.stale().as_deref(), Some("the tomograms changed: search again"));
+        assert_eq!(kept_places(&s).unwrap_err().to_string(), "the tomograms changed: search again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

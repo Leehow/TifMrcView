@@ -46,7 +46,7 @@ impl Gpus {
     }
     /// What to show: "2 块 GPU" or nothing for one.
     pub fn label(&self) -> Option<String> {
-        (self.len() > 1).then(|| format!("{} 块 GPU", self.len()))
+        (self.len() > 1).then(|| format!("{} GPUs", self.len()))
     }
 }
 

@@ -135,7 +135,7 @@ pub(crate) fn tiling(region: [usize; 4], want_n: usize) -> Result<(usize, Vec<us
     let [x0, y0, w, h] = region;
     let side = w.min(h);
     if side < MIN_N {
-        bail!("区域太小（至少 {MIN_N} × {MIN_N} 像素）");
+        bail!("Area too small (at least {MIN_N} × {MIN_N} pixels)");
     }
     let n = want_n.clamp(MIN_N, MAX_N).min(1 << side.ilog2());
     // Keep the work about that of 64 tiles of 512: fewer tiles when they are larger.
@@ -207,7 +207,7 @@ pub fn power_spectrum(img: &Arc<OpenImage>, c: usize, z: usize, t: usize, region
     let x1 = ((region[0] + region[2]).ceil() as usize).min(p.w);
     let y1 = ((region[1] + region[3]).ceil() as usize).min(p.h);
     if x1 <= x0 || y1 <= y0 {
-        bail!("区域在图像外");
+        bail!("Area is outside the image");
     }
     let s = spectrum(|x, y| p.data.get_f64(y * p.w + x) as f32, [x0, y0, x1 - x0, y1 - y0], n)?;
     let mut out = Vec::with_capacity(8 + (s.log.len() + s.radial.len()) * 4);

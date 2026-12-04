@@ -32,7 +32,7 @@ pub fn validate(img: &Arc<OpenImage>, a: &Alignment, bin: usize) -> Result<()> {
         || a.views.len() != info.size_z
         || !a.axis.is_finite()
     {
-        bail!("对齐几何与叠层尺寸不匹配");
+        bail!("alignment geometry does not match the stack size");
     }
     let mut seen = vec![false; info.size_z];
     for v in &a.views {
@@ -44,12 +44,12 @@ pub fn validate(img: &Arc<OpenImage>, a: &Alignment, bin: usize) -> Result<()> {
             || !(0.5..=2.0).contains(&v.mag)
             || v.shift.iter().any(|v| !v.is_finite())
         {
-            bail!("对齐变换无效");
+            bail!("alignment transform is invalid");
         }
         seen[v.file_index] = true;
     }
     if a.views.iter().filter(|v| !v.excluded).count() < 3 {
-        bail!("至少保留三个倾角");
+        bail!("keep at least three tilt angles");
     }
     Ok(())
 }
@@ -105,11 +105,11 @@ pub fn aligned_flipped(
     validate(img, a, bin)?;
     let info = img.info();
     if c >= info.size_c || t >= info.size_t {
-        bail!("通道或时间点无效");
+        bail!("channel or time point is invalid");
     }
     let (w, h) = (info.width / bin, info.height / bin);
     if w.saturating_mul(h).saturating_mul(info.size_z) > 1 << 29 {
-        bail!("对齐叠层超过 2 GiB，请提高 binning");
+        bail!("the aligned stack exceeds 2 GiB, raise binning");
     }
     let mut stack = Vec::new();
     let mut angles = Vec::new();
@@ -220,7 +220,7 @@ pub fn write_mrc(
 ) -> Result<()> {
     let [w, h, z] = shape;
     if data.len() != w * h * z || { use rayon::prelude::*; data.par_iter().any(|v| !v.is_finite()) } {
-        bail!("输出体积无效");
+        bail!("output volume is invalid");
     }
     use rayon::prelude::*;
     let count = data.len() as f64;
@@ -320,13 +320,13 @@ pub fn pixel_a(img: &Arc<OpenImage>) -> f64 {
 fn protect_source(img: &Arc<OpenImage>, path: &str) -> Result<()> {
     let source = Path::new(&img.info().path).canonicalize()?;
     if Path::new(path).canonicalize().is_ok_and(|p| p == source) {
-        bail!("不能覆盖输入叠层");
+        bail!("cannot overwrite the input stack");
     }
     let dest = Path::new(path);
     let source_parent = source.parent().unwrap().canonicalize()?;
     let dest_parent = dest.parent().unwrap_or(Path::new(".")).canonicalize()?;
     if source_parent == dest_parent && source.file_stem() == dest.file_stem() {
-        bail!("输出必须使用不同文件名，避免覆盖输入倾转角文件");
+        bail!("output must use a different file name so the input tilt angle file is not overwritten");
     }
     Ok(())
 }
@@ -384,7 +384,7 @@ impl VolumeFile {
     pub fn write_block(&mut self, y0: usize, n: usize, z0: usize, nz: usize, slab: &[f32]) -> Result<()> {
         let [w, h, z] = self.shape;
         if slab.len() != n * nz * w || y0 + n > h || z0 + nz > z {
-            bail!("重构分块尺寸不一致");
+            bail!("reconstruction block sizes differ");
         }
         let mut band = vec![0u8; n * w * 4];
         for k in z0..z0 + nz {
@@ -392,7 +392,7 @@ impl VolumeFile {
                 for x in 0..w {
                     let v = slab[(y * nz + (k - z0)) * w + x];
                     if !v.is_finite() {
-                        bail!("重构结果含 NaN/Inf");
+                        bail!("reconstruction result contains NaN/Inf");
                     }
                     let d = v as f64;
                     self.stats[0] = self.stats[0].min(d);
@@ -412,7 +412,7 @@ impl VolumeFile {
         use std::io::{Seek, SeekFrom};
         let [w, h, z] = self.shape;
         if self.count != w * h * z {
-            bail!("重构未写完");
+            bail!("reconstruction was not fully written");
         }
         let n = self.count as f64;
         let mean = self.stats[2] / n;

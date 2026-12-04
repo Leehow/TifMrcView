@@ -116,7 +116,7 @@ fn differences(set: &Set, poses: &[Pose], average: &[f32], band: f64, progress: 
                 out.push(if *h { re[j] - s * are[j] } else { 0.0 });
                 out.push(if *h { im[j] - s * aim[j] } else { 0.0 });
             }
-            progress("比较颗粒", done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, poses.len());
+            progress("comparing particles", done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, poses.len());
             out
         })
         .collect()

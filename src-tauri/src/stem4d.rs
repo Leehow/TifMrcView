@@ -49,7 +49,7 @@ impl Frames for ImageFrames {
         let planes = self.img.page(page)?;
         let p = &planes[sample.min(planes.len() - 1)];
         if p.w * p.h != out.len() {
-            bail!("第 {i} 张衍射图大小不一致");
+            bail!("Diffraction pattern {i} has a different size");
         }
         crate::with_plane!(&p.data, v => {
             for (o, x) in out.iter_mut().zip(v.iter()) {
@@ -304,10 +304,10 @@ pub fn analyze(src: &dyn Frames, req: &Req) -> Result<Result4d> {
     let [sx, sy] = req.scan;
     let n = sx * sy;
     if sx == 0 || sy == 0 {
-        bail!("扫描尺寸不对");
+        bail!("Invalid scan size");
     }
     if n > src.count() {
-        bail!("扫描 {sx} × {sy} = {n} 个点，但文件只有 {} 张衍射图", src.count());
+        bail!("Scan {sx} × {sy} = {n} points, but the file has only {} diffraction patterns", src.count());
     }
     let [w, h] = src.dims();
     let k = w * h;

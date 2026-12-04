@@ -37,7 +37,7 @@ fn coordinates(path: &Path, mrc: &MrcSource) -> Option<(Vec<[i64; 3]>, &'static 
     if let Some(c) = mdoc.as_deref().and_then(|t| from_mdoc(t, n)) {
         return Some((c, ".mdoc"));
     }
-    from_extended_header(mrc).map(|c| (c, "MRC 扩展头"))
+    from_extended_header(mrc).map(|c| (c, "MRC extended header"))
 }
 
 /// `PieceCoordinates` of each `[ZValue = n]` section, when the file is a
@@ -187,27 +187,27 @@ pub fn open_preview(path: &Path, max_side: usize) -> Result<Box<dyn Source>> {
 fn open_scaled(path: &Path, series: usize, max_side: Option<usize>) -> Result<Box<dyn Source>> {
     let mrc = MrcSource::open(path)?;
     let Some((coords, from)) = coordinates(path, &mrc) else {
-        anyhow::ensure!(series == 0, "这个文件只有一个图像");
+        anyhow::ensure!(series == 0, "This file has only one image");
         return Ok(Box::new(mrc));
     };
     let base = mrc.info().clone();
     let assembled = layout(&coords, base.width, base.height)
         .filter(|(_, w, h)| w.saturating_mul(*h).saturating_mul(base.dtype.size()) <= MAX_BYTES);
     let Some((planes, width, height)) = assembled else {
-        anyhow::ensure!(series == 0, "这个文件只有一个图像");
+        anyhow::ensure!(series == 0, "This file has only one image");
         return Ok(Box::new(mrc));
     };
     let list = vec![
-        SeriesInfo { name: "拼好的 montage".into(), detail: format!("{width}×{height}") },
-        SeriesInfo { name: "单张 piece".into(), detail: format!("{}×{} × {}", base.width, base.height, base.size_z) },
+        SeriesInfo { name: "Stitched montage".into(), detail: format!("{width}×{height}") },
+        SeriesInfo { name: "Single piece".into(), detail: format!("{}×{} × {}", base.width, base.height, base.size_z) },
     ];
     let group = MetaGroup {
-        name: "Montage 拼图".into(),
+        name: "Montage".into(),
         items: vec![
-            ["piece 数".into(), coords.len().to_string()],
-            ["piece 大小".into(), format!("{}×{}", base.width, base.height)],
-            ["拼好的大小".into(), format!("{width}×{height}")],
-            ["坐标来源".into(), from.into()],
+            ["Piece count".into(), coords.len().to_string()],
+            ["Piece size".into(), format!("{}×{}", base.width, base.height)],
+            ["Stitched size".into(), format!("{width}×{height}")],
+            ["Coordinates from".into(), from.into()],
         ],
     };
     if series == 1 {
@@ -218,7 +218,7 @@ fn open_scaled(path: &Path, series: usize, max_side: Option<usize>) -> Result<Bo
         info.metadata.insert(0, group);
         return Ok(Box::new(stack));
     }
-    anyhow::ensure!(series == 0, "这个文件里没有这个图像");
+    anyhow::ensure!(series == 0, "This image is not in this file");
     let bin = max_side.map_or(1, |m| width.max(height).div_ceil(m.max(1)).max(1));
     let mut info = base;
     info.width = width.div_ceil(bin);

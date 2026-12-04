@@ -129,9 +129,9 @@ impl Series {
     /// The series of `dataset` on the grid of its tomogram `tomogram`
     /// (`dims` voxels), views binned by `bin`.
     pub fn open(dataset: &crate::tomo::dataset::Dataset, tomogram: &crate::tomo::dataset::Tomogram, dims: [usize; 3], bin: usize, fold: usize, progress: &(dyn Fn(usize, usize) + Sync)) -> Result<Series> {
-        let Some(a) = &dataset.alignment else { bail!("倾斜序列还没有对齐") };
-        let Some(z_offset) = tomogram.z_offset else { bail!("这张断层图是旧版本重建的，没有记录它在倾斜序列里的位置：请重新重建一次") };
-        let Some(px) = dataset.optics.pixel_a else { bail!("不知道像素大小") };
+        let Some(a) = &dataset.alignment else { bail!("the tilt series is not aligned yet") };
+        let Some(z_offset) = tomogram.z_offset else { bail!("this tomogram was reconstructed by an older version and its position in the tilt series was not recorded: reconstruct it again") };
+        let Some(px) = dataset.optics.pixel_a else { bail!("the pixel size is not known") };
         let img = crate::tomo::pipeline::open(&dataset.stack)?;
         let (stack, w, h, angles) = crate::tomo::output::aligned(&img, a, bin, 0, 0, progress)?;
         let kept: Vec<&crate::tomo::View> = a.views.iter().filter(|v| !v.excluded).collect();

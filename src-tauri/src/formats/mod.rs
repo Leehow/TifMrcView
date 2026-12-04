@@ -88,7 +88,7 @@ pub(crate) fn open_pixels_with(path: &Path, series: usize, reg: &Registry) -> Re
     let ext = ext_of(path);
     let montage = matches!(ext.as_str(), "mrc" | "mrcs" | "map" | "st");
     if series > 0 && CORE_EXTENSIONS.contains(&ext.as_str()) && !montage {
-        bail!("这个文件只有一个图像");
+        bail!("This file has only one image");
     }
     let core: Box<dyn Source> = match ext.as_str() {
         "tif" | "tiff" => Box::new(tiff::TiffSource::open(path)?),
@@ -107,7 +107,7 @@ pub(crate) fn open_pixels_with(path: &Path, series: usize, reg: &Registry) -> Re
                 Some(r) => r.map(|(s, id)| (s, Some(id))),
                 None => match reg.missing(&ext) {
                     Some(msg) => bail!("{msg}"),
-                    None => bail!("不支持的文件类型: {}", path.display()),
+                    None => bail!("Unsupported file type: {}", path.display()),
                 },
             }
         }

@@ -176,14 +176,14 @@ pub fn estimate(
             global_residual: 0.0,
             local_residual: 0.0,
             rejected: 0,
-            backend: "关闭局部校正".into(),
+            backend: "Local correction off".into(),
             cpu_pair_ms: 0.0,
             gpu_pair_ms: None,
         });
     }
     let avail = w.min(h) / ngrid * 4 / 5;
     if avail < 32 {
-        bail!("局部网格过密，请减少 patches 或提高计算尺寸");
+        bail!("Local grid is too dense; reduce patches or raise the working size");
     }
     let n = (1usize << avail.ilog2()).clamp(32, 256);
     let len = n * n;
@@ -313,7 +313,7 @@ pub fn estimate(
                             .zip(&reference)
                             .all(|(a, b)| (a.0[0] - b.0[0]).hypot(a.0[1] - b.0[1]) < 0.05)
                             && (p.backend == "gpu" || ms < cpu_pair_ms);
-                        if !use_gpu { crate::compute::cpu_stage("电影局部运动相关", &format!("自动选择 CPU：校准或含传输耗时不占优，CPU {cpu_pair_ms:.1} ms，GPU {ms:.1} ms")); }
+                        if !use_gpu { crate::compute::cpu_stage("Movie local motion correlation", &format!("Auto-selected CPU: calibration including transfer is not faster, CPU {cpu_pair_ms:.1} ms, GPU {ms:.1} ms")); }
                         if use_gpu {
                             first = Some(peaks);
                             gpu = Some(on);
@@ -325,7 +325,7 @@ pub fn estimate(
             CHOICE.lock().unwrap().insert(key, use_gpu);
         }
     }
-    if use_gpu { crate::compute::report("电影局部运动相关","GPU + CPU",Some("GPU 常驻 patch：平移、参考、批量 FFT 与峰值搜索；CPU 局部模型拟合".into())); }
+    if use_gpu { crate::compute::report("Movie local motion correlation","GPU + CPU",Some("GPU-resident patches: shift, reference, batched FFT and peak search; CPU local model fit".into())); }
     for it in 0..4 {
         check_cancel()?;
         let peaks = if let Some(peaks) = first.take() {
@@ -334,7 +334,7 @@ pub fn estimate(
             match crate::ctf_gpu::guarded(|| b.correlate_movie(mv, &shifts, max)) {
                 Ok(Ok(v)) => v,
                 e => {
-                    crate::compute::report("电影局部运动相关","CPU",Some(format!("GPU 执行失败：{e:?}")));
+                    crate::compute::report("Movie local motion correlation","CPU",Some(format!("GPU run failed: {e:?}")));
                     use_gpu = false;
                     cpu(&pairs_for(&shifts))
                 }
@@ -357,7 +357,7 @@ pub fn estimate(
                 }
             }
         }
-        progress("局部轨迹", it + 1, 4);
+        progress("Local trajectories", it + 1, 4);
         if it > 0 && change < 0.02 {
             break;
         }
@@ -377,7 +377,7 @@ pub fn estimate(
     let (model, weights) = fit(&centres, &sp.times, &shifts, &ccs);
     let used = weights.iter().sum::<f64>();
     if used < 1e-8 {
-        bail!("局部运动相关不足，请关闭局部校正或调整分组");
+        bail!("Local motion correlation is too weak; turn off local correction or adjust the grouping");
     }
     let mut before = 0.0;
     let mut after = 0.0;

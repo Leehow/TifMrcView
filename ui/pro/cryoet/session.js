@@ -329,7 +329,7 @@
     const nums = [R.leftOutText(s), s.residual != null ? `残差 ${s.residual.toFixed(1)} px` : ""].filter(Boolean).join(" · ");
     for (const t of facts) tile.append(el("div", "cs-line", t));
     if (nums) { const l = el("div", "cs-line dim", nums); l.title = R.residualText(s); tile.append(l); }
-    if (s.result) tile.append(el("div", "cs-line dim cs-done", s.done?.length ? `已做：${s.done.join(" · ")}` : "已做：快速重构"));
+    if (s.result) tile.append(el("div", "cs-line dim cs-done", s.done?.length ? `已做：${s.done.map((k) => DONE_NAMES[k] || k).join(" · ")}` : "已做：快速重构"));
     if (verdict && verdict.tone !== "ok") { const l = el("div", `cs-line cs-verdict ${verdict.tone}`, verdict.text); l.title = verdict.text; tile.append(l); }
     if (s.error) { const e = el("div", "cs-line cs-err", s.error); e.title = s.error; tile.append(e); }
     if (s.note) { const n = el("div", "cs-line dim", shortNote(s.note)); n.title = s.note; tile.append(n); }
@@ -445,6 +445,8 @@
   // the fast tomogram). Order and settings stay the program's choice.
   // Subtomogram averaging is not asked here: its part of the panel makes
   // what it needs itself.
+  // `done` in the series state holds stable ids from the backend (older saved projects hold these names themselves).
+  const DONE_NAMES = { fine_align: "精对齐", n2n: "N2N 降噪", wedge: "去缺失楔", wedge_n2n: "去缺失楔（同时降噪）", flatten: "自动展平" };
   const STEP_NAMES = { fineAlign: "精对齐", denoise: "N2N 降噪", wedge: "去缺失楔", flatten: "自动展平" };
   let steps = { fineAlign: false, denoise: false, wedge: false, flatten: false, bin: null };
   try { Object.assign(steps, pref.get("cryo-steps", {}) || {}); } catch {}

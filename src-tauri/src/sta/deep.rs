@@ -154,7 +154,7 @@ fn reader(img: Arc<crate::image::OpenImage>) -> impl Fn(usize, [usize; 4]) -> Re
 /// `sta::CANCEL` set meanwhile.
 pub fn shape(out: &Path, m: &Mark, slot: usize, progress: &(dyn Fn(usize, usize) + Sync)) -> Result<(Arc<Selection>, f64)> {
     if m.kind != Kind::Paint {
-        bail!("这不是涂出来的例子");
+        bail!("this is not a painted example");
     }
     let img = crate::tomo::pipeline::open(&m.tomogram)?;
     let px = crate::tomo::output::pixel_a(&img);
@@ -165,7 +165,7 @@ pub fn shape(out: &Path, m: &Mark, slot: usize, progress: &(dyn Fn(usize, usize)
     let dims = [info.width, info.height, info.size_z];
     let painted = painted_of(&m.strokes, dims);
     if painted.is_empty() {
-        bail!("还没有涂");
+        bail!("nothing painted yet");
     }
     let me = COUNT.fetch_add(1, Ordering::SeqCst) + 1;
     {
@@ -178,7 +178,7 @@ pub fn shape(out: &Path, m: &Mark, slot: usize, progress: &(dyn Fn(usize, usize)
     let read = reader(img.clone());
     let sel = grow::follow(&read, dims, &painted, None, m.deep, &cancel, progress)?;
     if let Some(path) = sel_path(out, m).filter(|_| m.deep) {
-        sel.save(&path).with_context(|| format!("存不了 {}", path.display()))?;
+        sel.save(&path).with_context(|| format!("cannot save {}", path.display()))?;
     }
     Ok((Arc::new(sel), px))
 }
@@ -186,13 +186,13 @@ pub fn shape(out: &Path, m: &Mark, slot: usize, progress: &(dyn Fn(usize, usize)
 /// What the program saw at an end, in words.
 pub fn end_text(e: End) -> &'static str {
     match e {
-        End::Ended => "到头了",
-        End::Faded => "渐渐看不清了（缺失楔）",
-        End::Joined => "和旁边的东西连在一起，停在这里",
-        End::Through => "一直延伸出去，按宽度截取了一段",
-        End::Edge => "到断层图的边了",
-        End::Stopped => "停在你擦掉的那一层",
-        End::Estimated => "厚度按大小估计",
+        End::Ended => "reached its end",
+        End::Faded => "fades out of view (missing wedge)",
+        End::Joined => "joins the thing next to it, stopped here",
+        End::Through => "runs on and on, a stretch of the width was taken",
+        End::Edge => "reached the edge of the tomogram",
+        End::Stopped => "stopped at the layer you erased",
+        End::Estimated => "thickness estimated from size",
     }
 }
 
@@ -224,7 +224,7 @@ pub fn summary(s: &Selection, px: f64, b64: &dyn Fn(&[u8]) -> String) -> Value {
         ends = [End::Estimated; 2];
     }
     let text: Vec<&str> = if flat {
-        let t = if s.how.drawn_again > 0.0 { "没能沿上下找到边界，厚度按大小估计" } else { end_text(End::Estimated) };
+        let t = if s.how.drawn_again > 0.0 { "no boundary found up and down, thickness estimated from size" } else { end_text(End::Estimated) };
         vec![t, t]
     } else {
         ends.iter().map(|e| end_text(*e)).collect()
@@ -352,7 +352,7 @@ mod tests {
         assert!(cached(&out, &off).is_none());
         let j = summary(&f, px, &|b| format!("{}", b.len()));
         assert_eq!(j["engine"], "flat");
-        assert_eq!(j["endText"][0], "厚度按大小估计");
+        assert_eq!(j["endText"][0], "thickness estimated from size");
         assert!(j["sidePng"].as_str().is_none_or(|s| s.starts_with("data:image/png;base64,")));
         let _ = std::fs::remove_dir_all(&dir);
     }

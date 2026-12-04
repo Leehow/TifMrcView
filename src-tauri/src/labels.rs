@@ -461,7 +461,7 @@ impl Labels {
                 s[i] = label;
                 filled += 1;
                 if filled > MAX_REGION {
-                    bail!("区域太大，请调小容差");
+                    bail!("The region is too large; lower the tolerance");
                 }
                 let (px, py) = (i % w, i / w);
                 if px > 0 { stack.push(i - 1) }
@@ -547,13 +547,13 @@ impl Labels {
                     if cz + 1 < nz { visit(cz + 1, i) }
                 }
                 if region.len() > MAX_REGION {
-                    bail!("区域太大，请收窄阈值范围");
+                    bail!("The region is too large; narrow the threshold range");
                 }
                 if region.len() < min_size.max(1) {
                     continue;
                 }
                 if next > u16::MAX as usize {
-                    bail!("区域超过 65535 个，请加大最小体积或收窄阈值范围");
+                    bail!("More than 65535 regions; raise the minimum size or narrow the threshold range");
                 }
                 for &(cz, i) in &region {
                     Self::touch(&mut self.slices, &mut edit, z0 + cz, n)[i] = next as u16;
@@ -630,7 +630,7 @@ impl Labels {
             }
         }
         if seeds == 0 {
-            bail!("先用画笔在每个物体和背景里各画一笔不同的标签，作为分水岭的种子");
+            bail!("First paint a stroke of a different label in each object and in the background, as watershed seeds");
         }
         let mut lvl = 0;
         while lvl < LEVELS {
@@ -1048,7 +1048,7 @@ impl Labels {
     pub fn load(path: &Path, w: usize, h: usize, d: usize) -> Result<Labels> {
         use tiff::decoder::{Decoder, DecodingResult};
         let file = std::io::BufReader::new(std::fs::File::open(path)?);
-        let mut dec = Decoder::new(file).context("标签文件不是 TIFF")?;
+        let mut dec = Decoder::new(file).context("The label file is not a TIFF")?;
         let mut out = Labels::new(w, h, d);
         if let Ok(desc) = dec.get_tag_ascii_string(tiff::tags::Tag::ImageDescription) {
             if let Some(json) = desc.lines().find_map(|l| l.strip_prefix(MATERIALS_KEY)) {
@@ -1058,22 +1058,22 @@ impl Labels {
         for z in 0..d {
             let (pw, ph) = dec.dimensions()?;
             if (pw as usize, ph as usize) != (w, h) {
-                bail!("标签文件大小 {pw}×{ph} 和图像 {w}×{h} 不一致");
+                bail!("Label file size {pw}×{ph} does not match the image {w}×{h}");
             }
             let s: Vec<u16> = match dec.read_image()? {
                 DecodingResult::U16(v) => v,
                 DecodingResult::U8(v) => v.into_iter().map(u16::from).collect(),
-                _ => bail!("标签文件必须是 8 位或 16 位整数"),
+                _ => bail!("The label file must be 8-bit or 16-bit integer"),
             };
             if s.len() != w * h {
-                bail!("标签文件必须是单通道");
+                bail!("The label file must be single-channel");
             }
             if s.iter().any(|&v| v != 0) {
                 out.slices[z] = Some(s);
             }
             if z + 1 < d {
                 if !dec.more_images() {
-                    bail!("标签文件只有 {} 层，图像有 {d} 层", z + 1);
+                    bail!("The label file has only {} slices, the image has {d}", z + 1);
                 }
                 dec.next_image()?;
             }

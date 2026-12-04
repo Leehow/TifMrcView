@@ -77,8 +77,8 @@ pub fn file_of(image: &str) -> Option<String> {
 /// materials, and every section that has paint handed to `each` (z, values, w, h).
 fn scan(path: &str, mut each: impl FnMut(usize, &[u16], usize, usize)) -> Result<Vec<Material>> {
     use tiff::decoder::{Decoder, DecodingResult};
-    let file = std::io::BufReader::new(std::fs::File::open(path).with_context(|| format!("打不开 {path}"))?);
-    let mut dec = Decoder::new(file).context("标签文件不是 TIFF")?;
+    let file = std::io::BufReader::new(std::fs::File::open(path).with_context(|| format!("cannot open {path}"))?);
+    let mut dec = Decoder::new(file).context("the label file is not a TIFF")?;
     let materials: Vec<Material> = dec
         .get_tag_ascii_string(tiff::tags::Tag::ImageDescription)
         .ok()
@@ -90,7 +90,7 @@ fn scan(path: &str, mut each: impl FnMut(usize, &[u16], usize, usize)) -> Result
         let s: Vec<u16> = match dec.read_image()? {
             DecodingResult::U16(v) => v,
             DecodingResult::U8(v) => v.into_iter().map(u16::from).collect(),
-            _ => bail!("标签文件必须是 8 位或 16 位整数"),
+            _ => bail!("the label file must hold 8-bit or 16-bit integers"),
         };
         if s.iter().any(|&v| v != 0) {
             each(z, &s, w as usize, h as usize);
@@ -231,7 +231,7 @@ pub struct Painted {
 
 /// The painted objects of the labels `want` of `image`'s label file.
 pub fn painted(image: &str, want: &[u16]) -> Result<Vec<Painted>> {
-    let path = file_of(image).with_context(|| format!("{} 没有标签图层", name(image)))?;
+    let path = file_of(image).with_context(|| format!("{} has no label layers", name(image)))?;
     let (_, objs, _) = objects(&path, Some(want))?;
     Ok(objs.iter().map(|o| Painted { label: o.label, centre: o.centre(), half: o.half }).collect())
 }
@@ -291,7 +291,7 @@ pub fn marks_of(ticked: &[(String, u16)]) -> Result<Vec<Mark>> {
     images.dedup();
     for image in images {
         let want: Vec<u16> = ticked.iter().filter(|t| t.0 == image).map(|t| t.1).collect();
-        let path = file_of(image).with_context(|| format!("{} 没有标签图层", name(image)))?;
+        let path = file_of(image).with_context(|| format!("{} has no label layers", name(image)))?;
         let (materials, objs, _) = objects(&path, Some(&want))?;
         for &l in &want {
             let m = materials.iter().find(|m| m.label == l).cloned().unwrap_or_default();
@@ -337,8 +337,8 @@ pub fn marks_of(ticked: &[(String, u16)]) -> Result<Vec<Mark>> {
             }
             if out.len() == before {
                 match m.structure.as_str() {
-                    "membrane" | "membrane2" | "fibre" => bail!("图层「{layer}」还没有精修出线：在标签画笔里选中这层，点一下它的结构类型"),
-                    _ => bail!("图层「{layer}」上没有涂到东西"),
+                    "membrane" | "membrane2" | "fibre" => bail!("layer '{layer}' has not been refined into a line yet: select this layer in the label brush and click its structure type"),
+                    _ => bail!("nothing is painted on layer '{layer}'"),
                 }
             }
         }
@@ -595,7 +595,7 @@ mod tests {
         let membrane = Material { label: 1, name: "外膜".into(), structure: "membrane".into(), ..Default::default() };
         let image = write(dir.path(), vec![membrane], |_, y, z| u16::from(y == 3 && z == 0));
         let e = marks_of(&[(image, 1)]).unwrap_err().to_string();
-        assert!(e.contains("外膜") && e.contains("精修"), "{e}");
+        assert!(e.contains("外膜") && e.contains("refined"), "{e}");
     }
 
     #[test]

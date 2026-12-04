@@ -27,7 +27,7 @@ impl PatchConfig {
             || self.size > w / self.nx
             || self.size > h / self.ny
         {
-            bail!("patch 大小必须 ≤ X/Y 网格间距，至少四个 patch");
+            bail!("patch size must be <= the X/Y grid spacing, with at least four patches");
         }
         Ok(self)
     }
@@ -275,28 +275,28 @@ pub fn track_backend(
                             chosen_gpu = agree && (backend == "gpu" || ms < cpu_pair_ms);
                             if chosen_gpu {
                                 gpu = Some(batch);
-                                crate::compute::report("倾转对齐相关", "GPU + CPU", Some("GPU 批量 FFT 与峰值搜索；CPU 几何拟合".into()));
+                                crate::compute::report("Tilt alignment correlation", "GPU + CPU", Some("GPU batched FFT and peak search; CPU geometry fit".into()));
                                 peaks // reuse the timed result; no third execution
                             } else {
-                                if !agree { crate::compute::report("倾转对齐相关","CPU",Some("GPU 与 CPU 校准结果偏差超过容差".into())); }
-                                else { crate::compute::cpu_stage("倾转对齐相关", &format!("自动选择 CPU：含传输的实测耗时 CPU {cpu_pair_ms:.1} ms，GPU {ms:.1} ms")); }
+                                if !agree { crate::compute::report("Tilt alignment correlation","CPU",Some("GPU and CPU calibration results differ by more than the tolerance".into())); }
+                                else { crate::compute::cpu_stage("Tilt alignment correlation", &format!("CPU chosen automatically: measured time including transfers CPU {cpu_pair_ms:.1} ms, GPU {ms:.1} ms")); }
                                 reference
                             }
                         }
                         Err(e) => {
-                            crate::compute::report("倾转对齐相关","CPU",Some(format!("GPU 相关失败：{e:#}")));
+                            crate::compute::report("Tilt alignment correlation","CPU",Some(format!("GPU correlation failed: {e:#}")));
                             reference
                         }
                     }
                 } else {
-                    crate::compute::report("倾转对齐相关","CPU",Some(if backend=="cpu"{"指定 CPU 后端".into()}else{crate::compute::no_gpu()}));
+                    crate::compute::report("Tilt alignment correlation","CPU",Some(if backend=="cpu"{"CPU backend requested".into()}else{crate::compute::no_gpu()}));
                     reference
                 }
             } else if chosen_gpu {
                 match crate::ctf_gpu::guarded(|| gpu.as_ref().unwrap().correlate(&pairs, max)) {
                     Ok(Ok(peaks)) => peaks,
                     err => {
-                        crate::compute::report("倾转对齐相关","CPU",Some(format!("GPU 执行失败：{err:?}")));
+                        crate::compute::report("Tilt alignment correlation","CPU",Some(format!("GPU run failed: {err:?}")));
                         chosen_gpu = false;
                         cpu()
                     }
@@ -338,7 +338,7 @@ pub fn track_backend(
         }
     }
     if counts.iter().filter(|&&n| n >= 4).count() < 3 {
-        bail!("有效 patch 轮廓不足，请调整倾转轴角或计算 binning");
+        bail!("not enough valid patch contours, adjust the tilt axis angle or the working binning");
     }
     Ok(Tracks {
         observations: obs,

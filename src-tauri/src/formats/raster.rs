@@ -14,7 +14,7 @@ pub struct RasterSource {
 
 fn reader(path: &Path) -> Result<ImageReader<std::io::BufReader<std::fs::File>>> {
     let mut r = ImageReader::open(path)
-        .with_context(|| format!("无法打开 {}", path.display()))?
+        .with_context(|| format!("Cannot open {}", path.display()))?
         .with_guessed_format()?;
     r.no_limits();
     Ok(r)
@@ -42,7 +42,7 @@ impl RasterSource {
                 .map(|(n, c)| ChannelInfo { name: n.to_string(), color: c })
                 .collect()
         } else {
-            vec![ChannelInfo { name: "灰度".into(), color: [255, 255, 255] }]
+            vec![ChannelInfo { name: "Gray".into(), color: [255, 255, 255] }]
         };
         let size_c = channels.len();
         let info = ImageInfo {

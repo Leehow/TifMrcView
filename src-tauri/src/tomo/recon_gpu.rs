@@ -163,7 +163,7 @@ impl Plan {
     pub fn slab(&self, sino: &[f32], n: usize) -> Result<Vec<f32>> {
         let (w, nv) = (self.g.w, self.g.views());
         if sino.len() != n * nv * w {
-            bail!("投影尺寸不一致");
+            bail!("projection sizes differ");
         }
         let b = Tensor::<1>::from_data(TensorData::new(sino.to_vec(), [sino.len()]), &self.dev);
         let x = match self.p.method {

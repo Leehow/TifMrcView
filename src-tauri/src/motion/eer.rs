@@ -30,11 +30,11 @@ impl Eer {
         let (w, h) = (w as usize, h as usize);
         let mut frames = vec![];
         if w == 0 || h == 0 || w.saturating_mul(h) > 1 << 28 {
-            bail!("EER 尺寸无效");
+            bail!("Invalid EER size");
         }
         loop {
             if d.dimensions()? != (w as u32, h as u32) {
-                bail!("EER 分帧尺寸不一致");
+                bail!("EER fraction sizes are inconsistent");
             }
             let c = d.get_tag_u32(Tag::Compression)?;
             let tag = |d: &mut Decoder<Cursor<&[u8]>>, n| d.get_tag_u32(Tag::Unknown(n));
@@ -47,24 +47,24 @@ impl Eer {
                     tag(&mut d, 65009).unwrap_or(2),
                 ),
                 1 => (0, 0, 0),
-                _ => bail!("不支持 EER 压缩 {c}"),
+                _ => bail!("Unsupported EER compression {c}"),
             };
             let offsets = d.get_tag_u64_vec(Tag::StripOffsets)?;
             let lengths = d.get_tag_u64_vec(Tag::StripByteCounts)?;
             if offsets.is_empty() || offsets.len() != lengths.len() {
-                bail!("EER strips 无效");
+                bail!("Invalid EER strips");
             }
             let mut strips = vec![];
             for (o, n) in offsets.into_iter().zip(lengths) {
-                let end = o.checked_add(n).context("EER strip 溢出")?;
+                let end = o.checked_add(n).context("EER strip overflow")?;
                 if end > map.len() as u64 {
-                    bail!("EER strip 截断");
+                    bail!("EER strip is truncated");
                 }
                 strips.push((o as usize, n as usize));
             }
             let rows = d.get_tag_u32(Tag::RowsPerStrip).unwrap_or(h as u32) as usize;
             if rows == 0 {
-                bail!("EER RowsPerStrip 为 0");
+                bail!("EER RowsPerStrip is 0");
             }
             frames.push(Fraction {
                 strips,
@@ -92,13 +92,13 @@ impl Eer {
         for (j, &(off, len)) in f.strips.iter().enumerate() {
             let y0 = j * f.rows;
             if y0 >= self.h {
-                bail!("EER strip 行数超限");
+                bail!("EER strip row count out of range");
             }
             let rows = f.rows.min(self.h - y0);
             let src = &self.map[off..off + len];
             if f.compression == 1 {
                 if src.len() < rows * self.w {
-                    bail!("EER 原始 strip 截断");
+                    bail!("EER raw strip is truncated");
                 }
                 for (i, &n) in src[..rows * self.w].iter().enumerate() {
                     let at = ((y0 + i / self.w) * up) * rw + (i % self.w) * up;
@@ -126,7 +126,7 @@ impl Eer {
         for (j, &(off, len)) in f.strips.iter().enumerate() {
             let y0 = j * f.rows;
             if y0 >= self.h {
-                bail!("EER strip 行数超限");
+                bail!("EER strip row count out of range");
             }
             let rows = f.rows.min(self.h - y0);
             let base = y0 * self.w;
@@ -156,7 +156,7 @@ impl Eer {
     /// allocated again (fresh pages for 64 MB every group cost page faults).
     pub fn group_max_into(&self, start: usize, count: usize, up: usize, mut buf: Vec<f32>) -> Result<(Vec<f32>, f32)> {
         if ![1, 2].contains(&up) || start >= self.len() || count == 0 {
-            bail!("EER 分组或超分辨率参数无效");
+            bail!("Invalid EER grouping or super-resolution parameters");
         }
         let end = (start + count).min(self.len());
         let rw = self.w * up;
@@ -210,7 +210,7 @@ impl Eer {
     /// such frames at once.
     pub fn group_per_worker(&self, start: usize, count: usize, up: usize) -> Result<Vec<f32>> {
         if ![1, 2].contains(&up) || start >= self.len() || count == 0 {
-            bail!("EER 分组或超分辨率参数无效");
+            bail!("Invalid EER grouping or super-resolution parameters");
         }
         let fractions = &self.frames[start..(start + count).min(self.len())];
         let len = self.w * up * self.h * up;

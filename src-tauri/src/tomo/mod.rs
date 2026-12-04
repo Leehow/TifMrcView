@@ -21,6 +21,7 @@ pub mod recon;
 pub mod recon_gpu;
 pub mod refine;
 pub mod select;
+pub mod steps;
 pub mod session;
 #[cfg(test)]
 mod tests;
@@ -39,7 +40,7 @@ use track::{PatchConfig, Tracks};
 pub static CANCEL: AtomicBool = AtomicBool::new(false);
 pub fn check_cancel() -> Result<()> {
     if CANCEL.load(Ordering::Relaxed) {
-        bail!("已取消");
+        bail!("Cancelled");
     }
     Ok(())
 }
@@ -146,7 +147,7 @@ pub fn quality(r: f64) -> &'static str {
 }
 pub fn validate_bin(bin: usize) -> Result<()> {
     if ![1, 2, 4, 8, 16].contains(&bin) {
-        bail!("binning 必须为 1/2/4/8/16");
+        bail!("binning must be 1/2/4/8/16");
     }
     Ok(())
 }
@@ -166,11 +167,11 @@ pub fn read_stack(
         || angles.len() < 3
         || angles.iter().any(|a| !a.is_finite() || a.abs() >= 89.5)
     {
-        bail!("层数、通道或倾转角无效（倾角需在 ±89.5° 内）");
+        bail!("invalid section count, channel or tilt angles (tilt must be within ±89.5°)");
     }
     let (w, h) = (info.width / bin, info.height / bin);
     if w.min(h) < 16 || w.saturating_mul(h).saturating_mul(angles.len()) > 1 << 29 {
-        bail!("计算叠层过大或过小，请调整 binning");
+        bail!("the working stack is too large or too small, adjust binning");
     }
     let mut order: Vec<usize> = (0..angles.len()).collect();
     order.sort_by(|&a, &b| angles[a].total_cmp(&angles[b]));
@@ -199,7 +200,7 @@ pub fn read_stack(
             }
         });
         if v.iter().any(|v| !v.is_finite()) {
-            bail!("输入含 NaN/Inf，无法对齐");
+            bail!("input contains NaN/Inf, cannot align");
         }
         views.push(v);
     }
@@ -224,7 +225,7 @@ fn filtered_tracks(tr: &Tracks, order: &[usize], excluded: &[usize]) -> Result<T
                 || o.xy.iter().any(|v| !v.is_finite())
         })
     {
-        bail!("轮廓数据无效");
+        bail!("contour data is invalid");
     }
     let mut tr = tr.clone();
     tr.observations
@@ -248,7 +249,7 @@ fn filtered_tracks(tr: &Tracks, order: &[usize], excluded: &[usize]) -> Result<T
         .filter(|(i, n)| !excluded.contains(&order[*i]) && **n >= 4)
         .count();
     if active.iter().filter(|&&v| v).count() < 4 || 4 * covered < 3 * included {
-        bail!("长轮廓或视图覆盖不足，无法比较该 patch 配置");
+        bail!("long contours or view coverage are insufficient to compare this patch configuration");
     }
     Ok(tr)
 }
@@ -276,7 +277,7 @@ pub fn align(
     };
     let axis = req.axis.or(meta.axis).unwrap_or(90.0);
     if !axis.is_finite() {
-        bail!("倾转轴角无效");
+        bail!("tilt axis angle is invalid");
     }
     let bin = if req.bin == 0 {
         auto_bin(img.info().width, img.info().height)
@@ -292,7 +293,7 @@ pub fn align(
         .count()
         < 3
     {
-        bail!("至少保留三个倾角");
+        bail!("keep at least three tilt angles");
     }
     let (mut chosen, mut tracks, mut solution);
     if let Some(prev) = &req.previous {
@@ -306,7 +307,7 @@ pub fn align(
                 .zip(&st.file_order)
                 .any(|(v, &i)| v.file_index != i || (v.angle - angles[i]).abs() > 1e-8)
         {
-            bail!("原对齐与输入几何不一致，请重新对齐");
+            bail!("the earlier alignment does not match the input geometry, align again");
         }
         chosen = prev.patch;
         tracks = prev.tracks.clone();
@@ -353,7 +354,7 @@ pub fn align(
                 Err(_) => {}
             }
         }
-        (tracks, solution) = best.ok_or_else(|| anyhow::anyhow!("各起始轴角都无法对齐，请检查倾转角或手动给出轴角"))?;
+        (tracks, solution) = best.ok_or_else(|| anyhow::anyhow!("no starting axis angle could be aligned, check the tilt angles or give the axis angle manually"))?;
         if req.sweep {
             let fixed_axis = solution.axis;
             for patch in PatchConfig::candidates(st.w, st.h) {
@@ -448,7 +449,7 @@ fn axis_trials(
     let completed=std::sync::Mutex::new(0usize);
     progress(0,starts.len());
     let width=rayon::current_num_threads().clamp(1,4);
-    crate::compute::cpu_stage("倾转轴角搜索与几何拟合", &format!("{} 个独立候选，共享线程池并行度 {}；patch 相关单独记录 CPU/GPU", starts.len(), width));
+    crate::compute::cpu_stage("Tilt axis search and geometry fit", &format!("{} independent candidates, shared thread pool parallelism {}; patch correlation is recorded separately as CPU/GPU", starts.len(), width));
     let mut results=Vec::with_capacity(starts.len());
     let compute_context = crate::compute::context();
     for batch in starts.chunks(width) {

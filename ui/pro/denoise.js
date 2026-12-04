@@ -244,7 +244,7 @@
       // Show the new model's result.
       clearPreviews();
     } catch (e) {
-      $("dn-model").textContent = String(e).includes("已取消") ? "已取消训练" : "训练失败：" + e;
+      $("dn-model").textContent = /Cancelled|已取消/.test(String(e)) ? "已取消训练" : "训练失败：" + e;
       // The backend kept the earlier network.
       N.modelToken = prevToken;
     } finally {
@@ -559,7 +559,7 @@
       $("dn-saved-name").textContent = path.split(/[\\/]/).pop();
       $("dn-saved").hidden = false;
     } catch (e) {
-      status(String(e).includes("已取消") ? "已取消" : "保存失败：" + e);
+      status(/Cancelled|已取消/.test(String(e)) ? "已取消" : "保存失败：" + e);
     } finally {
       un();
       N.saving = false;

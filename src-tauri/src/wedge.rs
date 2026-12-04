@@ -86,16 +86,16 @@ pub fn load(img: &OpenImage, c: usize, t: usize, bin: usize) -> Result<(Vol, f32
     let bin = bin.max(1);
     let n = [w / bin, h / bin, d / bin];
     if n.iter().any(|&k| k < 16) {
-        bail!("体积太小（每个方向分箱后至少 16 像素）");
+        bail!("Volume too small (at least 16 pixels per direction after binning)");
     }
     if n[0] * n[1] * n[2] > 800_000_000 {
-        bail!("体积太大，请选更大的分箱");
+        bail!("Volume too large; choose a larger binning");
     }
     let mut v = vec![0f32; n[0] * n[1] * n[2]];
     let scale = 1.0 / (bin * bin * bin) as f32;
     for z in 0..n[2] * bin {
         if CANCEL.load(Ordering::SeqCst) {
-            bail!("已取消");
+            bail!("Cancelled");
         }
         let s = crate::denoise::input(img, c, z, t, 0)?;
         let plane = &mut v[(z / bin) * n[0] * n[1]..][..n[0] * n[1]];
@@ -174,11 +174,11 @@ pub struct Geometry {
 impl Geometry {
     pub(crate) fn check(&self) -> Result<()> {
         if self.beam > 2 || self.tilt > 2 || self.beam == self.tilt {
-            bail!("电子束方向和倾转轴必须是两个不同的坐标轴");
+            bail!("The beam direction and the tilt axis must be two different coordinate axes");
         }
         let lo = self.min_tilt.unwrap_or(-self.max_tilt);
         if !(10.0..=89.0).contains(&self.max_tilt) || !(-89.0..=-10.0).contains(&lo) {
-            bail!("倾转范围应在 ±10° 到 ±89° 之间");
+            bail!("The tilt range should be between ±10° and ±89°");
         }
         Ok(())
     }
@@ -713,7 +713,7 @@ pub fn train_live(dev: &Device, vol: &Vol, g: &Geometry, cfg: &TrainConfig, mut 
     g.check()?;
     let n = cfg.cube;
     if !n.is_power_of_two() || n < 16 || !n.is_multiple_of(1 << cfg.levels) {
-        bail!("子块边长须为 2 的幂");
+        bail!("The sub-block edge length must be a power of 2");
     }
     let sp = Spectral::new(n, g);
     let rots = rotations(g);
@@ -741,7 +741,7 @@ pub fn train_live(dev: &Device, vol: &Vol, g: &Geometry, cfg: &TrainConfig, mut 
         };
         for step in 0..cfg.steps {
             if CANCEL.load(Ordering::SeqCst) {
-                bail!("已取消");
+                bail!("Cancelled");
             }
             let picks: Vec<(usize, Rot, u64)> = (0..cfg.batch).map(|_| (rng.below(data.len()), rots[rng.below(rots.len())], rng.next())).collect();
             let pairs: Vec<(Vec<f32>, Vec<f32>)> = picks
@@ -799,7 +799,7 @@ pub fn train_live(dev: &Device, vol: &Vol, g: &Geometry, cfg: &TrainConfig, mut 
 /// `progress` gets training steps, then tiles as (iterations + 1, 1, done, total).
 pub fn train_and_apply(dev: &Device, values: &[f32], dims: [usize; 3], tilt_range: [f32; 2], cfg: &TrainConfig, mut progress: impl FnMut(Progress)) -> Result<Vec<f32>> {
     if values.len() != dims[0] * dims[1] * dims[2] {
-        bail!("体数据大小和尺寸不符");
+        bail!("Volume data size does not match its dimensions");
     }
     let (mean, std) = stats(values);
     let vol = smooth(&Vol { n: dims, v: values.par_iter().map(|&x| if x.is_finite() { (x - mean) / std } else { 0.0 }).collect() }, cfg.smooth);
@@ -808,7 +808,7 @@ pub fn train_and_apply(dev: &Device, values: &[f32], dims: [usize; 3], tilt_rang
     let it = cfg.iterations + 1;
     let out = apply(dev, &net, &vol, [0; 3], dims, &mut |done, total| {
         if CANCEL.load(Ordering::SeqCst) {
-            bail!("已取消");
+            bail!("Cancelled");
         }
         progress(Progress { iteration: it, iterations: cfg.iterations, step: done, steps: total, loss: 0.0 });
         Ok(())
@@ -959,12 +959,12 @@ struct HalvesCard {
 pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &TrainConfig, mut progress: impl FnMut(Progress)) -> Result<HalvesFit> {
     g.check()?;
     if a.n != b.n {
-        bail!("两个半断层尺寸不同");
+        bail!("The two half tomograms differ in size");
     }
     // Any side the network takes (the transforms here are plain DFTs).
     let n = cfg.cube;
     if n < 16 || !n.is_multiple_of(1 << cfg.levels) {
-        bail!("子块边长须为 {} 的倍数", 1 << cfg.levels);
+        bail!("The sub-block edge length must be a multiple of {}", 1 << cfg.levels);
     }
     let keep = tilt_mask(n, g, tilts);
     let rots = rotations(g);
@@ -1074,7 +1074,7 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
     'outer: for it in 0..cfg.iterations {
         for step in 0..cfg.steps {
             if CANCEL.load(Ordering::SeqCst) {
-                bail!("已取消");
+                bail!("Cancelled");
             }
             let k_all = it * cfg.steps + step;
             let (grads, lv) = if eq && k_all >= equi_start {
@@ -1283,11 +1283,11 @@ pub fn train_halves_and_apply(dev: &Device, even: &[f32], odd: &[f32], dims: [us
 pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &TrainConfig, mut progress: impl FnMut(Progress)) -> Result<(crate::bigbuf::Buf, HalvesFit)> {
     let len = dims[0] * dims[1] * dims[2];
     if even.len() != len || odd.len() != len {
-        bail!("体数据大小和尺寸不符");
+        bail!("Volume data size does not match its dimensions");
     }
     let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
     if tilts.len() < 2 {
-        bail!("缺少倾转角");
+        bail!("The tilt angles are missing");
     }
     let (m0, s0) = stats(even);
     let (m1, s1) = stats(odd);
@@ -1320,7 +1320,7 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
     for (h, vol) in [a, b].into_iter().enumerate() {
         let r = apply_buf(devs, net, &vol, [0; 3], dims, &mut |done, total| {
             if CANCEL.load(Ordering::SeqCst) {
-                bail!("已取消");
+                bail!("Cancelled");
             }
             progress(Progress { iteration: it, iterations: cfg.iterations, step: h * total + done, steps: 2 * total, loss: 0.0 });
             Ok(())
@@ -1494,7 +1494,7 @@ pub struct PreviewReq {
 /// width, height as u32; ms as f32; backend name, 16 bytes) then f32 values.
 pub fn preview(m: &Trained, req: &PreviewReq) -> Result<Vec<u8>> {
     if req.token != m.token {
-        bail!("网络是在另一个图像上训练的");
+        bail!("The network was trained on a different image");
     }
     let started = std::time::Instant::now();
     let b = m.bin;
@@ -1549,7 +1549,7 @@ pub fn preview(m: &Trained, req: &PreviewReq) -> Result<Vec<u8>> {
 pub fn save(m: &Trained, token: u64, path: &str, progress: &(dyn Fn(usize, usize) + Sync)) -> Result<&'static str> {
     use std::io::Write;
     if m.token != token {
-        bail!("网络是在另一个图像上训练的，请重新训练");
+        bail!("The network was trained on a different image; retrain it");
     }
     CANCEL.store(false, Ordering::SeqCst);
     let n = m.vol.n;
@@ -1557,7 +1557,7 @@ pub fn save(m: &Trained, token: u64, path: &str, progress: &(dyn Fn(usize, usize
         let net = m.net.clone().to_device(dev);
         apply(dev, &net, &m.vol, [0; 3], n, &mut |done, total| {
             if CANCEL.load(Ordering::SeqCst) {
-                bail!("已取消");
+                bail!("Cancelled");
             }
             progress(done, total);
             Ok(())

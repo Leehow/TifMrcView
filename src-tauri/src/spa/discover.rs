@@ -300,7 +300,7 @@ pub fn run(p: &Project, cfg: &Config, outline: Option<Outliner>, progress: Progr
 pub fn denoised(p: &Project, cfg: &Config, progress: Progress) -> Result<Denoised> {
     let ids = sample(p, cfg.micrographs);
     if ids.is_empty() {
-        bail!("没有可用的显微图");
+        bail!("No usable micrographs");
     }
     // Working images: about 1000 pixels on the long side.
     let mut imgs = vec![];
@@ -317,7 +317,7 @@ pub fn denoised(p: &Project, cfg: &Config, progress: Progress) -> Result<Denoise
         let (m, s) = robust(&b);
         let sign = if cfg.dark { -1.0 } else { 1.0 };
         imgs.push(b.iter().map(|v| (sign * (v - m) / s).clamp(-6.0, 6.0)).collect::<Vec<f32>>());
-        progress("读取显微图", n + 1, ids.len());
+        progress("Reading micrographs", n + 1, ids.len());
     }
     let wpx = p.optics.pixel_a * kbin as f64;
     // Noise2Void on these images alone.
@@ -325,7 +325,7 @@ pub fn denoised(p: &Project, cfg: &Config, progress: Progress) -> Result<Denoise
     let tc = crate::denoise_learn::TrainConfig { steps: cfg.denoise_steps.max(20), ..Default::default() };
     let steps = tc.steps;
     let ((net, mean, std, loss), backend) = crate::classify::on_device(|dev| {
-        crate::denoise_learn::train(dev, &pairs, ww, wh, crate::denoise_learn::Mode::N2v, &tc, |s, _, _| progress("去噪训练", s, steps))
+        crate::denoise_learn::train(dev, &pairs, ww, wh, crate::denoise_learn::Mode::N2v, &tc, |s, _, _| progress("Denoise training", s, steps))
     })?;
     let learned = crate::denoise_learn::Learned { net, mode: crate::denoise_learn::Mode::N2v, mean, std, loss, source: String::new(), bin: 1 };
     let dev = crate::classify::device().0;
@@ -337,7 +337,7 @@ pub fn denoised(p: &Project, cfg: &Config, progress: Progress) -> Result<Denoise
             Err(_) => learned.apply(&burn::tensor::Device::flex(), v, ww, wh),
         };
         dn.push(gauss(&d, ww, wh, 0.7));
-        progress("去噪", n + 1, imgs.len());
+        progress("Denoising", n + 1, imgs.len());
     }
     Ok(Denoised { images: dn, w: ww, h: wh, px: wpx, backend: backend.into() })
 }
@@ -352,7 +352,7 @@ pub fn kinds(p: &Project, cfg: &Config, d: &Denoised, outline: Option<Outliner>,
     let lo = (20.0 / wpx).max(4.0);
     let hi = (250.0 / wpx).min(ww.min(wh) as f64 / 10.0);
     if hi <= lo {
-        bail!("像素太大或图像太小，找不到颗粒尺度");
+        bail!("Pixel size too large or image too small to find the particle scale");
     }
     let n_sizes = (((hi / lo).ln() / 1.6f64.ln()).round() as usize + 1).clamp(1, cfg.kinds.max(1));
     let radii: Vec<f64> = (0..n_sizes).map(|i| if n_sizes == 1 { lo } else { lo * (hi / lo).powf(i as f64 / (n_sizes - 1) as f64) }).collect();
@@ -371,7 +371,7 @@ pub fn kinds(p: &Project, cfg: &Config, d: &Denoised, outline: Option<Outliner>,
                 all.push(Blob { img: n, x: q.0, y: q.1, resp: q.2, feat });
             }
         }
-        progress("寻找颗粒", si + 1, radii.len());
+        progress("Finding particles", si + 1, radii.len());
         if all.len() < 5 {
             continue;
         }
@@ -454,7 +454,7 @@ pub fn kinds(p: &Project, cfg: &Config, d: &Denoised, outline: Option<Outliner>,
         }
     }
     if kinds.is_empty() {
-        bail!("没找到颗粒状物体");
+        bail!("No particle-like objects found");
     }
     // The particle-like sizes first; at most `cfg.kinds` cards, and the
     // clearly not particle-like ones only to fill up to three.

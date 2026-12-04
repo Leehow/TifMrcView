@@ -146,17 +146,17 @@ pub fn refine_all(vals: &dyn Values, dims: (usize, usize, usize), z: usize, pain
     // One line for the whole click: how many pieces, what was found, what stayed.
     let note = if pieces > 1 {
         let unit = match structure {
-            "particle" => "个颗粒",
-            "ball" => "个球",
-            "shell" => "段囊泡膜",
-            "membrane" | "membrane2" => "段膜",
-            "fibre" => "段纤维",
-            _ => "个对象",
+            "particle" => "particle(s)",
+            "ball" => "ball(s)",
+            "shell" => "vesicle membrane segment(s)",
+            "membrane" | "membrane2" => "membrane segment(s)",
+            "fibre" => "fibre segment(s)",
+            _ => "object(s)",
         };
         let found = if structure == "free" { done } else { marks.len() };
-        let mut t = format!("精修了 {pieces} 块：找到 {found} {unit}");
+        let mut t = format!("Refined {pieces} piece(s): found {found} {unit}");
         if rough > 0 {
-            t += &format!("，{rough} 块保留原样");
+            t += &format!("; {rough} piece(s) kept as drawn");
         }
         t
     } else {
@@ -181,7 +181,7 @@ pub fn refine(vals: &dyn Values, dims: (usize, usize, usize), z: usize, paint: &
         "shell" => region::shell(vals, dims, z, paint),
         "free" => region::free(vals, dims, z, paint),
         "" => Ok(Outcome::Rough(String::new())),
-        _ => Ok(Outcome::Rough("这个类型的精细分割还没做好，先保留你画的样子".into())),
+        _ => Ok(Outcome::Rough("Fine segmentation for this type is not ready yet; kept as drawn".into())),
     }
 }
 

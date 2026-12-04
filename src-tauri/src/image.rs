@@ -505,7 +505,7 @@ impl OpenImage {
         if let Some(l) = self.levels.lock().unwrap().get(&level) {
             return Ok(l.clone());
         }
-        let Some(src) = self.source.open_level(level) else { anyhow::bail!("没有第 {level} 级分辨率") };
+        let Some(src) = self.source.open_level(level) else { anyhow::bail!("No resolution level {level}") };
         let src = src?;
         let mut levels = self.levels.lock().unwrap();
         if let Some(l) = levels.get(&level) {

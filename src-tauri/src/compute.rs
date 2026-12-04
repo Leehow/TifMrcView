@@ -90,7 +90,7 @@ pub fn publish(p: Placement) {
 }
 pub fn no_gpu() -> String {
     crate::ctf_gpu::unavailable_reason()
-        .unwrap_or("没有可用 GPU：设备不可见或尚未完成后端初始化")
+        .unwrap_or("No GPU available: device not visible or backend not initialised yet")
         .into()
 }
 

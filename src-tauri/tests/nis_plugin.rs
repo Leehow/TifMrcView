@@ -373,7 +373,7 @@ fn needs_the_plugin_and_follows_the_switch() {
     let none = Registry::new(Some(tmp.path().join("no-plugins")), APP);
     // Apps that know the ND2 plugin name it; older ones just do not open the file.
     let e = err(&none, &path);
-    assert!(e.contains("需要安装「Nikon NIS-Elements」插件") || e.contains("不支持的文件类型"), "{e}");
+    assert!(e.contains("需要安装「Nikon NIS-Elements」插件") || e.contains("Unsupported file type"), "{e}");
 
     let p = nis!();
     assert!(formats::is_supported_with(&path, &p.reg));

@@ -226,7 +226,7 @@ pub fn raw_of_look(path: &str) -> Result<Option<String>> {
         for d in datasets_in(&folder) {
             for t in &d.tomograms {
                 if t.look.as_ref().is_some_and(|l| Path::new(&l.path).file_name() == Some(name)) {
-                    return beside(&folder, &t.path).map(Some).with_context(|| format!("{} 是清晰版断层图，但它对应的断层图 {} 不见了，无法平均", path, t.path));
+                    return beside(&folder, &t.path).map(Some).with_context(|| format!("{} is a clean-version tomogram, but its tomogram {} is missing, so it cannot be averaged", path, t.path));
                 }
             }
         }
@@ -371,27 +371,27 @@ impl Plan {
 }
 
 /// A progress label of the library, prefixed with the step of the whole run
-/// ("第 k/N 步 · …", as `tmv tomo` does). The steps follow the sequence of
+/// ("Step k/N · …", as `tmv tomo` does). The steps follow the sequence of
 /// labels `sta::project::cards`, `trials` and `run_template` report; others pass unchanged.
 pub fn sta_label(label: &str, plan: Plan) -> String {
     let cards = if plan.cards { 2 } else { 0 };
     let after = cards + usize::from(plan.trials);
-    let step = if label.starts_with("找颗粒") {
+    let step = if label.starts_with("finding particles") {
         1
-    } else if label.starts_with("裁出颗粒") || label.starts_with("分类") {
+    } else if label.starts_with("cutting particles") || label.starts_with("classify") {
         2
-    } else if label.starts_with("试跑卡片") {
+    } else if label.starts_with("trial card") {
         cards + 1
-    } else if label.starts_with("搜索") {
+    } else if label.starts_with("search") {
         after + 1
-    } else if label.starts_with("粗对齐") {
+    } else if label.starts_with("coarse align") {
         after + 2
-    } else if label.starts_with("裁出更细的颗粒") || label.starts_with("精细对齐") {
+    } else if label.starts_with("cutting finer particles") || label.starts_with("fine align") {
         after + 3
     } else {
         return label.to_string();
     };
-    format!("第 {step}/{} 步 · {label}", plan.steps())
+    format!("Step {step}/{} · {label}", plan.steps())
 }
 
 /// The card to take without asking (see `sta::project::choose`): the one
@@ -800,7 +800,7 @@ fn trial_view(t: &sp::Trial) -> Value {
     json!({
         "card": t.card, "ok": t.ok, "reason": t.reason, "particles": t.particles,
         "agreement": (t.strength * 1e5).round() / 1e5, "elongation": t.elongation, "runsOn": t.runs_on(),
-        "noGroup": t.reason.as_deref().is_some_and(|r| r.contains("分不出两群")),
+        "noGroup": t.reason.as_deref().is_some_and(|r| r.contains("do not fall into two groups")),
     })
 }
 
@@ -885,7 +885,7 @@ pub fn run_inputs(inputs: &[String], pick: Option<usize>, out: Option<&str>, dev
     use std::time::{Duration, Instant};
     // Averages are of the tomograms, whatever file was handed over.
     let inputs = raw_inputs(inputs)?;
-    let Some(first) = inputs.first() else { bail!("请先选择断层图") };
+    let Some(first) = inputs.first() else { bail!("select a tomogram first") };
     let out = match out.filter(|o| !o.is_empty()) {
         Some(o) => PathBuf::from(o),
         None => default_out(first),
@@ -937,7 +937,7 @@ mod tests {
         sp::Trial {
             card,
             ok,
-            reason: (!ok).then(|| "分不出两群".to_string()),
+            reason: (!ok).then(|| "no particle clearly like the template was found (scores do not fall into two groups)".to_string()),
             particles: 80,
             candidates: 100,
             fsc: vec![],

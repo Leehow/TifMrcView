@@ -71,7 +71,7 @@ pub fn choose_patches(img: &std::sync::Arc<crate::image::OpenImage>, d: &Dataset
     let mut best: Option<(Alignment, f64)> = None;
     for (i, &p) in layouts.iter().enumerate() {
         super::check_cancel()?;
-        progress("挑选图块", i, layouts.len());
+        progress(super::steps::TILES, i, layouts.len());
         let req = super::AlignReq { token: 0, c: 0, t: 0, angles: d.angles.clone(), start: None, step: None, axis: Some(a.axis), bin: a.bin, sweep: false, patch: Some(p), excluded: excluded.clone(), groups: None, previous: None };
         let Ok(al) = super::align(img, &req, &|_, _| {}) else { continue };
         let (gain, se) = score(&al)?.better(&base);
@@ -118,7 +118,7 @@ pub fn exclude_views(img: &std::sync::Arc<crate::image::OpenImage>, d: &Dataset,
         let mut best: Option<(usize, Alignment, quality::HeldOut, f64)> = None;
         for (i, &c) in candidates.iter().enumerate() {
             super::check_cancel()?;
-            progress("挑选倾角", done, done + candidates.len() - i);
+            progress(super::steps::VIEWS, done, done + candidates.len() - i);
             done += 1;
             let mut excluded: Vec<usize> = current.views.iter().filter(|v| v.excluded).map(|v| v.file_index).collect();
             excluded.push(c);

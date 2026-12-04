@@ -82,9 +82,9 @@ pub struct Made {
 
 pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Result<Made> {
     let now = std::time::Instant::now();
-    let Some(a) = d.alignment.clone() else { bail!("先完成倾转对齐") };
+    let Some(a) = d.alignment.clone() else { bail!("finish the tilt alignment first") };
     let flip = if req.phase_flip {
-        let Some(ctf) = d.ctf.as_ref() else { bail!("先完成 CTF 估计，或关闭相位翻转") };
+        let Some(ctf) = d.ctf.as_ref() else { bail!("finish the CTF estimate first, or turn phase flipping off") };
         Some(ctf.clone())
     } else {
         None
@@ -93,7 +93,7 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
     if req.halves {
         match (&d.even, &d.odd) {
             (Some(e), Some(o)) => sources.extend([("even", e.clone()), ("odd", o.clone())]),
-            _ => bail!("没有奇偶帧半叠层（运动校正时生成），无法重构两半"),
+            _ => bail!("there are no even/odd half stacks (made by motion correction), so the two halves cannot be reconstructed"),
         }
     }
     // The method is in the name, so WBP and SIRT of the same data both stay.
@@ -104,10 +104,10 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
     };
     let three_d = req.ctf_3d && flip.is_some();
     if req.ctf_3d && req.params.method != recon::Method::Wbp {
-        bail!("3D CTF 校正只用于 WBP（SIRT 的正投影要整块体积）");
+        bail!("3D CTF correction is only for WBP (the forward projection of SIRT needs the whole volume)");
     }
     if req.ctf_3d && flip.is_none() {
-        bail!("3D CTF 校正需要先完成 CTF 估计并勾选相位翻转");
+        bail!("3D CTF correction needs the CTF estimate and phase flipping");
     }
     let tag = format!("{method}_b{}{}{}", req.bin, if three_d { "_ctf3d" } else if flip.is_some() { "_flip" } else { "" }, req.label.as_ref().map_or(String::new(), |l| format!("_{l}")));
     let mut made: Vec<Tomogram> = Vec::new();
@@ -117,16 +117,16 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
         let img = open(&src)?;
         let px = pixel_a(d, &img);
         output::validate(&img, &a, req.bin)?;
-        let stage = format!("重构 {}", match kind { "even" => "偶数帧半", "odd" => "奇数帧半", _ => "全部" });
+        let stage = format!("{} ({})", super::steps::RECONSTRUCT, match kind { "even" => "even half", "odd" => "odd half", _ => "all frames" });
         // The look companion (and its halves) is made to look at: `3_clean`.
         let step = if req.label.as_deref() == Some(super::auto::LOOK_LABEL) { crate::project_dirs::CLEAN } else { crate::project_dirs::TOMOGRAMS };
         let path = output_path(d, step, &if kind == "full" { tag.clone() } else { format!("{tag}_{kind}") });
-        let (stack, w, h, angles) = output::aligned(&img, &a, req.bin, 0, 0, &|i, n| progress(&format!("{stage}：对齐叠层"), i, n))?;
+        let (stack, w, h, angles) = output::aligned(&img, &a, req.bin, 0, 0, &|i, n| progress(&format!("{stage}: aligned stack"), i, n))?;
         let mut out = output::VolumeFile::create(&path, [w, h, req.params.thickness], px * req.bin as f64)?;
         let how = Build { alignment: &a, bin: req.bin, params: &req.params, ctf: flip.as_ref().map(|c| (c, &d.optics, px)), ctf_3d: three_d };
         // The middle section shows in the workspace as its rows are made.
         let mid = req.params.thickness / 2;
-        crate::live::begin(&format!("{stage}：中间层"), w, h);
+        crate::live::begin(&format!("{stage}: middle section"), w, h);
         backend = build(&how, stack, w, h, &angles, &mut |y0, n, z0, nz, block| {
             if (z0..z0 + nz).contains(&mid) {
                 let rows: Vec<f32> = (0..n).flat_map(|r| block[(r * nz + mid - z0) * w..][..w].iter().copied()).collect();
@@ -171,7 +171,7 @@ pub fn ctf(d: &mut Dataset, params: &crate::ctf::Params, n: usize, progress: Pro
     d.optics.kv = params.voltage_kv;
     d.optics.cs_mm = params.cs_mm;
     d.optics.amplitude = params.amp_contrast;
-    let fits = super::ctf::fit_series(&img, d, &params, n, &|i, n| progress("CTF 拟合", i, n))?;
+    let fits = super::ctf::fit_series(&img, d, &params, n, &|i, n| progress(super::steps::CTF, i, n))?;
     d.ctf = Some(fits.clone());
     d.save()?;
     Ok(fits)
@@ -221,7 +221,7 @@ pub fn build(
                 output::flip_views(&mut flipped, w, h, how.alignment, how.bin, ctf, centre);
                 let g = recon::Geometry::new(w, nz, angles, centre)?;
                 let views = recon::Views { data: &flipped, w, h, views: angles.len() };
-                let label = format!("：3D CTF 第 {}/{} 层", k + 1, slabs.len());
+                let label = format!(": 3D CTF slab {}/{}", k + 1, slabs.len());
                 backend = recon::reconstruct(&views, &g, p, &mut |y0, n, block| sink(y0, n, z0, nz, &block), &|i, n| progress(&label, i, n))?;
             }
             Ok(backend)
@@ -292,10 +292,10 @@ pub fn volume(how: &Build, stack: Vec<f32>, w: usize, h: usize, angles: &[f64]) 
 pub fn deconvolve(d: &mut Dataset, source: Option<&str>, progress: Progress) -> Result<Made> {
     let now = std::time::Instant::now();
     let src = self::source(d, source)?.clone();
-    let Some(ctf) = d.ctf.as_ref() else { bail!("先完成 CTF 估计") };
+    let Some(ctf) = d.ctf.as_ref() else { bail!("finish the CTF estimate first") };
     let mut df: Vec<f64> = ctf.tilts.iter().map(|t| 0.5 * (t.df1 + t.df2)).collect();
     df.sort_by(f64::total_cmp);
-    progress("反卷积", 0, 1);
+    progress(super::steps::DECONV, 0, 1);
     // The tomogram in a buffer that goes to a scratch file when memory is
     // short (`bigbuf`), read a section at a time: a 10 GB volume read whole
     // failed on a 32 GB server shared with other jobs.
@@ -312,10 +312,10 @@ pub fn deconvolve(d: &mut Dataset, source: Option<&str>, progress: Progress) -> 
     let optics = crate::ctf::Optics::of(d.optics.kv, d.optics.cs_mm, d.optics.amplitude);
     let scratch = std::path::Path::new(&src.path).parent().unwrap_or(std::path::Path::new("."));
     super::deconv::deconvolve(&mut v, shape, px, df[df.len() / 2], &optics, scratch)?;
-    crate::live::show_section("反卷积：中间层", &v, shape, shape[2] / 2, &[]);
+    crate::live::show_section("Deconvolution: middle section", &v, shape, shape[2] / 2, &[]);
     let path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_deconv", stem_suffix(&src.path, &d.stack)));
     output::write_mrc(&path, &v, shape, px, false)?;
-    progress("反卷积", 1, 1);
+    progress(super::steps::DECONV, 1, 1);
     d.add_tomogram(Tomogram { path: path.clone(), kind: "deconvolved".into(), method: "wiener".into(), halves: None, ..src });
     d.save()?;
     Ok(Made { paths: vec![path], backend: "CPU".into(), ms: now.elapsed().as_secs_f64() * 1e3 })
@@ -402,7 +402,7 @@ fn source<'a>(d: &'a Dataset, path: Option<&str>) -> Result<&'a Tomogram> {
         Some(p) => d.tomograms.iter().find(|t| t.path == p),
         None => d.tomograms.iter().rev().find(|t| t.kind == "full"),
     }
-    .ok_or_else(|| anyhow::anyhow!("先完成重构"))
+    .ok_or_else(|| anyhow::anyhow!("finish the reconstruction first"))
 }
 
 #[derive(Clone, Deserialize)]
@@ -427,7 +427,7 @@ pub fn denoise(dev: &burn::tensor::Device, d: &mut Dataset, req: &DenoiseStep, p
     };
     let shape = dims(&inputs[0]);
     if inputs.iter().any(|i| dims(i) != shape) {
-        bail!("奇偶半断层尺寸不一致");
+        bail!("the even and odd half tomograms differ in size");
     }
     let px = output::pixel_a(&inputs[0]);
     let [w, h, nz] = shape;
@@ -457,7 +457,7 @@ pub fn denoise(dev: &burn::tensor::Device, d: &mut Dataset, req: &DenoiseStep, p
     let split = std::env::var_os("TMV_SPLIT_TRAINING").is_some();
     let mut gpus = if split { crate::multi_gpu::gpus(dev) } else { crate::multi_gpu::Gpus::one(dev) };
     let images: Vec<crate::denoise_learn::Img> = pairs.iter().map(|(a, b)| crate::denoise_learn::Img { a, b: b.as_deref(), w, h }).collect();
-    let fit = crate::denoise_learn::fit(&gpus.devs, &images, mode, &cfg, &crate::denoise_learn::Fitting::default(), |s, n, _| progress("Noise2Noise 训练", s, n), &mut |_, _, _, _, _| {})?;
+    let fit = crate::denoise_learn::fit(&gpus.devs, &images, mode, &cfg, &crate::denoise_learn::Fitting::default(), |s, n, _| progress(super::steps::N2N, s, n), &mut |_, _, _, _, _| {})?;
     if !split {
         gpus = crate::multi_gpu::gpus(dev);
     }
@@ -481,17 +481,17 @@ pub fn denoise(dev: &burn::tensor::Device, d: &mut Dataset, req: &DenoiseStep, p
         Ok((z, out))
     }, &mut |(z, out): (usize, Vec<f32>)| {
         if z == nz / 2 {
-            crate::live::show("去噪：中间层", w, h, &out, &[]);
+            crate::live::show("Denoising: middle section", w, h, &out, &[]);
         }
         file.write_block(0, h, z, 1, &out)?;
         done += 1;
-        progress("去噪", done, nz);
+        progress(super::steps::DENOISE, done, nz);
         Ok(())
     })?;
     let path = file.finish()?;
     d.add_tomogram(Tomogram { path: path.clone(), kind: "denoised".into(), method: if mode == Mode::Frames { "n2n-halves" } else { "n2n-neighbours" }.into(), halves: None, ..full });
     d.save()?;
-    crate::compute::executed("自监督去噪", dev);
+    crate::compute::executed("Self-supervised denoising", dev);
     Ok(Made { paths: vec![path], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3 })
 }
 
@@ -551,7 +551,7 @@ pub struct TooSlow {
 
 impl std::fmt::Display for TooSlow {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "缺失楔补偿预计要 {:.0} 分钟，超出时限", self.projected_s / 60.0)
+        write!(f, "the missing-wedge step is projected to take {:.0} minutes, over the time limit", self.projected_s / 60.0)
     }
 }
 
@@ -572,7 +572,7 @@ fn single_config() -> crate::wedge::TrainConfig {
 
 pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progress: Progress) -> Result<Made> {
     let now = std::time::Instant::now();
-    let Some(a) = d.alignment.as_ref() else { bail!("先完成倾转对齐") };
+    let Some(a) = d.alignment.as_ref() else { bail!("finish the tilt alignment first") };
     let used: Vec<_> = a.views.iter().filter(|v| !v.excluded).map(|v| v.refined()).collect();
     let range = [used.iter().copied().fold(f64::INFINITY, f64::min) as f32, used.iter().copied().fold(f64::NEG_INFINITY, f64::max) as f32];
     let src = source(d, req.source.as_deref())?.clone();
@@ -589,10 +589,10 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
             }
         }
         if p.iteration > p.iterations {
-            progress("缺失楔补偿：应用", p.step, p.steps)
+            progress(&format!("{}: applying", super::steps::WEDGE), p.step, p.steps)
         } else {
             // Counted over all rounds, so the time left covers the whole training.
-            progress(&format!("缺失楔补偿：第 {}/{} 轮", p.iteration, p.iterations), (p.iteration.max(1) - 1) * p.steps + p.step, p.iterations * p.steps)
+            progress(&format!("{}: round {}/{}", super::steps::WEDGE, p.iteration, p.iterations), (p.iteration.max(1) - 1) * p.steps + p.step, p.iterations * p.steps)
         }
     };
     // With even/odd halves one network denoises and fills the wedge
@@ -609,7 +609,7 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
                 && (p - px).abs() <= 1e-5 * p.max(px).max(1.0);
             if shape != odd_shape || shape != [info.width, info.height, info.size_z]
                 || !same_pixel(odd_px) || !same_pixel(output::pixel_a(&raw)) {
-                bail!("两半体积与原始重构的尺寸或像素标定不一致，不能训练缺失楔补偿");
+                bail!("the half volumes differ from the original reconstruction in size or pixel calibration, so the missing wedge cannot be trained");
             }
             let tilts: Vec<f32> = used.iter().map(|&t| t as f32).collect();
             let cfg = req.cfg.clone().unwrap_or_else(halves_config);
@@ -628,14 +628,14 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
     }
     let (out, shape, px, method) = trained?;
     if CANCEL.load(Ordering::SeqCst) {
-        bail!("已取消");
+        bail!("Cancelled");
     }
-    crate::live::show_section("缺失楔补偿：中间层", &out, shape, shape[2] / 2, &[]);
+    crate::live::show_section("Missing wedge: middle section", &out, shape, shape[2] / 2, &[]);
     let path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_wedge", stem_suffix(&src.path, &d.stack)));
     output::write_mrc(&path, &out, shape, px, false)?;
     d.add_tomogram(Tomogram { path: path.clone(), kind: "wedge".into(), method: method.into(), halves: None, ..src });
     d.save()?;
-    crate::compute::executed("缺失楔学习与补全", dev);
+    crate::compute::executed("Missing wedge learning and filling", dev);
     Ok(Made { paths: vec![path], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3 })
 }
 
@@ -652,8 +652,8 @@ pub fn membranes_pass(dev: &burn::tensor::Device, d: &mut Dataset, source: Optio
         Some(p) => d.tomograms.iter().find(|t| t.path == p),
         None => d.tomograms.iter().rev().find(|t| t.kind != "even" && t.kind != "odd"),
     };
-    let Some(src) = src.cloned() else { bail!("先完成重构") };
-    let model = crate::membrane::model_path().ok_or_else(|| anyhow::anyhow!("先选择 MemBrain-seg 模型文件"))?;
+    let Some(src) = src.cloned() else { bail!("finish the reconstruction first") };
+    let model = crate::membrane::model_path().ok_or_else(|| anyhow::anyhow!("choose the MemBrain-seg model file first (tmv setup --membrane <file.ckpt>)"))?;
     let r = crate::membrane::segment_file_pass(dev, &model, &src.path, pass, progress)?;
     Ok(Made { paths: vec![r.labels], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3 })
 }
@@ -788,7 +788,7 @@ mod wedge_acceptance {
             let before = std::fs::read(&metadata).unwrap();
             let req = WedgeStep { source:None,cfg:Some(settings()),single:false,budget_s:None };
             let err = wedge(&burn::tensor::Device::flex(), &mut d, &req, &|_,_,_| {}).err().expect("incompatible half grid must fail");
-            assert!(err.to_string().contains("尺寸或像素标定不一致"),"{err:#}");
+            assert!(err.to_string().contains("differ from the original reconstruction"),"{err:#}");
             assert_eq!(d.tomograms.len(),1);
             assert_eq!(std::fs::read(metadata).unwrap(),before);
             assert!(!std::fs::read_dir(dir.path()).unwrap().any(|p|p.unwrap().file_name().to_string_lossy().contains("_wedge")));

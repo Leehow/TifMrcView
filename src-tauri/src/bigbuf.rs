@@ -94,7 +94,7 @@ fn mapped(len: usize) -> std::io::Result<(memmap2::MmapMut, Option<PathBuf>)> {
         sweep(&dir);
         // Room for it and a margin: a full system disk breaks everything else.
         if free_bytes(&dir).is_some_and(|f| f < bytes + (2 << 30)) {
-            last = std::io::Error::other(format!("{} 空间不够", dir.display()));
+            last = std::io::Error::other(format!("{} is out of space", dir.display()));
             continue;
         }
         let path = dir.join(format!(".tmv-scratch-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));

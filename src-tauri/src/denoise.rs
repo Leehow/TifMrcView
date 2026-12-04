@@ -216,7 +216,7 @@ pub fn preview(img: &Arc<OpenImage>, req: &PreviewReq) -> Result<Denoised> {
     let x1 = (rx + rw).ceil().clamp(0.0, w as f64) as usize;
     let y1 = (ry + rh).ceil().clamp(0.0, h as f64) as usize;
     if x1 <= x0 || y1 <= y0 {
-        bail!("区域在图像外");
+        bail!("Area is outside the image");
     }
     let (cw, ch) = ((x1 - x0).min(PREVIEW_MAX), (y1 - y0).min(PREVIEW_MAX));
     let (cx, cy) = (x0 + (x1 - x0 - cw) / 2, y0 + (y1 - y0 - ch) / 2);
@@ -242,7 +242,7 @@ fn uses_frames(img: &OpenImage, p: &Params) -> bool {
 pub fn frame_halves(img: &OpenImage, c: usize, t: usize) -> Result<[Vec<f32>; 2]> {
     let nz = img.info().size_z;
     if nz < 2 {
-        bail!("需要至少两帧");
+        bail!("At least two frames are needed");
     }
     let mut out = [Vec::new(), Vec::new()];
     for (k, half) in out.iter_mut().enumerate() {
@@ -294,7 +294,7 @@ fn run(img: &OpenImage, c: usize, z: usize, t: usize, p: &Params, rect: [usize; 
 /// the result and the backend that made it.
 pub fn filter(v: Vec<f32>, w: usize, h: usize, p: &Params, sigma: f32) -> Result<(Vec<f32>, &'static str)> {
     if p.method == Method::Nad3d {
-        bail!("NAD 3D 需要完整体数据，不能按二维图像调用");
+        bail!("NAD 3D needs a full volume and cannot be called on a 2D image");
     }
     let sigma = sigma.max(f32::MIN_POSITIVE);
     // Only NLM goes to the GPU: diffusion is a few cheap passes that run as
@@ -306,8 +306,8 @@ pub fn filter(v: Vec<f32>, w: usize, h: usize, p: &Params, sigma: f32) -> Result
         // "gpu" forces it.
         if let Some((dev, name)) = crate::ctf_gpu::device().filter(|(_, n)| p.device == "gpu" || *n != "Metal") {
             match crate::ctf_gpu::guarded(|| nlm_gpu_tiled(dev, &v, w, h, p, sigma)) {
-                Ok(out) => { crate::compute::report("二维 NLM 去噪", name, None); return Ok((out, name)); },
-                Err(e) => { eprintln!("denoise: GPU failed, using the CPU: {e:#}"); crate::compute::report("二维 NLM 去噪", "CPU", Some(format!("GPU 执行失败：{e:#}"))); },
+                Ok(out) => { crate::compute::report("2D NLM denoising", name, None); return Ok((out, name)); },
+                Err(e) => { eprintln!("denoise: GPU failed, using the CPU: {e:#}"); crate::compute::report("2D NLM denoising", "CPU", Some(format!("GPU run failed: {e:#}"))); },
             }
         }
     }
@@ -315,7 +315,7 @@ pub fn filter(v: Vec<f32>, w: usize, h: usize, p: &Params, sigma: f32) -> Result
         return learned(v, w, h, p);
     }
     #[cfg(feature="pro")]
-    crate::compute::cpu_stage("二维滤波", if p.device == "cpu" { "用户选择 CPU" } else if p.method == Method::Nlm { "自动模式在 Metal 使用 CPU NLM，避免张量调度与传输开销" } else { "轻量二维滤波由 CPU 并行执行，避免 GPU 调度开销" });
+    crate::compute::cpu_stage("2D filter", if p.device == "cpu" { "CPU chosen by the user" } else if p.method == Method::Nlm { "Auto mode uses CPU NLM on Metal to avoid tensor dispatch and transfer overhead" } else { "Light 2D filters run in parallel on the CPU to avoid GPU dispatch overhead" });
     let out = match p.method {
         Method::Learned => unreachable!(),
         Method::Gaussian => gaussian(&v, w, h, p.strength),
@@ -340,7 +340,7 @@ fn learned_bin() -> usize {
 fn learned(v: Vec<f32>, w: usize, h: usize, p: &Params) -> Result<(Vec<f32>, &'static str)> {
     #[cfg(feature = "pro")]
     {
-        let Some(m) = crate::denoise_learn::MODEL.lock().unwrap().clone() else { bail!("先训练自监督模型") };
+        let Some(m) = crate::denoise_learn::MODEL.lock().unwrap().clone() else { bail!("Train the self-supervised model first") };
         let (mut out, backend) = if p.device == "cpu" {
             (m.apply(&burn::tensor::Device::flex(), &v, w, h), "CPU")
         } else {
@@ -350,13 +350,13 @@ fn learned(v: Vec<f32>, w: usize, h: usize, p: &Params) -> Result<(Vec<f32>, &'s
         if k < 1.0 {
             out.par_iter_mut().zip(&v).for_each(|(o, &x)| *o = k * *o + (1.0 - k) * x);
         }
-        crate::compute::report("自监督图像去噪", backend, None);
+        crate::compute::report("Self-supervised image denoising", backend, None);
         Ok((out, backend))
     }
     #[cfg(not(feature = "pro"))]
     {
         let _ = (v, w, h, p);
-        bail!("自监督降噪只在 Pro 版里有")
+        bail!("Self-supervised denoising is only in TifMrcView Pro")
     }
 }
 
@@ -593,7 +593,7 @@ pub fn save(img: &Arc<OpenImage>, req: &SaveReq, progress: &(dyn Fn(usize, usize
         req.zs.clone()
     };
     if zs.iter().any(|&z| z >= info.size_z) {
-        bail!("层号超出范围");
+        bail!("Slice index out of range");
     }
     let tmp = format!("{}.part", req.path);
     let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
@@ -604,7 +604,7 @@ pub fn save(img: &Arc<OpenImage>, req: &SaveReq, progress: &(dyn Fn(usize, usize
         if CANCEL.load(Ordering::SeqCst) {
             drop(f);
             let _ = std::fs::remove_file(&tmp);
-            bail!("已取消");
+            bail!("Cancelled");
         }
         let (out, _, b) = run(img, req.c, z, req.t, &req.params, [0, 0, w, h])?;
         backend = b;

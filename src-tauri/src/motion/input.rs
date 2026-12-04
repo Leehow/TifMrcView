@@ -48,10 +48,10 @@ impl Movie {
             "auto" => info.size_z == 1 && info.size_t > 1,
             "t" => true,
             "z" => false,
-            _ => bail!("电影轴必须为 auto/z/t"),
+            _ => bail!("Movie axis must be auto/z/t"),
         };
         if c >= info.size_c || z >= info.size_z || t >= info.size_t {
-            bail!("电影通道/切片/时间索引无效");
+            bail!("Invalid movie channel/slice/time index");
         }
         Ok(Self::Image {
             img,
@@ -102,7 +102,7 @@ impl Movie {
                 t,
             } => {
                 if up != 1 {
-                    bail!("2× 渲染只适用于 EER");
+                    bail!("2x rendering applies to EER only");
                 }
                 let (w, h, n) = self.shape();
                 let mut out = vec![0.0; w * h];
@@ -231,7 +231,7 @@ impl Spool {
         }
         let bytes = crate::bigbuf::read_file(&self.dir.join(format!("frame-{i}.f32")))?;
         if bytes.len() != self.w * self.h * 4 {
-            bail!("电影缓存截断");
+            bail!("Movie cache is truncated");
         }
         Ok(Raw::F32(std::borrow::Cow::Owned(bytes
             .as_chunks::<4>()
@@ -260,7 +260,7 @@ impl Spool {
             1
         };
         if n < 2 {
-            bail!("电影至少需要两帧");
+            bail!("A movie needs at least two frames");
         }
         let group = if p.group == 0 {
             if matches!(movie, Movie::Eer(_)) {
@@ -272,17 +272,17 @@ impl Spool {
             p.group
         };
         if group > 256 || n.div_ceil(group) > 2048 {
-            bail!("分组过大或输出帧数过多");
+            bail!("Group size too large or too many output frames");
         }
         let (w, h) = (w * up, h * up);
         if w.saturating_mul(h) > 1 << 27 {
-            bail!("电影渲染尺寸过大");
+            bail!("Movie render size is too large");
         }
         let preview = p.preview_bin > 0;
         let bin = if preview { p.preview_bin } else { w.min(h).div_ceil(p.working_size).max(1) };
         let (ww, hh) = (w / bin, h / bin);
         if ww.min(hh) < 80 {
-            bail!("电影太小（至少 80 px）");
+            bail!("Movie is too small (at least 80 px)");
         }
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = parent.join(format!(
@@ -348,16 +348,16 @@ impl Spool {
                     .reduce(|| (true, true, 0.0), |a, b| (a.0 && b.0, a.1 && b.1, a.2.max(b.2))),
             };
             if !finite {
-                bail!("电影或 gain 含 NaN/Inf");
+                bail!("Movie or gain contains NaN/Inf");
             }
             // Kept as recorded; the gain is applied when read.
             let mut stored = (!preview).then(|| Stored::empty(frame.len(), whole, max, &mut spool.used));
             if matches!(stored, Some(Stored::Disk)) {
                 if !spool.dir.exists() {
-                    fs::create_dir(&spool.dir).context("无法创建电影临时目录")?;
+                    fs::create_dir(&spool.dir).context("Cannot create the movie temp folder")?;
                 }
                 let bytes: Vec<u8> = frame.par_chunks(4096).flat_map_iter(|v| v.iter().flat_map(|v| v.to_le_bytes())).collect();
-                crate::bigbuf::write_file(&spool.dir.join(format!("frame-{}.f32", spool.stored.len())), &bytes).context("写出电影临时帧")?;
+                crate::bigbuf::write_file(&spool.dir.join(format!("frame-{}.f32", spool.stored.len())), &bytes).context("Cannot write the movie temp frame")?;
             }
             check_ms += t_check.elapsed().as_secs_f64() * 1e3; let t_fused = std::time::Instant::now();
             // Rows of `bin` lines: stored, gained, added to the original and
@@ -444,7 +444,7 @@ impl Spool {
                     match up {
                         Ok(r) => spool.resident.push(r),
                         Err(e) => {
-                            eprintln!("电影帧常驻 GPU 失败，求和时再上传：{e:#}");
+                            eprintln!("Keeping movie frames on the GPU failed; will upload at sum time: {e:#}");
                             spool.resident.clear();
                             card = None;
                         }
@@ -459,7 +459,7 @@ impl Spool {
                 spool
                     .times
                     .push(2.0 * (start as f64 + count as f64 / 2.0) / n as f64 - 1.0);
-                progress("读取分组", spool.len(), total);
+                progress("Reading groups", spool.len(), total);
                 continue;
             }
             spool.frames.push(work);
@@ -468,10 +468,10 @@ impl Spool {
             spool
                 .times
                 .push(2.0 * (start as f64 + count as f64 / 2.0) / n as f64 - 1.0);
-            progress("读取分组", spool.len(), total);
+            progress("Reading groups", spool.len(), total);
         }
         if spool.len() < 2 {
-            bail!("分组后至少需要两帧");
+            bail!("At least two frames are needed after grouping");
         }
         if !preview {
             spool.gain = gain;
@@ -532,11 +532,11 @@ fn read_gain(path: &str, p: &Params, w: usize, h: usize, up: usize) -> Result<Ve
         || w / gw != h / gh
         || ![1, 2].contains(&(w / gw))
     {
-        bail!("gain 尺寸与电影不匹配");
+        bail!("Gain size does not match the movie");
     }
     let scale = w / gw;
     if scale == 2 && up != 2 {
-        bail!("gain 必须匹配原始像素尺寸");
+        bail!("Gain must match the original pixel size");
     }
     let mut out = vec![0.0; w * h];
     out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
@@ -559,7 +559,7 @@ fn read_gain(path: &str, p: &Params, w: usize, h: usize, up: usize) -> Result<Ve
         }
     });
     if out.iter().any(|v| !v.is_finite() || *v < 0.0) {
-        bail!("gain 必须为有限非负值");
+        bail!("Gain must be finite and non-negative");
     }
     Ok(out)
 }

@@ -22,13 +22,13 @@ pub(super) fn select(
         LazyLock::new(|| Mutex::new(HashMap::new()));
     let report = |gpu, reason: String| {
         crate::compute::report(
-            "电影预览运动后端选择",
+            "Movie preview motion backend choice",
             if gpu { "GPU + CPU" } else { "CPU" },
             Some(reason),
         )
     };
     if backend == "cpu" {
-        report(false, "指定 CPU 后端".into());
+        report(false, "CPU backend requested".into());
         return movie_planes_on(frames, w, h, progress, false);
     }
     let Some((dev, _)) = crate::ctf_gpu::device() else {
@@ -43,7 +43,7 @@ pub(super) fn select(
         // Do not hide an explicit GPU failure behind an apparently successful
         // CPU execution. The existing preview caller handles NoSignal itself.
         let out = run_gpu()?;
-        report(true, "指定 GPU：帧与频谱驻留".into());
+        report(true, "GPU requested: frames and spectra kept resident".into());
         return Ok(out);
     }
     let key = (w, h, frames.len());
@@ -60,15 +60,15 @@ pub(super) fn select(
             }
             Err(e) if cancelled() => return Err(e),
             Err(e) => {
-                report(false, format!("GPU 驻留执行失败，回退 CPU：{e:#}"));
+                report(false, format!("GPU-resident run failed, falling back to CPU: {e:#}"));
                 return movie_planes_on(frames, w, h, progress, false);
             }
         }
     }
     crate::compute::report(
-        "电影预览后端校准",
+        "Movie preview backend calibration",
         "GPU + CPU",
-        Some("首次按当前尺寸和帧数测完整求解；后续电影复用选择，初始化另计".into()),
+        Some("First run times a full solve at the current size and frame count; later movies reuse the choice; initialisation is counted separately".into()),
     );
     let start = std::time::Instant::now();
     let cpu = movie_planes_on(frames, w, h, progress, false)?;
@@ -87,7 +87,7 @@ pub(super) fn select(
         Err(e) => {
             // Remembered like a slower GPU: otherwise every later movie
             // would pay the CPU solve and the failed GPU attempt again.
-            let reason = format!("GPU 驻留校准未通过，使用 CPU：{e:#}");
+            let reason = format!("GPU-resident calibration failed, using CPU: {e:#}");
             CHOICE.lock().unwrap().insert(key, (false, reason.clone()));
             report(false, reason);
             return Ok(cpu);
@@ -112,9 +112,9 @@ pub(super) fn select(
     let valid = error < 0.05 && cc_error < 0.01;
     let use_gpu = valid && gpu_ms < cpu_ms;
     let reason = if valid {
-        format!("{}×{}、{}帧完整求解校准（含传输/同步）：CPU {cpu_ms:.1} ms，驻留 GPU {gpu_ms:.1} ms；选择{}",w,h,frames.len(),if use_gpu {"GPU"}else{"CPU"})
+        format!("{}×{}, {} frames, full-solve calibration (incl. transfer/sync): CPU {cpu_ms:.1} ms, resident GPU {gpu_ms:.1} ms; chose {}",w,h,frames.len(),if use_gpu {"GPU"}else{"CPU"})
     } else {
-        format!("GPU 驻留数值校准未通过（位移差 {error:.5} 求解像素、CC差 {cc_error:.5}），选择 CPU")
+        format!("GPU-resident numeric calibration failed (shift difference {error:.5} solve pixels, CC difference {cc_error:.5}), chose CPU")
     };
     CHOICE
         .lock()
@@ -208,7 +208,7 @@ fn spectra(
     .collect::<Vec<_>>();
     anyhow::ensure!(
         energy.iter().all(|e| e.is_finite()),
-        "GPU 电影频谱包含非有限能量"
+        "GPU movie spectra contain non-finite energy"
     );
     Ok(Spectra { re, im, energy })
 }
@@ -246,7 +246,7 @@ fn movie_planes_in(
     let start = std::time::Instant::now();
     anyhow::ensure!(
         frames.len() >= 2 && frames.iter().all(|f| f.len() == w * h),
-        "电影尺寸不一致"
+        "Movie frame sizes differ"
     );
     crate::motion::check_cancel()?;
     let g = Geom::new([0, 0, w, h], 1024, w, h)?;
@@ -254,7 +254,7 @@ fn movie_planes_in(
     let input_len = k
         .checked_mul(w)
         .and_then(|n| n.checked_mul(h))
-        .ok_or_else(|| anyhow::anyhow!("电影批次溢出"))?;
+        .ok_or_else(|| anyhow::anyhow!("Movie batch size overflow"))?;
     // Frames stay on the device in chunks of at most 1<<27 values (eight
     // 4096² frames): one buffer per chunk, so no single allocation or gather
     // outgrows what every backend accepts. A whole movie used to have to fit
@@ -262,13 +262,13 @@ fn movie_planes_in(
     let per = (cap / (w * h)).max(1);
     anyhow::ensure!(
         w * h <= 1 << 27 && k * g.m * g.m <= 1 << 25,
-        "电影超过 GPU 驻留批次预算"
+        "Movie exceeds the GPU-resident batch budget"
     );
     // The low-signal retry can double the working side. Budget for it too.
     let max_n = (1usize << w.min(h).ilog2()).min(1024);
     anyhow::ensure!(
         k * (max_n / 2) * (max_n / 2) <= 1 << 25,
-        "低信号重试超过 GPU 频谱预算"
+        "Low-signal retry exceeds the GPU spectrum budget"
     );
     let estimated = (input_len as u64
         + (k * max_n * max_n) as u64 * 10
@@ -276,7 +276,7 @@ fn movie_planes_in(
         * 4;
     anyhow::ensure!(
         estimated <= crate::resources::gpu_available_bytes() / 2,
-        "GPU 驻留工作区约需 {} MiB，当前预算不足",
+        "GPU-resident workspace needs about {} MiB, over the current budget",
         estimated / (1 << 20)
     );
     let client = crate::motion::sum_gpu::client_of(dev)?;
@@ -298,7 +298,7 @@ fn movie_planes_in(
     let get = |g: &Geom, offsets: &[[isize; 2]], filter: &[f32]| -> Result<Spectra> {
         crate::motion::check_cancel()?;
         if CANCEL.load(Ordering::SeqCst) {
-            bail!("已取消");
+            bail!("Cancelled");
         }
         let mut parts = input
             .iter()
@@ -399,10 +399,10 @@ fn movie_planes_in(
         }
     }
     crate::compute::report(
-        "电影预览驻留运动求解",
+        "Movie preview resident motion solve",
         "GPU + CPU",
         Some(
-            "GPU 批量取窗、加窗、FFT、常驻频谱与迭代求解；CPU 小量峰值、收敛判断与数值校准".into(),
+            "GPU batched windowing, FFT, resident spectra and iterative solve; CPU small peak and convergence checks and numeric calibration".into(),
         ),
     );
     Ok(Aligned {

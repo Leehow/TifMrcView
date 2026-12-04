@@ -597,8 +597,8 @@ fn auto_slice_and_view_projects_are_z_stacks() {
     assert_eq!(item(&i, "Auto Slice & View 项目", "项目名称").as_deref(), Some("worm"));
     assert_eq!(item(&i, "Auto Slice & View 项目", "切片数（项目记录）").as_deref(), Some("3"));
     assert_eq!(item(&i, "Auto Slice & View 项目", "实测切片厚度").as_deref(), Some("10 nm ± 1 nm（2 片的平均）"));
-    assert_eq!(item(&i, "图像序列", "文件数").as_deref(), Some("3"));
-    assert!(item(&i, "图像序列", "Z 间距").unwrap().starts_with("10 nm"));
+    assert_eq!(item(&i, "Image sequence", "File count").as_deref(), Some("3"));
+    assert!(item(&i, "Image sequence", "Z spacing").unwrap().starts_with("10 nm"));
     assert_eq!(i.series.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["SEM Image", "SEM Image 2"]);
     assert_eq!(page(&*src, 2)[5], 5.0);
     assert!(i.folder.as_deref().unwrap().ends_with("Images/SEM Image"));
@@ -616,7 +616,7 @@ fn auto_slice_and_view_projects_are_z_stacks() {
     // The log images are not part of any project stack: a plain sequence.
     let logs = open(&p.registry, &tmp.path().join("LogImages"));
     assert_eq!(logs.info().size_z, 4);
-    assert!(logs.info().format.starts_with("图像序列"), "{}", logs.info().format);
+    assert!(logs.info().format.starts_with("Image sequence"), "{}", logs.info().format);
 }
 
 /// An MRC with an FEI2 extended header, `n` 2×2 i16 sections tilted by

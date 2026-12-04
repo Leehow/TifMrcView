@@ -139,7 +139,7 @@
       $("al-status").textContent = `${res.zs.length} 层 · ${res.bin > 1 ? `缩小 ${res.bin}× 后用 ${res.n}²` : `用中间 ${res.n}²（原分辨率）`} · ${(res.ms / 1000).toFixed(1)} s`;
       show();
     } catch (e) {
-      $("al-status").textContent = String(e).includes("已取消") ? "已取消" : "失败：" + e;
+      $("al-status").textContent = /Cancelled|已取消/.test(String(e)) ? "已取消" : "失败：" + e;
     }
   }
 
@@ -267,7 +267,7 @@
       $("al-saved-name").textContent = path.split(/[\\/]/).pop();
       $("al-saved").hidden = false;
     } catch (e) {
-      $("al-status").textContent = String(e).includes("已取消") ? "已取消" : "保存失败：" + e;
+      $("al-status").textContent = /Cancelled|已取消/.test(String(e)) ? "已取消" : "保存失败：" + e;
     }
   }
 
