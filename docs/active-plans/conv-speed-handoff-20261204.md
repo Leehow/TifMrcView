@@ -94,6 +94,26 @@ CPU 只跑单元测试。
     速度大概就回来了。
   - 如果训练还是坏的，就是内核的问题。
 
+**新线索（87c6726 + `TMV_CONV_KERNELS=1` 的 `conv_check`，r4/cc_k1.txt）**：
+
+- 强制 `wgrad=kernel` 时，slope 1 只有 down0.c1（`8x1x48³>16 k3`，输入通道 1，走
+  `tmv_wgrad_1`）是错的，wgrad 偏 1.6。其余 17 层（走 `tmv_wgrad_4`，以及 head 那层
+  co=1 也走 `tmv_wgrad_1`）误差都在 1e-6 到 3e-5。
+- 但同一个文件里，`pick` 计时时 kernel 在这一层**没有**被剔除（stderr 没有 kernel 的
+  left out 行），picked 列表里这一层还选了 kernel。也就是说，同样的输入，pick 里的
+  结果和参考一致，强制跑一次却错。
+- 两者的区别：pick 在每次计时前后都 `B::sync(device)`，比对时读回数值；强制和训练时
+  没有同步，结果直接交给下一个 Burn 操作（`float_sum_dim`）。所以最像的解释是：
+  **内核还没写完，下一个操作就读了它的输出**。也就是说，我们 launch 的内核没有被正确
+  排进 Burn 和 CubeCL 的依赖顺序里，比如流不同，或者 handle 记的是创建它的流。
+  down0.c1 那层的内核最慢（每个线程要循环 48×48），所以最容易暴露出来。逐元素内核在
+  `checked` 里也是先同步再比，同样查不出这种错。
+- 这也能解释 5ce2c53 的现象：自检全过，训练却坏了。
+- 验证方法：强制 kernel，在 `kernel_weight_grad` 返回前加一次 `Cube::sync`，看
+  down0.c1 是否变对。如果变对，就要找到不用全局同步也能让依赖正确的办法，例如照 Burn
+  自己的内核写法 launch，或者用 `TensorArg`。另外，`pick` 的比对应该改成不同步时的
+  结果，否则发现不了这类错。
+
 读代码时注意到、但还没证实的几个疑点（`mod cube` 里的 `buffer()`、`grid()`、各 `launch`）：
 
 1. `buffer()` 用 `BufferArg::from_raw_parts(handle, len)`，但 CubeCL 0.11.3 在
