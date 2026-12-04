@@ -19,6 +19,9 @@
 //!   TMV_D1_PROBE 100 every so many steps, the share of the loss's gradient
 //!                    that lies in the wedge of the network's input (0: off)
 //!   TMV_D1_OUT       directory for volumes, XZ sections and d1.jsonl
+//!   TMV_D1_MAP 0     side of the boxes of the check by place
+//!                    (`wedge::trust_map`; 0: off): map_median, and per class
+//!                    of phantom_shapes <class>_map
 //!   TMV_D1_HOLD      "LO,HI": tilts in that range (degrees) are left out of
 //!                    the tomograms and scored against (phantom default 42,60)
 //! phantom:   TMV_D1_PHANTOM_N 64 (a power of two), TMV_D1_NOISE 1.0 (× the
@@ -298,6 +301,17 @@ fn main() -> Result<()> {
             m.extend([("train_s".to_string(), r.fit.seconds), ("step_s".to_string(), r.fit.step_s), ("loss".to_string(), r.fit.loss as f64)]);
             if !r.fit.wedge_share.is_empty() {
                 m.push(("wedge_share".to_string(), r.fit.wedge_share.iter().map(|s| s.1 as f64).sum::<f64>() / r.fit.wedge_share.len() as f64));
+            }
+            let map_side: usize = env("TMV_D1_MAP", 0);
+            if map_side > 0 {
+                let t1 = Instant::now();
+                if let Some((map, per)) = wedge_d1::map_by_class(&dev, &r.fit.net, &d.halves[0], &d.halves[1], d.dims, &d.tilts, map_side, &d.classes)? {
+                    let mut v: Vec<f32> = map.corr.iter().copied().filter(|c| c.is_finite()).collect();
+                    v.sort_by(f32::total_cmp);
+                    m.push(("map_median".to_string(), v.get(v.len() / 2).map_or(f64::NAN, |&c| c as f64)));
+                    m.extend(per.into_iter().map(|(name, c)| (format!("{name}_map"), c)));
+                    m.push(("map_s".to_string(), t1.elapsed().as_secs_f64()));
+                }
             }
             println!("{} seed {seed}: {}", mode.name(), show(&m));
             if score.is_some() {

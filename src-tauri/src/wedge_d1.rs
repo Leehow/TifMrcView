@@ -464,6 +464,34 @@ pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f
     Ok(Output { fit, halves, mean })
 }
 
+/// The check by place (`wedge::trust_map`) of a trained network on the
+/// half tomograms, in boxes of side `side`, and per class of
+/// `phantom_shapes` the mean over boxes weighted by how many of the class's
+/// voxels each holds (NaN for a class in no box): does the map score the
+/// objects the filling gets wrong (sheets, rods made round) lower?
+pub fn map_by_class(dev: &Device, net: &Net, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], side: usize, classes: &[Class]) -> Result<Option<(wedge::TrustMap, Vec<(&'static str, f64)>)>> {
+    let ((m0, s0), (m1, s1)) = (wedge::stats(even), wedge::stats(odd));
+    let (mean, std) = (0.5 * (m0 + m1), 0.5 * (s0 + s1));
+    let vol = |v: &[f32]| Vol { n: dims, v: v.par_iter().map(|&x| if x.is_finite() { (x - mean) / std } else { 0.0 }).collect() };
+    let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+    let g = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
+    let Some(map) = wedge::trust_map(dev, net, &vol(even), &vol(odd), &g, tilts, side, &[])? else { return Ok(None) };
+    let [bx, by, bz] = map.boxes;
+    let per = classes.iter().map(|c| {
+        let (mut sum, mut weight) = (0f64, 0f64);
+        for k in 0..bx * by * bz {
+            let (x0, y0, z0) = (map.offset[0] + (k % bx) * side, map.offset[1] + (k / bx % by) * side, map.offset[2] + k / (bx * by) * side);
+            let count = (z0..z0 + side).flat_map(|z| (y0..y0 + side).flat_map(move |y| (x0..x0 + side).map(move |x| (z * dims[1] + y) * dims[0] + x))).filter(|&i| c.mask[i]).count() as f64;
+            if count > 0.0 && map.corr[k].is_finite() {
+                sum += count * map.corr[k] as f64;
+                weight += count;
+            }
+        }
+        (c.name, if weight > 0.0 { sum / weight } else { f64::NAN })
+    }).collect();
+    Ok(Some((map, per)))
+}
+
 // ---- Measures ----
 
 /// Bands (cycles/voxel) of `wedge_power`.
