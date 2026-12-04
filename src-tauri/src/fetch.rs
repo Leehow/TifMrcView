@@ -26,12 +26,12 @@ pub async fn to_file(
         .read_timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| err(&e))?;
-    let mut last_err = String::from("没有下载地址");
+    let mut last_err = String::from("No download address");
     for url in urls {
         let attempt = async {
             let mut resp = client.get(url).send().await.map_err(|e| err(&e))?;
             if !resp.status().is_success() {
-                return Err(format!("服务器返回 {}", resp.status().as_u16()));
+                return Err(format!("Server returned {}", resp.status().as_u16()));
             }
             let total = resp.content_length().unwrap_or(size);
             let mut file = std::io::BufWriter::new(std::fs::File::create(&part).map_err(|e| err(&e))?);
@@ -43,7 +43,7 @@ pub async fn to_file(
                 hash.update(&chunk);
                 done += chunk.len() as u64;
                 if done > size {
-                    return Err("下载的文件比预期大".into());
+                    return Err("The downloaded file is larger than expected".into());
                 }
                 if done - shown > 1 << 20 || done == total {
                     shown = done;
@@ -53,7 +53,7 @@ pub async fn to_file(
             file.flush().map_err(|e| err(&e))?;
             drop(file);
             if done != size || format!("{:x}", hash.finalize()) != sha256 {
-                return Err("下载的文件不完整或已损坏，请重试".into());
+                return Err("The downloaded file is incomplete or corrupt, please retry".into());
             }
             std::fs::rename(&part, dest).map_err(|e| err(&e))
         };

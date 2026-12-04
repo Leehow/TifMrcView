@@ -459,7 +459,7 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
     let (sizes_a, size_of) = sizes(&diameters);
 
     // The examples' pictures, one tomogram in memory at a time.
-    progress("取出例子", 0, k);
+    progress("extracting examples", 0, k);
     let mut pictures: Vec<Vec<f32>> = vec![];
     // Each from the flattened tomogram it is searched in: `KEPT`³ with the
     // circle `SPAN` voxels across.
@@ -472,8 +472,8 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
         }
         let g = &home.as_ref().unwrap().1;
         let p = sampled(&g.v, g.dims, g.from_raw(e.at), KEPT, diameters[i] / SPAN / g.voxel_a);
-        pictures.push(p.with_context(|| format!("第 {} 个圈大半在断层图外面，请圈在图里面", i + 1))?);
-        progress("取出例子", i + 1, k);
+        pictures.push(p.with_context(|| format!("circle {} is mostly outside the tomogram: draw it inside the tomogram", i + 1))?);
+        progress("extracting examples", i + 1, k);
     }
     drop(home);
     // The picture of example `e` on a grid of `voxel` Å for things `size` Å
@@ -499,7 +499,7 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
             let to_raw = (g.to_raw([1.0, 0.0, 0.0])[0] - g.to_raw([0.0; 3])[0]).abs();
             for e in 0..k {
                 check_cancel()?;
-                let stage = format!("找像例子的 {}/{}", done + 1, total);
+                let stage = format!("finding things like the examples {}/{}", done + 1, total);
                 let picture = scaled(e, *size, g.voxel_a);
                 // Searched for already when the size was measured (`tightened`)?
                 let found = match probes.iter().position(|p| (p.source, p.size, p.example) == (i, z, e) && p.found.dims == g.dims) {
@@ -567,7 +567,7 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
             }
             drop(founds);
             // What chance scores on this grid, with a picture of this size.
-            let stage = format!("找像例子的 {}/{}（对照）", done + 1, total);
+            let stage = format!("finding things like the examples {}/{} (control)", done + 1, total);
             let e = size_of.iter().position(|x| *x == z).unwrap_or(0);
             let control = chance(dev, &g.v, g.dims, &g.mask, &scaled(e, *size, g.voxel_a), N, radius, s.tilts, turns, &|a, b| progress(&stage, a, b))?;
             done += 1;
@@ -611,16 +611,16 @@ pub fn find(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example]
 /// `Place::turn` indexes everywhere else).
 fn find_at(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example], turns: &[Mat], progress: Progress) -> Result<Circled> {
     if sources.is_empty() {
-        bail!("没有断层图");
+        bail!("no tomogram");
     }
     if examples.is_empty() {
-        bail!("请先涂（或圈）出 2 到 3 个要找的东西作例子");
+        bail!("first paint (or circle) 2 to 3 of the things to find as examples");
     }
     if let Some(e) = examples.iter().find(|e| e.source >= sources.len()) {
-        bail!("圈所在的断层图（第 {} 张）不在要找的断层图里", e.source + 1);
+        bail!("the tomogram of the circle (number {}) is not among the tomograms to search", e.source + 1);
     }
     if examples.iter().any(|e| 2.0 * e.radius < SMALLEST) {
-        bail!("有一个例子太小了，请把要找的东西整个涂满（或圈进去）");
+        bail!("one example is too small: paint (or circle) the whole of the thing to find");
     }
     let k = examples.len();
     let raw_px: Vec<f64> = sources.iter().map(|s| pixel_of(&s.path)).collect::<Result<_>>()?;
@@ -650,7 +650,7 @@ fn find_at(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example],
             check_cancel()?;
             let wider: Vec<Example> = examples.iter().map(|e| Example { radius: e.radius * by, ..*e }).collect();
             // Said first, so the count that follows reads as the count of this second search.
-            let label = |s: &str, a: usize, b: usize| progress(&format!("按圈认不出来，连周围 {by} 倍再找一遍：{s}"), a, b);
+            let label = |s: &str, a: usize, b: usize| progress(&format!("not recognised from the circles alone, searching again with {by}x the surroundings: {s}"), a, b);
             match first_pass(dev, sources, &wider, &raw_px, turns, by, vec![], &label) {
                 Ok(p) => {
                     eprintln!("sta: left out, the worst example ranks {:.3} as circled and {:.3} with {by} times the circle", plain, p.worst());
@@ -734,7 +734,7 @@ fn on_grids(sources: &[Source], examples: &[Example], raw_px: &[f64], all: &[See
             template = cube(&v, dims, on_grid(examples[first].at));
         }
     }
-    let template = template.context("圈的例子太靠近断层图的边了，请圈一个离边远一些的")?;
+    let template = template.context("a circled example is too close to the edge of the tomogram: circle one farther from the edge")?;
     places.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
     let mine: Vec<usize> = (0..places.len()).filter(|i| places[*i].1).collect();
     Ok((places.into_iter().map(|p| p.0).collect(), mine, voxel_a, template))
@@ -747,16 +747,16 @@ fn on_grids(sources: &[Source], examples: &[Example], raw_px: &[f64], all: &[See
 /// (`project::run_places`). The circles are taken as drawn.
 pub fn given(sources: &[Source], examples: &[Example]) -> Result<Circled> {
     if sources.is_empty() {
-        bail!("没有断层图");
+        bail!("no tomogram");
     }
     if let Some(e) = examples.iter().find(|e| e.source >= sources.len()) {
-        bail!("圈所在的断层图（第 {} 张）不在要找的断层图里", e.source + 1);
+        bail!("the tomogram of the circle (number {}) is not among the tomograms to search", e.source + 1);
     }
     if examples.iter().any(|e| 2.0 * e.radius < SMALLEST) {
-        bail!("有一个例子太小了，请把要找的东西整个涂满（或圈进去）");
+        bail!("one example is too small: paint (or circle) the whole of the thing to find");
     }
     if examples.len() < FEWEST_CIRCLED {
-        bail!("只标了 {} 个例子，太少了：只平均涂（圈）的这些，至少要 {FEWEST_CIRCLED} 个", examples.len());
+        bail!("only {} examples marked, too few: averaging just the painted (circled) ones needs at least {FEWEST_CIRCLED}", examples.len());
     }
     let k = examples.len();
     let raw_px: Vec<f64> = sources.iter().map(|s| pixel_of(&s.path)).collect::<Result<_>>()?;
@@ -769,7 +769,7 @@ pub fn given(sources: &[Source], examples: &[Example]) -> Result<Circled> {
     let all: Vec<Seen> = examples.iter().enumerate().map(|(e, x)| Seen { source: x.source, at: x.at, radius: x.radius, score: 1.0, turn: upright, like: 0, size: size_of[e], key: usize::MAX }).collect();
     let (places, mine, voxel_a, template) = on_grids(sources, examples, &raw_px, &all, 0, diameter_a)?;
     if places.len() < FEWEST_CIRCLED {
-        bail!("圈的东西里只有 {} 个离断层图的边够远，太少了（至少要 {FEWEST_CIRCLED} 个）", places.len());
+        bail!("only {} of the circled things are far enough from the edge of the tomogram, too few (at least {FEWEST_CIRCLED} needed)", places.len());
     }
     let found = Found { places, limit: Some(1.0), noise: None, voxel_a, searched: "raw".to_string(), search_voxel_a: None, frames: vec![super::IDENTITY], sizes_a, alike: None, wide: 1.0, drawn_a: vec![] };
     Ok(Circled { found, template, diameter_a, mine, first: 0, by_others: vec![None; k], told: None, wide: 1.0 })
@@ -809,7 +809,7 @@ fn tightened(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example
         let Some(e) = (0..examples.len()).find(|i| size_of[*i] == z && !examples[*i].painted) else { continue };
         let x = examples[e];
         let s = &sources[x.source];
-        let stage = format!("量大小 {}/{}", z + 1, sizes_a.len());
+        let stage = format!("measuring size {}/{}", z + 1, sizes_a.len());
         // The best places of the first example's picture in its own tomogram,
         // on the grid the cubes are cut on.
         let px = raw_px[x.source];
@@ -900,7 +900,7 @@ fn told(
                 continue;
             }
             check_cancel()?;
-            progress("看找到的和例子差在哪", i, sources.len());
+            progress("checking how the found ones differ from the examples", i, sources.len());
             let g = Grid::of(s, *size)?;
             let step = size / ACROSS / g.voxel_a;
             for j in here {
@@ -928,14 +928,14 @@ fn told(
             let radius = (0.5 * size / g.voxel_a).min(N as f64 / 2.0 - 2.0);
             let to_raw = (g.to_raw([1.0, 0.0, 0.0])[0] - g.to_raw([0.0; 3])[0]).abs();
             let template = rescale_cube(&t.template, N, size / ACROSS, N, g.voxel_a);
-            let stage = format!("按例子独有的再找 {}/{}", done + 1, total);
+            let stage = format!("searching again by what is unique to the examples {}/{}", done + 1, total);
             let found = super::search_gpu::search(dev, &g.v, g.dims, &template, N, radius, s.tilts, turns, Some(&g.mask), &|a, b| progress(&stage, a, b))?;
             done += 1;
             for p in peaks(&found, 1.8 * radius, MOST) {
                 seen.push(Seen { source: i, at: g.to_raw(p.pos.map(|x| x as f64)), radius: radius * to_raw, score: p.score, turn: p.turn, like: first, size: z, key: usize::MAX });
             }
             drop(found);
-            let stage = format!("按例子独有的再找 {}/{}（对照）", done + 1, total);
+            let stage = format!("searching again by what is unique to the examples {}/{} (control)", done + 1, total);
             by_chance.extend(chance(dev, &g.v, g.dims, &g.mask, &template, N, radius, s.tilts, turns, &|a, b| progress(&stage, a, b))?);
             done += 1;
         }
@@ -1036,7 +1036,7 @@ mod tests {
         assert!(c.found.places.iter().all(|p| c.found.turn_of(p, &turns).is_some_and(|r| turns.iter().all(|t| distance(t, &crate::sta::IDENTITY) >= distance(&r, &crate::sta::IDENTITY)))));
         // Too few to average.
         let err = given(&sources, &examples[..3]).err().unwrap().to_string();
-        assert!(err.contains("至少要 4 个"), "{err}");
+        assert!(err.contains("at least 4"), "{err}");
         assert!(given(&sources, &[at(30.0, 30.0), at(60.0, 30.0), at(30.0, 60.0), at(4.0, 48.0)]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

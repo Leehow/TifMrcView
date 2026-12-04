@@ -44,10 +44,10 @@ pub type Live<'a> = &'a (dyn Fn(&[f32]) + Sync);
 impl Set<'_> {
     pub(super) fn check(&self) -> Result<()> {
         if self.particles.len() < 4 {
-            bail!("颗粒太少，无法平均");
+            bail!("too few particles to average");
         }
         if self.particles.len() != self.wedge_of.len() || self.wedge_of.iter().any(|w| *w >= self.wedges.len()) {
-            bail!("颗粒和缺失楔数目不一致");
+            bail!("the number of particles and missing wedges differ");
         }
         Ok(())
     }
@@ -161,7 +161,7 @@ pub fn first_model_on(dev: Option<&Device>, set: &Set, seed: u64, progress: Prog
         let prepared: Vec<_> = (0..m).into_par_iter().map(|i| engine.prepare(&set.particles[i], set.wedge(i))).collect();
         let turn = random_rotation(&mut rng);
         let turned: Vec<Mat> = rotations.iter().map(|r| mul(r, &turn)).collect();
-        let stage = format!("起始模型 第 {}/{} 轮", round + 1, ROUNDS);
+        let stage = format!("starting model round {}/{}", round + 1, ROUNDS);
         poses = global_on(dev, &engine, &prepared, &model, &turned, set.shift(), &|a, b| progress(&stage, a, b))?;
         let average = set.average(&poses, |_| true).finish();
         model = centre(set, &mut poses, average);
@@ -204,7 +204,7 @@ pub fn settled_on(dev: Option<&Device>, set: &Set, model: &[f32], seed: u64, pro
         let prepared: Vec<_> = (0..m).into_par_iter().map(|i| engine.prepare(&set.particles[i], set.wedge(i))).collect();
         let turn = random_rotation(&mut rng);
         let turned: Vec<Mat> = rotations.iter().map(|r| mul(r, &turn)).collect();
-        let stage = format!("定朝向 第 {}/{} 轮", round + 1, SETTLE_ROUNDS);
+        let stage = format!("settling orientations round {}/{}", round + 1, SETTLE_ROUNDS);
         poses = global_on(dev, &engine, &prepared, &model, &turned, set.shift(), &|a, b| progress(&stage, a, b))?;
         let average = set.average(&poses, |_| true).finish();
         model = centre(set, &mut poses, average);
@@ -253,7 +253,7 @@ pub fn classes_on(dev: Option<&Device>, set: &Set, k: usize, seed: u64, progress
         let turned: Vec<Mat> = rotations.iter().map(|r| mul(r, &turn)).collect();
         let mut best = vec![Pose { r: IDENTITY, t: [0.0; 3], score: f32::MIN }; m];
         for (c, model) in models.iter().enumerate() {
-            let stage = format!("分类 第 {}/{} 轮", round + 1, CLASS_ROUNDS);
+            let stage = format!("classify round {}/{}", round + 1, CLASS_ROUNDS);
             let found = global_on(dev, &engine, &prepared, model, &turned, set.shift(), &|a, b| progress(&stage, c * b + a, k * b))?;
             for i in 0..m {
                 if found[i].score > best[i].score {
@@ -333,7 +333,7 @@ pub fn first_model_known(set: &Set, axes: &[[f64; 3]], both: bool, seed: u64, pr
         let offset = spin(STEP * rng.unit());
         let reference = engine.reference(&model);
         let done = std::sync::atomic::AtomicUsize::new(0);
-        let stage = format!("起始模型 第 {}/{} 轮", round + 1, KNOWN_ROUNDS);
+        let stage = format!("starting model round {}/{}", round + 1, KNOWN_ROUNDS);
         poses = (0..m)
             .into_par_iter()
             .map(|i| {
@@ -403,7 +403,7 @@ pub fn in_layer(set: &Set, band: f64, slide: usize, start: Option<&[(f64, [f64; 
             })
             .collect();
         let done = std::sync::atomic::AtomicUsize::new(0);
-        let stage = format!("起始模型 第 {}/{} 轮", round + 1, rounds);
+        let stage = format!("starting model round {}/{}", round + 1, rounds);
         poses = (0..m)
             .into_par_iter()
             .map(|i| {
@@ -637,11 +637,11 @@ fn align_ranges(
     let m = set.particles.len();
     if let Some(h) = half_of {
         if h.len() != m {
-            bail!("颗粒和半集标记数目不一致");
+            bail!("the number of particles and half-set marks differ");
         }
         let n0 = h.iter().filter(|&&v| (v & 1) == 0).count();
         if n0 < 2 || m - n0 < 2 {
-            bail!("半集里的颗粒太少，无法做独立半图校验");
+            bail!("too few particles in a half set for the independent half-map check");
         }
     }
     let half_idx = |i: usize| half_of.map_or(i % 2, |h| (h[i] & 1) as usize);
@@ -663,7 +663,7 @@ fn align_ranges(
         let steps = local(*range, 2);
         let against = [engine.reference(&refs[0]), engine.reference(&refs[1])];
         let done = std::sync::atomic::AtomicUsize::new(0);
-        let stage = format!("对齐 第 {}/{} 轮", round + 1, ranges.len());
+        let stage = format!("align round {}/{}", round + 1, ranges.len());
         let on_device = dev.filter(|_| LOCAL_ON_DEVICE).and_then(|dev| match crate::ctf_gpu::guarded(|| local_on(dev, set, &engine, &against, &poses, half_of, &steps, &|n| progress(&stage, n, m))) {
             Ok(Ok(found)) => Some(found),
             Ok(Err(e)) | Err(e) => {

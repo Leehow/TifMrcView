@@ -140,8 +140,8 @@ pub fn load(out: &Path) -> Saved {
 }
 
 pub fn save(out: &Path, saved: &Saved) -> Result<()> {
-    std::fs::create_dir_all(out).with_context(|| format!("无法创建 {}", out.display()))?;
-    std::fs::write(marks_file(out), serde_json::to_vec_pretty(saved)?).context("无法保存标注")
+    std::fs::create_dir_all(out).with_context(|| format!("cannot create {}", out.display()))?;
+    std::fs::write(marks_file(out), serde_json::to_vec_pretty(saved)?).context("cannot save the annotations")
 }
 
 /// The source a mark was made on and the mark's points in voxels of that
@@ -232,7 +232,7 @@ pub fn route(marks: &[Mark]) -> Route {
 pub fn points_of(marks: &[Mark], inputs: &[String], sources: &[Source]) -> Result<Vec<(usize, [f64; 3])>> {
     let mut out = vec![];
     for m in marks.iter().filter(|m| m.kind == Kind::Point) {
-        let Some((i, p)) = to_source(m, inputs, sources) else { bail!("有标注所在的断层图没有被勾选") };
+        let Some((i, p)) = to_source(m, inputs, sources) else { bail!("a tomogram with annotations is not ticked") };
         out.extend(p.into_iter().map(|p| (i, p)));
     }
     Ok(out)
@@ -270,7 +270,7 @@ pub fn examples_in(marks: &[Mark], inputs: &[String], sources: &[Source], out_di
             Some((c, r)) => Mark { points: vec![c, [c[0] + r, c[1], c[2]]], ..m.clone() },
             None => m.clone(),
         };
-        let Some((source, p)) = to_source(&m, inputs, sources) else { bail!("有标注所在的断层图没有被勾选") };
+        let Some((source, p)) = to_source(&m, inputs, sources) else { bail!("a tomogram with annotations is not ticked") };
         out.push(super::circled::Example { source, at: p[0], radius: dist(p[0], p[1]), painted });
     }
     Ok(out)
@@ -291,7 +291,7 @@ fn seeds_of(m: &Mark, p: &[[f64; 3]], spacing: f64) -> Result<(Vec<shape::Seed>,
         Kind::Sphere => {
             let r = dist(p[0], p[1]);
             if r < 1.0 {
-                bail!("球的中心和球面上的点太近了");
+                bail!("the centre of the sphere and the point on its surface are too close");
             }
             shape::ellipsoid(p[0], [r; 3], spacing)
         }
@@ -331,7 +331,7 @@ pub fn drawn_of(marks: &[Mark], inputs: &[String], sources: &[Source], pixels: &
     // Sphere radius decides the size, so sizes are known before seeds are cut.
     let placed: Vec<(&Mark, usize, Vec<[f64; 3]>)> = marks.iter().filter_map(|m| to_source(m, inputs, sources).map(|(i, p)| (m, i, p))).collect();
     if placed.len() < marks.len() {
-        bail!("有标注所在的断层图没有被勾选");
+        bail!("a tomogram with annotations is not ticked");
     }
     for (m, i, p) in &placed {
         match m.kind {
@@ -351,9 +351,9 @@ pub fn drawn_of(marks: &[Mark], inputs: &[String], sources: &[Source], pixels: &
     });
     if usable.clone().next().is_none() {
         if points_only > 0 {
-            bail!("只标了“点”还不能平均，请再标一条线、一片面或一个球");
+            bail!("only points are marked, which cannot be averaged: also mark a line, a surface or a sphere");
         }
-        bail!("还没有标够：线和面至少要点 2 个点，球要点中心和球面上的一点，膜要在膜上涂一笔");
+        bail!("not enough marked yet: a line or a surface needs at least 2 points, a sphere needs its centre and one point on its surface, a membrane needs one stroke painted on the membrane");
     }
     let size_a = if with_size || radii.is_empty() {
         size.angstrom()
@@ -473,7 +473,7 @@ pub fn run_marks(inputs: &[String], marks: &[Mark], size: Option<&str>, only: bo
     // Averages are of the tomograms: a look companion handed over is replaced
     // by its tomogram (marks made on the look file are carried over by `to_source`).
     let inputs = raw_inputs(inputs)?;
-    let Some(first) = inputs.first() else { bail!("请先选择断层图") };
+    let Some(first) = inputs.first() else { bail!("select a tomogram first") };
     let out = match out.filter(|o| !o.is_empty()) {
         Some(o) => PathBuf::from(o),
         None => default_out(first),
@@ -485,7 +485,7 @@ pub fn run_marks(inputs: &[String], marks: &[Mark], size: Option<&str>, only: bo
         // what the program would keep by itself is averaged. `only`: the
         // user circled every one, and just these are averaged.
         let found = if only { super::review::given_circled(&inputs, marks, &out.to_string_lossy(), emit, b64)? } else { super::review::find_circled(&inputs, marks, &out.to_string_lossy(), device, emit, b64)? };
-        let dir = PathBuf::from(found["out"].as_str().context("没有找出的结果")?);
+        let dir = PathBuf::from(found["out"].as_str().context("no found result")?);
         let mut v = super::review::average_found(&dir, device, emit, b64)?;
         v["found"] = json!({ "total": found["total"], "kept": found["kept"], "limit": found["limit"], "circled": found["circled"] });
         return Ok(v);
@@ -520,7 +520,7 @@ pub fn run_marks(inputs: &[String], marks: &[Mark], size: Option<&str>, only: bo
     if route == Route::Points {
         let points = points_of(marks, &inputs, &sources)?;
         let outcome = auto_points(&sources, &points, &out, device, &progress, &live, &note)?;
-        let Outcome::Done(d) = outcome else { bail!("没有得到平均") };
+        let Outcome::Done(d) = outcome else { bail!("no average was obtained") };
         let dir = out.join(MARKED);
         return Ok(json!({
             "needsChoice": false, "report": serde_json::to_value(&d.report)?, "result": result_value(&dir, b64)?,
@@ -614,7 +614,7 @@ mod tests {
         assert!(!d.is_empty());
         let pt = mark(Kind::Point, "/t/a.mrc", &[[1.0, 1.0, 1.0]]);
         let e = drawn_of(&[pt], &inputs, &sources, &[10.0], Size::Medium).unwrap_err().to_string();
-        assert!(e.contains("点"), "{e}");
+        assert!(e.contains("point"), "{e}");
         let away = mark(Kind::Line, "/t/zzz.mrc", &[[0.0; 3], [1.0; 3]]);
         assert!(drawn_of(&[away], &inputs, &sources, &[10.0], Size::Medium).is_err());
     }
@@ -852,7 +852,7 @@ mod tests {
         assert!(!b.is_empty() && b.iter().all(|s| s.pos[2] > 19.0), "the cut keeps the top");
         // A cut alone takes nothing.
         let err = drawn_of(&[membrane(&t, vec![stroke(&ring, true)])], &inputs, &sources, &[10.0], Size::Small).unwrap_err().to_string();
-        assert!(err.contains("还没有标够") && err.contains("膜"), "{err}");
+        assert!(err.contains("not enough marked yet") && err.contains("membrane"), "{err}");
     }
 
     #[test]
@@ -866,7 +866,7 @@ mod tests {
             let inputs = vec![file.clone()];
             let m = membrane(file, vec![stroke(&[at, at], false)]);
             let e = drawn_of(&[m.clone()], &inputs, &sources, &[10.0], Size::Small).unwrap_err().to_string();
-            assert!(e.contains("这一笔没有碰到分割出的膜"), "{e}");
+            assert!(e.contains("this stroke did not touch a segmented membrane"), "{e}");
             let px = |_: &str| Some(10.0);
             let p = preview_of(&[m], file, Size::Small, &inputs, &sources, &px);
             assert!(p.len() == 1 && p[0].seeds.is_empty() && p[0].voxels == Some(0));

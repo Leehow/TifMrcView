@@ -59,7 +59,7 @@ pub fn needed(out: &Path, files: &[String]) -> Vec<String> {
 /// Remembers `pixel_a` for `files` in `out` and applies it.
 pub fn set(out: &Path, files: &[String], pixel_a: f64) -> Result<()> {
     if !pixel_a.is_finite() || pixel_a <= 0.0 || pixel_a > 1000.0 {
-        bail!("像素大小要是一个大于 0 的数（单位 Å）");
+        bail!("the pixel size must be a number greater than 0 (in Å)");
     }
     let mut all = load(out).map(|s| s.files).unwrap_or_default();
     for f in files {

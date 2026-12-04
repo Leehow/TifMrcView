@@ -1111,7 +1111,7 @@ async fn classify_apply(app: AppHandle, req: ClassifyReq, z0: usize, z1: usize, 
             let mut out = Vec::with_capacity(total);
             for (i, z) in (z0..z1).enumerate() {
                 if crate::classify::CANCEL.load(Ordering::SeqCst) {
-                    anyhow::bail!("已取消");
+                    anyhow::bail!("Cancelled");
                 }
                 let values = vals.slice(z)?;
                 let ((mut labels, conf), _) = crate::classify::on_device(|dev| Ok(c.predict(dev, &values, w, h)))?;
@@ -1304,7 +1304,7 @@ async fn unet_apply(app: AppHandle, req: ClassifyReq, z0: usize, z1: usize, guar
             let mut out = Vec::with_capacity(zs.len());
             for (i, &z) in zs.iter().enumerate() {
                 if crate::unet::CANCEL.load(Ordering::SeqCst) {
-                    anyhow::bail!("已取消");
+                    anyhow::bail!("Cancelled");
                 }
                 let values = vals.slice(z)?;
                 let ((mut labels, conf), _) = crate::classify::on_device(|dev| Ok(t.predict(dev, &values, w, h)))?;
@@ -1430,7 +1430,7 @@ async fn membrane_segment(app: AppHandle, token: u64, c: usize, t: usize, guard:
             let mut v = Vec::with_capacity(n[0] * n[1] * n[2]);
             for z in 0..n[2] {
                 if crate::membrane::CANCEL.load(Ordering::SeqCst) {
-                    anyhow::bail!("已取消");
+                    anyhow::bail!("Cancelled");
                 }
                 v.extend(vals.slice(z)?);
                 if z % 16 == 0 {

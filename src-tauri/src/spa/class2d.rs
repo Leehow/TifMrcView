@@ -60,7 +60,7 @@ pub struct Class2dResult {
 /// class2d, psi2d and shift2d.
 pub fn run(stack: &Stack, parts: &mut [Particle], ids: &[usize], optics: &Optics, diameter_a: f64, p: &Class2dParams, progress: Progress) -> Result<Class2dResult> {
     if ids.len() < p.classes.max(1) * 3 {
-        bail!("颗粒太少：每类至少需要 3 个");
+        bail!("Too few particles: at least 3 per class are needed");
     }
     let b = stack.b;
     let bw = p.box_px.clamp(16, b).next_power_of_two().min(b);
@@ -158,7 +158,7 @@ pub fn run(stack: &Stack, parts: &mut [Particle], ids: &[usize], optics: &Optics
                 let parity: Vec<usize> = chunk.iter().map(|&i| i % 2).collect();
                 insert_halves(&mut halves, &c, &full, &ps, &parity);
             }
-            progress("二维分类", it * 1000 + (bi + 1) * 1000 * block / ids.len().max(1), total * 1000);
+            progress("2D classification", it * 1000 + (bi + 1) * 1000 * block / ids.len().max(1), total * 1000);
         }
         // New averages; empty or tiny classes restart from a split of the largest.
         let r_avg = if it == iters { bw as f64 / 2.0 - 1.0 } else { r_max };
@@ -188,7 +188,7 @@ pub fn run(stack: &Stack, parts: &mut [Particle], ids: &[usize], optics: &Optics
                 }
             }
         }
-        progress("二维分类", (it + 1) * 1000, total * 1000);
+        progress("2D classification", (it + 1) * 1000, total * 1000);
     }
     let (res, quality): (Vec<f64>, Vec<f64>) = (0..k_classes)
         .into_par_iter()

@@ -23,7 +23,7 @@ pub fn architecture(kind: &str) -> Result<&'static str> {
         "denoise" => Ok(DENOISE),
         "unet" => Ok(UNET),
         "classifier" => Ok(CLASSIFIER),
-        _ => bail!("未知的训练模型类型"),
+        _ => bail!("Unknown training model type"),
     }
 }
 
@@ -57,15 +57,15 @@ fn saved(record: Record, path: PathBuf) -> Saved {
     let model = &record.parameters["model"];
     let summary = match record.kind.as_str() {
         "wedge" => {
-            json!({"dims": model["dims"], "cube": record.parameters["effective"]["config"]["cube"], "loss": model["loss"], "backend": "已恢复", "seconds": record.elapsed_seconds})
+            json!({"dims": model["dims"], "cube": record.parameters["effective"]["config"]["cube"], "loss": model["loss"], "backend": "restored", "seconds": record.elapsed_seconds})
         }
         "denoise" => {
-            json!({"mode": model["mode"], "images": record.parameters["trainingImages"], "loss": model["loss"], "backend": "已恢复", "seconds": record.elapsed_seconds, "warning": null})
+            json!({"mode": model["mode"], "images": record.parameters["trainingImages"], "loss": model["loss"], "backend": "restored", "seconds": record.elapsed_seconds, "warning": null})
         }
         "unet" => {
-            json!({"labels": model["labels"], "slices": record.parameters["trainingSlices"].as_array().map_or(0, Vec::len), "loss": model["loss"], "accuracy": model["accuracy"], "backend": "已恢复", "seconds": record.elapsed_seconds})
+            json!({"labels": model["labels"], "slices": record.parameters["trainingSlices"].as_array().map_or(0, Vec::len), "loss": model["loss"], "accuracy": model["accuracy"], "backend": "restored", "seconds": record.elapsed_seconds})
         }
-        "classifier" => json!({"labels": model["labels"], "samples": model["samples"], "accuracy": model["accuracy"], "backend": "已恢复", "seconds": record.elapsed_seconds}),
+        "classifier" => json!({"labels": model["labels"], "samples": model["samples"], "accuracy": model["accuracy"], "backend": "restored", "seconds": record.elapsed_seconds}),
         _ => Value::Null,
     };
     Saved { record, record_path: path.to_string_lossy().into(), weights_path: weights.to_string_lossy().into(), summary }
@@ -160,7 +160,7 @@ pub enum Model {
 
 fn normalization(mean: f32, std: f32) -> Result<()> {
     if !mean.is_finite() || !std.is_finite() || std <= 0.0 {
-        bail!("模型归一化参数无效");
+        bail!("Model normalisation parameters are invalid");
     }
     Ok(())
 }
@@ -168,7 +168,7 @@ fn normalization(mean: f32, std: f32) -> Result<()> {
 pub fn restore(img: &OpenImage, kind: &str, c: usize, t: usize) -> Result<Option<(Saved, Model)>> {
     let Some((record, path)) = model_store::load(img, kind, c, t, architecture(kind)?)? else { return Ok(None) };
     if img.cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-        bail!("已取消");
+        bail!("Cancelled");
     }
     let dev = Device::flex();
     let model = match kind {
@@ -178,13 +178,13 @@ pub fn restore(img: &OpenImage, kind: &str, c: usize, t: usize) -> Result<Option
             normalization(m.mean, m.std)?;
             m.geometry.check()?;
             if !(1..=4).contains(&m.bin) || !(1..=64).contains(&cfg.base) || !(1..=4).contains(&cfg.levels) || !cfg.smooth.is_finite() || !(0.0..=10.0).contains(&cfg.smooth) {
-                bail!("缺失楔模型结构或预处理参数无效");
+                bail!("Missing-wedge model structure or preprocessing parameters are invalid");
             }
             let mut net = crate::wedge::Net::new(cfg.base, cfg.levels, &dev);
             model_store::load_network(&mut net, &path)?;
             let (vol, _, _) = crate::wedge::volume(img, c, t, m.bin)?;
             if vol.n != m.dims {
-                bail!("缺失楔模型体尺寸不匹配");
+                bail!("Missing-wedge model volume size does not match");
             }
             let vol = if cfg.smooth > 0.0 { Arc::new(crate::wedge::smooth(&vol, cfg.smooth)) } else { vol };
             Model::Wedge(crate::wedge::Trained {
@@ -205,7 +205,7 @@ pub fn restore(img: &OpenImage, kind: &str, c: usize, t: usize) -> Result<Option
             let m: DenoiseModel = serde_json::from_value(record.parameters["model"].clone())?;
             normalization(m.mean, m.std)?;
             if !(1..=8).contains(&m.bin) {
-                bail!("降噪模型分箱无效");
+                bail!("Denoising model binning is invalid");
             }
             let mut net = crate::denoise_learn::Net::new(&dev);
             model_store::load_network(&mut net, &path)?;
@@ -214,7 +214,7 @@ pub fn restore(img: &OpenImage, kind: &str, c: usize, t: usize) -> Result<Option
         "unet" => {
             let m: UnetModel = serde_json::from_value(record.parameters["model"].clone())?;
             if !(2..=4096).contains(&m.labels.len()) || m.labels[0] == 0 || !m.labels.windows(2).all(|w| w[0] < w[1]) || !m.lo.is_finite() || !m.hi.is_finite() {
-                bail!("分割模型类别或归一化参数无效");
+                bail!("Segmentation model classes or normalisation parameters are invalid");
             }
             let mut net = crate::unet::UNet::new(m.labels.len(), &dev);
             model_store::load_network(&mut net, &path)?;
@@ -222,12 +222,12 @@ pub fn restore(img: &OpenImage, kind: &str, c: usize, t: usize) -> Result<Option
         }
         "classifier" => {
             if std::fs::metadata(&path)?.len() > 512 * 1024 * 1024 {
-                bail!("分类器模型文件过大");
+                bail!("Classifier model file is too large");
             }
             let model: crate::classify::Classifier = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&path)?))?;
             model.validate_checkpoint()?;
             if serde_json::to_value(&model.labels)? != record.parameters["model"]["labels"] {
-                bail!("分类器类别记录不匹配");
+                bail!("Classifier class record does not match");
             }
             Model::Classifier(model)
         }

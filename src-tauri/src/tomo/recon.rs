@@ -92,7 +92,7 @@ impl Params {
             || self.lambda > 2.0
             || !matches!(self.backend.as_str(), "auto" | "cpu" | "gpu")
         {
-            bail!("重构参数无效");
+            bail!("reconstruction parameters are invalid");
         }
         Ok(())
     }
@@ -112,7 +112,7 @@ pub struct Geometry {
 impl Geometry {
     pub fn new(w: usize, z: usize, angles: &[f64], z_offset: f64) -> Result<Geometry> {
         if angles.len() < 3 || angles.iter().any(|a| !a.is_finite() || a.abs() >= 89.5) {
-            bail!("倾转角必须在 ±89.5° 内，且至少三个");
+            bail!("tilt angles must be within ±89.5° and at least three");
         }
         let mut order: Vec<usize> = (0..angles.len()).collect();
         order.sort_by(|&a, &b| angles[a].total_cmp(&angles[b]));
@@ -322,7 +322,7 @@ fn inverse(v: &mut [f32], least: f32) {
 pub fn cpu_slab(g: &Geometry, sino: &[f32], p: &Params) -> Result<Vec<f32>> {
     let (w, nv) = (g.w, g.views());
     if sino.len() % (nv * w) != 0 {
-        bail!("投影尺寸不一致");
+        bail!("projection sizes differ");
     }
     if p.method == Method::Wbp {
         let f = filtered(sino, w, p.filter);
@@ -444,18 +444,18 @@ pub fn reconstruct(
 ) -> Result<String> {
     p.validate(g.w, g.views())?;
     if src.width() != g.w {
-        bail!("投影宽度与几何不一致");
+        bail!("projection width does not match the geometry");
     }
     let h = src.height();
     let rows = slab_rows(g, h);
     let gpu = if p.backend == "cpu" { None } else { crate::ctf_gpu::device() };
     if p.backend == "gpu" && gpu.is_none() {
-        bail!("没有可用 GPU");
+        bail!("no usable GPU");
     }
     let mut reason=None;
-    let mut plan = gpu.and_then(|(dev,name)|match crate::ctf_gpu::guarded(||super::recon_gpu::Plan::new(dev,g,p)).and_then(|r|r){Ok(plan)=>Some((plan,*name)),Err(e)=>{reason=Some(format!("GPU 重构初始化失败：{e:#}"));None}});
-    if p.backend=="cpu" {crate::compute::cpu_stage("三维重构","用户选择 CPU 后端");}
-    else if plan.is_none(){crate::compute::report("三维重构","CPU",Some(reason.unwrap_or_else(crate::compute::no_gpu)));}
+    let mut plan = gpu.and_then(|(dev,name)|match crate::ctf_gpu::guarded(||super::recon_gpu::Plan::new(dev,g,p)).and_then(|r|r){Ok(plan)=>Some((plan,*name)),Err(e)=>{reason=Some(format!("GPU reconstruction setup failed: {e:#}"));None}});
+    if p.backend=="cpu" {crate::compute::cpu_stage("3D reconstruction","CPU backend chosen by the user");}
+    else if plan.is_none(){crate::compute::report("3D reconstruction","CPU",Some(reason.unwrap_or_else(crate::compute::no_gpu)));}
     let mut backend = plan.as_ref().map_or("CPU", |p| p.1).to_string();
     let means = view_means(src, g.views(), rows)?;
     for y0 in (0..h).step_by(rows) {
@@ -467,7 +467,7 @@ pub fn reconstruct(
         }
         let gpu_slab = plan.as_ref().map(|(gp, _)| crate::ctf_gpu::guarded(|| gp.slab(&sino, n)));
         let slab = match gpu_slab {
-            Some(Ok(Ok(v))) => {crate::compute::report("三维重构","GPU",None);v},
+            Some(Ok(Ok(v))) => {crate::compute::report("3D reconstruction","GPU",None);v},
             Some(r) => {
                 check_cancel()?;
                 let e = match r {
@@ -480,7 +480,7 @@ pub fn reconstruct(
                 eprintln!("tomo: GPU reconstruction failed ({e}); CPU from row {y0}");
                 plan = None;
                 backend = "CPU".into();
-                crate::compute::report("三维重构","CPU",Some(format!("GPU 执行失败：{e:#}")));
+                crate::compute::report("3D reconstruction","CPU",Some(format!("GPU run failed: {e:#}")));
                 cpu_slab(g, &sino, p)?
             }
             None => cpu_slab(g, &sino, p)?,

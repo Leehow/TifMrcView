@@ -110,7 +110,7 @@ impl Geom {
         let [x, y, w, h] = region;
         let side = w.min(h);
         if side < 80 {
-            bail!("区域太小（至少 80 × 80 像素）");
+            bail!("Area too small (at least 80 × 80 pixels)");
         }
         // Leave a margin of 1/16 on each side, so the second pass can move
         // the square by the shift it found.
@@ -145,8 +145,8 @@ fn spectrum_on(g: &Geom, fft: &Fft, filter: &[f32], off: [isize; 2], values: imp
     if gpu {if let Some((dev,_))=crate::ctf_gpu::device(){
       let _guard=GPU_FFT.lock().unwrap_or_else(|e|e.into_inner());
       let out=crate::ctf_gpu::guarded(||{use burn::tensor::{Tensor,TensorData};let r=Tensor::<2>::from_data(TensorData::new(re.clone(),[n,n]),dev);let m=Tensor::<2>::zeros([n,n],dev);let (r,m)=crate::motion::fourier::Gpu::new(n,n,dev).transform(r,m,false);(crate::motion::sum_gpu::download(r),crate::motion::sum_gpu::download(m))});
-      match out{Ok((r,m))=>{re=r;im=m;accelerated=true;crate::compute::report("电影全局运动 FFT","GPU + CPU",Some("GPU FFT；CPU 解码、取样与加窗".into()));},Err(e)=>crate::compute::report("电影全局运动 FFT","CPU",Some(format!("GPU 执行失败：{e:#}")))}
-    }else{crate::compute::report("电影全局运动 FFT","CPU",Some(crate::compute::no_gpu()));}}
+      match out{Ok((r,m))=>{re=r;im=m;accelerated=true;crate::compute::report("Movie global-motion FFT","GPU + CPU",Some("GPU FFT; CPU decoding, sampling and windowing".into()));},Err(e)=>crate::compute::report("Movie global-motion FFT","CPU",Some(format!("GPU run failed: {e:#}")))}
+    }else{crate::compute::report("Movie global-motion FFT","CPU",Some(crate::compute::no_gpu()));}}
     if !accelerated{fft2(fft, &mut re, &mut im, n);}
     // Keep |kx|, |ky| < m/2, centred.
     let m = g.m;
@@ -388,7 +388,7 @@ fn norm_cc(peak: f64, ea: f64, eb: f64) -> f64 {
 thread_local!{static MOVIE_GPU:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 fn align_movie(specs:&[Spec],g:&Geom,fft_m:&Fft,max:f64,progress:&(dyn Fn(usize)+Sync))->Result<(Vec<[f64;2]>,Vec<f64>,usize)>{
  #[cfg(feature="pro")]
- if MOVIE_GPU.with(|v|v.get()){if let Some((dev,_))=crate::ctf_gpu::device(){match crate::ctf_gpu::guarded(||gpu::movie(specs,g,max,progress,dev)).and_then(|r|r){Ok(out)=>return Ok(out),Err(e)=>{if CANCEL.load(Ordering::SeqCst){return Err(e);}crate::compute::report("电影迭代运动求解","CPU",Some(format!("GPU 执行失败：{e:#}")));}}}else{crate::compute::report("电影迭代运动求解","CPU",Some(crate::compute::no_gpu()));}}
+ if MOVIE_GPU.with(|v|v.get()){if let Some((dev,_))=crate::ctf_gpu::device(){match crate::ctf_gpu::guarded(||gpu::movie(specs,g,max,progress,dev)).and_then(|r|r){Ok(out)=>return Ok(out),Err(e)=>{if CANCEL.load(Ordering::SeqCst){return Err(e);}crate::compute::report("Movie iterative motion solve","CPU",Some(format!("GPU run failed: {e:#}")));}}}else{crate::compute::report("Movie iterative motion solve","CPU",Some(crate::compute::no_gpu()));}}
  align_movie_cpu(specs,g,fft_m,max,progress)
 }
 /// Aligns spectra of a movie: each frame to the sum of the others. Shifts in binned pixels.
@@ -399,7 +399,7 @@ fn align_movie_cpu(specs: &[Spec], g: &Geom, fft_m: &Fft, max: f64, progress: &(
     let mut iterations = 0;
     for it in 0..MAX_ITER {
         if CANCEL.load(Ordering::SeqCst) {
-            bail!("已取消");
+            bail!("Cancelled");
         }
         iterations = it + 1;
         let (mut sr, mut si) = (vec![0f32; len], vec![0f32; len]);
@@ -590,7 +590,7 @@ pub fn estimate(img: &Arc<OpenImage>, req: &AlignReq, progress: &(dyn Fn(usize, 
     let info = img.info();
     let zs: Vec<usize> = if req.zs.is_empty() { (0..info.size_z).collect() } else { req.zs.iter().copied().filter(|&z| z < info.size_z).collect() };
     if zs.len() < 2 {
-        bail!("至少需要两层");
+        bail!("At least two slices are needed");
     }
     let region = match req.region {
         Some(r) => {
@@ -599,7 +599,7 @@ pub fn estimate(img: &Arc<OpenImage>, req: &AlignReq, progress: &(dyn Fn(usize, 
             let x1 = ((r[0] + r[2]).ceil() as usize).min(info.width);
             let y1 = ((r[1] + r[3]).ceil() as usize).min(info.height);
             if x1 <= x0 || y1 <= y0 {
-                bail!("区域在图像外");
+                bail!("Area is outside the image");
             }
             [x0, y0, x1 - x0, y1 - y0]
         }
@@ -612,11 +612,11 @@ pub fn estimate(img: &Arc<OpenImage>, req: &AlignReq, progress: &(dyn Fn(usize, 
     let series = match req.mode.as_str() {
         "movie" => false,
         "series" => true,
-        m => bail!("未知的对齐方式 {m}"),
+        m => bail!("Unknown alignment method {m}"),
     };
     let spec_of = |i: usize, off: [isize; 2]| -> Result<Spec> {
         if CANCEL.load(Ordering::SeqCst) {
-            bail!("已取消");
+            bail!("Cancelled");
         }
         let (page, sample) = info.locate(req.c, zs[i], req.t);
         let planes = img.page(page)?;
@@ -700,14 +700,14 @@ fn shift_plane(v: &[f32], w: usize, h: usize, d: [f64; 2], fill: f32) -> Vec<f32
 pub fn save(img: &Arc<OpenImage>, req: &SaveReq, progress: &(dyn Fn(usize, usize) + Sync)) -> Result<()> {
     CANCEL.store(false, Ordering::SeqCst);
     if req.zs.len() != req.shifts.len() || req.zs.is_empty() {
-        bail!("位移和层数对不上");
+        bail!("Shifts and slice count do not match");
     }
     let info = img.info();
     let (w, h) = (info.width, info.height);
     let sum = match req.what.as_str() {
         "sum" => true,
         "stack" => false,
-        x => bail!("未知的输出 {x}"),
+        x => bail!("Unknown output {x}"),
     };
     let px = pixel_a(info);
     let nz = if sum { 1 } else { req.zs.len() };
@@ -720,7 +720,7 @@ pub fn save(img: &Arc<OpenImage>, req: &SaveReq, progress: &(dyn Fn(usize, usize
         if CANCEL.load(Ordering::SeqCst) {
             drop(f);
             let _ = std::fs::remove_file(&tmp);
-            bail!("已取消");
+            bail!("Cancelled");
         }
         let (page, s) = info.locate(req.c, z, req.t);
         let planes = img.page(page)?;
@@ -1141,7 +1141,7 @@ pub(crate) struct NoSignal(pub f64);
 #[cfg(feature = "pro")]
 impl std::fmt::Display for NoSignal {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "电影全局相关度过低（中位 CC={:.3}），无法可靠测量运动；请增加分组或核对原始电影", self.0)
+        write!(f, "Movie global correlation is too low (median CC={:.3}); motion cannot be measured reliably. Increase the grouping or check the raw movie", self.0)
     }
 }
 
@@ -1163,11 +1163,11 @@ pub(crate) fn movie_planes_on(frames: &[Vec<f32>],w:usize,h:usize,progress:&(dyn
     let _reset=Reset(MOVIE_GPU.with(|v|{let old=v.get();v.set(gpu);old}));
 
     let start=std::time::Instant::now();
-    if frames.len()<2||frames.iter().any(|v|v.len()!=w*h){bail!("电影尺寸不一致");}
+    if frames.len()<2||frames.iter().any(|v|v.len()!=w*h){bail!("Movie frame sizes differ");}
     let g=Geom::new([0,0,w,h],1024,w,h)?;let f=Fft::new(g.n);let filter=make_filter(g.m);
     let compute_context=crate::compute::context();
     let spec_of=|i:usize,off:[isize;2]|->Result<Spec>{crate::compute::with_context(compute_context.clone(), || {
-        if CANCEL.load(Ordering::SeqCst){bail!("已取消");}
+        if CANCEL.load(Ordering::SeqCst){bail!("Cancelled");}
         Ok(spectrum_on(&g,&f,&filter,off,|x,y|frames[i][y*w+x],gpu))
     })};
     let done=std::sync::atomic::AtomicUsize::new(0);let total=2*frames.len()+24;
@@ -1175,12 +1175,12 @@ pub(crate) fn movie_planes_on(frames: &[Vec<f32>],w:usize,h:usize,progress:&(dyn
     // batched transform a pass), the same values as one at a time.
     let device=if gpu{crate::ctf_gpu::device()}else{None};
     let all_specs=|offs:&[[isize;2]]|->Result<Vec<Spec>>{
-        if CANCEL.load(Ordering::SeqCst){bail!("已取消");}
+        if CANCEL.load(Ordering::SeqCst){bail!("Cancelled");}
         let (dev,_)=device.as_ref().expect("device");
         let out={let _guard=GPU_FFT.lock().unwrap_or_else(|e|e.into_inner());crate::ctf_gpu::guarded(||movie_spectra_gpu(&g,&filter,offs,frames,w,dev)).and_then(|r|r)};
         match out{
-            Ok(v)=>{crate::compute::report("电影全局运动 FFT","GPU + CPU",Some("GPU 批量 FFT；CPU 取样与加窗".into()));Ok(v)}
-            Err(e)=>{crate::compute::report("电影全局运动 FFT","CPU",Some(format!("GPU 批量执行失败：{e:#}")));offs.iter().enumerate().map(|(i,&o)|spec_of(i,o)).collect()}
+            Ok(v)=>{crate::compute::report("Movie global-motion FFT","GPU + CPU",Some("GPU batched FFT; CPU sampling and windowing".into()));Ok(v)}
+            Err(e)=>{crate::compute::report("Movie global-motion FFT","CPU",Some(format!("GPU batch run failed: {e:#}")));offs.iter().enumerate().map(|(i,&o)|spec_of(i,o)).collect()}
         }
     };
     let specs_of:Option<&SpecsOf>=if device.is_some(){Some(&all_specs)}else{None};

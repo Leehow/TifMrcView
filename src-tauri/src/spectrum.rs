@@ -15,7 +15,7 @@ fn clamp(region: [f64; 4], w: usize, h: usize) -> Result<[usize; 4]> {
     let x1 = ((region[0] + region[2]).ceil().max(0.0) as usize).min(w);
     let y1 = ((region[1] + region[3]).ceil().max(0.0) as usize).min(h);
     if x1 <= x0 || y1 <= y0 {
-        bail!("区域在图像外");
+        bail!("Region is outside the image");
     }
     Ok([x0, y0, x1 - x0, y1 - y0])
 }
@@ -60,6 +60,6 @@ pub fn values(img: &Arc<OpenImage>, axis: &str, c: usize, z: usize, t: usize, re
                 Ok(mean(plane(&planes, sample), r))
             })
             .collect(),
-        _ => bail!("未知的谱轴 {axis}"),
+        _ => bail!("Unknown spectrum axis {axis}"),
     }
 }

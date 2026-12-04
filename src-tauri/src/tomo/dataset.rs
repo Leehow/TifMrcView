@@ -218,7 +218,7 @@ impl Dataset {
 
     pub fn save(&self) -> Result<()> {
         if self.angles.is_empty() {
-            bail!("还没有倾转角，无法保存数据集");
+            bail!("no tilt angles yet, cannot save the dataset");
         }
         let file = path_for(&self.stack);
         if let Some(dir) = file.parent() {

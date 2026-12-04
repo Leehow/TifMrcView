@@ -82,3 +82,20 @@ Not done in this slice (smallest next step each):
   kernel string bakes them in), N2N learning rate and patch size
   (`denoise_learn::TrainConfig` inside `pipeline::denoise`), per-iteration change of
   SART/SIRT and the N2N loss curve (not computed by the code).
+
+## 5. Everything the CLI and MCP print is English
+Progress lines are `Step k/N · label` (counters may follow the label). Each
+step has a stable id and an English label (`src-tauri/src/tomo/steps.rs`,
+listed under `"steps"` by `tmv params --json`): align, ctf, preview, tiles,
+views, level, reconstruct, n2n, denoise, deconv, wedge, membranes, export.
+Job records: `steps[i]` = {name "Step k", index k, label, id, at, seconds,
+load, summary, metrics}; `jobs::note` matches a note to its step by `index`.
+Result changes (old -> new): `timings[i][0]` first word of the Chinese label
+(e.g. "倾转对齐", "CTF", "对齐预览", "重构") -> the step id; `done` entries
+("精对齐", "自动展平", "N2N 降噪", "去缺失楔", "去缺失楔（同时降噪）") ->
+fine_align, flatten, n2n, wedge, wedge_n2n; `selection[].moves[0]` "去掉 +50°"
+-> "leave out +50°"; per-view `why` and the verdict reasons, warnings, notes,
+errors and hints -> English text. Cancelled jobs fail with the error text
+"Cancelled" (the window accepts "Cancelled" and the old "已取消").
+Kept Chinese on purpose: label-layer default names that are data in saved
+label files ("膜", "囊泡", "微管", "标签 N"), see the final report.

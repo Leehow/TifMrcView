@@ -33,7 +33,7 @@ pub static CANCEL: AtomicBool = AtomicBool::new(false);
 
 pub fn check_cancel() -> Result<()> {
     if CANCEL.load(Ordering::Relaxed) {
-        bail!("已取消");
+        bail!("Cancelled");
     }
     Ok(())
 }

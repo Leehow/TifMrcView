@@ -70,10 +70,10 @@ pub fn best(c: &Coeffs, shifts: usize, refs: &Refs) -> Result<Vec<Best>> {
     #[cfg(feature = "pro")]
     if let Some((dev, name)) = crate::ctf_gpu::device() {
         match crate::ctf_gpu::guarded(|| gpu_best(dev, c, shifts, refs)) {
-            Ok(Ok(b)) => { crate::compute::report("单颗粒分类与全局姿态搜索", name, None); return Ok(b); }
-            failure => crate::compute::report("单颗粒分类与全局姿态搜索", "CPU", Some(format!("GPU 搜索失败：{failure:?}"))),
+            Ok(Ok(b)) => { crate::compute::report("SPA classification and global pose search", name, None); return Ok(b); }
+            failure => crate::compute::report("SPA classification and global pose search", "CPU", Some(format!("GPU search failed: {failure:?}"))),
         }
-    } else { crate::compute::report("单颗粒分类与全局姿态搜索", "CPU", Some(crate::compute::no_gpu())); }
+    } else { crate::compute::report("SPA classification and global pose search", "CPU", Some(crate::compute::no_gpu())); }
     Ok(cpu_best(c, shifts, refs))
 }
 

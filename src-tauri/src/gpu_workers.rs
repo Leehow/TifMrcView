@@ -42,7 +42,7 @@ fn scratch() -> Result<Scratch> {
             Err(e) => return Err(e.into()),
         }
     }
-    anyhow::bail!("无法创建 GPU 工作缓存")
+    anyhow::bail!("Cannot create the GPU work cache")
 }
 pub fn enabled() -> bool {
     std::env::var("TMV_GPU").as_deref() != Ok("cpu")
@@ -57,7 +57,7 @@ pub fn map(
     done: &(dyn Fn(usize, Result<Value>) + Sync),
 ) -> Result<()> {
     let gpus = crate::resources::usable();
-    ensure!(!gpus.is_empty(), "没有满足显存约束的 GPU");
+    ensure!(!gpus.is_empty(), "No GPU meets the memory constraint");
     let temp = scratch()?;
     let next = AtomicUsize::new(0);
     let errors = Mutex::new(vec![]);
@@ -111,7 +111,7 @@ pub fn map(
                                 break lease;
                             }
                             if !waiting {
-                                progress(&format!("GPU {} · 等待已有任务释放资源", g.index), 0, 1);
+                                progress(&format!("GPU {} · waiting for existing jobs to free resources", g.index), 0, 1);
                                 waiting = true;
                             }
                             std::thread::sleep(std::time::Duration::from_millis(150));
@@ -130,11 +130,11 @@ pub fn map(
                                 let mut line = String::new();
                                 ensure!(
                                     output.read_line(&mut line)? > 0,
-                                    "GPU {} worker 意外退出；检查驱动或可用显存",
+                                    "GPU {} worker exited unexpectedly; check the driver or free GPU memory",
                                     g.index
                                 );
                                 let event: Value =
-                                    serde_json::from_str(&line).context("GPU worker 协议")?;
+                                    serde_json::from_str(&line).context("GPU worker protocol")?;
                                 match event["type"].as_str() {
                                     Some("backend") => {
                                         if let Ok(p) =
@@ -147,7 +147,7 @@ pub fn map(
                                         &format!(
                                             "GPU {} · {}",
                                             g.index,
-                                            event["stage"].as_str().unwrap_or("处理")
+                                            event["stage"].as_str().unwrap_or("working")
                                         ),
                                         event["done"].as_u64().unwrap_or(0) as usize,
                                         event["total"].as_u64().unwrap_or(1) as usize,
@@ -243,7 +243,7 @@ pub fn worker() -> i32 {
                 Some("series") => {
                     let cpu = burn::tensor::Device::default();
                     let dev = crate::ctf_gpu::device().map(|(d, _)| d).unwrap_or_else(|| {
-                        crate::compute::report("序列计算", "CPU", Some(crate::compute::no_gpu()));
+                        crate::compute::report("Series computation", "CPU", Some(crate::compute::no_gpu()));
                         &cpu
                     });
                     let root = r["folder"].as_str().context("folder")?;
@@ -311,7 +311,7 @@ pub fn movie(v: Value) -> Result<crate::motion::Corrected> {
     let weighted = v["weighted"] == true;
     ensure!(
         b.len() == n * (if weighted { 4 } else { 3 }) * 4,
-        "GPU 电影产品截断"
+        "GPU movie product truncated"
     );
     let values: Vec<f32> = b
         .as_chunks::<4>()
@@ -319,7 +319,7 @@ pub fn movie(v: Value) -> Result<crate::motion::Corrected> {
         .iter()
         .map(|b| f32::from_le_bytes(*b))
         .collect();
-    ensure!(values.iter().all(|v| v.is_finite()), "GPU 电影产品非有限值");
+    ensure!(values.iter().all(|v| v.is_finite()), "GPU movie product has non-finite values");
     let chunk = |i| values[i * n..(i + 1) * n].to_vec();
     let _ = fs::remove_dir_all(Path::new(v["path"].as_str().unwrap()).parent().unwrap());
     Ok(crate::motion::Corrected {

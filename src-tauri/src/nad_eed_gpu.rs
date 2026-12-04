@@ -215,7 +215,7 @@ impl Evolution {
                     &mut |image, tensor, next| gpu.step(image, tensor, next),
                 )?;
                 if actual != expected {
-                    bail!("NAD GPU 数值自检未通过");
+                    bail!("NAD GPU numeric self-check failed");
                 }
                 Ok(())
         })?;
@@ -226,17 +226,17 @@ impl Evolution {
         let len = dims
             .iter()
             .try_fold(1usize, |n, &v| n.checked_mul(v))
-            .ok_or_else(|| anyhow::anyhow!("NAD GPU 体尺寸过大"))?;
+            .ok_or_else(|| anyhow::anyhow!("NAD GPU volume is too large"))?;
         // Bound new device storage using the actual remaining working set; larger inputs retain the
         // CPU implementation instead of risking the shared training device.
         #[cfg(target_os="macos")] let budget = crate::resources::gpu_available_bytes().saturating_mul(80) / 100;
         #[cfg(not(target_os="macos"))] let budget = 512 << 20;
         if dims.contains(&0) || len as u64 > budget / if cfg!(target_os="macos") { 64 } else { 36 } {
-            bail!("NAD GPU 工作区超过内存预算");
+            bail!("NAD GPU workspace exceeds the memory budget");
         }
         let primitive = BurnTensor::<1>::zeros([1], device)
             .try_into_primitive::<CubeBackend>()
-            .map_err(|_| anyhow::anyhow!("NAD GPU 后端不支持自定义计算"))?;
+            .map_err(|_| anyhow::anyhow!("NAD GPU backend does not support custom compute"))?;
         let client = primitive.client;
         let output = client.empty(len * 4);
         let repairs = client.empty(len * 4);
@@ -257,14 +257,14 @@ impl Evolution {
         output: &mut [f32],
     ) -> Result<()> {
         if image.len() != self.len || tensor.len() != self.len || output.len() != self.len {
-            bail!("NAD GPU 数据尺寸不一致");
+            bail!("NAD GPU data sizes differ");
         }
         if tensor
             .as_flattened()
             .iter()
             .any(|v| !v.is_finite() || v.abs() > 2.0)
         {
-            bail!("NAD GPU 张量超出精度保护范围");
+            bail!("NAD GPU tensor exceeds the precision guard range");
         }
         let src = self.client.create_from_slice(f32::as_bytes(image));
         let fields = self
@@ -289,7 +289,7 @@ impl Evolution {
             .client
             .read(vec![self.output.clone(), self.repairs.clone()])?;
         if buffers.len() != 2 || buffers.iter().any(|b| b.len() != self.len * 4) {
-            bail!("NAD GPU 读取结果尺寸不一致");
+            bail!("NAD GPU readback size differs");
         }
         for (out, bytes) in output.iter_mut().zip(buffers[0].chunks_exact(4)) {
             *out = f32::from_ne_bytes(bytes.try_into().unwrap());

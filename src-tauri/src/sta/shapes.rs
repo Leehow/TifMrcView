@@ -230,13 +230,13 @@ pub fn find_in(sources: &[Source], inputs: &[String], marks: &[Mark], size: Size
     let spheres_marked = marks.iter().any(|m| m.kind == Kind::Sphere && m.points.len() >= 2);
     let lines_marked = marks.iter().any(|m| m.kind == Kind::Line && m.points.len() >= 2);
     if !membranes_marked && !spheres_marked && !lines_marked {
-        bail!("请先在膜上涂一笔，或标一个球、画一条线作例子");
+        bail!("first paint a stroke on a membrane, or mark a sphere or draw a line as an example");
     }
     // Every mark must lie on a tomogram that is ticked.
     let mut on_look = 0;
     let mut on_raw = 0;
     for m in marks.iter().filter(|m| m.kind != Kind::Point) {
-        let Some((_, look)) = where_is(&m.tomogram, inputs, sources) else { bail!("有标注所在的断层图没有被勾选") };
+        let Some((_, look)) = where_is(&m.tomogram, inputs, sources) else { bail!("a tomogram with annotations is not ticked") };
         let example = (m.kind == Kind::Membrane && paint::has_stroke(m)) || (m.kind == Kind::Sphere && m.points.len() >= 2) || (m.kind == Kind::Line && m.points.len() >= 2);
         if example {
             if look { on_look += 1 } else { on_raw += 1 }
@@ -269,9 +269,9 @@ pub fn find_in(sources: &[Source], inputs: &[String], marks: &[Mark], size: Size
     }
     let mut items: Vec<Item> = vec![];
     let mut sides: Vec<Side> = vec![];
-    let place = |file: &str| where_is(file, inputs, sources).context("有标注所在的断层图没有被勾选");
+    let place = |file: &str| where_is(file, inputs, sources).context("a tomogram with annotations is not ticked");
     if membranes_marked {
-        progress("找同类的膜", 0, 3);
+        progress("finding similar membranes", 0, 3);
         let found = membranes::find(marks, &files, size_a)?;
         if !found.unsegmented.is_empty() {
             return Ok(Found::NeedSegment(found.unsegmented));
@@ -287,7 +287,7 @@ pub fn find_in(sources: &[Source], inputs: &[String], marks: &[Mark], size: Size
         }
     }
     if spheres_marked {
-        progress("找同类的囊泡", 1, 3);
+        progress("finding similar vesicles", 1, 3);
         let found = membranes::find_balls(marks, &files, size_a, pixel)?;
         if !found.unsegmented.is_empty() {
             return Ok(Found::NeedSegment(found.unsegmented));
@@ -299,11 +299,11 @@ pub fn find_in(sources: &[Source], inputs: &[String], marks: &[Mark], size: Size
         }
     }
     if lines_marked {
-        progress("找同类的纤维", 2, 3);
+        progress("finding similar fibres", 2, 3);
         let found = filaments::find(marks, &files)?;
         for f in found.filaments {
             let (source, on_look) = place(&f.tomogram)?;
-            let px = pixel(&f.tomogram).context("读不出体素大小")?;
+            let px = pixel(&f.tomogram).context("cannot read the voxel size")?;
             // As for membranes: half a particle apart, in voxels of the file it was found in.
             let seeds = shape::line(&f.filament.line, 0.5 * size_a / px);
             if seeds.is_empty() {
@@ -317,18 +317,18 @@ pub fn find_in(sources: &[Source], inputs: &[String], marks: &[Mark], size: Size
         }
     }
     if items.is_empty() {
-        bail!("没有找到像例子的东西");
+        bail!("nothing like the examples was found");
     }
     // Hand-drawn surfaces are used as drawn.
     let others: Vec<Mark> = marks.iter().filter(|m| m.kind == Kind::Surface && m.points.len() >= 2).cloned().collect();
     let (mut drawn, mut both) = (vec![], false);
     if !others.is_empty() {
-        let pixels: Vec<f64> = sources.iter().map(|s| pixel(&s.path).context("读不出体素大小")).collect::<Result<_>>()?;
+        let pixels: Vec<f64> = sources.iter().map(|s| pixel(&s.path).context("cannot read the voxel size")).collect::<Result<_>>()?;
         let (d, b, _) = marks::drawn_of(&others, inputs, sources, &pixels, size)?;
         drawn = d.into_iter().map(|d| Placed { source: d.source, pos: d.pos, axis: d.axis }).collect();
         both = b;
     }
-    progress("找同类", 3, 3);
+    progress("finding similar", 3, 3);
     let state = State {
         items,
         edits: Edits::default(),
@@ -367,12 +367,12 @@ pub fn write_side(dir: &Path, id: usize, side: &Side) -> Result<()> {
     for v in &side.mask {
         b.extend_from_slice(&v.to_le_bytes());
     }
-    std::fs::write(side_path(dir, id), b).with_context(|| format!("无法保存第 {id} 个"))
+    std::fs::write(side_path(dir, id), b).with_context(|| format!("cannot save number {id}"))
 }
 
 pub fn read_side(dir: &Path, id: usize) -> Result<Side> {
-    let b = std::fs::read(side_path(dir, id)).with_context(|| format!("读不到第 {id} 个的采样点，请重新找"))?;
-    let bad = || anyhow::anyhow!("第 {id} 个的文件损坏了，请重新找");
+    let b = std::fs::read(side_path(dir, id)).with_context(|| format!("cannot read the seed points of number {id}: search again"))?;
+    let bad = || anyhow::anyhow!("the file of number {id} is damaged: search again");
     let u32_at = |o: usize| -> Result<u32> { Ok(u32::from_le_bytes(b.get(o..o + 4).ok_or_else(bad)?.try_into().unwrap())) };
     if b.get(..4) != Some(b"TMS1") {
         return Err(bad());
@@ -393,7 +393,7 @@ pub fn read_side(dir: &Path, id: usize) -> Result<Side> {
 /// renamed, so a crash leaves the old state.
 pub fn save_new(dir: &Path, s: &State, sides: &[Side]) -> Result<()> {
     let _ = std::fs::remove_dir_all(dir.join(SIDE));
-    std::fs::create_dir_all(dir.join(SIDE)).with_context(|| format!("无法创建 {}", dir.display()))?;
+    std::fs::create_dir_all(dir.join(SIDE)).with_context(|| format!("cannot create {}", dir.display()))?;
     for (i, side) in sides.iter().enumerate() {
         write_side(dir, i, side)?;
     }
@@ -401,7 +401,7 @@ pub fn save_new(dir: &Path, s: &State, sides: &[Side]) -> Result<()> {
 }
 
 pub fn save(dir: &Path, s: &State) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("无法创建 {}", dir.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     let tmp = dir.join(format!("{FILE}.tmp"));
     std::fs::write(&tmp, serde_json::to_vec(s)?)?;
     std::fs::rename(&tmp, path_of(dir))?;
@@ -478,7 +478,7 @@ impl State {
     /// Why the tomograms cannot be taken as the ones searched (None: the same).
     pub fn stale(&self) -> Option<String> {
         let now = input_stamps(self.inputs.iter().map(String::as_str));
-        auto::stale(Some(&self.stamps), &now).map(|_| "断层图变了，请重新找".to_string())
+        auto::stale(Some(&self.stamps), &now).map(|_| "the tomograms changed: search again".to_string())
     }
 
     fn toggle(list: &mut Vec<usize>, id: usize) {
@@ -492,7 +492,7 @@ impl State {
 
     fn check(&self, id: usize) -> Result<()> {
         if id >= self.items.len() {
-            bail!("没有第 {id} 个");
+            bail!("there is no number {id}");
         }
         Ok(())
     }
@@ -683,7 +683,7 @@ pub fn apply(s: &mut State, edit: &Edit) -> Result<()> {
     }
     if let Some(only) = &edit.only {
         if let Some(bad) = only.iter().find(|i| **i >= s.items.len()) {
-            bail!("没有第 {bad} 个");
+            bail!("there is no number {bad}");
         }
         s.edits.dropped = s.items.iter().filter(|i| !i.weak && !only.contains(&i.id)).map(|i| i.id).collect();
         s.edits.kept = s.items.iter().filter(|i| i.weak && only.contains(&i.id)).map(|i| i.id).collect();
@@ -696,7 +696,7 @@ pub fn set_review(dir: &Path, open: &str, edit: &Edit) -> Result<Value> {
     // Edits read the file, change it and write it back: one at a time.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let mut s = load(dir).context("这里还没有找出的结果")?;
+    let mut s = load(dir).context("no found result here yet")?;
     apply(&mut s, edit)?;
     save(dir, &s)?;
     Ok(review_value(&s, dir, open))
@@ -777,12 +777,12 @@ pub fn kept_drawn(s: &State, dir: &Path) -> Result<(Vec<Drawn>, bool)> {
     for item in s.kept() {
         let side = read_side(dir, item.id)?;
         let sign = if s.flipped(item.id) { -1.0 } else { 1.0 };
-        let look = if item.on_look { Some(s.looks[item.source].as_ref().context("清晰版断层图不见了，请重新找")?) } else { None };
+        let look = if item.on_look { Some(s.looks[item.source].as_ref().context("the clean-version tomogram is missing: search again")?) } else { None };
         out.extend(side.seeds.iter().map(|k| Drawn { source: item.source, pos: look.map_or(k.pos, |l| to_raw(k.pos, 1, 1, l)), axis: k.axis.map(|a| sign * a) }));
     }
     out.extend(s.drawn.iter().map(|p| Drawn { source: p.source, pos: p.pos, axis: p.axis }));
     if out.len() < MIN_SEEDS {
-        bail!("采样点只有 {} 个，至少要 {MIN_SEEDS} 个：请少去掉几个，或多标几个例子", out.len());
+        bail!("only {} seed points, at least {MIN_SEEDS} needed: drop fewer, or mark more examples", out.len());
     }
     if out.len() > MOST_SEEDS {
         let n = out.len();
@@ -805,7 +805,7 @@ pub fn used_of(s: &State) -> Value {
 }
 
 fn out_of(inputs: &[String], out: &str) -> Result<PathBuf> {
-    let Some(first) = inputs.first() else { bail!("请先选择断层图") };
+    let Some(first) = inputs.first() else { bail!("select a tomogram first") };
     Ok(if out.is_empty() { auto::default_out(first) } else { PathBuf::from(out) })
 }
 
@@ -837,7 +837,7 @@ pub fn find_shapes(inputs: &[String], marks: &[Mark], size: Option<&str>, out: &
 /// folder. Same events and result as `marks::run_marks` for shapes.
 pub fn average_shapes(out: &str, emit: Emit, b64: &(dyn Fn(&[u8]) -> String + Sync)) -> Result<Value> {
     let dir = dir_of(out);
-    let s = load(&dir).context("这里还没有找出的结果")?;
+    let s = load(&dir).context("no found result here yet")?;
     let (drawn, both) = kept_drawn(&s, &dir)?;
     let size_a = s.size_a;
     events(emit, b64, |progress, live, _note| {
@@ -984,10 +984,10 @@ mod tests {
             Found::Done(..) => panic!("searched without segmentation"),
         }
         // No example: say what to do. An example on a tomogram that is not ticked: say so.
-        assert!(find_in(&sources, &inputs, &[], Size::Small, 80.0, &px, &quiet).err().unwrap().to_string().contains("涂一笔"));
+        assert!(find_in(&sources, &inputs, &[], Size::Small, 80.0, &px, &quiet).err().unwrap().to_string().contains("paint a stroke"));
         let other = painted("/t/zzz.mrc", [1.0; 3]);
         let err = find_in(&sources, &inputs, &[painted(&a, [8.0, 22.0, 30.0]), other], Size::Small, 80.0, &px, &quiet).err().unwrap();
-        assert!(err.to_string().contains("没有被勾选"));
+        assert!(err.to_string().contains("is not ticked"));
     }
 
     #[test]
@@ -1204,7 +1204,7 @@ mod tests {
         few.drawn.clear();
         few.edits.dropped = vec![1, 2, 3];
         let err = kept_drawn(&few, dir.path()).err().unwrap().to_string();
-        assert!(err.contains("采样点只有 12 个") && err.contains("至少要 20 个"), "{err}");
+        assert!(err.contains("only 12 seed points") && err.contains("at least 20 needed"), "{err}");
     }
 
     #[test]
@@ -1278,9 +1278,9 @@ mod tests {
         assert!(review_value(&s, dir.path(), "/t/b.mrc")["stale"].is_null());
         assert!(kept_drawn(&s, &dir.path().join("out")).is_ok());
         std::fs::write(&tomo, b"abcdef").unwrap();
-        assert_eq!(s.stale().as_deref(), Some("断层图变了，请重新找"));
-        assert_eq!(review_value(&s, dir.path(), "/t/b.mrc")["stale"], "断层图变了，请重新找");
-        assert_eq!(kept_drawn(&s, &dir.path().join("out")).err().unwrap().to_string(), "断层图变了，请重新找");
+        assert_eq!(s.stale().as_deref(), Some("the tomograms changed: search again"));
+        assert_eq!(review_value(&s, dir.path(), "/t/b.mrc")["stale"], "the tomograms changed: search again");
+        assert_eq!(kept_drawn(&s, &dir.path().join("out")).err().unwrap().to_string(), "the tomograms changed: search again");
     }
 
     #[test]

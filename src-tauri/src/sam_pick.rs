@@ -312,7 +312,7 @@ impl Sam {
             super::denoise(&slices, w, h, dn.sigma)
         };
         if vals.len() != w * h {
-            bail!("图像大小不对");
+            bail!("Image size is wrong");
         }
         let gray = super::to_gray(&vals, lo, hi);
         let smooth = if dn.sigma >= 1.0 { vals } else { super::denoise(&[vals], w, h, 1.0) };
@@ -401,7 +401,7 @@ impl Sam {
     /// The object a click or a drawn stroke means on slice `req.z`.
     pub fn pick(&self, req: &PickReq, (w, h, d): (usize, usize, usize), values: impl Fn(usize) -> Result<Vec<f32>>) -> Result<Picked> {
         if req.path.is_empty() || w < 8 || h < 8 {
-            bail!("请在物体上点一下，或者绕着它画一圈");
+            bail!("Click the object, or draw a loop around it");
         }
         let dn = req.denoise;
         let key = (req.token, req.z, req.c, req.t, req.lo.to_bits(), req.hi.to_bits(), dn.slab, dn.sigma.to_bits());
@@ -560,7 +560,7 @@ impl Sam {
         }
         cands.retain(|c| c.quality > 0.02 && c.pix.len() >= 4);
         if cands.is_empty() {
-            bail!("这里没有认出物体，试试绕着它画一圈");
+            bail!("No object was recognised here; try drawing a loop around it");
         }
         // A click on the background would label the whole empty area. A
         // drawn loop still selects it.
@@ -568,7 +568,7 @@ impl Sam {
             let view_area = ((view[2] - view[0]).max(1.0) * (view[3] - view[1]).max(1.0)) as usize;
             cands.retain(|c| !background_like(&c.pix, &sd.smooth, w, sd.med, sd.sd, view_area));
             if cands.is_empty() {
-                bail!("这里像是背景；要选它请绕着它画一圈");
+                bail!("This looks like background; to select it, draw a loop around it");
             }
         }
         // Smallest first; of two nearly equal ones the surer stays.
@@ -634,7 +634,7 @@ impl Sam {
     ) -> Result<Vec<Found>> {
         use std::sync::atomic::Ordering::SeqCst;
         if examples.iter().all(|e| e.len() < 4) {
-            bail!("先选出一个要找的物体：在它上面点一下，或者绕着它画一圈");
+            bail!("First select one object to look for: click it, or draw a loop around it");
         }
         // Another round: the candidates that were kept are examples too,
         // those taken out are what the examples are not.
@@ -772,7 +772,7 @@ impl Sam {
                 wrong_protos.extend(proto_of(e)?);
             }
             if protos.is_empty() {
-                bail!("示例太大了，这一层放不下完整的一个");
+                bail!("The example is too large to find others like it on this slice");
             }
             for (k, &rect) in rects.iter().enumerate() {
                 if self.cancel.load(SeqCst) {

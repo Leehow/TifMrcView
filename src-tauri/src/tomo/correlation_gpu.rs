@@ -126,8 +126,8 @@ impl Batch {
     /// about 90 % of the GPU time.)
     pub fn movie(&self, base: &[Vec<f32>], frames: usize) -> Result<Movie> {
         let (n, b) = (self.n, base.len());
-        anyhow::ensure!(frames > 1 && b % frames == 0 && base.iter().all(|v| v.len() == n * n), "局部 patch 尺寸不一致");
-        anyhow::ensure!(b * n * n <= 1 << 27, "局部 patch 超过 GPU 批次预算");
+        anyhow::ensure!(frames > 1 && b % frames == 0 && base.iter().all(|v| v.len() == n * n), "local patch sizes differ");
+        anyhow::ensure!(b * n * n <= 1 << 27, "local patches exceed the GPU batch budget");
         let parts: Vec<&[f32]> = base.iter().map(Vec::as_slice).collect();
         let client = crate::motion::sum_gpu::client_of(&self.dev)?;
         let base = Tensor::<3>::from_data(
@@ -142,7 +142,7 @@ impl Batch {
     /// the other moved frames of its patch.
     pub fn correlate_movie(&self, mv: &Movie, shifts: &[[f64; 2]], max: f64) -> Result<Vec<([f64; 2], f64)>> {
         let (n, b, nf) = (self.n, mv.base.dims()[0], mv.frames);
-        anyhow::ensure!(shifts.len() == b, "局部位移数量不一致");
+        anyhow::ensure!(shifts.len() == b, "local shift count differs");
         let aligned = crate::motion::sum_gpu::shift_planes(&self.dev, &mv.base, shifts)?;
         let p = b / nf;
         let moved = aligned.reshape([p, nf, n, n]);

@@ -144,7 +144,7 @@ pub fn scan(folder: &str) -> Result<Session> {
     let dir = Path::new(folder);
     let root = crate::project_dirs::listing_root(dir).unwrap_or_else(|| dir.to_path_buf());
     if !root.is_dir() {
-        bail!("不是文件夹：{folder}");
+        bail!("not a folder: {folder}");
     }
     let _index=crate::acquisition::scope(&root)?;
     let index=crate::acquisition::active().unwrap();
@@ -159,13 +159,13 @@ pub fn scan(folder: &str) -> Result<Session> {
         let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let angles = ["rawtlt", "tlt", "mdoc"].iter().any(|e| f.with_extension(e).exists()) || Path::new(&format!("{}.mdoc", f.display())).exists();
         if angles {
-            if let Some(old)=stacks.insert(stem.clone(),f.clone()){if old!=*f {bail!("发现同名倾转叠层 {stem}：{} 和 {}，请缩小采集范围",old.display(),f.display());}}
+            if let Some(old)=stacks.insert(stem.clone(),f.clone()){if old!=*f {bail!("found tilt stacks with the same name {stem}: {} and {}, narrow the acquisition scope",old.display(),f.display());}}
         }
     }
     for f in files.iter().filter(|f| ext(f) == "mdoc") {
         let name = series_name(f);
         if stacks.contains_key(&name) {continue;}
-        if series.iter().any(|s|s.name==name){bail!("存在多个同名采集记录 {name}，请缩小到一个采集目录，避免混合不同序列");}
+        if series.iter().any(|s|s.name==name){bail!("found several acquisition records named {name}, narrow to one acquisition folder so different series are not mixed");}
         let doc=match std::fs::read_to_string(f).map_err(anyhow::Error::from).and_then(|t|crate::motion::series::parse(&t)){Ok(d)=>d,Err(e)=>{warnings.push(format!("{}：{e}",f.display()));continue}};
         let movies = doc.views.iter().filter(|v| crate::motion::series::resolve(f, &v.movie, None).is_some()).count();
         let stack = crate::project_dirs::motion_output(&text(&root.join(format!("{name}.mrc"))));
@@ -175,9 +175,9 @@ pub fn scan(folder: &str) -> Result<Session> {
 
         let mut s = blank(name, Some(text(f)), stack);
         s.movies = movies.max(corrected);
-        if movies==0 && !complete {s.error=Some("记录中没有可唯一匹配的电影，请检查文件名、缺失项和重名文件".into());}
+        if movies==0 && !complete {s.error=Some("no movie in the record could be matched uniquely, check file names, missing items and duplicate names".into());}
         let expected=doc.views.len();
-        if movies < expected { s.note=Some(format!("采集记录共 {expected} 个电影，匹配 {movies} 个；{} 个缺失或匹配不唯一，处理时会保留跳过原因",expected-movies)); }
+        if movies < expected { s.note=Some(format!("the acquisition record lists {expected} movies, {movies} matched; {} are missing or not uniquely matched, the reason for skipping is kept during processing",expected-movies)); }
         s.corrected = corrected;
         s.small = exists(&state.and_then(|r| r.small));
         s.pixel_a = doc.pixel_a;
@@ -260,7 +260,7 @@ fn dataset(stack: &str) -> Result<Dataset> {
 pub fn pick(stack: &str, z: usize, keep: Option<bool>) -> Result<Dataset> {
     let mut d = dataset(stack)?;
     if z >= d.angles.len() {
-        bail!("没有这一张");
+        bail!("no such series");
     }
     match keep {
         Some(k) => d.picks.insert(z, k),
@@ -319,7 +319,7 @@ pub fn preview_stack(path: &str, max: usize) -> Result<String> {
     let (w, h, d) = (info.width, info.height, info.size_z);
     let f = w.max(h).div_ceil(max.clamp(64, 2048)).max(1);
     let (sw, sh) = (w / f, h / f);
-    anyhow::ensure!(sw > 0 && sh > 0 && d > 0, "断层图太小");
+    anyhow::ensure!(sw > 0 && sh > 0 && d > 0, "tomogram is too small");
     let section = |z: usize| -> Result<Vec<f32>> {
         let (page, sample) = info.locate(0, z, 0);
         let p = img.page(page)?;
@@ -341,7 +341,7 @@ pub fn preview_stack(path: &str, max: usize) -> Result<String> {
     };
     let mut mid = section(d / 2)?;
     mid.retain(|v| v.is_finite());
-    anyhow::ensure!(!mid.is_empty(), "断层图中间一层是空的");
+    anyhow::ensure!(!mid.is_empty(), "the middle section of the tomogram is empty");
     mid.sort_by(f32::total_cmp);
     let (lo, hi) = (mid[mid.len() / 200], mid[mid.len() - 1 - mid.len() / 200]);
     let scale = if hi > lo { 255.0 / (hi - lo) } else { 1.0 };
@@ -379,7 +379,7 @@ pub fn preview_stack(path: &str, max: usize) -> Result<String> {
 }
 
 fn cancelled(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains("已取消")
+    format!("{e:#}").contains("Cancelled") || format!("{e:#}").contains("已取消")
 }
 
 /// One series through `work`; a failure is noted and does not stop the rest.
@@ -407,7 +407,7 @@ fn each(
         }
     }
     for (i, s) in failed.iter().enumerate() {
-        let label = format!("{}（再试失败的 {}/{}）", s.name, i + 1, failed.len());
+        let label = format!("{} (retrying failed {}/{})", s.name, i + 1, failed.len());
         one(&root, s, &label, 1, progress, changed, work)?;
     }
     scan(folder)
@@ -441,9 +441,9 @@ fn one(
             }
             Err(e) if cancelled(&e) => return Err(e),
             Err(e) if k < tries && short_of_memory(&e) => {
-                note(root, &s.name, Some(format!("内存不够（{e:#}），等内存空出来后自动接着做（第 {k} 次）")));
+                note(root, &s.name, Some(format!("not enough memory ({e:#}), will continue automatically once memory is free (attempt {k})")));
                 changed();
-                wait_for_memory(&|left| progress(&format!("{label} · 内存不够，等内存空出来后接着做（第 {k} 次重试，最多再等 {left} 秒）"), 0, 1))?;
+                wait_for_memory(&|left| progress(&format!("{label} · not enough memory, waiting for it to free up (retry {k}, waiting up to {left} s more)"), 0, 1))?;
             }
             Err(e) => {
                 note(root, &s.name, Some(format!("{e:#}")));
@@ -461,7 +461,7 @@ fn short_of_memory(e: &anyhow::Error) -> bool {
         return true;
     }
     let t = format!("{e:#}").to_lowercase();
-    ["cannot allocate memory", "os error 12", "out of memory", "outofmemory", "memory allocation", "内存不足", "内存不够", "显存不足"].iter().any(|k| t.contains(k))
+    ["cannot allocate memory", "os error 12", "out of memory", "outofmemory", "memory allocation", "内存不足", "内存不够", "显存不足", "not enough memory"].iter().any(|k| t.contains(k))
 }
 
 /// Gives the memory freed by the series before back to the system (the
@@ -512,7 +512,7 @@ fn stack_of(s: &Series, preview: bool, progress: pipeline::Progress) -> Result<S
     let r = crate::motion::series::run(&req, progress)?;
     match r.path {
         Some(p) if r.angles.len() >= 3 => Ok(p),
-        _ => bail!("能用的电影不到三个"),
+        _ => bail!("fewer than three usable movies"),
     }
 }
 
@@ -557,7 +557,7 @@ pub fn finish(dev: &burn::tensor::Device, folder: &str, purpose: auto::Purpose, 
             super::triage::survey(&pipeline::open(&stack)?, &mut d)?;
             d.save()?;
             if !d.take.unwrap_or(d.verdict.as_ref().is_none_or(|v| v.usable)) {
-                return Ok(Some("程序判断这个序列不能用，已跳过；仍要重构就再点一次「重构勾选序列」".into()));
+                return Ok(Some("judged unusable and skipped; to reconstruct it anyway, reconstruct the ticked series again".into()));
             }
         }
         let req = auto::AutoReq { pixel_a: None, purpose, fresh: false, membranes: false, ..Default::default() };
@@ -581,11 +581,11 @@ pub fn reset(folder: &str, name: &str) -> Result<Vec<String>> {
     use anyhow::Context;
     use crate::project_dirs::{CLEAN, MOTION, TOMOGRAMS};
     let dir = Path::new(folder);
-    anyhow::ensure!(dir.is_dir(), "找不到项目文件夹：{folder}");
+    anyhow::ensure!(dir.is_dir(), "project folder not found: {folder}");
     let legacy = std::fs::read_dir(dir)?.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".tomo.json"));
-    anyhow::ensure!(!legacy, "这是旧版的项目（中间结果和原始数据放在同一个文件夹里），不能一键清理，请手动删除");
+    anyhow::ensure!(!legacy, "this is an old-format project (intermediate results and raw data share one folder), it cannot be cleaned in one click, delete manually");
     let names: Vec<String> = scan(folder)?.series.into_iter().map(|s| s.name).collect();
-    anyhow::ensure!(names.iter().any(|n| n == name), "这个文件夹里没有序列 {name}");
+    anyhow::ensure!(names.iter().any(|n| n == name), "this folder has no series {name}");
     let root = crate::project_dirs::listing_root(dir).unwrap_or_else(|| dir.to_path_buf());
     let out = std::env::var_os("TMV_OUTPUT_ROOT").map(PathBuf::from).unwrap_or_else(|| root.clone());
     let owner = |file: &str| names.iter().filter(|n| file == n.as_str() || file.strip_prefix(n.as_str()).is_some_and(|r| r.starts_with('.') || r.starts_with('_'))).max_by_key(|n| n.len()).cloned();
@@ -598,7 +598,7 @@ pub fn reset(folder: &str, name: &str) -> Result<Vec<String>> {
                 continue;
             }
             let p = e.path();
-            if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) }.with_context(|| format!("无法删除 {}", p.display()))?;
+            if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) }.with_context(|| format!("cannot delete {}", p.display()))?;
             removed.push(text(&p));
         }
     }
@@ -653,8 +653,8 @@ mod tests {
         assert_eq!(names, [("a", Stage::Movies, 1), ("b", Stage::Stack, 0), ("gone", Stage::Movies, 0)]);
         assert!(s.series[2].error.is_some(), "missing movies must stay visible with a diagnostic");
         assert!(s.series[0].stack.ends_with("1_motion/a.mrc") && s.series.iter().all(|s| s.chosen));
-        note(dir.path(), "a", Some("坏了".into()));
-        assert_eq!(scan(&text(dir.path())).unwrap().series[0].error.as_deref(), Some("坏了"));
+        note(dir.path(), "a", Some("broken".into()));
+        assert_eq!(scan(&text(dir.path())).unwrap().series[0].error.as_deref(), Some("broken"));
         note(dir.path(), "a", None);
         assert!(scan(&text(dir.path())).unwrap().series[0].error.is_none());
     }

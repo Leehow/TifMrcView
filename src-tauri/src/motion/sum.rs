@@ -167,7 +167,7 @@ pub fn cpu(
         for (nn, qq) in norm.iter_mut().zip(&q) {
             *nn += qq * qq;
         }
-        progress("求和 CPU", i + 1, sp.len());
+        progress("Sum CPU", i + 1, sp.len());
     }
     let back = |re: &[Vec<f32>], im: &[Vec<f32>], scale: Option<&[f32]>| -> Vec<f32> {
         let tiles: Vec<Vec<f32>> = re

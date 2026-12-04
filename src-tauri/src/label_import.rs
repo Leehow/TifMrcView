@@ -46,11 +46,11 @@ fn factor(image: usize, mask: usize) -> Option<usize> {
 
 /// Adds the mask in `path` to `labels` as new layers named after the file.
 pub fn import(labels: &mut Labels, path: &Path) -> Result<Imported> {
-    let img = OpenImage::new(0, crate::formats::open(path).with_context(|| format!("打不开 {}", path.display()))?, 256 << 20);
+    let img = OpenImage::new(0, crate::formats::open(path).with_context(|| format!("Cannot open {}", path.display()))?, 256 << 20);
     let info = img.info().clone();
     let (mw, mh, md) = (info.width, info.height, info.size_z.max(1));
     let (Some(fx), Some(fy), Some(fz)) = (factor(labels.w, mw), factor(labels.h, mh), factor(labels.d, md)) else {
-        bail!("mask 大小 {mw}×{mh}×{md} 和图像 {}×{}×{} 对不上（要一样大，或者是图像的整数分之一）", labels.w, labels.h, labels.d);
+        bail!("mask size {mw}×{mh}×{md} does not match the image {}×{}×{} (it must be the same size, or an integer fraction of it)", labels.w, labels.h, labels.d);
     };
     // The values, section by section (masks are small next to the memory a label map takes).
     let mut values: Vec<f32> = Vec::with_capacity(mw * mh * md);
@@ -83,7 +83,7 @@ pub fn import(labels: &mut Labels, path: &Path) -> Result<Imported> {
     } else {
         let (lo, hi) = values.iter().filter(|v| v.is_finite()).fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
         if !(hi > lo) {
-            bail!("mask 里没有东西（所有值都一样）");
+            bail!("The mask is empty (all values are the same)");
         }
         let cut = 0.5 * (lo + hi);
         vec![(stem.clone(), Box::new(move |x: f32| x > cut) as Box<dyn Fn(f32) -> bool>)]
@@ -126,7 +126,7 @@ pub fn import(labels: &mut Labels, path: &Path) -> Result<Imported> {
         out.layers.push((label, unique));
     }
     if out.layers.is_empty() {
-        bail!("mask 里没有非零的体素");
+        bail!("The mask has no non-zero voxels");
     }
     out.zs.sort_unstable();
     out.zs.dedup();
@@ -183,6 +183,6 @@ mod tests {
         let p = dir.path().join("m.mrc");
         write_mrc(&p, &[1.0; 9], [3, 3, 1]);
         let mut l = Labels::new(8, 8, 1);
-        assert!(import(&mut l, &p).unwrap_err().to_string().contains("对不上"));
+        assert!(import(&mut l, &p).unwrap_err().to_string().contains("does not match"));
     }
 }

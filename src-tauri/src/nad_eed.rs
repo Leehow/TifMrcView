@@ -217,7 +217,7 @@ pub(crate) fn diffuse_with_step(
     let len = w
         .checked_mul(h)
         .and_then(|n| n.checked_mul(d))
-        .ok_or_else(|| anyhow::anyhow!("NAD 体尺寸过大"))?;
+        .ok_or_else(|| anyhow::anyhow!("NAD volume is too large"))?;
     if dims.contains(&0)
         || len != image.len()
         || !k.is_finite()
@@ -225,7 +225,7 @@ pub(crate) fn diffuse_with_step(
         || iterations == 0
         || image.iter().any(|v| !v.is_finite())
     {
-        bail!("NAD 体尺寸、强度或输入数值无效");
+        bail!("NAD volume size, strength or input values are invalid");
     }
     let mut next = workspace(len, 0f32)?;
     let mut tensor = workspace(len, [0f32; 6])?;
@@ -247,7 +247,7 @@ pub(crate) fn diffuse_with_step(
                             (image[at(x, y, (z + 1) % d)] - image[at(x, y, (z + d - 1) % d)]) * 0.5,
                         ];
                         if !(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).is_finite() {
-                            bail!("NAD 输入动态范围过大，请先缩放数据");
+                            bail!("NAD input dynamic range is too large; rescale the data first");
                         }
                         plane[y * w + x] = diffusivity(g, k);
                     }
@@ -256,7 +256,7 @@ pub(crate) fn diffuse_with_step(
             })?;
         step(&image, &tensor, &mut next)?;
         if next.iter().any(|v| !v.is_finite()) {
-            bail!("NAD 计算超出浮点范围，请先缩放数据");
+            bail!("NAD computation exceeded the floating-point range; rescale the data first");
         }
         std::mem::swap(&mut image, &mut next);
     }
@@ -279,7 +279,7 @@ pub(crate) fn cpu_step(
             for (x, out) in values.iter_mut().enumerate() {
                 *out = cpu_point(image, tensor, dims, row * w + x);
                 if !out.is_finite() {
-                    bail!("NAD 计算超出浮点范围，请先缩放数据");
+                    bail!("NAD computation exceeded the floating-point range; rescale the data first");
                 }
             }
             Ok(())

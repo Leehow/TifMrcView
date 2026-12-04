@@ -115,15 +115,15 @@ pub fn parse_mdoc(text: &str) -> Result<Metadata> {
     sections.sort_by_key(|s| s.0);
     for (i, (z, angle, dose, prior)) in sections.into_iter().enumerate() {
         if i != z {
-            bail!("mdoc ZValue 必须连续且从 0 开始");
+            bail!("mdoc ZValue must be consecutive and start at 0");
         }
         m.angles
-            .push(angle.ok_or_else(|| anyhow::anyhow!("mdoc 缺少 TiltAngle: {z}"))?);
+            .push(angle.ok_or_else(|| anyhow::anyhow!("mdoc is missing TiltAngle: {z}"))?);
         m.doses.push(dose);
         m.prior_doses.push(prior);
     }
     if m.axis.is_some_and(|v| !v.is_finite()) {
-        bail!("mdoc 倾转轴角无效");
+        bail!("mdoc tilt axis angle is invalid");
     }
     Ok(m)
 }
@@ -150,7 +150,7 @@ pub fn metadata(path: &str, nz: usize) -> Result<Metadata> {
         m.angles = a;
     }
     if !m.angles.is_empty() && m.angles.len() != nz {
-        bail!("倾转角数与叠层不一致");
+        bail!("tilt angle count does not match the stack");
     }
     Ok(m)
 }

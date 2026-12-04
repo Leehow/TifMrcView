@@ -123,7 +123,7 @@ pub(super) fn movie(
 ) -> Result<(Vec<[f64; 2]>, Vec<f64>, usize)> {
     let k = specs.len();
     let m = g.m;
-    anyhow::ensure!(k * m * m <= 1 << 25, "电影频谱超过 GPU 安全批次预算");
+    anyhow::ensure!(k * m * m <= 1 << 25, "Movie spectra exceed the GPU's safe batch budget");
     let fr = upload(
         specs.iter().flat_map(|s| s.re.iter().copied()).collect(),
         [k, m, m],
@@ -189,14 +189,14 @@ pub(super) fn movie_tensors(
                 let error = (cpu.0[0] - next[j].0[0]).hypot(cpu.0[1] - next[j].0[1]);
                 anyhow::ensure!(
                     error < 0.02,
-                    "GPU 亚像素搜索校准误差 {error:.4} px 超过 0.02 px"
+                    "GPU sub-pixel search calibration error {error:.4} px exceeds 0.02 px"
                 );
             }
         }
         anyhow::ensure!(
             next.iter()
                 .all(|(p, v)| p.iter().all(|v| v.is_finite()) && v.is_finite()),
-            "GPU 全局运动返回非有限值"
+            "GPU global motion returned non-finite values"
         );
         let change = next
             .iter()
@@ -208,9 +208,9 @@ pub(super) fn movie_tensors(
             cc[i] = norm_cc(v, energy[i], energies[i] as f64);
         }
         crate::compute::report(
-            "电影迭代运动求解",
+            "Movie iterative motion solve",
             "GPU + CPU",
-            Some("GPU 参考叠加、相关与亚像素搜索；CPU 峰值和收敛判断".into()),
+            Some("GPU reference stacking, correlation and sub-pixel search; CPU peak and convergence checks".into()),
         );
         progress(it + 1);
         if change < SETTLED {

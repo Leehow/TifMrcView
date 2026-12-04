@@ -67,7 +67,7 @@ pub fn fit_series(
     let info = img.info();
     let (w, h) = (info.width, info.height);
     if d.angles.len() != info.size_z {
-        bail!("倾转角数与叠层不一致");
+        bail!("tilt angle count does not match the stack");
     }
     let axis = d.alignment.as_ref().map(|a| a.axis).or(d.axis_hint).unwrap_or(90.0);
     let dir = across(axis);

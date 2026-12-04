@@ -128,7 +128,7 @@ pub fn apply(l: &mut Labels, img: &Arc<OpenImage>, sam: &crate::sam::Sam, token:
     let info = img.info();
     let (w, h, d) = (info.width, info.height, info.size_z);
     if l.w != w || l.h != h || l.d != d {
-        bail!("标签图和图像大小不一样");
+        bail!("The label map and the image differ in size");
     }
     let vals = crate::labels::ChannelValues { img: img.clone(), c: 0, t: 0 };
     let depth = l.undo_depth();
@@ -146,7 +146,7 @@ pub fn apply(l: &mut Labels, img: &Arc<OpenImage>, sam: &crate::sam::Sam, token:
         for (i, p) in layer.points.iter().enumerate() {
             let (x, y, z) = (p[0], p[1], p[2].round().max(0.0) as usize);
             if z >= d || !(0.0..w as f32).contains(&x) || !(0.0..h as f32).contains(&y) {
-                problems.push(format!("第 {} 个点 {:?} 在图像外", i + 1, p));
+                problems.push(format!("point {} {:?} is outside the image", i + 1, p));
                 continue;
             }
             let (lo, hi) = match ranges.get(&z) {
@@ -178,7 +178,7 @@ pub fn apply(l: &mut Labels, img: &Arc<OpenImage>, sam: &crate::sam::Sam, token:
                         None => masks.push((z, full)),
                     }
                 }
-                Err(e) => problems.push(format!("第 {} 个点 {:?}：{e:#}", i + 1, p)),
+                Err(e) => problems.push(format!("point {} {:?}: {e:#}", i + 1, p)),
             }
         }
         if !masks.is_empty() {
@@ -187,14 +187,14 @@ pub fn apply(l: &mut Labels, img: &Arc<OpenImage>, sam: &crate::sam::Sam, token:
         }
         for s in &layer.polygons {
             if s.z >= d || s.pts.len() < 3 {
-                problems.push(format!("轮廓（第 {} 层）要在图像里、至少 3 个点", s.z));
+                problems.push(format!("polygon (slice {}) must be inside the image and have at least 3 points", s.z));
                 continue;
             }
             zs.extend(l.polygon(s.z, &s.pts, paint, guard));
         }
         for s in &layer.strokes {
             if s.z >= d || s.pts.is_empty() {
-                problems.push(format!("线（第 {} 层）要在图像里、至少 1 个点", s.z));
+                problems.push(format!("line (slice {}) must be inside the image and have at least 1 point", s.z));
                 continue;
             }
             zs.extend(l.stroke(s.z, &s.pts, s.radius.unwrap_or(4.0), paint, guard));

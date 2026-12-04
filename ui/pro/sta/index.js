@@ -628,7 +628,7 @@
       if (r.waiting) setStatus(out, s.cards.length ? PROMPT : "没有找到候选卡片：这批断层图里可能没有成群的颗粒，可以用下面的标注工具自己标");
       else setStatus(out, `完成 · ${((performance.now() - t0) / 1000).toFixed(0)} s`);
     } catch (e) {
-      setStatus(out, `${e}`.includes("已取消") ? "已取消" : `失败：${e}`);
+      setStatus(out, /Cancelled|已取消/.test(`${e}`) ? "已取消" : `失败：${e}`);
     } finally {
       unlisten.forEach((u) => { try { u(); } catch (_) { /* gone */ } });
       W.busy = false;

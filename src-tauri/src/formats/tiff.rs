@@ -45,7 +45,7 @@ impl TiffSource {
     }
 
     fn open_inner(path: &Path) -> Result<TiffSource> {
-        let file = File::open(path).with_context(|| format!("无法打开 {}", path.display()))?;
+        let file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
         // SAFETY: the file is opened read-only; concurrent truncation by another
         // process is the usual mmap caveat and is accepted for a viewer.
         let mmap = unsafe { Mmap::map(&file)? };
@@ -57,7 +57,7 @@ impl TiffSource {
         let color = if photometric == 3 {
             let bits = dec.find_tag_unsigned::<u16>(Tag::BitsPerSample)?.unwrap_or(1);
             if bits != 8 {
-                bail!("不支持 {bits} 位的调色板 TIFF");
+                bail!("Palette TIFF with {bits} bits is not supported");
             }
             let map = dec.find_tag_unsigned_vec::<u16>(Tag::ColorMap)?.unwrap_or_default();
             palette = Some(Palette { lut: color_lut(&map) });
@@ -84,7 +84,7 @@ impl TiffSource {
             ColorType::CMYK(b) | ColorType::CMYKA(b) => (b, 4, false),
             ColorType::YCbCr(b) | ColorType::Lab(b) => (b, 3, b == 8),
             ColorType::Multiband { bit_depth, num_samples } => (bit_depth, num_samples as usize, false),
-            _ => bail!("不支持的 TIFF 颜色类型 {:?}", color),
+            _ => bail!("Unsupported TIFF color type {:?}", color),
         };
         let dtype = match (bits, sample_format) {
             (8, 2) => DType::I8,
@@ -98,7 +98,7 @@ impl TiffSource {
             (64, _) => DType::F64,
             (b, _) if b < 8 => DType::U8,
             (b, _) if b < 16 => DType::U16,
-            _ => bail!("不支持的位深 {bits}"),
+            _ => bail!("Unsupported bit depth {bits}"),
         };
         let little = matches!(dec.byte_order(), tiff::tags::ByteOrder::LittleEndian);
         let first_strip = dec
@@ -281,17 +281,17 @@ impl TiffSource {
     fn decode_palette(&self, dec: &mut Dec<'_>, pal: &Palette) -> Result<PlaneData> {
         let (w, h) = (self.info.width, self.info.height);
         if dec.find_tag(Tag::TileOffsets)?.is_some() {
-            bail!("分块存储的调色板 TIFF 暂不支持");
+            bail!("Tiled palette TIFF is not supported yet");
         }
-        let offsets = dec.find_tag(Tag::StripOffsets)?.ok_or_else(|| anyhow!("缺少 StripOffsets"))?.into_u64_vec()?;
-        let counts = dec.find_tag(Tag::StripByteCounts)?.ok_or_else(|| anyhow!("缺少 StripByteCounts"))?.into_u64_vec()?;
+        let offsets = dec.find_tag(Tag::StripOffsets)?.ok_or_else(|| anyhow!("Missing StripOffsets"))?.into_u64_vec()?;
+        let counts = dec.find_tag(Tag::StripByteCounts)?.ok_or_else(|| anyhow!("Missing StripByteCounts"))?.into_u64_vec()?;
         let rps = (dec.find_tag_unsigned::<u32>(Tag::RowsPerStrip)?.unwrap_or(u32::MAX) as usize).clamp(1, h);
         let compression = dec.find_tag_unsigned::<u16>(Tag::Compression)?.unwrap_or(1);
         let predictor = dec.find_tag_unsigned::<u16>(Tag::Predictor)?.unwrap_or(1);
         let mut idx = vec![0u8; w * h];
         idx.par_chunks_mut(rps * w).enumerate().try_for_each(|(i, out)| -> Result<()> {
-            let (off, n) = (*offsets.get(i).ok_or_else(|| anyhow!("条带缺失"))? as usize, *counts.get(i).unwrap_or(&0) as usize);
-            let src = self.mmap.get(off..off + n).ok_or_else(|| anyhow!("条带超出文件末尾"))?;
+            let (off, n) = (*offsets.get(i).ok_or_else(|| anyhow!("Strip is missing"))? as usize, *counts.get(i).unwrap_or(&0) as usize);
+            let src = self.mmap.get(off..off + n).ok_or_else(|| anyhow!("Strip extends past the end of the file"))?;
             inflate_strip(src, compression, out)?;
             if predictor == 2 {
                 for row in out.chunks_mut(w) {
@@ -347,7 +347,7 @@ impl TiffSource {
             }
         }
         if data.len() < need {
-            bail!("此 TIFF 的像素布局暂不支持");
+            bail!("This TIFF pixel layout is not supported yet");
         }
         Ok(data)
     }
@@ -375,7 +375,7 @@ impl Source for TiffSource {
             let start = off + page * n;
             raw_to_plane(&self.mmap[start..start + n], self.info.dtype, little)
         } else {
-            let ifd = *self.ifds.get(page).ok_or_else(|| anyhow!("页码越界"))?;
+            let ifd = *self.ifds.get(page).ok_or_else(|| anyhow!("Page index out of range"))?;
             self.decode_ifd(ifd).map_err(unsupported_msg)?
         };
         let planes = if self.planar && self.contiguous.is_none() {
@@ -390,7 +390,7 @@ impl Source for TiffSource {
 /// Replaces the library's English "unsupported" errors with a user-facing one.
 fn unsupported_msg(e: anyhow::Error) -> anyhow::Error {
     match e.downcast_ref::<tiff::TiffError>() {
-        Some(tiff::TiffError::UnsupportedError(u)) => anyhow!("不支持的 TIFF 位深或颜色类型（{u}）"),
+        Some(tiff::TiffError::UnsupportedError(u)) => anyhow!("Unsupported TIFF bit depth or color type ({u})"),
         _ => e,
     }
 }
@@ -555,7 +555,7 @@ fn inflate_strip(src: &[u8], compression: u16, out: &mut [u8]) -> Result<()> {
                 }
             }
         }
-        c => bail!("调色板 TIFF 的压缩方式 {c} 暂不支持"),
+        c => bail!("Compression {c} of palette TIFF is not supported yet"),
     }
     Ok(())
 }
@@ -639,7 +639,7 @@ mod format_fix_tests {
         // 2x1, 12-bit packed: 0xABC 0x123.
         // The tiff crate cannot decode 12-bit samples: expect a clear error.
         let e = read("b12", &build(2, 1, 12, 1, &[0xab, 0xc1, 0x23])).err().unwrap();
-        assert!(e.to_string().contains("不支持的 TIFF 位深"), "{e:#}");
+        assert!(e.to_string().contains("Unsupported TIFF bit depth"), "{e:#}");
     }
 }
 

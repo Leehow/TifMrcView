@@ -84,7 +84,7 @@ fn hidden(name: &str) -> bool {
 /// Image files directly in `dir` that the app opens, in natural order.
 pub fn images_in(dir: &Path, reg: &Registry) -> Result<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-        .with_context(|| format!("无法读取文件夹 {}", dir.display()))?
+        .with_context(|| format!("Cannot read folder {}", dir.display()))?
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_str().is_some_and(|n| !hidden(n)))
         .map(|e| e.path())
@@ -112,8 +112,8 @@ pub fn slices_in(dir: &Path, reg: &Registry) -> Result<Vec<PathBuf>> {
     });
     match best {
         Some(g) if g.len() >= 2 => Ok(g),
-        Some(_) => bail!("文件夹里只有一张同名规则的图像，组不成堆叠"),
-        None => bail!("文件夹里没有能打开的图像"),
+        Some(_) => bail!("The folder has only one image matching the naming pattern, so no stack can be formed"),
+        None => bail!("The folder has no images that can be opened"),
     }
 }
 
@@ -185,7 +185,7 @@ impl Sequence {
             Some(plan) => Sequence::from_plan(plan, reg),
             None => {
                 if series > 0 {
-                    bail!("这个文件夹只有一个图像序列");
+                    bail!("This folder has only one image sequence");
                 }
                 let files = slices_in(dir, reg)?;
                 Sequence::new(files, dir, reg, None)
@@ -216,7 +216,7 @@ impl Sequence {
     pub fn open_project(config: &Path, series: usize, reg: &Registry) -> Result<Sequence> {
         match reg.stack(config, series, None) {
             Some(plan) => Sequence::from_plan(plan?, reg),
-            None => bail!("没有插件能读这个项目文件：{}", config.display()),
+            None => bail!("No plugin can read this project file: {}", config.display()),
         }
     }
 
@@ -232,14 +232,14 @@ impl Sequence {
 
     /// `path` is what the stack is opened as (a folder or a project file).
     fn new(files: Vec<PathBuf>, path: &Path, reg: &Registry, plan: Option<&StackPlan>) -> Result<Sequence> {
-        let first_path = files.first().context("序列里没有图像")?.clone();
+        let first_path = files.first().context("The sequence has no images")?.clone();
         // The first slice with what metadata plugins add (pixel size,
         // instrument settings); the others only for their pixels.
         let first_src = super::open_with(&first_path, reg)
-            .with_context(|| format!("无法打开第一张 {}", first_path.display()))?;
+            .with_context(|| format!("Cannot open the first image {}", first_path.display()))?;
         let first = first_src.info().clone();
         if first.size_t > 1 {
-            bail!("{} 有时间维度，不能作为堆叠的一层", first.name);
+            bail!("{} has a time dimension and cannot be a layer of a stack", first.name);
         }
         let n = files.len();
         let mut info = first.clone();
@@ -251,33 +251,33 @@ impl Sequence {
         info.page_count = if first.samples_per_page > 1 { info.size_z } else { info.size_c * info.size_z };
         info.series = vec![];
         info.series_index = 0;
-        let kind = plan.and_then(|p| p.format.clone()).unwrap_or_else(|| "图像序列".to_string());
+        let kind = plan.and_then(|p| p.format.clone()).unwrap_or_else(|| "Image sequence".to_string());
         info.format = format!("{kind} · {}", first.format);
 
-        let mut group = MetaGroup { name: "图像序列".into(), items: vec![] };
+        let mut group = MetaGroup { name: "Image sequence".into(), items: vec![] };
         let mut add = |k: &str, v: String| group.items.push([k.to_string(), v]);
         if let Some(p) = plan {
-            add("项目文件", p.config.to_string_lossy().into_owned());
+            add("Project file", p.config.to_string_lossy().into_owned());
         }
         let dir = first_path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
         info.folder = Some(dir.clone());
-        add("文件夹", dir);
-        add("文件数", n.to_string());
+        add("Folder", dir);
+        add("File count", n.to_string());
         if first.size_z > 1 {
-            add("每个文件的层数", first.size_z.to_string());
+            add("Layers per file", first.size_z.to_string());
         }
         let file_name = |p: &PathBuf| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        add("第一张", file_name(&files[0]));
-        add("最后一张", file_name(&files[n - 1]));
+        add("First", file_name(&files[0]));
+        add("Last", file_name(&files[n - 1]));
 
         // X/Y pixel size the project file knows (exports often carry none).
         if let Some(([x, y], unit)) = plan.and_then(|p| p.pixel_size.clone()) {
             info.pixel_size = Some([x, y, 0.0]);
             info.unit = unit;
-            add("像素尺寸", format!("{} × {} {}（项目文件）", trim_num(x), trim_num(y), info.unit));
+            add("Pixel size", format!("{} × {} {} (project file)", trim_num(x), trim_num(y), info.unit));
         }
         // Z spacing: from the project file, converted to the slices' unit.
-        let mut z_note = "未知（可在「工具」里填写）".to_string();
+        let mut z_note = "Unknown (can be set under Tools)".to_string();
         if let Some(z) = plan.and_then(|p| p.z_spacing.clone()) {
             let (z, z_unit) = z;
             let slice_unit = info.pixel_size.map(|_| info.unit.clone());
@@ -285,20 +285,20 @@ impl Sequence {
                 (Some(to), Some(from)) => {
                     let ps = info.pixel_size.as_mut().unwrap();
                     ps[2] = tidy(z * from / to);
-                    z_note = format!("{} {}（项目文件）", trim_num(ps[2]), info.unit);
+                    z_note = format!("{} {} (project file)", trim_num(ps[2]), info.unit);
                 }
                 (None, Some(_)) => {
                     // No XY calibration in the slices: keep the Z one alone.
-                    z_note = format!("{} {z_unit}（项目文件）", trim_num(z));
+                    z_note = format!("{} {z_unit} (project file)", trim_num(z));
                 }
                 _ => {}
             }
         } else if let Some(ps) = info.pixel_size.filter(|p| p[2] > 0.0 && first.size_z > 1) {
-            z_note = format!("{} {}（文件）", trim_num(ps[2]), info.unit);
+            z_note = format!("{} {} (file)", trim_num(ps[2]), info.unit);
         } else if let Some(ps) = info.pixel_size.as_mut() {
             ps[2] = 0.0;
         }
-        add("Z 间距", z_note);
+        add("Z spacing", z_note);
         let mut metadata = vec![group];
         if let Some(p) = plan {
             metadata.extend(p.metadata.iter().cloned());
@@ -329,7 +329,7 @@ impl Sequence {
                 != (b.width, b.height, b.dtype, b.size_c, b.samples_per_page, b.size_z)
             {
                 bail!(
-                    "{} 是 {}×{} {}，和第一张（{}×{} {}）不一样，不能放进同一个堆叠",
+                    "{} is {}×{} {}, different from the first image ({}×{} {}); it cannot go into the same stack",
                     a.name,
                     a.width,
                     a.height,
@@ -344,7 +344,7 @@ impl Sequence {
         let src = match opened {
             Ok(s) => s,
             Err(e) => {
-                let msg = format!("第 {} 层（{}）：{e:#}", i + 1, path.file_name().unwrap_or_default().to_string_lossy());
+                let msg = format!("Layer {} ({}): {e:#}", i + 1, path.file_name().unwrap_or_default().to_string_lossy());
                 self.failed.lock().unwrap().insert(i, msg.clone());
                 bail!("{msg}");
             }
@@ -432,10 +432,10 @@ mod tests {
         let s = Sequence::open_dir(d, 0, &reg()).unwrap();
         let i = s.info();
         assert_eq!((i.width, i.height, i.size_z, i.page_count), (4, 3, 3, 3));
-        assert!(i.format.starts_with("图像序列"), "{}", i.format);
+        assert!(i.format.starts_with("Image sequence"), "{}", i.format);
         let v: Vec<f64> = (0..3).map(|p| s.read_page(p).unwrap()[0].data.get_f64(0)).collect();
         assert_eq!(v, [1.0, 2.0, 10.0], "natural order");
-        assert_eq!(i.metadata[0].name, "图像序列");
+        assert_eq!(i.metadata[0].name, "Image sequence");
         assert!(Sequence::open_dir(d, 1, &reg()).is_err());
     }
 
@@ -449,7 +449,7 @@ mod tests {
         let s = Sequence::open_dir(d, 0, &reg()).unwrap();
         assert!(s.read_page(0).is_ok());
         let e = format!("{:#}", s.read_page(1).err().unwrap());
-        assert!(e.contains("第 2 层") && e.contains("不一样"), "{e}");
+        assert!(e.contains("Layer 2") && e.contains("different from"), "{e}");
         assert!(s.read_page(1).is_err(), "remembered");
         assert_eq!(s.read_page(2).unwrap()[0].data.get_f64(0), 3.0);
     }
@@ -457,7 +457,7 @@ mod tests {
     #[test]
     fn single_or_no_images_are_not_a_stack() {
         let tmp = tempfile::tempdir().unwrap();
-        assert!(format!("{:#}", Sequence::open_dir(tmp.path(), 0, &reg()).err().unwrap()).contains("没有能打开的图像"));
+        assert!(format!("{:#}", Sequence::open_dir(tmp.path(), 0, &reg()).err().unwrap()).contains("no images that can be opened"));
         write_tif(&tmp.path().join("a.tif"), 2, 2, 1);
         assert!(Sequence::open_dir(tmp.path(), 0, &reg()).is_err());
     }

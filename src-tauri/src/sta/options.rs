@@ -81,12 +81,12 @@ pub fn normalize_sym(s: &str) -> Result<String> {
 pub fn save(out: &Path, opts: &Options) -> Result<Options> {
     let sym = normalize_sym(&opts.symmetry)?;
     if !(MIN_MAX_PARTICLES..=MAX_MAX_PARTICLES).contains(&opts.max_particles) {
-        bail!("颗粒上限需在 {MIN_MAX_PARTICLES} 到 {MAX_MAX_PARTICLES} 之间");
+        bail!("the particle limit must be between {MIN_MAX_PARTICLES} and {MAX_MAX_PARTICLES}");
     }
     let custom_size_a = match opts.custom_size_a {
         Some(v) => {
             if !v.is_finite() || !(40.0..=2000.0).contains(&v) {
-                bail!("自定义颗粒大小需在 40 到 2000 Å（4 到 200 nm）之间");
+                bail!("a custom particle size must be between 40 and 2000 Å (4 to 200 nm)");
             }
             Some(v)
         }

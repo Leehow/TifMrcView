@@ -88,11 +88,11 @@ pub fn parse(text: &str) -> Result<Doc> {
         }
     }
     if d.views.is_empty() || d.views.iter().any(|v| !v.angle.is_finite()) {
-        bail!("mdoc 缺少 ZValue/TiltAngle");
+        bail!("mdoc is missing ZValue/TiltAngle");
     }
     let mut zs = std::collections::HashSet::new();
     if d.views.iter().any(|v| !zs.insert(v.z)) {
-        bail!("mdoc ZValue 重复");
+        bail!("Duplicate mdoc ZValue");
     }
     if d.views
         .iter()
@@ -382,7 +382,7 @@ pub fn run(
     req.params.validate()?;
     let _index=if crate::acquisition::active().is_none(){req.folder.as_deref().map(|root|crate::acquisition::scope(Path::new(root))).transpose()?}else{None};
     let doc = parse(&std::fs::read_to_string(&req.mdoc)?)?;
-    if req.params.gain_path.is_none() && crate::acquisition::active().is_some_and(|i|i.gains().len()>1){bail!("检索到多个增益参考，请缩小采集范围或明确指定 gain，不能自动选取第一个");}
+    if req.params.gain_path.is_none() && crate::acquisition::active().is_some_and(|i|i.gains().len()>1){bail!("Several gain references were found; narrow the acquisition scope or specify the gain explicitly (the first one is not picked automatically)");}
     let mut req = req.clone();
     let mut found_gain = None;
     if req.params.gain_path.is_none() {
@@ -404,18 +404,18 @@ pub fn run(
     let (even_path, odd_path, small_path) = (output::sibling(&req.output, "even"), output::sibling(&req.output, "odd"), output::sibling(&req.output, "small"));
     for path in movies.iter().flatten() {
         for out in [&req.output, &even_path, &odd_path, &small_path] {
-            output::protect(path.to_str().context("路径编码无效")?, out)?;
+            output::protect(path.to_str().context("Invalid path encoding")?, out)?;
         }
     }
     let unknown =
         doc.views.iter().any(|v| v.dose.unwrap_or(0.0) <= 0.0) && req.params.total_dose.is_none();
     let mut warnings = vec![];
     if let Some(g) = &found_gain {
-        warnings.push(format!("使用找到的增益参考 {}", g.file_name().and_then(|n| n.to_str()).unwrap_or("")));
+        warnings.push(format!("Using the gain reference found: {}", g.file_name().and_then(|n| n.to_str()).unwrap_or("")));
     }
     if unknown && req.params.dose_weighted {
         warnings.push(
-            "mdoc 含未知/零剂量，累计前曝光不可信；此批不应用剂量加权，请指定每倾角总剂量".into(),
+            "mdoc has unknown/zero dose, so the accumulated pre-exposure is unreliable; dose weighting is not applied to this batch, specify the total dose per tilt".into(),
         );
     }
     // Where each view with a movie lies in the stacks: sorted by tilt.
@@ -431,7 +431,7 @@ pub fn run(
     let signature=format!("{:x}",hasher.finalize());
     let prior = if req.fresh { None } else { earlier(&state, req, planned.len(), &signature) };
     if let Some(p) = prior.as_ref().filter(|p| p.complete) {
-        progress("批次完成", doc.views.len(), doc.views.len());
+        progress("Batch done", doc.views.len(), doc.views.len());
         return Ok(SeriesResult { records: p.records.clone(), warnings: p.warnings.clone(), angles: p.angles.clone(), path: p.path.clone(), even: p.even.clone(), odd: p.odd.clone(), small: p.small.clone(), mdoc: p.mdoc.clone(), complete: true, shape: p.shape, pixel_a: p.pixel_a, preview: p.preview, input_signature:p.input_signature.clone() });
     }
     let done = |v: &View| prior.as_ref().and_then(|p| p.records.iter().find(|r| r.z == v.z && r.movie == v.movie && r.result.is_some() && r.section.is_some()).cloned());
@@ -472,7 +472,7 @@ pub fn run(
             continue;
         }
         if movies[i].is_none() {
-            r.skipped = Some("电影文件不存在".into());
+            r.skipped = Some("Movie file does not exist".into());
             plan.push((r, None));
             continue;
         }
@@ -535,7 +535,7 @@ pub fn run(
          let send=send.clone();scope.spawn(move||{
           let indexes:Vec<usize>=(0..plan.len()).filter(|&i|plan[i].1.is_some()&&movies[i].is_some()).collect();
           let tasks:Vec<_>=indexes.iter().map(|&i|serde_json::json!({"kind":"movie","path":movies[i],"params":plan[i].1})).collect();
-          let r=crate::gpu_workers::map(&tasks,progress,&|j|{let i=indexes[j];while i>taken.load(SeqCst)+4{anyhow::ensure!(!stopped.load(SeqCst),"电影接收已结束");check_cancel()?;std::thread::sleep(std::time::Duration::from_millis(50));}check_cancel()},&|j,v|{let _=send.send((indexes[j],v.and_then(crate::gpu_workers::movie).map(Ready::Corrected)));});
+          let r=crate::gpu_workers::map(&tasks,progress,&|j|{let i=indexes[j];while i>taken.load(SeqCst)+4{anyhow::ensure!(!stopped.load(SeqCst),"Movie receiving has ended");check_cancel()?;std::thread::sleep(std::time::Duration::from_millis(50));}check_cancel()},&|j,v|{let _=send.send((indexes[j],v.and_then(crate::gpu_workers::movie).map(Ready::Corrected)));});
           if let Err(e)=r{eprintln!("multi-GPU movies: {e:#}");}
          });
         }else{
@@ -573,14 +573,14 @@ pub fn run(
                             }
                             if stacks.is_none() {
                                 if prior.is_some() && (result.shape[0] != w || result.shape[1] != h) {
-                                    bail!("批次电影尺寸与之前校正的不一致，请重新开始");
+                                    bail!("Batch movie size differs from the previously corrected ones; start again");
                                 }
                                 *stacks = Some(open(w, h, px, prior.is_some())?);
                                 result.shape = [w, h, planned.len()];
                                 result.pixel_a = px;
                             }
                             if result.shape[0] != w || result.shape[1] != h || (px - result.pixel_a).abs() > 1e-5 {
-                                bail!("批次电影尺寸或像素标定不一致");
+                                bail!("Batch movie size or pixel size is inconsistent");
                             }
                             let st = stacks.as_mut().unwrap();
                             let section = section_of(i).unwrap();
@@ -600,13 +600,13 @@ pub fn run(
                                 r.defocus_um = Some(0.5 * (f.df1 + f.df2) / 1e4);
                                 r.fit_res_a = Some(f.fit_res);
                             }
-                            crate::live::show(&format!("{} · {:+.0}° · 漂移 {:.1} Å{}", name_of(&req.output), v.angle, m.total_drift * m.pixel_a, r.defocus_um.map_or(String::new(), |d| format!(" · 离焦 {d:.1} µm"))), sw, sh, &small, &[]);
+                            crate::live::show(&format!("{} · {:+.0}° · drift {:.1} Å{}", name_of(&req.output), v.angle, m.total_drift * m.pixel_a, r.defocus_um.map_or(String::new(), |d| format!(" · defocus {d:.1} µm"))), sw, sh, &small, &[]);
                             r.section = Some(section);
                             r.result = Some(m);
                         }
                         Err(e) => {
                             check_cancel()?;
-                            r.skipped = Some(format!("处理失败：{e:#}"));
+                            r.skipped = Some(format!("Processing failed: {e:#}"));
                         }
                         },
                     }
@@ -623,7 +623,7 @@ pub fn run(
         for (i, (r, p)) in plan.iter().enumerate() {
             check_cancel()?;
             let v = &doc.views[i];
-            let label = format!("运动校正 {}/{} · {:+.0}°", i + 1, doc.views.len(), v.angle);
+            let label = format!("Motion correction {}/{} · {:+.0}°", i + 1, doc.views.len(), v.angle);
             progress(&label, i, doc.views.len());
             let r = r.clone();
             let Some(p) = p else {
@@ -638,7 +638,7 @@ pub fn run(
                 if let Some(p) = ready.remove(&i) {
                     break p;
                 }
-                let (at, p) = read.recv().map_err(|_| anyhow::anyhow!("已取消"))?;
+                let (at, p) = read.recv().map_err(|_| anyhow::anyhow!("Cancelled"))?;
                 ready.insert(at, p);
             };
             let wait_ms = waited.elapsed().as_secs_f64() * 1e3;
@@ -650,7 +650,7 @@ pub fn run(
             }
         }
         drop(post_send);
-        post.join().map_err(|_| anyhow::anyhow!("运动校正写出线程崩溃"))??;
+        post.join().map_err(|_| anyhow::anyhow!("Motion correction writer thread crashed"))??;
         Ok(())
     })?;
     // The stacks hold a place for every movie found; the ones that could
@@ -658,10 +658,10 @@ pub fn run(
     let mut good: Vec<usize> = (0..records.len()).filter(|&k| records[k].section.is_some()).collect();
     good.sort_by_key(|&k| records[k].section);
     if good.is_empty() {
-        result.warnings.push("没有找到可处理的电影，未写空叠层".into());
+        result.warnings.push("No movies to process were found; no empty stack was written".into());
         result.records = records;
         save(&result, &result.records)?;
-        progress("批次完成", doc.views.len(), doc.views.len());
+        progress("Batch done", doc.views.len(), doc.views.len());
         return Ok(result);
     }
     let [w, h, _] = result.shape;
@@ -744,7 +744,7 @@ pub fn run(
     result.complete = true;
     result.records = records;
     save(&result, &result.records)?;
-    progress("批次完成", doc.views.len(), doc.views.len());
+    progress("Batch done", doc.views.len(), doc.views.len());
     Ok(result)
 }
 
@@ -784,8 +784,8 @@ fn quick_ctf(v: &[f32], w: usize, h: usize, pixel_a: f64, kv: f64) -> Option<cra
     if let Some((dev,_))=crate::ctf_gpu::device(){
       let _turn=if std::env::var_os("TMV_PARENT_GPU_LOCK_DEFERRED").is_some(){crate::cli::gpu_turn()}else{None};
       let result=crate::ctf_gpu::guarded(||->Result<crate::ctf::Fit>{let spectrum=crate::ctf_gpu::spectrum(dev,|x,y|crate::ctf::clip(v[y*w+x],lo,hi),[0,0,w,h],512)?;crate::ctf::fit_many(&[&spectrum.log],spectrum.n,&params,&crate::ctf_gpu::GpuGrid(dev))?.pop().context("empty CTF fit")}).and_then(|r|r);
-      match result{Ok(f)=>{crate::compute::report("电影快速 CTF","GPU + CPU",Some("GPU 频谱和网格；CPU 精细拟合".into()));return Some(f);},Err(e)=>crate::compute::report("电影快速 CTF","CPU",Some(format!("GPU 执行失败：{e:#}")))}
-    }else{crate::compute::report("电影快速 CTF","CPU",Some(crate::compute::no_gpu()));}
+      match result{Ok(f)=>{crate::compute::report("Movie quick CTF","GPU + CPU",Some("GPU spectrum and grid; CPU fine fit".into()));return Some(f);},Err(e)=>crate::compute::report("Movie quick CTF","CPU",Some(format!("GPU run failed: {e:#}")))}
+    }else{crate::compute::report("Movie quick CTF","CPU",Some(crate::compute::no_gpu()));}
     let spectrum=crate::fft::spectrum(|x,y|crate::ctf::clip(v[y*w+x],lo,hi),[0,0,w,h],512).ok()?;
     crate::ctf::fit_spectrum(&spectrum.log,spectrum.n,&params).ok()
 }

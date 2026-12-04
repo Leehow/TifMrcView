@@ -310,7 +310,7 @@ pub fn inspect(output: Option<&Path>) -> Resources {
     for g in &gpus {
         if g.free_mb < 2048 {
             warnings.push(format!(
-                "GPU {} 可用显存不足 2 GB，暂不分配并行 worker",
+                "GPU {} has under 2 GB of free memory; no parallel worker is assigned for now",
                 g.index
             ));
         }
@@ -319,11 +319,11 @@ pub fn inspect(output: Option<&Path>) -> Resources {
     let capacity = (memory_available_mb / 16384).max(1) as usize;
     if memory_available_mb > 0 && ready > capacity {
         warnings.push(format!(
-            "当前可用内存限制同时运行 {capacity} 个 GPU worker（每个预留 16 GB）"
+            "Available memory limits this to {capacity} concurrent GPU workers (16 GB reserved for each)"
         ));
     }
     if gpus.is_empty() {
-        warnings.push("未探测到可见 NVIDIA GPU，将检查本机其他计算后端".into());
+        warnings.push("No visible NVIDIA GPU detected; other compute backends on this machine will be checked".into());
     }
     Resources {
         cpu_threads: std::thread::available_parallelism()

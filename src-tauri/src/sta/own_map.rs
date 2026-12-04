@@ -42,16 +42,16 @@ pub struct Map {
 
 /// Reads an EM file.
 pub fn read_em(path: &str) -> Result<Map> {
-    let bytes = std::fs::read(path).with_context(|| format!("无法读取 {path}"))?;
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read {path}"))?;
     if bytes.len() < 512 {
-        bail!("不是 EM 文件：{path}");
+        bail!("not an EM file: {path}");
     }
     // Byte 0 names the machine: 6 is little-endian (PC); 0, 3 and 5 are
     // big-endian ones. Byte 3 names the value type.
     let little = match bytes[0] {
         6 | 1 | 2 => true,
         0 | 3 | 4 | 5 => false,
-        _ => bail!("不是 EM 文件：{path}"),
+        _ => bail!("not an EM file: {path}"),
     };
     let int = |at: usize| {
         let b: [u8; 4] = bytes[at..at + 4].try_into().unwrap();
@@ -59,7 +59,7 @@ pub fn read_em(path: &str) -> Result<Map> {
     };
     let n = [int(4), int(8), int(12)];
     if n.iter().any(|&x| x <= 0 || x > 4096) {
-        bail!("不是 EM 文件：{path}");
+        bail!("not an EM file: {path}");
     }
     let n = n.map(|x| x as usize);
     let count = n[0] * n[1] * n[2];
@@ -68,11 +68,11 @@ pub fn read_em(path: &str) -> Result<Map> {
         2 => 2,
         4 | 5 => 4,
         9 => 8,
-        t => bail!("EM 文件的数值类型 {t} 读不了：{path}"),
+        t => bail!("the EM file has a number type {t} that cannot be read: {path}"),
     };
     let data = &bytes[512..];
     if data.len() < count * width {
-        bail!("EM 文件不完整：{path}");
+        bail!("the EM file is incomplete: {path}");
     }
     let v: Vec<f32> = data[..count * width]
         .chunks_exact(width)
@@ -124,7 +124,7 @@ pub struct Fitted {
 pub fn cube_of(map: &[f32], n: [usize; 3], voxel_a: f64, tomogram_a: f64) -> Result<Fitted> {
     let count = n[0] * n[1] * n[2];
     if count == 0 || map.len() != count || n.iter().any(|&x| x < 8) {
-        bail!("这张图太小，不能当模板");
+        bail!("this map is too small to be a template");
     }
     let at = |i: usize| [(i % n[0]) as f64, (i / n[0] % n[1]) as f64, (i / (n[0] * n[1])) as f64];
     let mid = [(n[0] as f64 - 1.0) / 2.0, (n[1] as f64 - 1.0) / 2.0, (n[2] as f64 - 1.0) / 2.0];
@@ -133,7 +133,7 @@ pub fn cube_of(map: &[f32], n: [usize; 3], voxel_a: f64, tomogram_a: f64) -> Res
     let reach = mid.iter().copied().fold(f64::INFINITY, f64::min);
     let mut outside: Vec<f32> = (0..count).filter(|&i| (0..3).map(|a| (at(i)[a] - mid[a]).powi(2)).sum::<f64>().sqrt() > 0.9 * reach).map(|i| map[i]).collect();
     if outside.is_empty() {
-        bail!("这张图太小，不能当模板");
+        bail!("this map is too small to be a template");
     }
     let k = outside.len() / 2;
     let background = *outside.select_nth_unstable_by(k, f32::total_cmp).1;
@@ -146,7 +146,7 @@ pub fn cube_of(map: &[f32], n: [usize; 3], voxel_a: f64, tomogram_a: f64) -> Res
     // Darkness: how far below the background, where clearly so.
     let most = if inverted { high } else { -low };
     if most <= 0.0 {
-        bail!("这张图里看不出颗粒");
+        bail!("no particle can be seen in this map");
     }
     let dark = |i: usize| {
         let d = -sign * (smooth[i] - background);
@@ -194,9 +194,9 @@ pub fn cube_of(map: &[f32], n: [usize; 3], voxel_a: f64, tomogram_a: f64) -> Res
             }
         }
         if faces > 0 && inner > 0 && at_faces / faces as f64 >= 0.25 * within / inner as f64 {
-            bail!("这张图里的东西一直延伸到图的边缘（像一层膜，或成片排列的颗粒），不是单个颗粒，不能当模板去找。要平均膜上的排列：在干净图上用“球”或“膜”标出那层膜，程序会自己在膜上找出重复的排列并对齐");
+            bail!("what is in this map runs on to the edge of the map (like a membrane, or particles packed in a sheet), so it is not a single particle and cannot be used as a template to search with. To average an arrangement on a membrane: mark that membrane with \"sphere\" or \"membrane\" on a clean map; the program finds the repeating arrangement on the membrane itself and aligns it");
         }
-        bail!("图里的颗粒约 {:.0} Å，太大了（最大约 {:.0} Å）；如果体素大小不对，请先改正", measured_a, largest);
+        bail!("the particle in the map is about {:.0} Å, too large (the maximum is about {:.0} Å); if the voxel size is wrong, correct it first", measured_a, largest);
     }
     let diameter_a = *LADDER.iter().min_by(|a, b| (*a - FILL * measured_a).abs().total_cmp(&(*b - FILL * measured_a).abs())).unwrap();
     // The voxel the tomograms are binned to for this size.
@@ -255,7 +255,7 @@ pub fn card_from_map(path: &str, tomogram_a: f64, out_dir: &str) -> Result<(Card
         offset,
         likely: is_likely(compact, elongation, blobs, offset),
     };
-    std::fs::create_dir_all(out_dir).with_context(|| format!("无法创建 {out_dir}"))?;
+    std::fs::create_dir_all(out_dir).with_context(|| format!("cannot create {out_dir}"))?;
     card.path = Path::new(out_dir).join("card.mrc").to_string_lossy().into_owned();
     output::write_mrc(&card.path, &fitted.cube, [BOX; 3], card.voxel_a, false)?;
     std::fs::write(Path::new(out_dir).join("card.json"), serde_json::to_string_pretty(&card)?)?;
@@ -336,9 +336,9 @@ mod tests {
             }
         }
         let e = cube_of(&v, N, 12.0, 4.0).err().expect("refused").to_string();
-        assert!(e.contains("延伸到图的边缘"), "{e}");
+        assert!(e.contains("runs on to the edge of the map"), "{e}");
         let e = cube_of(&map(1.0), N, 40.0, 4.0).err().expect("refused").to_string();
-        assert!(e.contains("太大了"), "{e}");
+        assert!(e.contains("too large"), "{e}");
     }
 
     #[test]

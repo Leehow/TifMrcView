@@ -95,7 +95,7 @@ pub fn run(
             oi = oi + m;
         }
         math_ms += clock.elapsed().as_secs_f64() * 1e3;
-        progress("求和 GPU", i + 1, sp.len());
+        progress("Sum GPU", i + 1, sp.len());
     }
     if profile {
         eprintln!("GPU_SUM_PROFILE {}x{} frames={} tiles={n}x{t} cut+upload={cut_ms:.1}ms queue={math_ms:.1}ms", sp.w, sp.h, sp.len());
@@ -296,7 +296,7 @@ struct Cutter {
 impl Cutter {
     fn new(dev: &Device, sp: &Spool) -> Result<Cutter> {
         let client = client_of(dev)?;
-        anyhow::ensure!(sp.w < i32::MAX as usize / 2 && sp.h < i32::MAX as usize / 2, "电影帧过大");
+        anyhow::ensure!(sp.w < i32::MAX as usize / 2 && sp.h < i32::MAX as usize / 2, "Movie frame is too large");
         let gain = sp.gain.as_ref().map(|g| upload(&client, g));
         Ok(Cutter { client, gain })
     }
@@ -327,7 +327,7 @@ impl Cutter {
         };
         let out = Tensor::<3>::empty([n, t, t], dev)
             .try_into_primitive::<burn_cubecl::CubeBackend>()
-            .map_err(|_| anyhow::anyhow!("GPU 后端不支持自定义计算"))?;
+            .map_err(|_| anyhow::anyhow!("The GPU backend does not support custom compute"))?;
         let len = n * t * t;
         let groups = len.div_ceil(256) as u32;
         kernel::tmv_cut_tiles::launch(
@@ -358,8 +358,8 @@ pub fn preview(dev: &Device, frames: &[Vec<f32>], w: usize, h: usize, shifts: &[
     use burn_cubecl::cubecl;
     use cubecl::prelude::{BufferArg, CubeCount, CubeDim, CubeElement};
     let n = w * h;
-    anyhow::ensure!(!frames.is_empty() && frames.len() == shifts.len() && frames.iter().all(|f| f.len() == n), "预览帧尺寸不一致");
-    anyhow::ensure!(w < i32::MAX as usize / 2 && h < i32::MAX as usize / 2, "预览帧过大");
+    anyhow::ensure!(!frames.is_empty() && frames.len() == shifts.len() && frames.iter().all(|f| f.len() == n), "Preview frame sizes are inconsistent");
+    anyhow::ensure!(w < i32::MAX as usize / 2 && h < i32::MAX as usize / 2, "Preview frame is too large");
     let client = client_of(dev)?;
     let profile = std::env::var_os("TMV_GPU_PROFILE").is_some();
     let clock = std::time::Instant::now();
@@ -401,7 +401,7 @@ pub fn preview(dev: &Device, frames: &[Vec<f32>], w: usize, h: usize, shifts: &[
     if profile {
         eprintln!("GPU_PREVIEW_PROFILE {w}x{h} frames={} upload={upload_ms:.1}ms launch={launch_ms:.1}ms read+wait={:.1}ms total={:.1}ms", frames.len(), t.elapsed().as_secs_f64() * 1e3, clock.elapsed().as_secs_f64() * 1e3);
     }
-    anyhow::ensure!(read.len() == used && read.iter().all(|b| b.len() == n * 4), "GPU 预览读取尺寸不一致");
+    anyhow::ensure!(read.len() == used && read.iter().all(|b| b.len() == n * 4), "GPU preview read sizes are inconsistent");
     let floats = |b: &[u8]| -> Vec<f32> { b.chunks_exact(4).map(|v| f32::from_ne_bytes(v.try_into().unwrap())).collect() };
     let even = floats(&read[0]);
     let odd = read.get(1).map_or_else(|| vec![0.0; n], |b| floats(b));
@@ -456,7 +456,7 @@ pub(crate) fn upload(client: &burn_cubecl::cubecl::client::Client, v: &[f32]) ->
 pub(crate) fn shift_planes(dev: &Device, planes: &Tensor<3>, shifts: &[[f64; 2]]) -> Result<Tensor<3>> {
     use burn_cubecl::cubecl::prelude::{BufferArg, CubeCount, CubeDim, CubeElement};
     let [b, n, n2] = planes.dims();
-    anyhow::ensure!(n == n2 && shifts.len() == b && n < i32::MAX as usize / 2, "平移平面尺寸不一致");
+    anyhow::ensure!(n == n2 && shifts.len() == b && n < i32::MAX as usize / 2, "Shift plane sizes are inconsistent");
     let client = client_of(dev)?;
     let split = |s: f64| (s.floor() as i32, crate::align::catmull_rom((s - s.floor()) as f32), s > s.floor());
     let (mut at, mut k) = (Vec::with_capacity(4 * b), Vec::with_capacity(8 * b));
@@ -467,9 +467,9 @@ pub(crate) fn shift_planes(dev: &Device, planes: &Tensor<3>, shifts: &[[f64; 2]]
     }
     let at = client.create_from_slice(i32::as_bytes(&at));
     let k = client.create_from_slice(f32::as_bytes(&k));
-    let src = planes.clone().try_into_primitive::<burn_cubecl::CubeBackend>().map_err(|_| anyhow::anyhow!("GPU 后端不支持自定义计算"))?;
-    anyhow::ensure!(src.is_contiguous(), "平移输入不连续");
-    let out = Tensor::<3>::empty([b, n, n], dev).try_into_primitive::<burn_cubecl::CubeBackend>().map_err(|_| anyhow::anyhow!("GPU 后端不支持自定义计算"))?;
+    let src = planes.clone().try_into_primitive::<burn_cubecl::CubeBackend>().map_err(|_| anyhow::anyhow!("The GPU backend does not support custom compute"))?;
+    anyhow::ensure!(src.is_contiguous(), "Shift input is not contiguous");
+    let out = Tensor::<3>::empty([b, n, n], dev).try_into_primitive::<burn_cubecl::CubeBackend>().map_err(|_| anyhow::anyhow!("The GPU backend does not support custom compute"))?;
     let len = b * n * n;
     let groups = len.div_ceil(256) as u32;
     kernel::tmv_shift_planes::launch(
@@ -490,7 +490,7 @@ pub(crate) fn shift_planes(dev: &Device, planes: &Tensor<3>, shifts: &[[f64; 2]]
 pub(crate) fn client_of(dev: &Device) -> Result<burn_cubecl::cubecl::client::Client> {
     Ok(Tensor::<1>::zeros([1], dev)
         .try_into_primitive::<burn_cubecl::CubeBackend>()
-        .map_err(|_| anyhow::anyhow!("GPU 后端不支持自定义计算"))?
+        .map_err(|_| anyhow::anyhow!("The GPU backend does not support custom compute"))?
         .client)
 }
 
@@ -529,7 +529,7 @@ pub(super) fn preview_auto(dev: &Device, frames: &[Vec<f32>], w: usize, h: usize
     let cpu_out = cpu_preview(frames, w, h, shifts, scale);
     let cpu_ms = start.elapsed().as_secs_f64() * 1000.;
     let gpu = gpu_ms < cpu_ms;
-    let reason = format!("自动选择{}：{}帧全量校准含传输与同步，CPU {cpu_ms:.1} ms，GPU {gpu_ms:.1} ms", if gpu { "GPU" } else { "CPU" }, frames.len());
+    let reason = format!("Auto-selected {}: full calibration of {} frames including transfer and sync, CPU {cpu_ms:.1} ms, GPU {gpu_ms:.1} ms", if gpu { "GPU" } else { "CPU" }, frames.len());
     CHOICE.lock().unwrap().insert(key, (gpu, reason.clone()));
     Ok((if gpu { gpu_out } else { cpu_out }, gpu, Some(reason)))
 }

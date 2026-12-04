@@ -184,7 +184,7 @@ fn optics_found_known() -> OpticsFound {
 fn open_image(path: &str) -> Result<Arc<OpenImage>> {
     Ok(OpenImage::new(
         0,
-        crate::formats::open(Path::new(path)).with_context(|| format!("打不开 {path}"))?,
+        crate::formats::open(Path::new(path)).with_context(|| format!("Cannot open {path}"))?,
         256 << 20,
     ))
 }
@@ -224,7 +224,7 @@ impl Project {
 
     pub fn load(dir: &str) -> Result<Project> {
         let mut p: Project = serde_json::from_slice(
-            &std::fs::read(Project::file(dir)).with_context(|| format!("没有单颗粒工程：{dir}"))?,
+            &std::fs::read(Project::file(dir)).with_context(|| format!("No single-particle project: {dir}"))?,
         )?;
         // The folder was moved (processed elsewhere and copied here).
         if p.dir != dir {
@@ -286,7 +286,7 @@ impl Project {
         let (gains, rest): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| looks_like_gain(p));
         files = rest;
         if files.is_empty() {
-            bail!("文件夹里没有显微图或电影（MRC / TIFF / EER）");
+            bail!("The folder has no micrographs or movies (MRC / TIFF / EER)");
         }
         // Movies: EER, or a first file with many frames.
         let first = files[0].to_string_lossy().to_string();
@@ -427,7 +427,7 @@ impl Project {
 
     pub fn particles(&self) -> Result<Vec<Particle>> {
         Ok(serde_json::from_slice(
-            &std::fs::read(self.path("particles.json")).context("还没有提取颗粒")?,
+            &std::fs::read(self.path("particles.json")).context("Particles have not been extracted yet")?,
         )?)
     }
 
@@ -444,7 +444,7 @@ pub fn motion(p: &mut Project, params: &crate::motion::Params, progress: Progres
     // pipeline (measured for tilt series, `motion::series`): as there, only on request.
     if p.mics.len()>1&&params.backend!="cpu"&&crate::gpu_workers::enabled()&&std::env::var_os("TMV_MOVIE_WORKERS").is_some(){return parallel_mics(p,"motion",serde_json::to_value(params)?,0,progress);}
     if !p.movies {
-        bail!("输入已是显微图，不需要运动校正");
+        bail!("The input is already micrographs; no motion correction needed");
     }
     let out_dir = Path::new(&p.dir).join("motion");
     std::fs::create_dir_all(&out_dir)?;
@@ -480,7 +480,7 @@ pub fn motion(p: &mut Project, params: &crate::motion::Params, progress: Progres
         }
     }
     let jobs: Vec<Option<(&Path, &crate::motion::Params)>> = (0..n).map(|i| (!outs[i].exists()).then_some((movies[i].as_path(), &params))).collect();
-    let label = |i: usize| format!("运动校正 {}/{}", i + 1, n);
+    let label = |i: usize| format!("Motion correction {}/{}", i + 1, n);
     let mut first = true;
     crate::motion::batch::each(&jobs, &out_dir, &label, progress, |i, corrected| {
         let r = crate::motion::write(&outs[i].to_string_lossy(), corrected?, &params)?;
@@ -495,10 +495,10 @@ pub fn motion(p: &mut Project, params: &crate::motion::Params, progress: Progres
         p.mics[i].width = r.width;
         p.mics[i].height = r.height;
         p.mics[i].path = outs[i].to_string_lossy().into();
-        progress("运动校正", i + 1, n);
+        progress("Motion correction", i + 1, n);
         p.save()
     })?;
-    progress("运动校正", n, n);
+    progress("Motion correction", n, n);
     Ok(())
 }
 
@@ -508,7 +508,7 @@ fn parallel_mics(p:&mut Project,step:&str,params:serde_json::Value,n_fft:usize,p
  let tasks:Vec<_>=p.mics.iter().map(|mic|{let mut shard=p.clone();shard.mics=vec![mic.clone()];serde_json::json!({"kind":"spa","project":shard,"step":step,"params":params,"nFft":n_fft})}).collect();
  let results=std::sync::Mutex::new(Vec::new());crate::gpu_workers::map(&tasks,progress,&|_|check_cancel(),&|i,r|results.lock().unwrap().push((i,r)))?;
  let mut results=results.into_inner().unwrap();results.sort_by_key(|r|r.0);
- for (i,r)in results{check_cancel()?;let mut shard:Project=serde_json::from_value(r?)?;anyhow::ensure!(shard.mics.len()==1,"GPU 微图结果数量无效");p.mics[i]=shard.mics.remove(0);if i==0{p.optics=shard.optics;p.optics_found=shard.optics_found;}}
+ for (i,r)in results{check_cancel()?;let mut shard:Project=serde_json::from_value(r?)?;anyhow::ensure!(shard.mics.len()==1,"Invalid number of GPU micrograph results");p.mics[i]=shard.mics.remove(0);if i==0{p.optics=shard.optics;p.optics_found=shard.optics_found;}}
  p.save()
 }
 
@@ -525,7 +525,7 @@ pub fn ctf(
             .iter()
             .any(|m| m.movie.as_deref() == Some(m.path.as_str()))
     {
-        bail!("请先做运动校正");
+        bail!("Run motion correction first");
     }
     let n = p.mics.len();
     let mut params = params.clone();
@@ -598,7 +598,7 @@ pub fn ctf(
 
 /// Picks of one micrograph (for the preview).
 pub fn pick_one(p: &Project, i: usize, params: &PickParams) -> Result<Vec<[f32; 3]>> {
-    let m = p.mics.get(i).context("没有这张显微图")?;
+    let m = p.mics.get(i).context("No such micrograph")?;
     let (img, w, h) = read_mic(&m.path)?;
     let mut params = params.clone();
     params.diameter_a = p.diameter_a;
@@ -610,7 +610,7 @@ pub fn pick_one(p: &Project, i: usize, params: &PickParams) -> Result<Vec<[f32; 
 }
 
 pub fn pick_all(p: &mut Project, params: &PickParams, progress: Progress) -> Result<usize> {
-    #[cfg(feature="pro")] crate::compute::cpu_stage("单颗粒拾取", "CPU 多尺度筛选与去重");
+    #[cfg(feature="pro")] crate::compute::cpu_stage("SPA particle picking", "CPU multi-scale screening and de-duplication");
     let n = p.mics.len();
     let mut all = vec![];
     for i in 0..n {
@@ -622,7 +622,7 @@ pub fn pick_all(p: &mut Project, params: &PickParams, progress: Progress) -> Res
         };
         p.mics[i].picks = picks.len();
         all.push(picks);
-        progress("挑选颗粒", i + 1, n);
+        progress("Picking particles", i + 1, n);
     }
     std::fs::write(p.picks_path(), serde_json::to_vec(&all)?)?;
     p.pick = Some(params.clone());
@@ -669,7 +669,7 @@ pub fn sam_filter(
         picks[i].retain(|_| keep.next().unwrap_or(true));
         dropped += before - picks[i].len();
         p.mics[i].picks = picks[i].len();
-        progress("SAM 筛选颗粒", i + 1, n);
+        progress("SAM particle screening", i + 1, n);
     }
     eprintln!("SAM filter: {total} picks, {outlined} outlined, {dropped} dropped");
     std::fs::write(p.picks_path(), serde_json::to_vec(&picks)?)?;
@@ -684,10 +684,10 @@ pub fn extract_all(
     invert: bool,
     progress: Progress,
 ) -> Result<StackInfo> {
-    #[cfg(feature="pro")] crate::compute::cpu_stage("单颗粒提取与归一化", "CPU 读取局部粒子并写入粒子堆栈");
+    #[cfg(feature="pro")] crate::compute::cpu_stage("SPA particle extraction and normalization", "CPU reads local particles and writes the particle stack");
     let picks = p.picks()?;
     if picks.iter().all(Vec::is_empty) {
-        bail!("还没有挑选颗粒");
+        bail!("No particles have been picked yet");
     }
     let (big, out) = extract::boxes(p.diameter_a, p.optics.pixel_a, max_box);
     let px_out = p.optics.pixel_a * big as f64 / out as f64;
@@ -701,7 +701,7 @@ pub fn extract_all(
             continue;
         }
         let Some(c) = &m.ctf else {
-            bail!("{} 没有 CTF，请先做 CTF 或排除它", m.path)
+            bail!("{} has no CTF; run CTF first or exclude it", m.path)
         };
         let (img, iw, ih) = read_mic(&m.path)?;
         let xy: Vec<[f32; 2]> = picks[i].iter().map(|q| [q[0], q[1]]).collect();
@@ -720,7 +720,7 @@ pub fn extract_all(
                 ..Default::default()
             });
         }
-        progress("提取颗粒", i + 1, n);
+        progress("Extracting particles", i + 1, n);
     }
     let count = w.finish()?;
     p.save_particles(&parts)?;
@@ -742,7 +742,7 @@ pub fn extract_all(
 }
 
 fn stack_of(p: &Project) -> Result<Stack> {
-    let s = p.stack.as_ref().context("还没有提取颗粒")?;
+    let s = p.stack.as_ref().context("Particles have not been extracted yet")?;
     Stack::open(&s.path)
 }
 
@@ -801,7 +801,7 @@ pub fn class2d(p: &mut Project, params: &Class2dParams, progress: Progress) -> R
 }
 
 pub fn select(p: &mut Project, classes: Vec<usize>) -> Result<usize> {
-    let c = p.class2d.as_mut().context("还没有二维分类")?;
+    let c = p.class2d.as_mut().context("2D classification has not been run yet")?;
     c.selected = classes;
     let parts = p.particles()?;
     let n = selected(p, &parts).len();
@@ -843,7 +843,7 @@ pub fn initial(p: &mut Project, params: &InitialParams, progress: Progress) -> R
 
 /// Mirrors the initial model (the hand cannot be told from projections).
 pub fn flip_initial(p: &mut Project) -> Result<()> {
-    let info = p.initial.clone().context("还没有初始模型")?;
+    let info = p.initial.clone().context("No initial model yet")?;
     let (v, dims, px) = data::read_volume(&info.path)?;
     let f = post::flip_hand(&v, dims[0]);
     data::write_mrc(
@@ -869,13 +869,13 @@ pub fn refine(
         None => p
             .initial
             .as_ref()
-            .context("需要初始模型或参考图")?
+            .context("An initial model or reference map is needed")?
             .path
             .clone(),
     };
     let (v, dims, px) = data::read_volume(&start_path)?;
     if dims[0] != dims[1] || dims[1] != dims[2] {
-        bail!("参考图应为立方体");
+        bail!("The reference map must be a cube");
     }
     let start = Map { b: dims[0], px, v };
     let r = refine::refine(
@@ -1035,10 +1035,10 @@ pub fn discover(
 
 /// The user's choice of kinds: the particle diameter becomes their size.
 pub fn choose(p: &mut Project, kinds: Vec<usize>) -> Result<f64> {
-    let d = p.discovery.as_mut().context("还没有寻找颗粒类型")?;
+    let d = p.discovery.as_mut().context("Particle-type discovery has not been run yet")?;
     let chosen: Vec<&discover::Kind> = kinds.iter().filter_map(|&i| d.kinds.get(i)).collect();
     if chosen.is_empty() {
-        bail!("请选择至少一种颗粒");
+        bail!("Select at least one particle type");
     }
     // Count-weighted median of the chosen sizes.
     let mut v: Vec<(f64, usize)> = chosen.iter().map(|k| (k.diameter_a, k.count)).collect();
@@ -1089,7 +1089,7 @@ pub fn auto(
         n = sam_filter(p, f, progress)?;
     }
     if n < 100 {
-        bail!("只挑到 {n} 个颗粒，太少了");
+        bail!("Only {n} particles were picked, too few");
     }
     // A box up to 256 when 128 would cap the resolution above 4 Å.
     let (big, _) = extract::boxes(p.diameter_a, p.optics.pixel_a, 128);

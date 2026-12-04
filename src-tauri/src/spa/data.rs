@@ -115,20 +115,20 @@ pub struct Stack {
 
 impl Stack {
     pub fn open(path: &str) -> Result<Stack> {
-        let f = File::open(path).with_context(|| format!("打不开颗粒叠层 {path}"))?;
+        let f = File::open(path).with_context(|| format!("Cannot open the particle stack {path}"))?;
         let map = unsafe { Mmap::map(&f)? };
         if map.len() < 1024 {
-            bail!("颗粒叠层太短");
+            bail!("Particle stack is too short");
         }
         let i = |o: usize| i32::from_le_bytes(map[o..o + 4].try_into().unwrap());
         let f32_at = |o: usize| f32::from_le_bytes(map[o..o + 4].try_into().unwrap());
         let (w, h, n, mode, ext) = (i(0) as usize, i(4) as usize, i(8) as usize, i(12), i(92).max(0) as usize);
         if w != h || mode != 2 || w == 0 {
-            bail!("颗粒叠层应为方形 float32 MRC");
+            bail!("Particle stack must be a square float32 MRC");
         }
         let offset = 1024 + ext;
         if map.len() < offset + w * h * n * 4 {
-            bail!("颗粒叠层不完整");
+            bail!("Particle stack is incomplete");
         }
         let mx = i(28).max(1) as f64;
         let pixel_a = f32_at(40) as f64 / mx;
@@ -160,7 +160,7 @@ impl StackWriter {
     }
     pub fn push(&mut self, img: &[f32]) -> Result<()> {
         if img.len() != self.b * self.b {
-            bail!("颗粒尺寸不符");
+            bail!("Particle size does not match");
         }
         for &v in img {
             let v = v as f64;
@@ -189,7 +189,7 @@ impl StackWriter {
 
 /// One float32 volume or image as MRC.
 pub fn write_mrc(path: &Path, data: &[f32], [w, h, d]: [usize; 3], px: f64, label: &str) -> Result<()> {
-    let mut f = BufWriter::new(File::create(path).with_context(|| format!("无法写入 {}", path.display()))?);
+    let mut f = BufWriter::new(File::create(path).with_context(|| format!("Cannot write {}", path.display()))?);
     let n = data.len().max(1) as f64;
     let mean = data.iter().map(|&v| v as f64).sum::<f64>() / n;
     let rms = (data.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n).sqrt();

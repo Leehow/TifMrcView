@@ -18,7 +18,7 @@ impl Index {
     pub fn scan(root: &Path) -> Result<Self> {
         let root = root
             .canonicalize()
-            .with_context(|| format!("无法读取采集目录 {}", root.display()))?;
+            .with_context(|| format!("Cannot read the acquisition folder {}", root.display()))?;
         let mut out = Self {
             root: root.clone(),
             files: vec![],
@@ -42,21 +42,21 @@ impl Index {
                 continue;
             }
             if depth > 64 {
-                bail!("采集目录超过 64 层，请缩小检索范围：{}", dir.display())
+                bail!("The acquisition folder is nested deeper than 64 levels; narrow the search: {}", dir.display())
             }
             let entries = match std::fs::read_dir(&real) {
                 Ok(e) => e,
                 Err(e) => {
                     out.warnings
-                        .push(format!("无法检索 {}：{e}", dir.display()));
+                        .push(format!("Cannot search {}: {e}", dir.display()));
                     continue;
                 }
             };
             for entry in entries {
-                let e = entry.with_context(|| format!("检索 {} 失败", dir.display()))?;
+                let e = entry.with_context(|| format!("Searching {} failed", dir.display()))?;
                 count += 1;
                 if count > 1_000_000 {
-                    bail!("采集目录超过一百万项，请选择更具体的数据目录")
+                    bail!("The acquisition folder has over a million entries; choose a more specific data folder")
                 }
                 if e.file_name() == ".git" {
                     continue;
@@ -65,7 +65,7 @@ impl Index {
                 let meta = match std::fs::metadata(&p) {
                     Ok(m) => m,
                     Err(e) => {
-                        out.warnings.push(format!("无法读取 {}：{e}", p.display()));
+                        out.warnings.push(format!("Cannot read {}: {e}", p.display()));
                         continue;
                     }
                 };

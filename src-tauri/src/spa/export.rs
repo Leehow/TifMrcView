@@ -43,7 +43,7 @@ fn place(src: &str, dst: &Path) -> Result<()> {
         std::fs::remove_file(dst)?;
     }
     if std::fs::hard_link(src, dst).is_err() {
-        std::fs::copy(src, dst).with_context(|| format!("复制 {src} 失败"))?;
+        std::fs::copy(src, dst).with_context(|| format!("Copying {src} failed"))?;
     }
     Ok(())
 }
@@ -76,7 +76,7 @@ pub fn relion(p: &Project, dir: &str, progress: &(dyn Fn(usize, usize) + Sync)) 
     );
     let used: Vec<usize> = (0..p.mics.len()).filter(|&i| !p.mics[i].excluded && p.mics[i].ctf.is_some()).collect();
     if used.is_empty() {
-        bail!("还没有拟合 CTF 的显微图");
+        bail!("No micrographs have a fitted CTF yet");
     }
     let rows: Vec<Vec<String>> = used
         .iter()
@@ -201,6 +201,6 @@ pub fn run(p: &Project, format: &str, dir: &str, progress: &(dyn Fn(usize, usize
     match format {
         "relion" => relion(p, dir, progress),
         "table" => table(p, dir),
-        other => bail!("未知导出格式 {other}"),
+        other => bail!("Unknown export format {other}"),
     }
 }

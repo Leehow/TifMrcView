@@ -20,10 +20,10 @@ static INIT_FAILURE:OnceLock<String>=OnceLock::new();
 pub fn device()->Option<&'static(Device,&'static str)>{
  static GPU:OnceLock<Option<(Device,&'static str)>>=OnceLock::new();
  GPU.get_or_init(||{let mut failures=vec![];for b in tmv_sam::backends(){if b.name=="CPU"{continue;}
-  let tried=guarded(||->Result<Device>{let d=b.device()?;let x=Tensor::<2>::ones([8,8],&d);let got:f32=x.clone().matmul(x).sum().into_scalar();anyhow::ensure!(got==512.,"初始化校验返回 {got}，预期 512");Ok(d)}).and_then(|r|r);
-  match tried{Ok(d)=>{eprintln!("GPU: using {}",b.name);return Some((d,b.name));},Err(e)=>failures.push(format!("{} 初始化失败：{e:#}",b.name))}
+  let tried=guarded(||->Result<Device>{let d=b.device()?;let x=Tensor::<2>::ones([8,8],&d);let got:f32=x.clone().matmul(x).sum().into_scalar();anyhow::ensure!(got==512.,"init check returned {got}, expected 512");Ok(d)}).and_then(|r|r);
+  match tried{Ok(d)=>{eprintln!("GPU: using {}",b.name);return Some((d,b.name));},Err(e)=>failures.push(format!("{} initialisation failed: {e:#}",b.name))}
  }
- let reason=if failures.is_empty(){if std::env::var("TMV_GPU").as_deref()==Ok("cpu"){"已指定 CPU 后端，未尝试 GPU".into()}else{"没有可供当前程序使用的 GPU 后端".into()}}else{failures.join("；")};let _=INIT_FAILURE.set(reason);None}).as_ref()
+ let reason=if failures.is_empty(){if std::env::var("TMV_GPU").as_deref()==Ok("cpu"){"CPU backend requested; GPU not tried".into()}else{"No GPU backend is available to this program".into()}}else{failures.join("; ")};let _=INIT_FAILURE.set(reason);None}).as_ref()
 }
 pub fn unavailable_reason()->Option<&'static str>{INIT_FAILURE.get().map(String::as_str)}
 

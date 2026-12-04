@@ -32,7 +32,7 @@ pub(crate) struct Filtered {
 impl Filtered {
     pub fn plane(&self, z: usize) -> Result<Vec<f32>> {
         if z >= self.source.info().size_z {
-            bail!("层号超出范围");
+            bail!("Slice index out of range");
         }
         let page = self.source.read_page(z)?;
         let p = &page[0];
@@ -51,7 +51,7 @@ impl Scratch {
                 Err(e) => return Err(e.into()),
             }
         }
-        bail!("无法创建 NAD 缓存目录")
+        bail!("Cannot create the NAD cache directory")
     }
 }
 impl Drop for Scratch {
@@ -67,16 +67,16 @@ pub(crate) fn prepare(img: &OpenImage, c: usize, t: usize, p: &Params) -> Result
         || !(1..=200).contains(&p.iterations)
         || p.slab != 0
     {
-        bail!("NAD 3D 需要 K > 0、迭代 1–200 次；不能同时使用 Z 邻层平均");
+        bail!("NAD 3D needs K > 0 and 1-200 iterations; it cannot be combined with Z neighbour averaging");
     }
     let info = img.info();
     if info.is_rgb || info.size_z < 2 || c >= info.size_c || t >= info.size_t {
-        bail!("NAD 3D 需要至少两层的灰度体数据及有效的通道、时间点");
+        bail!("NAD 3D needs a greyscale volume of at least two slices and a valid channel and time point");
     }
     let epoch = CANCEL_EPOCH.load(Ordering::SeqCst);
     let check = || -> Result<()> {
         if CANCEL_EPOCH.load(Ordering::SeqCst) != epoch || img.cancelled.load(Ordering::SeqCst) {
-            bail!("已取消");
+            bail!("Cancelled");
         }
         Ok(())
     };
@@ -90,7 +90,7 @@ pub(crate) fn prepare(img: &OpenImage, c: usize, t: usize, p: &Params) -> Result
     let mut cached = img
         .denoise_nad
         .lock()
-        .map_err(|_| anyhow::anyhow!("NAD 缓存不可用"))?;
+        .map_err(|_| anyhow::anyhow!("NAD cache unavailable"))?;
     check()?;
     if let Some(result) = cached.as_ref().filter(|r| r.key == key) {
         return Ok(result.clone());
@@ -99,7 +99,7 @@ pub(crate) fn prepare(img: &OpenImage, c: usize, t: usize, p: &Params) -> Result
     let len = w
         .checked_mul(h)
         .and_then(|n| n.checked_mul(nz))
-        .ok_or_else(|| anyhow::anyhow!("NAD 体尺寸过大"))?;
+        .ok_or_else(|| anyhow::anyhow!("NAD volume is too large"))?;
     let mut volume = Vec::new();
     volume.try_reserve_exact(len)?;
     let (mut count, mut mean, mut m2) = (0u64, 0f64, 0f64);
@@ -107,7 +107,7 @@ pub(crate) fn prepare(img: &OpenImage, c: usize, t: usize, p: &Params) -> Result
         check()?;
         for v in crate::denoise::input(img, c, z, t, 0)? {
             if !v.is_finite() {
-                bail!("NAD 输入包含非有限数值");
+                bail!("NAD input contains non-finite values");
             }
             count += 1;
             let delta = v as f64 - mean;
@@ -119,7 +119,7 @@ pub(crate) fn prepare(img: &OpenImage, c: usize, t: usize, p: &Params) -> Result
     let sd = (m2 / count as f64).max(0.0).sqrt() as f32;
     let k = (p.strength * sd).max(f32::MIN_POSITIVE);
     if !k.is_finite() {
-        bail!("NAD 的 K 值过大，请减小强度或缩放输入数据");
+        bail!("NAD K is too large; reduce the strength or rescale the input");
     }
     // A failed/cancelled computation leaves the last usable result intact.
     let (filtered, backend) = filter_volume(volume, [w, h, nz], k, p, &check)?;
@@ -179,7 +179,7 @@ fn filter_volume(
             check()?;
             match crate::ctf_gpu::guarded(|| crate::nad_eed_gpu::Evolution::new(device, dims)) {
                 Ok(Ok(mut gpu)) => {
-                    crate::compute::cpu_stage("NAD 张量与特征分解", "CPU 双精度 f64 保留近简并特征值的数值精度；GPU 负责扩散");
+                    crate::compute::cpu_stage("NAD tensor and eigen-decomposition", "CPU double precision (f64) keeps the accuracy of near-degenerate eigenvalues; the GPU does the diffusion");
                     let mut active = true;
                     let output = crate::nad_eed::diffuse_with_step(
                         volume,
@@ -194,11 +194,11 @@ fn filter_volume(
                                     crate::ctf_gpu::guarded(|| gpu.step(image, tensor, next));
                                 match result {
                                     Ok(Ok(())) if next.iter().all(|v| v.is_finite()) => {
-                                        crate::compute::report("NAD 三维扩散", name, None);
+                                        crate::compute::report("NAD 3D diffusion", name, None);
                                         return check()
                                     }
                                     failure => {
-                                        { eprintln!("NAD GPU failed; continuing on CPU: {failure:?}"); crate::compute::report("NAD 三维扩散", "CPU", Some(format!("GPU 执行或有限值检查失败：{failure:?}"))); }
+                                        { eprintln!("NAD GPU failed; continuing on CPU: {failure:?}"); crate::compute::report("NAD 3D diffusion", "CPU", Some(format!("GPU run or finite-value check failed: {failure:?}"))); }
                                     }
                                 }
                                 active = false;
@@ -221,11 +221,11 @@ fn filter_volume(
                     return Ok((output, backend));
                 }
                 Ok(Err(error)) | Err(error) => {
-                    { eprintln!("NAD GPU unavailable; using CPU: {error:#}"); crate::compute::report("NAD 三维扩散", "CPU", Some(format!("GPU 数值资格检查或内存预算不满足：{error:#}"))); }
+                    { eprintln!("NAD GPU unavailable; using CPU: {error:#}"); crate::compute::report("NAD 3D diffusion", "CPU", Some(format!("GPU numeric qualification check or memory budget not met: {error:#}"))); }
                 }
             }
-        } else { crate::compute::report("NAD 三维扩散", "CPU", Some(crate::compute::no_gpu())); }
-    } else { crate::compute::cpu_stage("NAD 三维扩散", if p.device == "cpu" { "用户选择 CPU" } else { "小体数据使用 CPU，避免 GPU 调度和传输开销" }); }
+        } else { crate::compute::report("NAD 3D diffusion", "CPU", Some(crate::compute::no_gpu())); }
+    } else { crate::compute::cpu_stage("NAD 3D diffusion", if p.device == "cpu" { "CPU chosen by the user" } else { "Small volumes use the CPU to avoid GPU dispatch and transfer overhead" }); }
     Ok((
         crate::nad_eed::diffuse(volume, dims, k, p.iterations, check)?,
         "NAD 3D (CPU)",

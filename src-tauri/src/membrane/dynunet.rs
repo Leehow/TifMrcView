@@ -119,7 +119,7 @@ fn metal_conv32(x: &Tensor<5>, w: &Tensor<5>) -> Option<Tensor<5>> {
     // A launch/device failure is not an unsupported-device fallback: let the
     // existing read_window guard report it before any result can be saved.
     let y = conv_forward::<3>(x, w, None, ConvOptions::new([1; 3], [1; 3], [1; 3], 1), ConvStrategy::ImplicitGemm)
-        .unwrap_or_else(|e| panic!("膜卷积矩阵计算失败：{e:?}"));
+        .unwrap_or_else(|e| panic!("membrane convolution matrix computation failed: {e:?}"));
     Some(Tensor::from_primitive::<CubeBackend>(y))
 }
 
@@ -321,9 +321,9 @@ pub fn load(path: &std::path::Path, dev: &Device) -> anyhow::Result<DynUNet> {
         .with_key_remapping(r"^_model\.", "")
         .with_key_remapping(r"(norm\d)\.weight$", "$1.gamma")
         .with_key_remapping(r"(norm\d)\.bias$", "$1.beta");
-    let r = net.load_from(&mut store).map_err(|e| anyhow::anyhow!("读不了这个 MemBrain-seg 模型文件：{e}"))?;
+    let r = net.load_from(&mut store).map_err(|e| anyhow::anyhow!("Cannot read this MemBrain-seg model file: {e}"))?;
     if !r.missing.is_empty() || !r.errors.is_empty() {
-        anyhow::bail!("这个文件不是 MemBrain-seg v10 模型（缺 {} 个参数，{} 个形状不符）", r.missing.len(), r.errors.len());
+        anyhow::bail!("This file is not a MemBrain-seg v10 model ({} parameters missing, {} shapes do not match)", r.missing.len(), r.errors.len());
     }
     Ok(net)
 }

@@ -429,7 +429,7 @@ fn invert3(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
 /// Spots, centre and lattice of a set of spots (image pixels).
 fn analyse(spots: Vec<(f64, f64, f64)>, center: Option<[f64; 2]>, min_dist: f64) -> Result<(Vec<Spot>, [f64; 2], Option<Lattice>)> {
     if spots.is_empty() {
-        bail!("没有找到斑点：把阈值调低一些，或检查最小间距");
+        bail!("No spots found: lower the threshold or check the minimum spacing");
     }
     let tol = (min_dist / 3.0).max(1.0);
     let spot_tol = tol.max(1.5);
@@ -476,7 +476,7 @@ pub fn find(img: &Arc<OpenImage>, req: &FindReq) -> Result<Pattern> {
             let x1 = ((r[0] + r[2]).ceil() as usize).min(p.w);
             let y1 = ((r[1] + r[3]).ceil() as usize).min(p.h);
             if x1 <= x0 + 16 || y1 <= y0 + 16 {
-                bail!("区域太小");
+                bail!("Region too small");
             }
             [x0, y0, x1 - x0, y1 - y0]
         }
@@ -547,12 +547,12 @@ fn reciprocal_metric(cell: [f64; 6]) -> Result<[[f64; 3]; 3]> {
     let [a, b, c, al, be, ga] = cell;
     let (ca, cb, cg) = (al.to_radians().cos(), be.to_radians().cos(), ga.to_radians().cos());
     let g = [[a * a, a * b * cg, a * c * cb], [a * b * cg, b * b, b * c * ca], [a * c * cb, b * c * ca, c * c]];
-    invert3(g).ok_or_else(|| anyhow::anyhow!("晶胞参数不对"))
+    invert3(g).ok_or_else(|| anyhow::anyhow!("Invalid cell parameters"))
 }
 
 pub fn zones(req: &ZoneReq) -> Result<Vec<Zone>> {
     if !(req.a_len > 0.0 && req.b_len > 0.0) || req.cell[..3].iter().any(|&v| !(v > 0.0)) {
-        bail!("需要晶胞参数和测得的倒格矢");
+        bail!("Cell parameters and measured reciprocal vectors are required");
     }
     let gs = reciprocal_metric(req.cell)?;
     let len = |h: [i32; 3]| -> f64 {

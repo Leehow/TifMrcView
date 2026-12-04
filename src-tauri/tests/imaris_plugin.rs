@@ -153,7 +153,7 @@ fn needs_the_plugin() {
     let none = Registry::new(Some(tempfile::tempdir().unwrap().path().join("none")), imaris::app_version());
     // Says "install the Imaris plugin" once `ims` is in the registry's KNOWN list.
     let e = err(&none, &fixture("imaris_v0.ims"));
-    assert!(e.contains("不支持的文件类型") || e.contains("「Imaris」"), "{e}");
+    assert!(e.contains("Unsupported file type") || e.contains("「Imaris」"), "{e}");
     let p = plugin!();
     assert_eq!(p.registry.extensions(), ["ims"]);
 }

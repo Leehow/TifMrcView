@@ -103,7 +103,7 @@ impl NativePredictor {
     fn tracker(&self) -> Result<&tmv_sam::Predictor> {
         match self {
             Self::Sam21(p) => Ok(p),
-            Self::Sam31(_) => bail!("SAM 3.1 当前只接入点选和框选；原生视频记忆传播尚未接入"),
+            Self::Sam31(_) => bail!("SAM 3.1 currently supports only point and box prompts; native video memory propagation is not connected yet"),
         }
     }
 }
@@ -339,7 +339,7 @@ impl Sam {
     fn predictor(inner: &mut Inner) -> Result<Arc<NativePredictor>> {
         if inner.predictor.is_none() {
             let sam31 = sam31_path();
-            let Some(path) = sam31.clone().or_else(model_path).filter(|p| p.exists()) else { bail!("还没有下载 SAM 模型") };
+            let Some(path) = sam31.clone().or_else(model_path).filter(|p| p.exists()) else { bail!("The SAM model has not been downloaded yet") };
             // Model links can target external storage; keep the native
             // checkpoint reader's temporary view beside the actual weights.
             let path = path.canonicalize()?;
@@ -380,7 +380,7 @@ impl Sam {
         };
         let points: Vec<tmv_sam::Point> = req.points.iter().map(|p| tmv_sam::Point { x: p.x, y: p.y, positive: p.positive }).collect();
         if points.is_empty() && req.bbox.is_none() {
-            bail!("请先点一下要分割的物体");
+            bail!("Click the object to segment first");
         }
         let r = predictor.predict(&encoded, &points, req.bbox, None)?;
         let mask: Vec<bool> = r.logits.iter().map(|&v| v > 0.0).collect();
@@ -462,10 +462,10 @@ impl Sam {
         use std::sync::atomic::Ordering::SeqCst;
         let (start, start_iou, start_low) = match self.last.lock().unwrap().as_ref() {
             Some(m) if m.token == req.token && m.z == req.z => (m.mask.clone(), m.iou, m.low_res.clone()),
-            _ => bail!("先在这一层点出一个分割，再沿 Z 传播"),
+            _ => bail!("Make a segmentation on this slice first, then propagate along Z"),
         };
         if too_big(&start) {
-            bail!("这个分割几乎盖满了整层，先用 Alt+点击去掉背景再传播");
+            bail!("This segmentation covers almost the whole slice; remove the background with Alt+click before propagating");
         }
         let predictor = Self::predictor(&mut self.inner.lock().unwrap())?;
         // A mask that has grown to three times the starting one has leaked
@@ -575,18 +575,18 @@ impl Sam {
 
     #[cfg(not(feature = "pro"))]
     pub fn predict(&self, _: &PredictReq, _: (usize, usize, usize), _: impl Fn(usize) -> Result<Vec<f32>>) -> Result<(Vec<u8>, f32)> {
-        bail!("SAM 分割只在 TifMrcView Pro 里有")
+        bail!("SAM segmentation is only in TifMrcView Pro")
     }
 
     #[cfg(not(feature = "pro"))]
     pub fn pick(&self, _: &PickReq, _: (usize, usize, usize), _: impl Fn(usize) -> Result<Vec<f32>>) -> Result<Picked> {
-        bail!("智能选取只在 TifMrcView Pro 里有")
+        bail!("Smart pick is only in TifMrcView Pro")
     }
 
     #[cfg(not(feature = "pro"))]
     #[allow(clippy::too_many_arguments)]
     pub fn similar(&self, _: &SimilarReq, _: (usize, usize, usize), _: impl Fn(usize) -> Result<Vec<f32>>, _: &[Vec<usize>], _: &[bool], _: impl Fn(usize, usize)) -> Result<Vec<crate::segpick::Found>> {
-        bail!("智能选取只在 TifMrcView Pro 里有")
+        bail!("Smart pick is only in TifMrcView Pro")
     }
 
     #[cfg(not(feature = "pro"))]
@@ -602,7 +602,7 @@ impl Sam {
         _: impl Fn(usize) -> Result<Vec<f32>>,
         _: impl Fn(usize, usize),
     ) -> Result<Vec<(usize, Vec<bool>)>> {
-        bail!("SAM 分割只在 TifMrcView Pro 里有")
+        bail!("SAM segmentation is only in TifMrcView Pro")
     }
 }
 

@@ -17,8 +17,8 @@ use std::sync::Mutex;
 /// One step's note as it goes into the result.
 #[derive(Clone, Debug, Serialize)]
 pub struct Note {
-    /// "第 k/N 步": the step of the job record it belongs to.
-    pub step: String,
+    /// The k of "Step k/N": the step of the job record it belongs to.
+    pub step: usize,
     pub id: String,
     pub text: String,
 }
@@ -31,9 +31,9 @@ pub struct Notes {
 }
 
 impl Notes {
-    pub fn emit(&self, step: &str, id: &str, (text, metrics): (String, Value)) {
+    pub fn emit(&self, step: usize, id: &str, (text, metrics): (String, Value)) {
         crate::jobs::note(step, id, &text, &metrics);
-        self.all.lock().unwrap().push((Note { step: step.into(), id: id.into(), text }, metrics));
+        self.all.lock().unwrap().push((Note { step, id: id.into(), text }, metrics));
     }
     /// `(summaries, stepMetrics)` for the result.
     pub fn finish(self) -> (Vec<Note>, Value) {

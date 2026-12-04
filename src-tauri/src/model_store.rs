@@ -37,7 +37,7 @@ pub struct Identity {
 fn stamp(path: &Path) -> Result<(u64, String)> {
     let m = fs::metadata(path)?;
     if !m.is_file() {
-        bail!("训练输入不是普通文件：{}", path.display());
+        bail!("Training input is not a regular file: {}", path.display());
     }
     Ok((m.len(), m.modified()?.duration_since(UNIX_EPOCH)?.as_nanos().to_string()))
 }
@@ -70,7 +70,7 @@ pub fn training_labels_sha256(slices: &[(usize, Vec<u16>)]) -> String {
 
 impl Identity {
     pub fn capture(img: &OpenImage) -> Result<Self> {
-        let mut cached = img.model_identity.lock().map_err(|_| anyhow::anyhow!("训练数据标识缓存不可用"))?;
+        let mut cached = img.model_identity.lock().map_err(|_| anyhow::anyhow!("Training data identity cache unavailable"))?;
         if let Some(identity) = cached.as_ref() {
             identity.unchanged()?;
             return Ok(identity.clone());
@@ -80,12 +80,12 @@ impl Identity {
             let (bytes, modified_ns) = stamp(&path)?;
             let digest = sha256(&path)?;
             if stamp(&path)? != (bytes, modified_ns.clone()) {
-                bail!("训练输入正在变化：{}", path.display());
+                bail!("Training input is changing: {}", path.display());
             }
             files.push(SourceFile { path: path.to_string_lossy().into(), bytes, modified_ns, sha256: digest });
         }
         if files.is_empty() {
-            bail!("无法确定模型的训练输入");
+            bail!("Cannot determine the model's training input");
         }
         let i = img.info();
         let identity = Self { files, dimensions: [i.width, i.height, i.size_z, i.size_c, i.size_t], series: i.series_index };
@@ -103,7 +103,7 @@ impl Identity {
     fn unchanged(&self) -> Result<()> {
         for file in &self.files {
             if stamp(Path::new(&file.path))? != (file.bytes, file.modified_ns.clone()) {
-                bail!("训练输入已改变，未覆盖已保存的模型");
+                bail!("Training input has changed; the saved model was not overwritten");
             }
         }
         Ok(())
@@ -142,7 +142,7 @@ fn new_id() -> String {
 
 fn valid_kind(kind: &str) -> Result<()> {
     if !["wedge", "denoise", "unet", "classifier"].contains(&kind) {
-        bail!("未知的训练模型类型");
+        bail!("Unknown training model type");
     }
     Ok(())
 }
@@ -150,7 +150,7 @@ fn valid_kind(kind: &str) -> Result<()> {
 pub fn directory(img: &OpenImage, kind: &str, c: usize, t: usize) -> Result<PathBuf> {
     valid_kind(kind)?;
     if c >= img.info().size_c || t >= img.info().size_t {
-        bail!("模型通道或时间点无效");
+        bail!("Model channel or time point is invalid");
     }
     // A directory of slices has its records inside it; one file has a sidecar.
     let path = Path::new(&img.info().path);
@@ -170,9 +170,9 @@ impl Session {
         let dir = directory(img, kind, c, t)?;
         let source = Identity::capture(img)?;
         // Detect unwritable destinations before spending time training.
-        fs::create_dir_all(&dir).context("无法创建模型目录；请先将图像复制到可写位置")?;
+        fs::create_dir_all(&dir).context("Cannot create the model directory; copy the image to a writable location first")?;
         let probe = dir.join(format!(".probe-{}", new_id()));
-        File::create(&probe).context("模型目录不可写")?.sync_all()?;
+        File::create(&probe).context("Model directory is not writable")?.sync_all()?;
         fs::remove_file(probe)?;
         Ok(Self {
             record: Record {
@@ -205,12 +205,12 @@ impl Session {
 
     pub fn save(&self, complete: bool, progress: Value, metrics: Value, backend: &str, extension: &str, write: impl FnOnce(&Path) -> Result<()>) -> Result<Record> {
         if !["safetensors", "json"].contains(&extension) {
-            bail!("模型载荷格式无效");
+            bail!("Model payload format is invalid");
         }
         self.record.source.unchanged()?;
-        let _lock = SAVE_LOCK.lock().map_err(|_| anyhow::anyhow!("模型保存锁不可用"))?;
+        let _lock = SAVE_LOCK.lock().map_err(|_| anyhow::anyhow!("Model save lock unavailable"))?;
         if disabled(&self.dir, &self.record)? {
-            bail!("该训练任务已被清除，未覆盖模型记录");
+            bail!("This training run was cleared; the model record was not overwritten");
         }
         let pointer = self.dir.join(if complete { "model.json" } else { "checkpoint.json" });
         let previous = read_record(&pointer).ok();
@@ -284,7 +284,7 @@ fn atomic_json(path: &Path, record: &impl Serialize) -> Result<()> {
 fn read_record(path: &Path) -> Result<Record> {
     // Folder stacks can have thousands of input-file provenance entries.
     if fs::metadata(path)?.len() > 32 * 1024 * 1024 {
-        bail!("模型参数记录过大");
+        bail!("Model parameter record is too large");
     }
     Ok(serde_json::from_reader(File::open(path)?)?)
 }
@@ -292,7 +292,7 @@ fn read_record(path: &Path) -> Result<Record> {
 fn payload_path(dir: &Path, record: &Record) -> Result<PathBuf> {
     let name = &record.payload;
     if !name.starts_with("weights-") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
-        bail!("模型载荷路径无效");
+        bail!("Model payload path is invalid");
     }
     Ok(dir.join(name))
 }
@@ -310,14 +310,14 @@ pub fn load(img: &OpenImage, kind: &str, c: usize, t: usize, architecture: &str)
             continue;
         }
         if record.schema != 1 || record.kind != kind || record.architecture != architecture || record.channel != c || record.time != t || record.capability != "inference" {
-            bail!("模型版本、算法结构或通道不兼容，未加载");
+            bail!("Model version, algorithm structure or channel is incompatible; not loaded");
         }
         if !record.source.same_pixels(&Identity::capture(img)?) {
-            bail!("训练数据与当前图像不同，未加载已有模型");
+            bail!("Training data differs from the current image; the existing model was not loaded");
         }
         let payload = payload_path(&dir, &record)?;
         if sha256(&payload)? != record.payload_sha256 {
-            bail!("模型权重校验失败，未加载");
+            bail!("Model weight check failed; not loaded");
         }
         return Ok(Some((record, payload)));
     }
@@ -335,11 +335,11 @@ fn disabled(dir: &Path, record: &Record) -> Result<bool> {
         return Ok(false);
     }
     if fs::metadata(&marker)?.len() > 4096 {
-        bail!("模型停用记录无效");
+        bail!("Model deactivation record is invalid");
     }
     let disabled: Disabled = serde_json::from_reader(File::open(marker)?)?;
     let before: u128 = disabled.before_ns.parse()?;
-    let start: u128 = record.run_id.split('-').next().context("模型训练标识无效")?.parse()?;
+    let start: u128 = record.run_id.split('-').next().context("Model training id is invalid")?.parse()?;
     Ok(start <= before)
 }
 
@@ -347,20 +347,20 @@ fn disabled(dir: &Path, record: &Record) -> Result<bool> {
 /// explicitly cleared. A later training run gets a new run ID and can save.
 pub fn disable(img: &OpenImage, kind: &str) -> Result<()> {
     let dir = directory(img, kind, 0, 0)?;
-    let _lock = SAVE_LOCK.lock().map_err(|_| anyhow::anyhow!("模型保存锁不可用"))?;
+    let _lock = SAVE_LOCK.lock().map_err(|_| anyhow::anyhow!("Model save lock unavailable"))?;
     let root = dir.parent().unwrap();
     fs::create_dir_all(root)?;
     atomic_json(&root.join("disabled.json"), &Disabled { before_ns: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos().to_string() })
 }
 
 pub fn save_network(net: &impl burn_store::ModuleSnapshot, path: &Path) -> Result<()> {
-    crate::ctf_gpu::guarded(|| net.save_into(&mut burn_store::SafetensorsStore::from_file(path)))?.map_err(|e| anyhow::anyhow!("保存模型权重失败：{e:?}"))
+    crate::ctf_gpu::guarded(|| net.save_into(&mut burn_store::SafetensorsStore::from_file(path)))?.map_err(|e| anyhow::anyhow!("Failed to save model weights: {e:?}"))
 }
 
 pub fn load_network(net: &mut impl burn_store::ModuleSnapshot, path: &Path) -> Result<()> {
-    let applied = net.load_from(&mut burn_store::SafetensorsStore::from_file(path)).map_err(|e| anyhow::anyhow!("读取模型权重失败：{e:?}"))?;
+    let applied = net.load_from(&mut burn_store::SafetensorsStore::from_file(path)).map_err(|e| anyhow::anyhow!("Failed to read model weights: {e:?}"))?;
     if !applied.missing.is_empty() || !applied.errors.is_empty() {
-        bail!("模型权重不完整");
+        bail!("Model weights are incomplete");
     }
     Ok(())
 }

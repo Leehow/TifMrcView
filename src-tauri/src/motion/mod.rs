@@ -82,7 +82,7 @@ pub fn smooth(d: &[[f64; 2]], cc: &[f64], lambda: f64) -> Vec<[f64; 2]> {
 
 pub fn check_cancel() -> Result<()> {
     if CANCEL.load(Ordering::Relaxed) {
-        bail!("已取消");
+        bail!("Cancelled");
     }
     Ok(())
 }
@@ -186,7 +186,7 @@ impl Params {
             || self.total_dose.is_some_and(|v| !v.is_finite() || v <= 0.0)
             || (self.total_dose.is_some() && self.dose_per_frame.is_some())
         {
-            bail!("运动校正参数无效；剂量应只指定总剂量或每分组帧剂量之一");
+            bail!("Invalid motion correction parameters; specify only one of total dose or dose per grouped frame");
         }
         Ok(())
     }
@@ -245,7 +245,7 @@ pub fn run(
         .path
         .as_deref()
         .or_else(|| img.as_ref().map(|i| i.info().path.as_str()))
-        .ok_or_else(|| anyhow::anyhow!("需要打开电影或选择文件"))?
+        .ok_or_else(|| anyhow::anyhow!("Open a movie or choose a file"))?
         .to_string();
     let mut p = req.params.clone();
     let mut warnings = vec![];
@@ -267,7 +267,7 @@ pub fn run(
             p.pre_exposure += pre;
             if doc.views.iter().any(|v| v.dose.unwrap_or(0.0) <= 0.0) {
                 warnings.push(
-                    "mdoc 存在零/未知剂量，无法恢复已采集电影的累计前曝光；请核对手动前曝光值"
+                    "mdoc has zero/unknown dose, so the accumulated pre-exposure of the acquired movies cannot be recovered; check the manual pre-exposure value"
                         .into(),
                 );
             }
@@ -275,7 +275,7 @@ pub fn run(
                 p.voltage_kv = doc.kv.unwrap_or(p.voltage_kv);
             }
         } else {
-            warnings.push("mdoc 中未匹配到该电影，使用手动参数".into());
+            warnings.push("Movie not matched in the mdoc; using manual parameters".into());
         }
     }
     run_movie(
@@ -414,13 +414,13 @@ pub fn prepare(
     p.validate()?;
     check_cancel()?;
     let start = std::time::Instant::now();
-    crate::compute::cpu_stage("读取、电影解码与增益校正","输入格式解码和帧准备在 CPU；运动求解与求和单独记录后端");
+    crate::compute::cpu_stage("Read, movie decode and gain correction","Input decoding and frame preparation run on CPU; motion solving and summing record their backends separately");
     let movie = input::Movie::open(path, img, p, c, z, t)?;
     if p.dose_weighted
         && (p.total_dose.is_some() || p.dose_per_frame.is_some())
         && p.pixel_a.or(movie.pixel_a()).is_none()
     {
-        bail!("剂量加权需要真实像素尺寸（Å），请填写或关联 mdoc");
+        bail!("Dose weighting needs the real pixel size (Å); enter it or link an mdoc");
     }
     let from_mdoc = p.pixel_a.map(|v| {
         let (w, h, _) = movie.shape();
@@ -437,7 +437,7 @@ pub fn prepare(
             }
         })
         .unwrap_or_else(|| {
-            warnings.push("像素标定未知，输出暂以 1 Å/px 标记".into());
+            warnings.push("Pixel size unknown; output is tagged as 1 Å/px for now".into());
             1.0
         });
     let mut p = p.clone();
@@ -464,7 +464,7 @@ fn preview(prepared: Prepared,p:&Params) -> Result<Corrected> {
     let (global, cc) = match crate::align::movie_preview_planes(&sp.frames, w, h, &|_, _| {},&p.backend) {
         Ok(g) => { solved_on_gpu = g.gpu; (smooth(&g.shifts, &g.cc, SMOOTHING), g.cc) },
         Err(e) if e.downcast_ref::<crate::align::NoSignal>().is_some() => {
-            warnings.push(format!("{e}；按未校正直接求和"));
+            warnings.push(format!("{e}; summing without correction"));
             (vec![[0.0; 2]; sp.len()], vec![0.0; sp.len()])
         }
         Err(e) => return Err(e),
@@ -476,11 +476,11 @@ fn preview(prepared: Prepared,p:&Params) -> Result<Corrected> {
     let mut accelerated=false;
     let sums = if let Some((dev,_))=crate::ctf_gpu::device().filter(|_|p.backend!="cpu") {
         match crate::ctf_gpu::guarded(||sum_gpu::preview_auto(dev,&sp.frames,w,h,&global,scale,p.backend=="gpu")).and_then(|r|r) {
-            Ok((out,gpu,reason)) => { accelerated=gpu; if gpu {crate::compute::report("运动校正预览移位与求和","GPU",reason);} else {crate::compute::cpu_stage("运动校正预览移位与求和",reason.as_deref().unwrap_or("自动选择 CPU"));} out }
-            Err(e) => { crate::compute::report("运动校正预览移位与求和","CPU",Some(format!("GPU 执行失败：{e:#}"))); sum_gpu::cpu_preview(&sp.frames,w,h,&global,scale) }
+            Ok((out,gpu,reason)) => { accelerated=gpu; if gpu {crate::compute::report("Motion preview shift and sum","GPU",reason);} else {crate::compute::cpu_stage("Motion preview shift and sum",reason.as_deref().unwrap_or("Auto-selected CPU"));} out }
+            Err(e) => { crate::compute::report("Motion preview shift and sum","CPU",Some(format!("GPU run failed: {e:#}"))); sum_gpu::cpu_preview(&sp.frames,w,h,&global,scale) }
         }
     } else {
-        if p.backend=="cpu" {crate::compute::cpu_stage("运动校正预览移位与求和","指定 CPU 后端");} else {crate::compute::report("运动校正预览移位与求和","CPU",Some(crate::compute::no_gpu()));}
+        if p.backend=="cpu" {crate::compute::cpu_stage("Motion preview shift and sum","CPU backend requested");} else {crate::compute::report("Motion preview shift and sum","CPU",Some(crate::compute::no_gpu()));}
         sum_gpu::cpu_preview(&sp.frames,w,h,&global,scale)
     };
     let total_drift = global.windows(2).map(|v| (v[1][0] - v[0][0]).hypot(v[1][1] - v[0][1])).sum();
@@ -506,7 +506,7 @@ fn preview(prepared: Prepared,p:&Params) -> Result<Corrected> {
         alignment_ms,
         sum_ms: timer.elapsed().as_secs_f64() * 1000.0,
         total_ms: (took + start.elapsed()).as_secs_f64() * 1000.0,
-        backend: match (solved_on_gpu, accelerated) { (true, true) => "GPU 预览", (true, false) => "GPU 预览（求和 CPU）", (false, true) => "GPU 预览（求解 CPU）", _ => "CPU 预览" }.into(),
+        backend: match (solved_on_gpu, accelerated) { (true, true) => "GPU preview", (true, false) => "GPU preview (CPU sum)", (false, true) => "GPU preview (CPU solve)", _ => "CPU preview" }.into(),
         cpu_ms: None,
         gpu_ms: None,
         dose_weighted: false,
@@ -530,7 +530,7 @@ pub fn finish(
     let raw = sp.counts.iter().sum::<usize>();
     let alignment_start = std::time::Instant::now();
     let g = crate::align::movie_planes_on(&sp.frames, sp.w / sp.bin, sp.h / sp.bin, &|done, total| {
-        progress("全局对齐", done, total)
+        progress("Global alignment", done, total)
     },p.backend!="cpu");
     let global_ms = alignment_start.elapsed().as_secs_f64() * 1000.0;
     let mut local_ms = 0.0;
@@ -546,7 +546,7 @@ pub fn finish(
         // Frames with no measurable signal (an empty hole, a blank tilt):
         // any peak would be noise, so the frames are summed as recorded.
         Err(e) if e.downcast_ref::<crate::align::NoSignal>().is_some() => {
-            warnings.push(format!("{e}；按未校正直接求和"));
+            warnings.push(format!("{e}; summing without correction"));
             let local = local::Local {
                 model: local::Model::zero(&sp.times),
                 patches: Vec::new(),
@@ -571,7 +571,7 @@ pub fn finish(
             let _ = dose::critical(1.0, p.voltage_kv)?;
             Some(sum::exposure(&sp.counts, d, p.pre_exposure))
         } else {
-            warnings.push("ExposureDose 为 0 或缺失；未应用剂量加权".into());
+            warnings.push("ExposureDose is 0 or missing; dose weighting not applied".into());
             None
         }
     } else {
@@ -622,9 +622,9 @@ pub fn finish(
                         .map(|v| (*v as f64).powi(2))
                         .sum::<f64>();
                     let rel = (diff / norm.max(1e-20)).sqrt();
-                    warnings.push(format!("CPU/GPU 求和相对 L2={rel:.3e}"));
+                    warnings.push(format!("CPU/GPU sum relative L2={rel:.3e}"));
                     if rel > 1e-3 {
-                        bail!("GPU 求和与 CPU 参考不一致：{rel}");
+                        bail!("GPU sum differs from the CPU reference: {rel}");
                     }
                     if tg < tc {
                         (gpu, (*name).to_string())
@@ -635,7 +635,7 @@ pub fn finish(
                 r => {
                     check_cancel()?;
                     warnings.push(format!(
-                        "GPU 回退：{}",
+                        "GPU fallback: {}",
                         match r {
                             Ok(Err(e)) | Err(e) => e.to_string(),
                             _ => unreachable!(),
@@ -645,7 +645,7 @@ pub fn finish(
                 }
             }
         } else {
-            warnings.push("无可用 GPU，测速仅 CPU".into());
+            warnings.push("No usable GPU; timing CPU only".into());
             (cpu, "CPU".into())
         }
     } else {
@@ -670,7 +670,7 @@ pub fn finish(
                         progress,
                     )
                 }) {
-                    Ok(Ok(s)) => {crate::compute::report("运动校正全分辨率求和","GPU",None);(s, (*name).into())},
+                    Ok(Ok(s)) => {crate::compute::report("Motion full-resolution sum","GPU",None);(s, (*name).into())},
                     r => {
                         check_cancel()?;
                         if p.backend == "gpu" {
@@ -679,8 +679,8 @@ pub fn finish(
                                 _ => unreachable!(),
                             };
                         }
-                        let why=match &r{Ok(Err(e))|Err(e)=>format!("GPU 求和失败：{e:#}"),_=>"GPU 求和失败".into()};
-                        crate::compute::report("运动校正全分辨率求和","CPU",Some(why.clone()));warnings.push(why);
+                        let why=match &r{Ok(Err(e))|Err(e)=>format!("GPU sum failed: {e:#}"),_=>"GPU sum failed".into()};
+                        crate::compute::report("Motion full-resolution sum","CPU",Some(why.clone()));warnings.push(why);
                         (
                             sum::cpu(
                                 &sp,
@@ -696,7 +696,7 @@ pub fn finish(
                     }
                 }
             } else {
-                bail!("无可用 GPU");
+                bail!("No usable GPU");
             }
         } else {
             (

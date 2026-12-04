@@ -23,7 +23,7 @@ pub fn result_dir(out: &Path, which: Option<&str>) -> Result<PathBuf> {
     let all = auto::results_of(out);
     match which.and_then(|w| all.iter().find(|(n, _)| *n == w)).or(all.first()) {
         Some((_, dir)) => Ok(dir.clone()),
-        None => bail!("这里还没有平均结果"),
+        None => bail!("no average result here yet"),
     }
 }
 
@@ -110,7 +110,7 @@ pub fn run_kinds(inputs: &[String], out: &str, which: Option<&str>, emit: Emit, 
 /// (as `auto::result_value` of the kept average), ids, fromTiltImages, dir}`.
 pub fn run_keep(inputs: &[String], out: &str, which: Option<&str>, keep: &[usize], emit: Emit, b64: &(dyn Fn(&[u8]) -> String + Sync)) -> Result<Value> {
     if keep.is_empty() {
-        bail!("请至少选一个种类");
+        bail!("select at least one kind");
     }
     let dir = result_dir(Path::new(out), which)?;
     events(emit, b64, |progress, live, note| {
@@ -155,7 +155,7 @@ pub struct Particle {
 /// The particles of a saved result, in the order of the rows of `particles.csv`
 /// (the numbers `kinds.json` calls rows).
 pub fn read_particles(dir: &Path) -> Result<Vec<Particle>> {
-    let text = std::fs::read_to_string(dir.join("particles.csv")).context("读不到颗粒表")?;
+    let text = std::fs::read_to_string(dir.join("particles.csv")).context("cannot read the particle table")?;
     let mut out = vec![];
     for line in text.lines().skip(1) {
         // The tomogram's path may hold commas: the numbers are the last eleven fields.
@@ -163,7 +163,7 @@ pub fn read_particles(dir: &Path) -> Result<Vec<Particle>> {
         if f.len() < 12 {
             continue;
         }
-        let n = |k: usize| f[k].trim().parse::<f64>().with_context(|| format!("颗粒表里有读不懂的一行：{line}"));
+        let n = |k: usize| f[k].trim().parse::<f64>().with_context(|| format!("a line of the particle table cannot be understood: {line}"));
         let r = crate::spa::geom::euler(n(7)?, n(6)?, n(5)?);
         out.push(Particle { tomogram: f[11].to_string(), at: [n(10)?, n(9)?, n(8)?], axis: [r[0][2], r[1][2], r[2][2]], score: n(4)? });
     }

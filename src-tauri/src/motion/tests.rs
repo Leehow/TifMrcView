@@ -469,7 +469,7 @@ fn a_stopped_batch_goes_on_and_a_broken_movie_leaves_no_gap() {
     }
     seen.lock().unwrap().clear();
     let resumed = series::run(&req, &note).unwrap();
-    let corrected: Vec<String> = seen.lock().unwrap().iter().filter(|s| s.split(" · ").count() >= 3 && s.contains("运动校正")).map(|s| s.split(" · ").nth(1).unwrap_or("").to_string()).collect();
+    let corrected: Vec<String> = seen.lock().unwrap().iter().filter(|s| s.split(" · ").count() >= 3 && s.contains("Motion correction")).map(|s| s.split(" · ").nth(1).unwrap_or("").to_string()).collect();
     assert!(!corrected.is_empty() && corrected.iter().all(|s| s.starts_with("-3") || s.starts_with("+6")), "{corrected:?}");
     assert!(resumed.complete && resumed.angles == first.angles);
     let after = read(&stack_path);
@@ -625,7 +625,7 @@ fn recursive_mrc_and_tiff_movies_and_changed_gain_are_processed() {
     let req=series::SeriesReq{mdoc:mdoc.to_string_lossy().into(),folder:Some(root.to_string_lossy().into()),output:root.join("ts.mrc").to_string_lossy().into(),params:Params{backend:"cpu".into(),working_size:256,..Default::default()},drop_tilts:true,fresh:false,preview:true};
     let first=series::run(&req,&|_,_,_|{}).unwrap();assert_eq!(first.angles.len(),3);assert!(first.complete);assert!(first.warnings.iter().any(|w|w.contains("gain_reference")));
     let work=std::sync::atomic::AtomicUsize::new(0);
-    let report=|s:&str,_:usize,_:usize|{if s.contains("运动校正"){work.fetch_add(1,Ordering::SeqCst);}};
+    let report=|s:&str,_:usize,_:usize|{if s.contains("Motion correction"){work.fetch_add(1,Ordering::SeqCst);}};
     series::run(&req,&report).unwrap();assert_eq!(work.load(Ordering::SeqCst),0,"unchanged inputs reuse results");
     stack(&gain,&[vec![1.1;256*256]],256,256);
     let next=series::run(&req,&report).unwrap();assert!(work.load(Ordering::SeqCst)>0,"changed gain must recompute instead of returning stale sums");assert_ne!(first.input_signature,next.input_signature);

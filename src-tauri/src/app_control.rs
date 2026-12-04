@@ -96,7 +96,7 @@ pub fn call(action: &str, args: &Value, timeout: Duration) -> Result<Value> {
     post(&ep, "/v1/call", &body, timeout + Duration::from_secs(10))
 }
 
-pub const NOT_RUNNING: &str = "TifMrcView Pro 没有在运行（或版本太旧，不支持 AI 助手）。请先打开 TifMrcView Pro";
+pub const NOT_RUNNING: &str = "TifMrcView Pro is not running (or is too old for AI assistants). Open TifMrcView Pro first";
 
 /// True when the app answers.
 pub fn running() -> Option<Endpoint> {
@@ -119,7 +119,7 @@ fn post(ep: &Endpoint, path: &str, body: &[u8], timeout: Duration) -> Result<Val
     s.write_all(body)?;
     let mut r = BufReader::new(s);
     let mut status = String::new();
-    r.read_line(&mut status).context("TifMrcView Pro 没有回应")?;
+    r.read_line(&mut status).context("TifMrcView Pro did not answer")?;
     let code: u16 = status.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
     let mut len = None;
     loop {
@@ -147,9 +147,9 @@ fn post(ep: &Endpoint, path: &str, body: &[u8], timeout: Duration) -> Result<Val
             r.read_to_end(&mut buf)?;
         }
     }
-    let v: Value = serde_json::from_slice(&buf).with_context(|| format!("TifMrcView Pro 的回答不是 JSON（HTTP {code}）"))?;
+    let v: Value = serde_json::from_slice(&buf).with_context(|| format!("TifMrcView Pro's answer is not JSON (HTTP {code})"))?;
     if code == 401 || code == 403 {
-        bail!("{}", v.get("error").and_then(Value::as_str).unwrap_or("拒绝访问"));
+        bail!("{}", v.get("error").and_then(Value::as_str).unwrap_or("access denied"));
     }
     Ok(v)
 }
@@ -167,7 +167,7 @@ pub fn ensure_running(wait: Duration) -> Result<Endpoint> {
             return Ok(ep);
         }
     }
-    bail!("已尝试打开 TifMrcView Pro，但 {} 秒内没有连上；请手动打开它再试", wait.as_secs())
+    bail!("tried to open TifMrcView Pro but it did not connect within {} s; open it by hand and try again", wait.as_secs())
 }
 
 fn launch() -> Result<()> {
@@ -205,7 +205,7 @@ USAGE
   tmv app <action> [key=value …] [--json '{…}'] [--timeout S] [--no-launch]
 
   Values are read as JSON when they parse (z=12, on=true, pts=[[1,2],[3,4]]),
-  else as text (path=/data/ts01.mrc, text=找候选); key=@file.json reads a JSON
+  else as text (path=/data/ts01.mrc, text=find candidates); key=@file.json reads a JSON
   file (tmv app labels layers=@marks.json). The app is started when it
   is not running (--no-launch: fail instead). The first call asks the user in
   the window to allow the agent. The answer is one JSON object on stdout;
@@ -244,11 +244,11 @@ pub fn cli_app(args: &[String]) -> i32 {
         match a.as_str() {
             "--json" => match it.next().map(|j| serde_json::from_str::<Value>(j)) {
                 Some(Ok(Value::Object(o))) => map.extend(o),
-                _ => return fail("--json 后面要跟一个 JSON 对象".into()),
+                _ => return fail("--json must be followed by a JSON object".into()),
             },
             "--timeout" => match it.next().and_then(|t| t.parse::<f64>().ok()) {
                 Some(t) if t > 0.0 => timeout = t.ceil() as u64,
-                _ => return fail("--timeout 后面要跟秒数".into()),
+                _ => return fail("--timeout must be followed by a number of seconds".into()),
             },
             "--no-launch" => launch_app = false,
             _ if action.is_none() && !a.contains('=') => action = Some(a.clone()),
@@ -256,7 +256,7 @@ pub fn cli_app(args: &[String]) -> i32 {
                 Some((k, v)) => {
                     map.insert(k.to_string(), parse_value(v));
                 }
-                None => return fail(format!("看不懂参数 `{a}`（写成 key=value）")),
+                None => return fail(format!("cannot read argument `{a}` (write key=value)")),
             },
         }
     }
@@ -515,12 +515,12 @@ pub fn tmv_link() -> Option<PathBuf> {
 /// Links `tmv` to this app's binary (the binary runs as `tmv` under that
 /// name). A real `tmv` already there (the server package) is left alone.
 pub fn install_tmv_link() -> Result<PathBuf> {
-    let link = tmv_link().ok_or_else(|| anyhow!("Windows 上请直接用程序的完整路径加 tmv（见对话框里的命令）"))?;
+    let link = tmv_link().ok_or_else(|| anyhow!("on Windows run the program by its full path followed by tmv (see the command in the dialog)"))?;
     #[cfg(unix)]
     let exe = std::env::current_exe()?;
     if let Ok(meta) = std::fs::symlink_metadata(&link) {
         if !meta.file_type().is_symlink() {
-            bail!("{} 已经是另一个 tmv（服务器版），没有替换它；可以直接用对话框里的完整路径", link.display());
+            bail!("{} is already another tmv (the server version) and was not replaced; use the full path from the dialog instead", link.display());
         }
         std::fs::remove_file(&link)?;
     }
@@ -693,15 +693,15 @@ pub mod server {
     pub(super) fn refuse(headers: &HashMap<String, String>, port: u16, token: &str) -> Option<(u16, &'static str)> {
         // Web pages always send Origin with a POST (and Sec-Fetch-*): never theirs.
         if headers.contains_key("origin") || headers.keys().any(|k| k.starts_with("sec-fetch-")) {
-            return Some((403, "不接受来自网页的请求"));
+            return Some((403, "requests from web pages are not accepted"));
         }
         let host = headers.get("host").map(String::as_str).unwrap_or("");
         if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
-            return Some((403, "只接受本机的请求"));
+            return Some((403, "only requests from this computer are accepted"));
         }
         let auth = headers.get("authorization").and_then(|v| v.strip_prefix("Bearer ")).unwrap_or("");
         if !same(auth, token) {
-            return Some((401, "令牌不对：请用 tmv app 连接（它会读取 TifMrcView Pro 写下的令牌）"));
+            return Some((401, "wrong token: connect with tmv app (it reads the token TifMrcView Pro wrote)"));
         }
         None
     }
@@ -722,7 +722,7 @@ pub mod server {
             "/v1/ping" => json!({"ok": true, "app": app.package_info().name, "version": ep.version, "pid": ep.pid}),
             "/v1/call" => match serde_json::from_slice::<Value>(&req.body) {
                 Ok(v) => dispatch(app, pending, v),
-                Err(e) => json!({"ok": false, "error": format!("请求不是 JSON：{e}")}),
+                Err(e) => json!({"ok": false, "error": format!("the request is not JSON: {e}")}),
             },
             _ => return Ok(respond(&mut s, 404, &json!({"ok": false, "error": "not found"}))?),
         };
@@ -746,7 +746,7 @@ pub mod server {
 
     fn dispatch(app: &AppHandle, pending: &Pending, v: Value) -> Value {
         let Some(action) = v.get("action").and_then(Value::as_str).map(str::to_string) else {
-            return json!({"ok": false, "error": "缺少 action"});
+            return json!({"ok": false, "error": "missing action"});
         };
         let args = v.get("args").cloned().unwrap_or(json!({}));
         let timeout = v.get("timeoutMs").and_then(Value::as_u64).unwrap_or(60_000).clamp(1_000, 30 * 60_000);
@@ -759,14 +759,14 @@ pub mod server {
             return json!({"ok": true, "windows": list});
         }
         let Some(w) = window(app, args.get("window").and_then(Value::as_str)) else {
-            return json!({"ok": false, "error": "TifMrcView Pro 没有打开的窗口"});
+            return json!({"ok": false, "error": "TifMrcView Pro has no open window"});
         };
         let id = pending.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = mpsc::channel();
         pending.waiting.lock().unwrap().insert(id, tx);
         if let Err(e) = app.emit_to(w.label(), "agent-call", json!({"id": id, "action": action, "args": args, "timeoutMs": timeout})) {
             pending.waiting.lock().unwrap().remove(&id);
-            return json!({"ok": false, "error": format!("无法交给窗口：{e}")});
+            return json!({"ok": false, "error": format!("could not hand it to the window: {e}")});
         }
         let reply = rx.recv_timeout(Duration::from_millis(timeout));
         pending.waiting.lock().unwrap().remove(&id);
@@ -775,7 +775,7 @@ pub mod server {
                 save_pictures(&mut r);
                 r
             }
-            Err(_) => json!({"ok": false, "error": format!("{action} 在 {} 秒内没有完成（界面还在做的话可以用 wait 等它）", timeout / 1000), "timeout": true}),
+            Err(_) => json!({"ok": false, "error": format!("{action} did not finish within {} s (if the window is still working, use wait)", timeout / 1000), "timeout": true}),
         }
     }
 
@@ -824,7 +824,7 @@ mod tests {
         assert_eq!(parse_value("12"), json!(12));
         assert_eq!(parse_value("[[1,2]]"), json!([[1, 2]]));
         assert_eq!(parse_value("/data/ts01.mrc"), json!("/data/ts01.mrc"));
-        assert_eq!(parse_value("找候选"), json!("找候选"));
+        assert_eq!(parse_value("find candidates"), json!("find candidates"));
         let f = std::env::temp_dir().join(format!("tmv-marks-{}.json", std::process::id()));
         std::fs::write(&f, r#"{"layers":[]}"#).unwrap();
         assert_eq!(parse_value(&format!("@{}", f.display())), json!({"layers": []}));

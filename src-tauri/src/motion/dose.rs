@@ -5,14 +5,14 @@
 use anyhow::{bail, Result};
 pub fn critical(k: f64, kv: f64) -> Result<f64> {
     if !k.is_finite() || k < 0.0 {
-        bail!("空间频率无效");
+        bail!("Invalid spatial frequency");
     }
     let scale = if (kv - 300.0).abs() < 1.0 {
         1.0
     } else if (kv - 200.0).abs() < 1.0 {
         0.8
     } else {
-        bail!("剂量加权仅支持已验证的 200/300 kV");
+        bail!("Dose weighting supports only the verified 200/300 kV");
     };
     Ok(if k == 0.0 {
         f64::INFINITY

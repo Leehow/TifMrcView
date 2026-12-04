@@ -365,14 +365,14 @@ pub fn fit(
     snapshot: &mut dyn FnMut(Net, f32, f32, usize, f32),
 ) -> Result<Fit> {
     if images.is_empty() {
-        bail!("没有训练数据");
+        bail!("No training data");
     }
     let small = images.iter().map(|i| i.w.min(i.h)).min().unwrap();
     if small < ALIGN * 2 {
-        bail!("图像太小");
+        bail!("Image too small");
     }
     if (mode == Mode::N2v) != images.iter().all(|p| p.b.is_none()) {
-        bail!("训练数据和方式对不上");
+        bail!("Training data and mode do not match");
     }
     let all: Vec<&[f32]> = images.iter().flat_map(|i| std::iter::once(i.a).chain(i.b)).collect();
     let (mean, std) = how.scale.unwrap_or_else(|| stats(&all));
@@ -398,7 +398,7 @@ pub fn fit(
         if how.validate && k % 8 == 4 { val_cells.push(c.0) } else { train_cells.push(c.0) }
     }
     if train_cells.is_empty() {
-        bail!("没有可训练的区域");
+        bail!("No area to train on");
     }
     val_cells.truncate(96);
     let held: std::collections::HashSet<Cell> = val_cells.iter().copied().collect();
@@ -506,7 +506,7 @@ pub fn fit(
     let mut ran = cfg.steps;
     for step in 0..cfg.steps {
         if CANCEL.load(Ordering::SeqCst) {
-            bail!("已取消");
+            bail!("Cancelled");
         }
         let b = cfg.batch.max(cards);
         let mut parts = Vec::with_capacity(cards);
