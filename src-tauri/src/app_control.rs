@@ -277,13 +277,14 @@ pub fn cli_app(args: &[String]) -> i32 {
 const MCP_INSTRUCTIONS: &str = "TifMrcView Pro: cryo-ET / cryo-EM processing (motion, CTF, tilt alignment, reconstruction, denoising, membranes, subtomogram averaging, single particles) and a viewer. Two ways in, one set of jobs:\n\
 1. tmv_run runs a processing command (tomo, sta, spa, ctf, denoise, membranes, labels, run) as a background job and returns its id; tmv_job follows it (progress, time per step, the result's numbers and output files, the log) and can cancel it; tmv_jobs lists jobs. Every job is recorded with its command line, version and machine, so results can be traced and made again; quote the job id when you report a result. If TifMrcView Pro is open on the user's screen, it shows these jobs and their progress live. tmv_run command=look renders any slice of any input or output (a PNG with a pixel grid) so you can inspect intermediate results before deciding the next step; command=info says the version and GPU. tmv_help explains every command and option.\n\
 2. app_* drive the open Pro window itself (open files, press its buttons, mark labels), the user watching every step: start with app_actions and app_call action=status.\n\
-Rules: never invent processing parameters (the program chooses them; pass only what the data needs, such as --pixel or --kv when a job says it lacks them). A job that ends in state needs_choice waits for the USER's choice (e.g. which STA card or SPA kind): show them the candidates and ask; never choose for them. Report numbers (residuals, FSC resolution, particle counts) as the result gives them.";
+Rules: by default the program chooses every processing parameter: pass only what the data needs (--pixel, --kv). To tune, call tmv_params (command=tomo) for the options you may turn, with defaults and ranges; change one at a time, give it in tmv_run options, and compare the job records: result.settings is every value used, result.tuned the ones you gave, result.stepMetrics the numbers of each step (tmv_params metrics=true says what they are) and steps[].summary one sentence per step. A job that ends in state needs_choice waits for the USER's choice (e.g. which STA card or SPA kind): show them the candidates and ask; never choose for them. Report numbers (residuals, FSC resolution, particle counts) as the result gives them.";
 
 const RUN_COMMANDS: [&str; 10] = ["tomo", "sta", "spa", "ctf", "denoise", "membranes", "labels", "run", "look", "info"];
 
 fn mcp_tools() -> Value {
     json!([
         {"name": "tmv_help", "description": "The tmv command reference: every command, its options and what it writes.", "inputSchema": {"type": "object", "properties": {}}},
+        {"name": "tmv_params", "description": "Every option an agent may turn: per command and option its step of the pipeline, type, unit, default (or how the program chooses it), allowed range or choices and its effect. Give command (tomo, sta, spa, …) to list one command's. metrics=true lists instead the numbers each step reports (job record steps[i].metrics, result stepMetrics) with units. Pass options to tmv_run as {name: value}; the result's settings say what was used.", "inputSchema": {"type": "object", "properties": {"command": {"type": "string", "description": "tomo, sta, spa, ctf, membranes, look, labels, jobs, setup (default: all)"}, "metrics": {"type": "boolean"}}}},
         {"name": "tmv_run", "description": "Run a TifMrcView Pro processing command (tmv <command> <input> --option value …). Processing commands run as recorded background jobs: the answer comes when the job ends or after waitSeconds, with its id to follow with tmv_job. look and info answer at once (look returns the picture). The open Pro window shows running jobs live.", "inputSchema": {"type": "object", "properties": {
             "command": {"type": "string", "enum": RUN_COMMANDS, "description": "tomo: tilt series → tomogram; sta: subtomogram averaging; spa: single particles; ctf; denoise; membranes; labels: marks → label layers; run: detect and process; look: picture of a slice; info: version and GPU"},
             "input": {"type": "string", "description": "Absolute path of the input file or folder"},
@@ -416,8 +417,15 @@ fn job_answer(mut v: Value) -> Value {
 
 fn mcp_tool(name: &str, args: &Value) -> Value {
     match name {
-        "tmv_help" => return json!({"content": [{"type": "text", "text": crate::cli::HELP}]}),
+        "tmv_help" => return json!({"content": [{"type": "text", "text": crate::cli::help()}]}),
         "tmv_run" => return mcp_run(args),
+        "tmv_params" => {
+            let c = args.get("command").and_then(Value::as_str);
+            if c.is_some_and(|c| c != "all" && !crate::params::command_known(c)) {
+                return text_error(format!("no command {} with options", c.unwrap_or("")));
+            }
+            return answer(&crate::params::json_for(c, args.get("metrics").and_then(Value::as_bool) == Some(true)), false);
+        }
         "tmv_jobs" => {
             let recent = if args.get("all").and_then(Value::as_bool) == Some(true) { None } else { Some(Duration::from_secs(24 * 3600)) };
             let list: Vec<Value> = crate::jobs::list(recent).iter().map(crate::jobs::brief).collect();

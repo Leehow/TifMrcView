@@ -139,6 +139,20 @@ cross-validated choices, plus `"residual"`, `"thickness"` and `"timings"`;
 the job record (`tmv jobs --id ID`) keeps the command line. Change one setting
 per try and compare. Settings that change the alignment or CTF make them again.
 
+`tmv params tomo` lists every option you may turn (the ones above and more: CTF
+astigmatism limit and tile, phase flipping, the held-out search's bar
+`--select-sigma`, `--select-candidates`, `--select-bin`, `--select-held`, and the
+settings of `--step NAME --req JSON`) with its step, unit, default or how the
+program chooses, range and effect; `tmv params tomo --metrics` lists the numbers
+each step reports. In MCP: `tmv_params` (`command`, `metrics`). Each step also
+leaves one plain sentence (`steps[].summary` in the job record, `"summaries"` in
+the result; printed on stderr as the step ends) and its numbers
+(`steps[].metrics`, `"stepMetrics"` in the result: alignment residuals per view,
+the candidates of the held-out search with gain and error, CTF per view,
+reconstruction size and voxel, …). `tmv look TOMOGRAM --axis xz --montage 6`
+draws side views; its JSON's `"toVoxel"` and `"coordinates"` say how a point of
+the picture maps to voxels and to the stack, the raw and the look tomogram.
+
 ## 5. Read the result
 
 When the job ends, the log ends with one JSON object, also saved beside the

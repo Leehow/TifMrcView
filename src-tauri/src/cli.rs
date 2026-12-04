@@ -28,26 +28,12 @@ pub const VERSION: &str = match option_env!("TMV_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-pub(crate) const HELP: &str = r#"tmv — TifMrcView Pro command line (no window needed)
+const HELP_TEMPLATE: &str = r#"tmv — TifMrcView Pro command line (no window needed)
 
 USAGE
   tmv run <path>                 Detect what <path> is and run the right command
   tmv tomo <tilt-series|.mdoc>   One-click cryo-ET reconstruction
-        [--for display|sta|survey | --steps align,n2n,wedge,flat,binN] [--pixel Å]
-                                 (--pixel is needed when the file does not say its pixel size)
-        [--patch 5x5:400] [--axis °] [--exclude 0,1,40|none]
-        [--ctf-res 30,5] [--defocus 5000,80000] [--bin N] [--thickness N]
-        [--z-offset N] [--method sart|sirt|wbp] [--iterations N] [--lambda x]
-        [--n2n-steps N]          Settings to use instead of the program's own
-                                 choice (for tuning; one series only). The
-                                 result's "settings" lists every value used,
-                                 given or chosen; "selection" the scores of the
-                                 cross-validated choices. --exclude gives ALL
-                                 views left out (sections from 0); a given
-                                 --patch or --exclude is not chosen again.
-                                 Ranges and defocus in Å; thickness and
-                                 z-offset in output voxels.
-  tmv sta <tilt-series|tomogram> [MORE …]
+{{TOMO_OPTIONS}}  tmv sta <tilt-series|tomogram> [MORE …]
                                  Subtomogram averaging: makes the cards, then STOPS
         [--pick N | --points marks.json | --marks marks.json [--size small|medium|large]
          | --template map.mrc | --auto] [--out DIR] [--pixel Å]
@@ -61,10 +47,19 @@ USAGE
   tmv ctf <folder>               CTF of every micrograph (movies are motion corrected)
         [--pixel Å] [--kv kV] [--dose e/Å²] [--gain file] [--fresh]
   tmv denoise <image|stack>      Self-supervised denoising → <name>_denoised.mrc
-  tmv look <image> [--z N] [--region x,y,w,h] [--size px]
+  tmv look <image> [--z N] [--region x,y,w,h] [--size px] [--out file.png]
+        [--axis xy|xz|yz [--at N]] [--montage N|10,40,70]
                                  A PNG of slice N (default: the middle one) for an agent
                                  to read coordinates from: contrast stretched, label
-                                 layers outlined, a grid with image-pixel numbers
+                                 layers outlined, a grid with image-pixel numbers.
+                                 --axis xz|yz: a side view along the depth of a tomogram
+                                 (row/column --at); --montage: several planes in one
+                                 picture (works on aligned views, CTF-corrected stacks,
+                                 STA cards and rounds too). The JSON says how a point
+                                 of the picture maps to voxels ("toVoxel") and, for a
+                                 tomogram of a tilt series, to the stack, the raw
+                                 tomogram, the other binnings and the look tomogram
+                                 ("coordinates")
   tmv labels <image> --marks marks.json
                                  Label layers from marks given as numbers: a point
                                  [x,y,z] on an object is a click of the smart
@@ -77,6 +72,10 @@ USAGE
                                  "erase": false}], "masks": ["own_mask.tif"]}
                                  (pixels, z from 0; size: about how large the
                                  objects are; masks: whole masks made elsewhere)
+  tmv params [command] [--json | --metrics]
+                                 Every option of every command with its default,
+                                 range, unit and effect (the ones for tuning too),
+                                 or the numbers each step reports (--metrics)
   tmv info                       Version, GPU and models found
   tmv jobs [--all] | --id ID [--wait S] [--cancel]
                                  The recorded jobs (every tomo/sta/spa/ctf/…
@@ -165,6 +164,12 @@ OUTPUT
   nohup tmv … > run.log 2>&1 &
 "#;
 
+/// The help text: the options of `tmv tomo` come from the registry
+/// (`params.rs`, the ones for everyone), so the text and `tmv params` cannot differ.
+pub(crate) fn help() -> String {
+    HELP_TEMPLATE.replace("{{TOMO_OPTIONS}}", &crate::params::tomo_help())
+}
+
 /// Exit status when the user must choose before the command can go on.
 const NEEDS_CHOICE: i32 = 2;
 
@@ -187,11 +192,11 @@ pub fn main(args: Vec<String>) -> i32 {
         std::env::set_var("TMV_GPU", "cuda");
     }
     let Some(cmd) = args.first().map(String::as_str) else {
-        print!("{HELP}");
+        print!("{}", help());
         return 0;
     };
     if matches!(cmd, "-h" | "--help" | "help") {
-        print!("{HELP}");
+        print!("{}", help());
         return 0;
     }
     if matches!(cmd, "-V" | "--version" | "version") {
@@ -206,10 +211,12 @@ pub fn main(args: Vec<String>) -> i32 {
         return crate::app_control::cli_mcp(VERSION);
     }
     if args[1..].iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        print!("{HELP}");
+        print!("{}", help());
         return 0;
     }
-    let opts = match Opts::parse(&args[1..]) {
+    // `tmv params tomo`: the command is a word, not a path.
+    let rest: Vec<String> = if cmd == "params" { args[1..].iter().map(|a| if a.starts_with("--") { a.clone() } else { format!("--command={a}") }).collect() } else { args[1..].to_vec() };
+    let opts = match Opts::parse(&rest) {
         Ok(o) => o,
         Err(e) => return fail(cmd, &e, None),
     };
@@ -217,6 +224,13 @@ pub fn main(args: Vec<String>) -> i32 {
         if let Some(extra) = opts.more.first() {
             return fail(cmd, &anyhow!("unexpected argument `{extra}` (one input at a time)"), result_file(cmd, &opts));
         }
+    }
+    if cmd == "params" && !opts.flag("json") && std::io::stdout().is_terminal() {
+        match params_check(&opts) {
+            Ok(()) => print!("{}", crate::params::text_for(opts.get("command"), opts.flag("metrics"))),
+            Err(e) => return fail(cmd, &e, None),
+        }
+        return 0;
     }
     let started = Instant::now();
     // The shared record of this job (jobs.rs): the window and agents follow it.
@@ -237,6 +251,7 @@ pub fn main(args: Vec<String>) -> i32 {
         "look" => look(&opts),
         "info" => info(),
         "jobs" => jobs(&opts),
+        "params" => params_check(&opts).map(|_| crate::params::json_for(opts.get("command"), opts.flag("metrics"))),
         "setup" => setup(&opts),
         other => Err(anyhow!("unknown command `{other}` (see tmv --help)")),
     };
@@ -353,7 +368,7 @@ struct Opts {
 
 impl Opts {
     fn parse(args: &[String]) -> Result<Opts> {
-        const FLAGS: [&str; 8] = ["--sam", "--fresh", "--auto", "--kinds", "--membranes", "--only", "--cancel", "--all"];
+        const FLAGS: [&str; 10] = ["--sam", "--fresh", "--auto", "--kinds", "--membranes", "--only", "--cancel", "--all", "--json", "--metrics"];
         let mut o = Opts::default();
         let mut it = args.iter().peekable();
         while let Some(a) = it.next() {
@@ -682,19 +697,47 @@ fn tune_opts(o: &Opts) -> Result<crate::tomo::auto::Tune> {
         })
         .transpose()?;
     let real = |key: &str| -> Result<Option<f64>> { o.get(key).map(|s| s.parse::<f64>().ok().filter(|v| v.is_finite()).with_context(|| format!("--{key}: `{s}` is not a number"))).transpose() };
+    // Ranges come from the registry (params.rs), the one table of them.
+    let ranged = |v: Option<f64>, key: &str| -> Result<Option<f64>> {
+        if let Some(x) = v {
+            crate::params::check("tomo", key, x)?;
+        }
+        Ok(v)
+    };
+    let counted = |v: Option<usize>, key: &str| -> Result<Option<usize>> {
+        if let Some(x) = v {
+            crate::params::check("tomo", key, x as f64)?;
+        }
+        Ok(v)
+    };
+    let phase_flip = o
+        .get("phase-flip")
+        .map(|s| match s.to_ascii_lowercase().as_str() {
+            "on" | "true" | "yes" | "1" => Ok(true),
+            "off" | "false" | "no" | "0" => Ok(false),
+            _ => bail!("--phase-flip {s}: use on or off"),
+        })
+        .transpose()?;
     Ok(Tune {
         patch,
-        axis: real("axis")?,
+        max_astig: ranged(real("max-astig")?, "max-astig")?,
+        ctf_tile: counted(whole(o, "ctf-tile")?, "ctf-tile")?,
+        phase_flip,
+        select_sigma: ranged(real("select-sigma")?, "select-sigma")?,
+        select_candidates: o.get("select-candidates").map(|s| s.parse::<usize>().with_context(|| format!("--select-candidates: `{s}` is not a whole number"))).transpose()?.map(|v| counted(Some(v), "select-candidates")).transpose()?.flatten(),
+        select_bin: counted(whole(o, "select-bin")?, "select-bin")?,
+        select_held: counted(whole(o, "select-held")?, "select-held")?,
+        axis: ranged(real("axis")?, "axis")?,
         exclude,
         ctf_res: pair(o, "ctf-res")?,
         defocus: pair(o, "defocus")?,
-        bin: whole(o, "bin")?,
-        thickness: whole(o, "thickness")?,
+        bin: counted(whole(o, "bin")?, "bin")?,
+        thickness: counted(whole(o, "thickness")?, "thickness")?,
         z_offset: real("z-offset")?,
         method,
         iterations: whole(o, "iterations")?,
-        lambda: o.number("lambda")?.map(|v| v as f32),
-        n2n_steps: whole(o, "n2n-steps")?,
+        lambda: ranged(o.number("lambda")?, "lambda")?.map(|v| v as f32),
+        n2n_steps: counted(whole(o, "n2n-steps")?, "n2n-steps")?,
     })
 }
 
@@ -767,7 +810,12 @@ fn tomo_step(o: &Opts, stack: &str, step: &str) -> Result<Value> {
         for s in STEPS {
             all.insert(s.into(), step_defaults(s, &d)?);
         }
-        return Ok(json!({"ok": true, "steps": all, "note": "tmv tomo STACK --step NAME --req '{…}' changes any of these (objects are merged key by key). report runs nothing."}));
+        // The same registry as `tmv params tomo`: what each setting does and its range.
+        let registry: serde_json::Map<String, Value> = [("align", "align"), ("ctf", "ctf"), ("reconstruct", "reconstruct"), ("denoise", "denoise"), ("wedge", "wedge"), ("export", "export")]
+            .iter()
+            .map(|(k, step)| ((*k).to_string(), json!(crate::params::step_rows(step))))
+            .collect();
+        return Ok(json!({"ok": true, "steps": all, "registry": registry, "note": "tmv tomo STACK --step NAME --req '{…}' changes any of these (objects are merged key by key). report runs nothing."}));
     }
     let given: Value = match (o.get("req"), o.get("req-file")) {
         (Some(j), _) => serde_json::from_str(j).with_context(|| "--req: not JSON")?,
@@ -846,6 +894,13 @@ fn tomo_step(o: &Opts, stack: &str, step: &str) -> Result<Value> {
     Ok(json!({"ok": true, "step": step, "result": result, "report": crate::tomo::auto::report(&d), "dataset": crate::tomo::dataset::path_for(&d.stack)}))
 }
 
+fn params_check(o: &Opts) -> Result<()> {
+    match o.get("command") {
+        Some(c) if c != "all" && !crate::params::command_known(c) => bail!("no command `{c}` with options (tmv params lists them all)"),
+        _ => Ok(()),
+    }
+}
+
 /// `tmv tomo`: motion correction (from an mdoc), then the one-click
 /// reconstruction of `tomo::auto` for the chosen purpose.
 fn tomo(o: &Opts) -> Result<Value> {
@@ -864,6 +919,13 @@ fn tomo(o: &Opts) -> Result<Value> {
     };
     let pixel = o.number("pixel")?;
     let tune = tune_opts(o)?;
+    // A flag that tmv tomo does not know is most likely a typo: say so
+    // (the run goes on, as before).
+    for (k, _) in &o.named {
+        if !crate::params::PARAMS.iter().any(|p| p.command == "tomo" && p.name == k.as_str()) && !["kv", "dose", "gain", "out", "model", "membrane", "sam"].contains(&k.as_str()) {
+            eprintln!("note: --{k} is not an option of tmv tomo (tmv params tomo lists them); it is ignored");
+        }
+    }
     let progress = Progress::new();
     let report = |s: &str, i: usize, n: usize| progress.report(s, i, n);
     if let Some(step) = o.get("step") {
@@ -1741,7 +1803,6 @@ fn look(o: &Opts) -> Result<Value> {
     let input = o.input()?;
     let img = open_image(input)?;
     let info = img.info();
-    let z = match o.get("z") { Some(z) => z.parse::<usize>().with_context(|| format!("--z: `{z}` is not a slice number (0, 1, …)"))?, None => info.size_z / 2 };
     let region = match o.get("region") {
         Some(r) => {
             let v: Vec<usize> = r.split(',').map(|x| x.trim().parse::<f64>().map(|f| f.max(0.0) as usize)).collect::<std::result::Result<_, _>>().context("--region x,y,w,h")?;
@@ -1753,11 +1814,37 @@ fn look(o: &Opts) -> Result<Value> {
     let size = o.number("size")?.map(|s| s as usize).unwrap_or(1024);
     let path = crate::labels::labels_path(&info.path, info.series_index);
     let labels = if Path::new(&path).exists() { crate::labels::Labels::load(Path::new(&path), info.width, info.height, info.size_z).ok() } else { None };
-    let (png, mut meta) = crate::look::look(&img, labels.as_ref(), z, region, size)?;
-    let out = match o.get("out") { Some(p) => PathBuf::from(p), None => crate::look::out_path(&info.name, z) };
+    let axis = match o.get("axis") {
+        Some(a) => crate::look::Axis::parse(a)?,
+        None => crate::look::Axis::Xy,
+    };
+    let count = axis.count(info.width, info.height, info.size_z);
+    // The plane along the fixed axis: --z for sections, --at for the side views.
+    let at = match (o.get("at"), o.get("z")) {
+        (Some(a), _) | (None, Some(a)) => a.parse::<usize>().with_context(|| format!("`{a}` is not a position (0, 1, …)"))?,
+        _ => count / 2,
+    };
+    let (png, mut meta) = match o.get("montage") {
+        Some(m) => {
+            // N planes spread evenly, or a list 10,40,70.
+            let planes: Vec<usize> = if m.contains(',') {
+                m.split(',').map(|x| x.trim().parse::<usize>().with_context(|| format!("--montage {m}: give a number of planes or a list like 10,40,70"))).collect::<Result<_>>()?
+            } else {
+                crate::look::spread(count, m.parse::<usize>().with_context(|| format!("--montage {m}: give a number of planes or a list like 10,40,70"))?)
+            };
+            crate::look::montage(&img, labels.as_ref(), axis, &planes, region, size)?
+        }
+        None => crate::look::look_axis(&img, labels.as_ref(), axis, at, region, size)?,
+    };
+    let out = match o.get("out") { Some(p) => PathBuf::from(p), None => crate::look::out_path(&info.name, at) };
     std::fs::write(&out, png)?;
     meta["png"] = json!(out);
     meta["open"] = json!(info.path);
+    // Where a point of the picture is in the stack, the raw tomogram, the other binnings and the look tomogram.
+    let coords = crate::look::coordinates(&info.path, [info.width, info.height, info.size_z]);
+    if !coords.is_null() {
+        meta["coordinates"] = coords;
+    }
     Ok(meta)
 }
 
@@ -1825,6 +1912,13 @@ fn labels(o: &Opts) -> Result<Value> {
     let (zs, layers) = crate::label_marks::apply(&mut l, &img, &sam, 1, &marks)?;
     l.save(Path::new(&path))?;
     let mut v = json!({"labels": path, "open": info.path, "layers": layers, "slicesChanged": zs.len()});
+    // Who marked what and when, so the job record says which layers an agent made or changed.
+    v["annotations"] = json!({
+        "by": std::env::var("TMV_JOB_BY").unwrap_or_else(|_| "terminal".into()),
+        "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64),
+        "layers": marks.layers.iter().map(|m| json!({"name": m.name, "label": m.label, "points": m.points.len(), "polygons": m.polygons.len(), "strokes": m.strokes.len(), "erase": m.erase})).collect::<Vec<_>>(),
+        "masks": marks.masks,
+    });
     if without_sam {
         v["note"] = json!("SAM 2.1 is not set up here, so points were picked by the simpler picker; `tmv setup --sam` (156 MB) makes them better, or give polygons");
     }
