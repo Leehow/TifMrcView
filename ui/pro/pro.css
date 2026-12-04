@@ -603,6 +603,8 @@ body[data-layer-focus="label"] .merge-layer-row.selected { background: none; bor
 #live-dock.folded .ld-text { max-width:200px; }
 #live-dock .ld-who { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #live-dock .ld-close { border:0; background:none; padding:0 2px; }
+#live-dock .ld-found { white-space:pre-line; font-size:11px; max-height:9em; overflow:auto; padding:2px 8px; }
+#live-dock.folded .ld-found { display:none; }
 #live-dock .ld-acts { display:flex; gap:6px; flex-wrap:wrap; }
 #live-dock.folded .ld-acts { display:none; }
 

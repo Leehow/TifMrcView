@@ -105,6 +105,10 @@
   whoLine.className = "ld-who dim";
   whoLine.hidden = true;
   head.after(whoLine);
+  const found = document.createElement("div");
+  found.className = "ld-found dim";
+  found.hidden = true;
+  head.after(found);
   const acts = document.createElement("div");
   acts.className = "ld-acts";
   acts.hidden = true;
@@ -118,7 +122,8 @@
   function endWatch() {
     watched = null;
     wGen = -1;
-    stopBtn.hidden = closeBtn.hidden = whoLine.hidden = acts.hidden = true;
+    stopBtn.hidden = closeBtn.hidden = whoLine.hidden = acts.hidden = found.hidden = true;
+    found.textContent = "";
     acts.replaceChildren();
     headTitle.textContent = "正在处理";
   }
@@ -169,7 +174,7 @@
   }
 
   /** Shows job `job` (a record from agent_jobs) in the pane; `label` is
-   *  {who, what, state, outputs}. False while the window runs a job itself. */
+   *  {who, what, state, outputs, found}. False while the window runs a job itself. */
   dock.watch = (job, label) => {
     if (on) return false;
     if (watched?.id !== job.id) {
@@ -185,6 +190,9 @@
     whoLine.hidden = false;
     whoLine.textContent = label.what;
     whoLine.title = `任务 ${job.id} · ${job.version || ""} · ${job.host || ""}`;
+    // One sentence per step as it ends: what the step found (alignment residual, views left out, CTF, …).
+    found.textContent = label.found || "";
+    found.hidden = !label.found;
     const running = job.state === "running";
     stopBtn.hidden = !running;
     closeBtn.hidden = running;

@@ -47,3 +47,38 @@ the progress line and in the finished state. Metrics stay in the record
 
 ## 4. Pictures and coordinates for agents
 (see the section at the end, filled in with the picture JSON)
+
+Implemented: `tmv look IMG --axis xz|yz [--at N] [--montage N|10,40,70] [--out F]`
+(`src-tauri/src/look.rs`: `look_axis`, `montage`, `coordinates`). Pictures of
+intermediate results come from the files the steps already write: the aligned
+views (`<stack>_aligned.mrc`), STA cards (`cards/card_N.mrc`) and rounds,
+tomograms at every binning: `tmv look FILE --montage 8`.
+
+Picture JSON (single plane; `tiles[]` holds the same fields per tile of a montage):
+- `axis` xy|xz|yz, `index` (the fixed coordinate), `fixed` {axis: index}, `right`/`down`
+  (the image axes along the picture's right and down), `region` [x,y,w,h] voxels shown,
+  `scale` picture px per voxel, `gridStep` voxels, `imageSize` [x,y,z] voxels, `png`, `open`.
+- `toVoxel` {right-axis: {origin, pictureOffset, scale}, down-axis: {...}}:
+  voxel = origin + (picture_px - pictureOffset) / scale (voxel indices; centres at integers).
+- `coordinates` (tomograms of a tilt series made here; absent otherwise):
+  `this` {path, bin, size, zOffset}; `to[]`: {name, path, scale[3], offset[3], note}.
+  For another tomogram (raw, other binning, look): target voxel = scale*voxel + offset
+  (`tomo::auto::look_map` on `Grid`s, not a second mapping). For `stack`: x, y are
+  stack pixels, z is the depth in stack pixels from the tilt axis.
+- `tmv labels` results carry `annotations` {by, at (ms), layers[{name, label, points,
+  polygons, strokes, erase}], masks}; the job record keeps the result.
+
+Not done in this slice (smallest next step each):
+- Pictures that need new drawing code: CTF power spectra with the fit drawn
+  (draw the 1D rotational average and fitted curve from `ctf::fit_series`'s
+  tiles into a Canvas of look.rs), the fine-alignment candidate comparison
+  (a bar chart of `stepMetrics.select.candidates`).
+- Label layers to MRC/TIF and back (`tmv labels IMG --export-layer NAME --to F`;
+  import already exists as marks.json "masks") and reading back what the user
+  changed (`tmv labels IMG --read` with per-layer voxel counts and a change stamp
+  from the labels file's modified time), plus live display in the window through
+  a `frame` of the job record.
+- Not exposed (still constants): deconvolution STRENGTH/FALLOFF (deconv.rs; the GPU
+  kernel string bakes them in), N2N learning rate and patch size
+  (`denoise_learn::TrainConfig` inside `pipeline::denoise`), per-iteration change of
+  SART/SIRT and the N2N loss curve (not computed by the code).

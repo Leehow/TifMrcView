@@ -3973,6 +3973,7 @@ pub fn run() {
             #[cfg(feature = "pro")] agent_install_tmv,
             #[cfg(feature = "pro")] agent_jobs,
             #[cfg(feature = "pro")] agent_job,
+            #[cfg(feature = "pro")] agent_params,
             #[cfg(feature = "pro")] agent_job_cancel,
             #[cfg(feature = "pro")] agent_job_frame,
             #[cfg(feature = "pro")] labels_marks,

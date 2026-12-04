@@ -124,12 +124,25 @@ async fn agent_jobs(minutes: Option<u64>) -> Vec<serde_json::Value> {
         // The window needs the outputs, not the whole result.
         if let Some(o) = v.as_object_mut() {
             o.remove("args");
+            // The numbers for agents stay in the record (`agent_job`); the window shows the summaries.
+            if let Some(steps) = o.get_mut("steps").and_then(|s| s.as_array_mut()) {
+                steps.iter_mut().filter_map(|s| s.as_object_mut()).for_each(|s| {
+                    s.remove("metrics");
+                });
+            }
             if let Some(r) = o.get_mut("result").and_then(|r| r.as_object_mut()) {
                 r.retain(|k, _| matches!(k.as_str(), "ok" | "error" | "hint" | "needsChoice" | "open"));
             }
         }
         v
     }).collect()).await.unwrap_or_default()
+}
+
+/// The table of every tmv option, or of the numbers each step reports
+/// (`tmv params`): what an agent may turn and what comes back.
+#[tauri::command]
+fn agent_params(command: Option<String>, metrics: Option<bool>) -> serde_json::Value {
+    crate::params::json_for(command.as_deref(), metrics == Some(true))
 }
 
 /// One recorded job in full (`tmv jobs --id`).

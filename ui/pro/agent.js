@@ -524,6 +524,8 @@
       if (a.cancel) { doing(`停止任务 ${a.id}`); return { cancelled: await invoke("agent_job_cancel", { id: String(a.id) }) }; }
       return { job: await invoke("agent_job", { id: String(a.id) }) };
     } },
+    params: { args: "[command=tomo] [metrics=true]", desc: "每个 tmv 选项的名字、所属步骤、类型、单位、默认值（或程序怎么选）、范围和作用，包括只给 AI 助手调的那些（对应 tmv params）；metrics=true 列出每一步报告的数值。每次处理的 settings 是实际用到的值，任务记录里每步有一句话 summary 和 metrics", run: async (a) => (
+      { ...(await invoke("agent_params", { command: a.command || null, metrics: !!a.metrics })) }) },
     setup: { args: "sam=true", desc: "下载 SAM 2.1 模型（对应 tmv setup --sam）；MemBrain-seg 模型由用户在标签面板里选", run: async (a) => {
       if (!a.sam) fail("这里只能 sam=true；MemBrain-seg 模型请用户在「标签分割 → 自动分割膜」里选自己下载的 .ckpt");
       doing("下载 SAM 2.1 模型");
@@ -573,6 +575,8 @@
     what: `${NAMES[j.command] || j.command}${j.input ? ` · ${base(j.input)}` : ""}`,
     state: STATES[j.state] || j.state,
     outputs: (j.outputs || []).filter((p) => IMAGE.test(p)).slice(-3),
+    // What the finished steps found, one sentence each (jobs.rs `note`).
+    found: (j.steps || []).map((s) => s.summary).filter(Boolean).join("\n"),
   });
 
   let jobsTimer = 0;

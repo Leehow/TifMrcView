@@ -12,6 +12,7 @@ window.TmvFeatures = {
     {"id": "denoise", "name": "降噪", "app": "denoise", "cli": "denoise", "ui": {"button": "btn-denoise", "ids": ["denoise-panel", "dn-train", "dn-save-all"]}},
     {"id": "info", "name": "版本、显卡和模型", "app": "info", "cli": "info", "ui": {"ids": ["btn-settings"]}},
     {"id": "jobs", "name": "命令行和 AI 助手的任务（窗口里同步显示正在处理的图；每步用时、结果、停止；可追溯）", "app": "jobs", "cli": "jobs", "ui": {"ids": ["live-dock"]}},
+    {"id": "params", "name": "每个选项的名字、范围、默认值、作用，和每一步报告的数值（给 AI 助手调参；窗口里每步的一句话结果显示在「正在处理」面板里）", "app": "params", "cli": "params", "ui": {"ids": ["live-dock"]}},
     {"id": "setup", "name": "准备模型（MemBrain-seg、SAM）", "app": "setup", "cli": "setup", "ui": {"ids": ["lab-sam-get"]}},
     {"id": "look", "name": "看清一层（带坐标网格的截图，给 agent 读坐标）", "app": "look", "cli": "look", "ui": {"ids": ["view"]}},
     {"id": "label-marks", "name": "按坐标做标签图层（点、轮廓、线 → mask）", "app": "labels", "cli": "labels", "ui": {"ids": ["sec-labels"]}},
