@@ -1286,10 +1286,10 @@ mod cube {
         beta1: f32,
         beta2: f32,
         eps: f32,
-        tensor: Tensor<D>,
-        grad: Tensor<D>,
+        tensor: super::Tensor<D>,
+        grad: super::Tensor<D>,
         state: Option<AdamState<D>>,
-    ) -> (Tensor<D>, Option<AdamState<D>>) {
+    ) -> (super::Tensor<D>, Option<AdamState<D>>) {
         let p = tensor.try_into_primitive::<Cube>().expect("checked Cube device");
         let g = grad.try_into_primitive::<Cube>().expect("checked Cube device");
         let num_elems = p.meta.shape().num_elements();
@@ -1346,10 +1346,10 @@ mod cube {
         }
         let next_state = AdamState::new(burn::optim::AdaptiveMomentumState::new(
             time,
-            Tensor::<D>::from_primitive::<Cube>(m1),
-            Tensor::<D>::from_primitive::<Cube>(m2),
+            super::Tensor::<D>::from_primitive::<Cube>(m1),
+            super::Tensor::<D>::from_primitive::<Cube>(m2),
         ));
-        (Tensor::<D>::from_primitive::<Cube>(p), Some(next_state))
+        (super::Tensor::<D>::from_primitive::<Cube>(p), Some(next_state))
     }
 }
 
