@@ -46,7 +46,7 @@ fn read_star(path: &str) -> Vec<Row> {
                 cen: [f("rlnCenteredCoordinateXAngst"), f("rlnCenteredCoordinateYAngst"), f("rlnCenteredCoordinateZAngst")],
                 org: [f("rlnOriginXAngst"), f("rlnOriginYAngst"), f("rlnOriginZAngst")],
                 ang: [f("rlnAngleRot"), f("rlnAngleTilt"), f("rlnAnglePsi")],
-                half: (f("rlnRandomSubset") as u8).saturating_sub(1),
+                half: if std::env::var("DIAG_HALVES").is_ok_and(|v| v == "parity") { (rows.len() % 2) as u8 } else { (f("rlnRandomSubset") as u8).saturating_sub(1) },
             });
         }
     }
@@ -319,10 +319,43 @@ fn tilt_align_from_picks() {
     let sources = vec![Source { path: tomo.clone(), tilts: [-50.0, 50.0], look: None, series: Some(series) }];
     // DIAG_CENTRED: start at RELION's centres (to tell the search of orientations from that of places).
     let centred = if std::env::var("DIAG_CENTRED").is_ok() { 1.0 } else { 0.0 };
-    let cuts: Vec<Cut> = rows.iter().enumerate().map(|(i, r)| Cut { source: 0, at: position(r, centred, voxel, dims), bin: 1, score: 0.0, strength: 0.0, darkest: 0.0, half: (i % 2) as u8, cube: vec![] }).collect();
+    let mut cuts: Vec<Cut> = rows.iter().map(|r| Cut { source: 0, at: position(r, centred, voxel, dims), bin: 1, score: 0.0, strength: 0.0, darkest: 0.0, half: r.half, cube: vec![] }).collect();
     // RELION's answer, for comparing only.
-    let truth: Vec<Mat> = rows.iter().map(|r| euler(r.ang[0], r.ang[1], r.ang[2])).collect();
-    let truth_at: Vec<[f64; 3]> = rows.iter().map(|r| position(r, 1.0, voxel, dims)).collect();
+    let mut truth: Vec<Mat> = rows.iter().map(|r| euler(r.ang[0], r.ang[1], r.ang[2])).collect();
+    let mut truth_at: Vec<[f64; 3]> = rows.iter().map(|r| position(r, 1.0, voxel, dims)).collect();
+    // DIAG_PLANT: a map (cubic, its own voxel) put into patches cut where there is no particle,
+    // at orientations drawn uniformly, DIAG_PLANT_AMP times the map's own values; the picks
+    // are off the planted centres as real picks are (deviation 10 Å in x and y, 35 Å in z).
+    // "RELION" in what is printed is then the planted truth.
+    let planted = std::env::var("DIAG_PLANT").ok().map(|path| {
+        let map = crate::sta::own_map::read(&path).unwrap();
+        let amp: f64 = std::env::var("DIAG_PLANT_AMP").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0);
+        let mut rng = crate::spa::Rng(std::env::var("DIAG_PLANT_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(7));
+        let real = truth_at.clone();
+        let (lo, hi): ([f64; 3], [f64; 3]) = (std::array::from_fn(|k| real.iter().map(|p| p[k]).fold(f64::MAX, f64::min)), std::array::from_fn(|k| real.iter().map(|p| p[k]).fold(f64::MIN, f64::max)));
+        let far = |p: &[f64; 3], q: &[f64; 3], d: f64| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f64>() > d * d;
+        let mut places: Vec<[f64; 3]> = vec![];
+        let mut tries = 0;
+        while places.len() < real.len() && tries < 2_000_000 {
+            tries += 1;
+            let p: [f64; 3] = std::array::from_fn(|k| lo[k] + (hi[k] - lo[k]) * rng.unit());
+            // 300 Å from every real particle, 260 Å from the other planted ones.
+            if real.iter().all(|q| far(&p, q, 300.0 / voxel)) && places.iter().all(|q| far(&p, q, 260.0 / voxel)) {
+                places.push(p);
+            }
+        }
+        assert_eq!(places.len(), real.len(), "no room for the planted particles");
+        for (i, p) in places.iter().enumerate() {
+            truth[i] = crate::spa::refine::random_rotation(&mut rng);
+            truth_at[i] = *p;
+            cuts[i].at = [p[0] + 10.0 / voxel * rng.gauss(), p[1] + 10.0 / voxel * rng.gauss(), p[2] + 35.0 / voxel * rng.gauss()];
+            if centred == 1.0 {
+                cuts[i].at = *p;
+            }
+        }
+        eprintln!("DIAG planted {} particles of {path} × {amp} where there are none ({tries} draws)", places.len());
+        (map, amp)
+    });
     let start_res: f64 = std::env::var("DIAG_START_RES").ok().and_then(|s| s.parse().ok()).unwrap_or(60.0);
     let mut start_n = BOX;
     let (start, start_voxel, de_novo) = match std::env::var("DIAG_START") {
@@ -386,9 +419,24 @@ fn tilt_align_from_picks() {
         compare(&format!("{} [{:.0} s]", round.metrics.round, started.elapsed().as_secs_f64()), &r, &at);
     };
     let probe: Vec<crate::sta::tilt::Particle> = truth.iter().zip(&truth_at).map(|(r, at)| crate::sta::tilt::Particle { at: *at, r: *r, half: 0 }).collect();
-    let settings = crate::sta::tilt_align::Settings { start_res_a: start_res, ..Default::default() };
-    let poses = tilt_aligned(&sources, &cuts, &start, start_n, start_voxel, de_novo, &settings, 260.0, &[IDENTITY], std::env::var("DIAG_PROBE").is_ok().then_some(&probe[..]), Some(&watch), &|_, _, _| {}, &|_| {}).unwrap();
+    let mut settings = crate::sta::tilt_align::Settings { start_res_a: start_res, ..Default::default() };
+    // DIAG_SEED: as `tmv sta --align-seed`; DIAG_ROUNDS: only so many rounds.
+    if let Some(seed) = std::env::var("DIAG_SEED").ok().and_then(|s| s.parse().ok()) {
+        settings.seed = seed;
+    }
+    if let Some(rounds) = std::env::var("DIAG_ROUNDS").ok().and_then(|s| s.parse::<usize>().ok()) {
+        settings.local_steps.truncate(rounds.max(1));
+    }
+    let plant = planted.as_ref().map(|(map, amp)| crate::sta::tilt_align::Plant { map: &map.v, n: map.n[0], voxel_a: map.voxel_a.unwrap(), amp: *amp, poses: &probe });
+    let poses = tilt_aligned(&sources, &cuts, &start, start_n, start_voxel, de_novo, &settings, 260.0, &[IDENTITY], (std::env::var("DIAG_PROBE").is_ok() || plant.is_some()).then_some(&probe[..]), plant.as_ref(), Some(&watch), &|_, _, _| {}, &|_| {}).unwrap();
     eprintln!("DIAG aligned in {:.0} s", started.elapsed().as_secs_f64());
+    if plant.is_some() {
+        // The planted particles are not in the views: there is no average to make of them.
+        let found: Vec<Mat> = poses.iter().map(|p| p.r).collect();
+        let at: Vec<[f64; 3]> = cuts.iter().zip(&poses).map(|(c, p)| std::array::from_fn(|k| c.at[k] + p.t[k])).collect();
+        compare("kept", &found, &at);
+        return;
+    }
     let got = from_tilts(&sources, &cuts, &poses, 64, voxel, 260.0, &[], None, false, &|_, _, _| {}).unwrap();
     let tag = if de_novo { "aligned_denovo" } else { "aligned_start" };
     say_fsc(tag, &got.fsc, 64, voxel);

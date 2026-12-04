@@ -3527,7 +3527,7 @@ pub fn run_places(
                 crate::jobs::note_here(&format!("align{}", all.len()), &round.metrics.summary, &serde_json::to_value(round.metrics).unwrap_or_default());
                 let _ = std::fs::write(Path::new(out_dir).join("align_rounds.json"), serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "rounds": *all })).unwrap_or_default());
             };
-            let found = tilt_aligned(sources, &cuts, &start, BOX, voxel, de_novo, &opts.align, diameter_a, &sym, None, Some(&watch), progress, live)?;
+            let found = tilt_aligned(sources, &cuts, &start, BOX, voxel, de_novo, &opts.align, diameter_a, &sym, None, None, Some(&watch), progress, live)?;
             // The average at half the voxel of the cubes, as the fine pass below makes it.
             let px = pixel_of(&sources[cuts[0].source].path)?;
             let fine_voxel = px * ((0.5 * voxel / px).round() as usize).max(1) as f64;
@@ -3869,6 +3869,12 @@ fn series_of(s: &Source, voxel: f64, n: usize, diameter_a: f64, label: &str, pro
     if (bin as f64 * px / voxel - 1.0).abs() > 0.01 {
         bail!("the pixel size of the tilt images ({px:.3} Å) does not fit the voxel size of the average ({voxel:.3} Å)");
     }
+    // Diagnostics (`project_diag`): only the views within DIAG_MAX_TILT degrees.
+    #[cfg(test)]
+    if let (Some(most), Some(a)) = (std::env::var("DIAG_MAX_TILT").ok().and_then(|s| s.parse::<f64>().ok()), d.alignment.as_mut()) {
+        a.views.iter_mut().for_each(|v| v.excluded |= v.angle.abs() > most);
+        eprintln!("DIAG views within {most}°: {} of {}", a.views.iter().filter(|v| !v.excluded).count(), a.views.len());
+    }
     // Views twice as fine as the average where they can be: see `Series::fold`.
     // (Not when the finer views do not fit in memory.)
     let open = |fold: usize| Series::open(&d, &t, dims, bin / fold, fold, &|a, b| progress(label, a, b));
@@ -3903,6 +3909,7 @@ pub(super) fn tilt_aligned(
     diameter_a: f64,
     sym: &[Mat],
     probe: Option<&[super::tilt::Particle]>,
+    plant: Option<&super::tilt_align::Plant>,
     watch: Option<&(dyn Fn(&super::tilt_align::Round) + Sync)>,
     progress: Progress,
     live: Live,
@@ -3919,7 +3926,7 @@ pub(super) fn tilt_aligned(
     let input = Input { b, sources: sources.len(), source_of: &source_of, open: &open };
     let mut particles: Vec<Particle> = cuts.iter().map(|c| Particle { at: c.at, r: super::IDENTITY, half: (c.half & 1) as usize }).collect();
     let seed = rescale_cube(start, start_n, start_voxel, b, pixel);
-    let out = align(&input, &mut particles, &seed, sym, &Params { diameter_a, settings, de_novo, seed: settings.seed, probe, watch }, progress, live)?;
+    let out = align(&input, &mut particles, &seed, sym, &Params { diameter_a, settings, de_novo, seed: settings.seed, probe, watch, plant }, progress, live)?;
     Ok(particles.iter().zip(cuts).zip(&out.scores).map(|((p, c), s)| Pose { r: p.r, t: std::array::from_fn(|k| (p.at[k] - c.at[k]) / c.bin as f64), score: *s }).collect())
 }
 
