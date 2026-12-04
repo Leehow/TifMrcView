@@ -3496,147 +3496,197 @@ pub fn run_places(
     let set = Set { n: BOX, particles: &particles, wedges: &wedges, wedge_of: &wedge_of, radius };
     // Told apart in the labels when there are two passes.
     let first_pass = |s: &str, a: usize, b: usize| progress(&if fine { s.replacen("align", "coarse align", 1) } else { s.to_string() }, a, b);
-    // Places found from circled examples start from their own average at
-    // the orientations the search gave: the template there is one cube cut
-    // around one example, as noisy as any particle, and aligning hundreds
-    // of particles to it leaves them where its noise puts them. Those
-    // orientations are rough (the search sees the particle nine voxels
-    // across), so every particle is first searched over all of them
-    // against that average (`settled_on`).
-    let settled;
-    let (circled_a, searched) = (diameter_a, poses.clone());
-    let (template, poses, mut diameter_a) = if found.frames.is_empty() {
-        (template, poses, diameter_a)
-    } else {
-        // A start map given (`options.json` `startMap`): the rounds start
-        // from it instead of the places' own average.
-        let start = match super::options::load(Path::new(out_dir)).start_map {
-            Some(m) => {
-                let map = super::own_map::read(&m).with_context(|| format!("start map {m}"))?;
-                let fitted = super::own_map::cube_fit(&map.v, map.n, map.voxel_a.unwrap_or(voxel), voxel, Some(voxel))?;
-                eprintln!("sta: aligning from the start map {m} (resampled to {voxel:.2} Å), not from the places' own average");
-                fitted.cube
-            }
-            None => set.average(&poses, |_| true).finish(),
-        };
-        settled = super::refine::settled_on(Some(dev), &set, &start, 1, progress, live)?;
-        // The circle is as wide as it was drawn; the masks from here on
-        // follow the body that stands in the average (never wider than the
-        // circle, and not less than half of it: a poor average says little).
-        let measured = body(&settled.0, BOX, radius).map_or(diameter_a, |d| (d * voxel).clamp(0.5 * diameter_a, diameter_a));
-        eprintln!("sta: circled at {diameter_a:.0} Å, the body in the average is {measured:.0} Å across");
-        (&settled.0[..], settled.1.clone(), measured)
+    // A start map given (`options.json` `startMap`), as a cube of `voxel` Å voxels.
+    let start_map = |voxel: f64| -> Result<Option<Vec<f32>>> {
+        let Some(m) = &opts.start_map else { return Ok(None) };
+        let map = super::own_map::read(m).with_context(|| format!("start map {m}"))?;
+        let fitted = super::own_map::cube_fit(&map.v, map.n, map.voxel_a.unwrap_or(voxel), voxel, Some(voxel))?;
+        eprintln!("sta: aligning from the start map {m} (resampled to {voxel:.2} Å), not from the places' own average");
+        Ok(Some(fitted.cube))
     };
-    let radius = (0.5 * diameter_a / voxel + 2.0).min(BOX as f64 / 2.0 - 3.0);
-    let set = Set { n: BOX, particles: &particles, wedges: &wedges, wedge_of: &wedge_of, radius };
-    let halves_id = halves_of(&cuts);
-    let mut out = super::refine::align_halves_on(Some(dev), &set, [template, template], &poses, &halves_id, &sym, &first_pass, live)?;
-    // What was circled is also aligned by its surroundings first, where the
-    // search was told by them (`Found::wide`) or the particles are few; the
-    // one of the two averages whose halves agree over more is kept (both
-    // within the circle as drawn).
-    if !found.frames.is_empty() && (found.wide > 1.0 || cuts.len() <= AROUND_MOST) {
-        let by = if found.wide > 1.0 { found.wide } else { AROUND };
-        if let Some((cuts2, start2, around, around_voxel)) = by_surroundings(dev, sources, &cuts, &searched, voxel, circled_a, by, progress, live)? {
-            let particles2: Vec<Vec<f32>> = cuts2.iter().map(|c| c.cube.clone()).collect();
-            let wedge_of2: Vec<usize> = cuts2.iter().map(|c| c.source).collect();
-            let halves2 = halves_of(&cuts2);
-            let whole = (0.5 * circled_a / voxel + 2.0).min(BOX as f64 / 2.0 - 3.0);
-            let set2 = Set { n: BOX, particles: &particles2, wedges: &wedges, wedge_of: &wedge_of2, radius: whole };
-            let own = set2.average(&start2, |_| true).finish();
-            let measured = body(&own, BOX, whole).map_or(circled_a, |d| (d * voxel).clamp(0.5 * circled_a, circled_a));
-            let set2 = Set { radius: (0.5 * measured / voxel + 2.0).min(BOX as f64 / 2.0 - 3.0), ..set2 };
-            let out2 = super::refine::align_halves_on(Some(dev), &set2, [&own, &own], &start2, &halves2, &sym, &|s: &str, a: usize, b: usize| first_pass(&format!("with surroundings: {s}"), a, b), live)?;
-            let agree = |a: &super::refine::Aligned| strength(&crate::spa::post::fsc(&a.halves[0], &a.halves[1], BOX, whole + 2.0), voxel);
-            let (direct, wide) = (agree(&out), agree(&out2));
-            let better = wide > direct;
-            eprintln!(
-                "sta: aligned by the surroundings first: strength {wide:.5} ({} particles) against {direct:.5} as circled ({}), keeping the {}",
-                cuts2.len(),
-                cuts.len(),
-                if better { "one by the surroundings" } else { "one as circled" }
-            );
-            std::fs::create_dir_all(out_dir).with_context(|| format!("cannot create {out_dir}"))?;
-            output::write_mrc(&Path::new(out_dir).join("around.mrc").to_string_lossy(), &around, [BOX, BOX, BOX], around_voxel, false)?;
-            if better {
-                cuts = cuts2;
-                out = out2;
-                diameter_a = measured;
+    // Where every tomogram has its tilt series the particles are aligned on
+    // the tilt images themselves (`tilt_align`): from the start map, from
+    // the template, or, for places that came with neither, from nothing but
+    // their own average as they lie. The alignment on cubes below is what
+    // is left without the series, and what `TMV_STA_ALIGN=cc` asks for.
+    let by_cubes = std::env::var("TMV_STA_ALIGN").is_ok_and(|v| v == "cc");
+    let mut tilted: Option<super::refine::Aligned> = None;
+    if fine && !by_cubes && sources.iter().all(|s| s.series.is_some()) {
+        let made = (|| -> Result<(super::refine::Aligned, f64)> {
+            let (start, de_novo) = match (start_map(voxel)?, found.frames.is_empty()) {
+                (Some(cube), _) => (cube, false),
+                (None, true) => (template.to_vec(), false),
+                (None, false) => (set.average(&poses, |_| true).finish(), true),
+            };
+            // Every round goes to the job's record (for `tmv jobs` and an
+            // agent that follows the run) and, all of them, to align_rounds.json.
+            let rounds = std::sync::Mutex::new(Vec::<super::tilt_align::Metrics>::new());
+            let watch = |round: &super::tilt_align::Round| {
+                let mut all = rounds.lock().unwrap();
+                all.push(round.metrics.clone());
+                crate::jobs::note_here(&format!("align{}", all.len()), &round.metrics.summary, &serde_json::to_value(round.metrics).unwrap_or_default());
+                let _ = std::fs::write(Path::new(out_dir).join("align_rounds.json"), serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "rounds": *all })).unwrap_or_default());
+            };
+            let found = tilt_aligned(sources, &cuts, &start, BOX, voxel, de_novo, &opts.align, diameter_a, &sym, None, Some(&watch), progress, live)?;
+            // The average at half the voxel of the cubes, as the fine pass below makes it.
+            let px = pixel_of(&sources[cuts[0].source].path)?;
+            let fine_voxel = px * ((0.5 * voxel / px).round() as usize).max(1) as f64;
+            Ok((from_tilts(sources, &cuts, &found, 2 * BOX, fine_voxel, diameter_a, &sym, None, false, progress)?, fine_voxel))
+        })();
+        match made {
+            Ok((out, fine_voxel)) => {
+                tilted = Some(out);
+                voxel = fine_voxel;
             }
-            live(&out.map);
+            Err(e) => {
+                check_cancel()?;
+                eprintln!("sta: the particles could not be aligned on the tilt images ({e:#}); aligning on the tomogram instead");
+            }
         }
     }
-    if fine {
-        // The same particles at twice the sampling, from where they now
-        // are: at the coarse sampling the resolution ends at its Nyquist
-        // limit, which says nothing about how good the average is.
-        let n = 2 * BOX;
-        let coarse = voxel;
-        let want = voxel / 2.0;
-        let mut big: Vec<Vec<f32>> = vec![];
-        let mut start: Vec<Pose> = vec![];
-        let mut kept: Vec<bool> = vec![];
-        for (i, s) in sources.iter().enumerate() {
-            if !cuts.iter().any(|c| c.source == i) {
-                continue;
-            }
-            check_cancel()?;
-            progress("cutting finer particles", i, sources.len());
-            let (v, dims, got, bin) = binned(&s.path, want)?;
-            for (c, p) in cuts.iter_mut().zip(&out.poses).filter(|(c, _)| c.source == i) {
-                // The particle's centre in source voxels, then in these.
-                let centre: [f64; 3] = std::array::from_fn(|k| c.at[k] + p.t[k] * c.bin as f64);
-                let at = centre.map(|x| ((x - (bin as f64 - 1.0) / 2.0) / bin as f64).round().max(0.0) as usize);
-                match cube_n(&v, dims, at, n) {
-                    Some(cube) => {
-                        big.push(cube);
-                        start.push(Pose { r: p.r, t: [0.0; 3], score: p.score });
-                        c.at = at.map(|x| x as f64 * bin as f64 + (bin as f64 - 1.0) / 2.0);
-                        c.bin = bin;
-                        kept.push(true);
+    let by_tilts = tilted.is_some();
+    let (mut out, diameter_a) = match tilted {
+        Some(out) => (out, diameter_a),
+        None => {
+            // Places found from circled examples start from their own average at
+            // the orientations the search gave: the template there is one cube cut
+            // around one example, as noisy as any particle, and aligning hundreds
+            // of particles to it leaves them where its noise puts them. Those
+            // orientations are rough (the search sees the particle nine voxels
+            // across), so every particle is first searched over all of them
+            // against that average (`settled_on`).
+            let settled;
+            let (circled_a, searched) = (diameter_a, poses.clone());
+            let (template, poses, mut diameter_a) = if found.frames.is_empty() {
+                (template, poses, diameter_a)
+            } else {
+                // A start map given (`options.json` `startMap`): the rounds start
+                // from it instead of the places' own average.
+                let start = match start_map(voxel)? {
+                    Some(cube) => cube,
+                    None => set.average(&poses, |_| true).finish(),
+                };
+                settled = super::refine::settled_on(Some(dev), &set, &start, 1, progress, live)?;
+                // The circle is as wide as it was drawn; the masks from here on
+                // follow the body that stands in the average (never wider than the
+                // circle, and not less than half of it: a poor average says little).
+                let measured = body(&settled.0, BOX, radius).map_or(diameter_a, |d| (d * voxel).clamp(0.5 * diameter_a, diameter_a));
+                eprintln!("sta: circled at {diameter_a:.0} Å, the body in the average is {measured:.0} Å across");
+                (&settled.0[..], settled.1.clone(), measured)
+            };
+            let radius = (0.5 * diameter_a / voxel + 2.0).min(BOX as f64 / 2.0 - 3.0);
+            let set = Set { n: BOX, particles: &particles, wedges: &wedges, wedge_of: &wedge_of, radius };
+            let halves_id = halves_of(&cuts);
+            let mut out = super::refine::align_halves_on(Some(dev), &set, [template, template], &poses, &halves_id, &sym, &first_pass, live)?;
+            // What was circled is also aligned by its surroundings first, where the
+            // search was told by them (`Found::wide`) or the particles are few; the
+            // one of the two averages whose halves agree over more is kept (both
+            // within the circle as drawn).
+            if !found.frames.is_empty() && (found.wide > 1.0 || cuts.len() <= AROUND_MOST) {
+                let by = if found.wide > 1.0 { found.wide } else { AROUND };
+                if let Some((cuts2, start2, around, around_voxel)) = by_surroundings(dev, sources, &cuts, &searched, voxel, circled_a, by, progress, live)? {
+                    let particles2: Vec<Vec<f32>> = cuts2.iter().map(|c| c.cube.clone()).collect();
+                    let wedge_of2: Vec<usize> = cuts2.iter().map(|c| c.source).collect();
+                    let halves2 = halves_of(&cuts2);
+                    let whole = (0.5 * circled_a / voxel + 2.0).min(BOX as f64 / 2.0 - 3.0);
+                    let set2 = Set { n: BOX, particles: &particles2, wedges: &wedges, wedge_of: &wedge_of2, radius: whole };
+                    let own = set2.average(&start2, |_| true).finish();
+                    let measured = body(&own, BOX, whole).map_or(circled_a, |d| (d * voxel).clamp(0.5 * circled_a, circled_a));
+                    let set2 = Set { radius: (0.5 * measured / voxel + 2.0).min(BOX as f64 / 2.0 - 3.0), ..set2 };
+                    let out2 = super::refine::align_halves_on(Some(dev), &set2, [&own, &own], &start2, &halves2, &sym, &|s: &str, a: usize, b: usize| first_pass(&format!("with surroundings: {s}"), a, b), live)?;
+                    let agree = |a: &super::refine::Aligned| strength(&crate::spa::post::fsc(&a.halves[0], &a.halves[1], BOX, whole + 2.0), voxel);
+                    let (direct, wide) = (agree(&out), agree(&out2));
+                    let better = wide > direct;
+                    eprintln!(
+                        "sta: aligned by the surroundings first: strength {wide:.5} ({} particles) against {direct:.5} as circled ({}), keeping the {}",
+                        cuts2.len(),
+                        cuts.len(),
+                        if better { "one by the surroundings" } else { "one as circled" }
+                    );
+                    std::fs::create_dir_all(out_dir).with_context(|| format!("cannot create {out_dir}"))?;
+                    output::write_mrc(&Path::new(out_dir).join("around.mrc").to_string_lossy(), &around, [BOX, BOX, BOX], around_voxel, false)?;
+                    if better {
+                        cuts = cuts2;
+                        out = out2;
+                        diameter_a = measured;
                     }
-                    None => kept.push(false),
+                    live(&out.map);
                 }
             }
-            voxel = got;
+            if fine {
+                // The same particles at twice the sampling, from where they now
+                // are: at the coarse sampling the resolution ends at its Nyquist
+                // limit, which says nothing about how good the average is.
+                let n = 2 * BOX;
+                let coarse = voxel;
+                let want = voxel / 2.0;
+                let mut big: Vec<Vec<f32>> = vec![];
+                let mut start: Vec<Pose> = vec![];
+                let mut kept: Vec<bool> = vec![];
+                for (i, s) in sources.iter().enumerate() {
+                    if !cuts.iter().any(|c| c.source == i) {
+                        continue;
+                    }
+                    check_cancel()?;
+                    progress("cutting finer particles", i, sources.len());
+                    let (v, dims, got, bin) = binned(&s.path, want)?;
+                    for (c, p) in cuts.iter_mut().zip(&out.poses).filter(|(c, _)| c.source == i) {
+                        // The particle's centre in source voxels, then in these.
+                        let centre: [f64; 3] = std::array::from_fn(|k| c.at[k] + p.t[k] * c.bin as f64);
+                        let at = centre.map(|x| ((x - (bin as f64 - 1.0) / 2.0) / bin as f64).round().max(0.0) as usize);
+                        match cube_n(&v, dims, at, n) {
+                            Some(cube) => {
+                                big.push(cube);
+                                start.push(Pose { r: p.r, t: [0.0; 3], score: p.score });
+                                c.at = at.map(|x| x as f64 * bin as f64 + (bin as f64 - 1.0) / 2.0);
+                                c.bin = bin;
+                                kept.push(true);
+                            }
+                            None => kept.push(false),
+                        }
+                    }
+                    voxel = got;
+                }
+                // `kept` follows the order of the sources, as `cuts` does only when
+                // sorted by source: sort both the same way first. Each surviving Cut
+                // keeps its original `c.half` so the Gold-Standard split never mixes.
+                let mut order: Vec<usize> = (0..cuts.len()).collect();
+                order.sort_by_key(|i| cuts[*i].source);
+                let mut it = kept.iter();
+                let stays: Vec<bool> = {
+                    let mut flags = vec![false; cuts.len()];
+                    for i in &order {
+                        flags[*i] = *it.next().unwrap();
+                    }
+                    flags
+                };
+                let mut sorted: Vec<Cut> = vec![];
+                let mut taken: Vec<Option<Cut>> = cuts.drain(..).map(Some).collect();
+                for i in &order {
+                    if stays[*i] {
+                        sorted.push(taken[*i].take().unwrap());
+                    }
+                }
+                cuts = sorted;
+                let wedges: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(n, s.tilts[0], s.tilts[1])).collect();
+                let wedge_of: Vec<usize> = cuts.iter().map(|c| c.source).collect();
+                let fine_halves = halves_of(&cuts);
+                let radius = (0.5 * diameter_a / voxel + 2.0).min(n as f64 / 2.0 - 3.0);
+                // Gold-standard: resample the two independent half maps separately (never the merged `out.map`).
+                let resample_half = |m: &[f32]| {
+                    if (coarse / voxel - 2.0).abs() < 1e-3 {
+                        crate::spa::fourier::resample3(m, BOX, n)
+                    } else {
+                        rescale_cube(m, BOX, coarse, n, voxel)
+                    }
+                };
+                let half_refs = [resample_half(&out.halves[0]), resample_half(&out.halves[1])];
+                let set = Set { n, particles: &big, wedges: &wedges, wedge_of: &wedge_of, radius };
+                out = super::refine::align_halves_on(Some(dev), &set, [&half_refs[0], &half_refs[1]], &start, &fine_halves, &sym, &|s: &str, a: usize, b: usize| progress(&s.replacen("align", "fine align", 1), a, b), live)?;
+            }
+            (out, diameter_a)
         }
-        // `kept` follows the order of the sources, as `cuts` does only when
-        // sorted by source: sort both the same way first. Each surviving Cut
-        // keeps its original `c.half` so the Gold-Standard split never mixes.
-        let mut order: Vec<usize> = (0..cuts.len()).collect();
-        order.sort_by_key(|i| cuts[*i].source);
-        let mut it = kept.iter();
-        let stays: Vec<bool> = {
-            let mut flags = vec![false; cuts.len()];
-            for i in &order {
-                flags[*i] = *it.next().unwrap();
-            }
-            flags
-        };
-        let mut sorted: Vec<Cut> = vec![];
-        let mut taken: Vec<Option<Cut>> = cuts.drain(..).map(Some).collect();
-        for i in &order {
-            if stays[*i] {
-                sorted.push(taken[*i].take().unwrap());
-            }
-        }
-        cuts = sorted;
-        let wedges: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(n, s.tilts[0], s.tilts[1])).collect();
-        let wedge_of: Vec<usize> = cuts.iter().map(|c| c.source).collect();
-        let fine_halves = halves_of(&cuts);
-        let radius = (0.5 * diameter_a / voxel + 2.0).min(n as f64 / 2.0 - 3.0);
-        // Gold-standard: resample the two independent half maps separately (never the merged `out.map`).
-        let resample_half = |m: &[f32]| {
-            if (coarse / voxel - 2.0).abs() < 1e-3 {
-                crate::spa::fourier::resample3(m, BOX, n)
-            } else {
-                rescale_cube(m, BOX, coarse, n, voxel)
-            }
-        };
-        let half_refs = [resample_half(&out.halves[0]), resample_half(&out.halves[1])];
-        let set = Set { n, particles: &big, wedges: &wedges, wedge_of: &wedge_of, radius };
-        out = super::refine::align_halves_on(Some(dev), &set, [&half_refs[0], &half_refs[1]], &start, &fine_halves, &sym, &|s: &str, a: usize, b: usize| progress(&s.replacen("align", "fine align", 1), a, b), live)?;
-    }
+    };
     let mut report = Report {
         kinds: vec![],
         diameter_a: None,
@@ -3674,15 +3724,22 @@ pub fn run_places(
     }
     if fine && sources.iter().all(|s| s.series.is_some()) {
         let n = (out.map.len() as f64).cbrt().round() as usize;
-        match from_tilts(sources, &cuts, &out.poses, n, voxel, diameter_a, &sym, None, false, progress) {
-            Ok(tilted) => {
-                let area = |f: &[f64]| f.iter().skip(1).map(|v| v.max(0.0)).sum::<f64>();
-                let better = area(&tilted.fsc) >= area(&out.fsc);
-                let (kept, other) = if better { (tilted, out) } else { (out, tilted) };
+        // Aligned on the tilt images, `out` is their average already.
+        match if by_tilts { Ok(None) } else { from_tilts(sources, &cuts, &out.poses, n, voxel, diameter_a, &sym, None, false, progress).map(Some) } {
+            Ok(made) => {
+                let better = match made {
+                    Some(tilted) => {
+                        let area = |f: &[f64]| f.iter().skip(1).map(|v| v.max(0.0)).sum::<f64>();
+                        let better = area(&tilted.fsc) >= area(&out.fsc);
+                        let (kept, other) = if better { (tilted, out) } else { (out, tilted) };
+                        report.fsc_other = Some(other.fsc.clone());
+                        spare = Some(other);
+                        out = kept;
+                        better
+                    }
+                    None => true,
+                };
                 report.averaged_from = Some(if better { "tilt images" } else { "tomogram" }.into());
-                report.fsc_other = Some(other.fsc.clone());
-                spare = Some(other);
-                out = kept;
                 tilted_kept = better;
                 live(&out.map);
                 // Where the halves agree nearly to the limit of this sampling,
@@ -3789,6 +3846,83 @@ fn shell_weight(fsc: &[f64]) -> Vec<f64> {
     fsc.iter().enumerate().map(|(s, f)| if s >= 2 && s as f64 <= cut { (2.0 * f.max(0.0) / (1.0 + f.max(0.0))).sqrt() } else { 0.0 }).collect()
 }
 
+/// The aligned views of the tilt series of `s`, for patches of `n` pixels
+/// of `voxel` Å (a whole multiple of the views' pixel) about particles
+/// `diameter_a` across.
+fn series_of(s: &Source, voxel: f64, n: usize, diameter_a: f64, label: &str, progress: Progress) -> Result<super::tilt::Series> {
+    use super::tilt::Series;
+    let Some(file) = s.series.as_ref() else { bail!("{}: no tilt series beside it", s.path) };
+    let mut d: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(file).with_context(|| format!("cannot read {file}"))?)?;
+    // The folder may have been moved: then the stack is beside the dataset.
+    if !Path::new(&d.stack).is_file() {
+        if let (Some(dir), Some(name)) = (Path::new(file).parent(), Path::new(&d.stack).file_name()) {
+            // Also in the project's other folders (the stack is in the parent of `2_tomograms/`).
+            d.stack = crate::project_dirs::find_near(dir, &d.stack).unwrap_or_else(|| dir.join(name)).to_string_lossy().into_owned();
+        }
+    }
+    let name = Path::new(&s.path).file_name();
+    let Some(t) = d.tomograms.iter().find(|t| Path::new(&t.path).file_name() == name).cloned() else { bail!("{file} has no record of {}", s.path) };
+    let info = pipeline::open(&s.path)?;
+    let dims = [info.info().width, info.info().height, info.info().size_z];
+    let Some(px) = d.optics.pixel_a else { bail!("the pixel size is not known") };
+    let bin = (voxel / px).round().max(1.0) as usize;
+    if (bin as f64 * px / voxel - 1.0).abs() > 0.01 {
+        bail!("the pixel size of the tilt images ({px:.3} Å) does not fit the voxel size of the average ({voxel:.3} Å)");
+    }
+    // Views twice as fine as the average where they can be: see `Series::fold`.
+    // (Not when the finer views do not fit in memory.)
+    let open = |fold: usize| Series::open(&d, &t, dims, bin / fold, fold, &|a, b| progress(label, a, b));
+    let (mut series, fold) = match if bin % 2 == 0 { open(2).ok() } else { None } {
+        Some(s) => (s, 2),
+        None => (open(1)?, 1),
+    };
+    // The particle's disc and what the transfer spreads beyond it.
+    series.window = fold as f64 * ((0.5 * diameter_a / voxel + 2.0).min(n as f64 / 2.0 - 3.0) + 6.0).min(n as f64 / 2.0 - 2.0);
+    Ok(series)
+}
+
+/// Side of the patches the particles are aligned on (`tilt_aligned`), pixels.
+const TILT_BOX: usize = 32;
+/// Those patches are about this many particle diameters wide.
+const TILT_WIDE: f64 = 1.65;
+
+/// The poses of the particles at `cuts` from their tilt images
+/// (`tilt_align`): only their places and halves are read. `start` is a
+/// cube of side `start_n` and `start_voxel` Å voxels: a reference, or with
+/// `de_novo` nothing that is read (each half then makes its own model);
+/// a reference is trusted to `settings.start_res_a` Å.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tilt_aligned(
+    sources: &[Source],
+    cuts: &[Cut],
+    start: &[f32],
+    start_n: usize,
+    start_voxel: f64,
+    de_novo: bool,
+    settings: &super::tilt_align::Settings,
+    diameter_a: f64,
+    sym: &[Mat],
+    probe: Option<&[super::tilt::Particle]>,
+    watch: Option<&(dyn Fn(&super::tilt_align::Round) + Sync)>,
+    progress: Progress,
+    live: Live,
+) -> Result<Vec<Pose>> {
+    use super::tilt::Particle;
+    use super::tilt_align::{align, Input, Params};
+    let b = TILT_BOX;
+    let Some(file) = sources.iter().find_map(|s| s.series.as_ref()) else { bail!("no tilt series") };
+    let d: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(file).with_context(|| format!("cannot read {file}"))?)?;
+    let Some(px) = d.optics.pixel_a else { bail!("the pixel size is not known") };
+    let pixel = px * nearest_bin(px, TILT_WIDE * diameter_a / b as f64) as f64;
+    let source_of: Vec<usize> = cuts.iter().map(|c| c.source).collect();
+    let open = |i: usize| series_of(&sources[i], pixel, b, diameter_a, "reading the tilt images", progress);
+    let input = Input { b, sources: sources.len(), source_of: &source_of, open: &open };
+    let mut particles: Vec<Particle> = cuts.iter().map(|c| Particle { at: c.at, r: super::IDENTITY, half: (c.half & 1) as usize }).collect();
+    let seed = rescale_cube(start, start_n, start_voxel, b, pixel);
+    let out = align(&input, &mut particles, &seed, sym, &Params { diameter_a, settings, de_novo, seed: settings.seed, probe, watch }, progress, live)?;
+    Ok(particles.iter().zip(cuts).zip(&out.scores).map(|((p, c), s)| Pose { r: p.r, t: std::array::from_fn(|k| (p.at[k] - c.at[k]) / c.bin as f64), score: *s }).collect())
+}
+
 /// The average of the aligned particles made from the tilt images (`tilt`),
 /// on the grid of `out` (voxels of `voxel` Å), with the same halves. With
 /// `refine` (the half maps at this `n` and `voxel`, and the shell weights)
@@ -3807,7 +3941,7 @@ fn from_tilts(
     refine_2d_poses: bool,
     progress: Progress,
 ) -> Result<super::refine::Aligned> {
-    use super::tilt::{Particle, Series, Sums};
+    use super::tilt::{Particle, Sums};
     let mut sums = Sums::new(n, n as f64 / 2.0 - 2.0);
     let mut out_poses = poses.to_vec();
     let total = cuts.len().max(1);
@@ -3825,34 +3959,8 @@ fn from_tilts(
             })
             .collect();
         check_cancel()?;
-        let file = s.series.as_ref().unwrap();
-        let mut d: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(file).with_context(|| format!("cannot read {file}"))?)?;
-        // The folder may have been moved: then the stack is beside the dataset.
-        if !Path::new(&d.stack).is_file() {
-            if let (Some(dir), Some(name)) = (Path::new(file).parent(), Path::new(&d.stack).file_name()) {
-                // Also in the project's other folders (the stack is in the parent of `2_tomograms/`).
-                d.stack = crate::project_dirs::find_near(dir, &d.stack).unwrap_or_else(|| dir.join(name)).to_string_lossy().into_owned();
-            }
-        }
-        let name = Path::new(&s.path).file_name();
-        let Some(t) = d.tomograms.iter().find(|t| Path::new(&t.path).file_name() == name).cloned() else { bail!("{file} has no record of {}", s.path) };
-        let info = pipeline::open(&s.path)?;
-        let dims = [info.info().width, info.info().height, info.info().size_z];
-        let Some(px) = d.optics.pixel_a else { bail!("the pixel size is not known") };
-        let bin = (voxel / px).round().max(1.0) as usize;
-        if (bin as f64 * px / voxel - 1.0).abs() > 0.01 {
-            bail!("the pixel size of the tilt images ({px:.3} Å) does not fit the voxel size of the average ({voxel:.3} Å)");
-        }
         let label = format!("averaging from tilt images {}/{}", i + 1, sources.len());
-        // Views twice as fine as the average where they can be: see `Series::fold`.
-        // (Not when the finer views do not fit in memory.)
-        let open = |fold: usize| Series::open(&d, &t, dims, bin / fold, fold, &|a, b| progress(&label, a, b));
-        let (mut series, fold) = match if bin % 2 == 0 { open(2).ok() } else { None } {
-            Some(s) => (s, 2),
-            None => (open(1)?, 1),
-        };
-        // The particle's disc and what the transfer spreads beyond it.
-        series.window = fold as f64 * ((0.5 * diameter_a / voxel + 2.0).min(n as f64 / 2.0 - 3.0) + 6.0).min(n as f64 / 2.0 - 2.0);
+        let mut series = series_of(s, voxel, n, diameter_a, &label, progress)?;
         if let Some((refs, weight)) = refine {
             // Within 3 voxels of where the views have them.
             const VIEW_REACH: f64 = 3.0;

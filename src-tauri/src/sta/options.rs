@@ -41,6 +41,10 @@ pub struct Options {
     /// start a reference-based run elsewhere gets. Low-passed by the rounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_map: Option<String>,
+    /// The settings of the alignment on the tilt images (`tmv sta --align-…`):
+    /// for agents; the window has no controls for them.
+    #[serde(default)]
+    pub align: super::tilt_align::Settings,
 }
 
 impl Default for Options {
@@ -51,6 +55,7 @@ impl Default for Options {
             custom_size_a: None,
             refine_2d_poses: true,
             start_map: None,
+            align: Default::default(),
         }
     }
 }
@@ -104,6 +109,7 @@ pub fn save(out: &Path, opts: &Options) -> Result<Options> {
         custom_size_a,
         refine_2d_poses: opts.refine_2d_poses,
         start_map: opts.start_map.clone(),
+        align: opts.align.checked()?,
     };
     std::fs::create_dir_all(out)?;
     std::fs::write(file_of(out), serde_json::to_vec_pretty(&clean)?)?;
@@ -126,7 +132,7 @@ mod tests {
     #[test]
     fn options_round_trip_and_inherit_from_parent() {
         let dir = tempfile::tempdir().unwrap();
-        let saved = save(dir.path(), &Options { symmetry: "c6".into(), max_particles: 8000, custom_size_a: Some(180.0), refine_2d_poses: true, start_map: None }).unwrap();
+        let saved = save(dir.path(), &Options { symmetry: "c6".into(), max_particles: 8000, custom_size_a: Some(180.0), refine_2d_poses: true, start_map: None, align: Default::default() }).unwrap();
         assert_eq!(saved.symmetry, "C6");
         let sub = dir.path().join("drawn");
         std::fs::create_dir_all(&sub).unwrap();

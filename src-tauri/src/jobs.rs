@@ -227,6 +227,17 @@ pub fn note(index: usize, id: &str, summary: &str, metrics: &Value) {
     eprintln!("{summary}");
 }
 
+/// `note` for the step that is running (the last one of the record): for
+/// what a step finds while it works, such as each round of an alignment.
+pub fn note_here(id: &str, summary: &str, metrics: &Value) {
+    let index = {
+        let g = current().lock().unwrap();
+        let Some(c) = g.as_ref() else { return };
+        c.record["steps"].as_array().and_then(|s| s.last()).and_then(|s| s["index"].as_u64()).unwrap_or(0) as usize
+    };
+    note(index, id, summary, metrics);
+}
+
 fn apply_note(record: &mut Value, index: usize, id: &str, summary: &str, metrics: &Value, t: f64) {
     let Some(steps) = record["steps"].as_array_mut() else { return };
     if !steps.iter().any(|s| s["index"] == index) {

@@ -171,7 +171,43 @@ pub struct Engine {
     wave_max_s: i32,
 }
 
-fn band_weight(k: f64, low_pass: f64, high_pass: f64) -> f32 {
+/// The largest value of a cube of shifts (side 2·s + 1, shift 0 at the middle,
+/// as `Engine::shifts` makes it) and where it is, (x, y, z), read between the
+/// voxels with a parabola through the peak and its two neighbours along each axis.
+pub(super) fn peak(cube: &[f32], s: i32) -> (f32, [f64; 3]) {
+    let side = (2 * s + 1) as usize;
+    let at = |x: i32, y: i32, z: i32| cube[(((z + s) as usize * side) + (y + s) as usize) * side + (x + s) as usize];
+    let mut best = (f32::MIN, [0i32; 3]);
+    for z in -s..=s {
+        for y in -s..=s {
+            for x in -s..=s {
+                let v = at(x, y, z);
+                if v > best.0 {
+                    best = (v, [x, y, z]);
+                }
+            }
+        }
+    }
+    let [x, y, z] = best.1;
+    let sub = |lo: f32, hi: f32| -> f64 {
+        let d = lo - 2.0 * best.0 + hi;
+        if d < 0.0 { (0.5 * (lo - hi) / d).clamp(-0.5, 0.5) as f64 } else { 0.0 }
+    };
+    let inside = |v: i32| v > -s && v < s;
+    let mut t = [x as f64, y as f64, z as f64];
+    if inside(x) {
+        t[0] += sub(at(x - 1, y, z), at(x + 1, y, z));
+    }
+    if inside(y) {
+        t[1] += sub(at(x, y - 1, z), at(x, y + 1, z));
+    }
+    if inside(z) {
+        t[2] += sub(at(x, y, z - 1), at(x, y, z + 1));
+    }
+    (best.0, t)
+}
+
+pub(super) fn band_weight(k: f64, low_pass: f64, high_pass: f64) -> f32 {
     if k < high_pass || k >= low_pass + 2.0 {
         0.0
     } else if k <= low_pass {
@@ -308,7 +344,6 @@ impl Engine {
 
     /// The best shift within `max_shift` voxels (per axis) and its score.
     pub fn score(&self, x: &Prepared, p: &Turned, max_shift: usize) -> (f32, [f64; 3]) {
-        let n = self.n;
         let mut pn = 0f64;
         for i in 0..p.re.len() {
             if x.open[i] {
@@ -319,6 +354,28 @@ impl Engine {
         if denom <= 0.0 {
             return (0.0, [0.0; 3]);
         }
+        let s = max_shift.min(self.n / 2 - 1) as i32;
+        let cube = self.shifts(x, p, max_shift);
+        let (best, t) = peak(&cube, s);
+        // Both norms are sums over the half band, as the correlation is.
+        ((best as f64 / denom) as f32, t)
+    }
+
+    /// Σ w·|P|² over the half band (`w` per band point): the power of a turned
+    /// reference under a particle's own weights.
+    pub(super) fn power(&self, p: &Turned, w: &[f32]) -> f64 {
+        let mut sum = 0f64;
+        for i in 0..p.re.len() {
+            sum += (w[i] * (p.re[i] * p.re[i] + p.im[i] * p.im[i])) as f64;
+        }
+        sum
+    }
+
+    /// The correlation Σ Re(X·conj P·e^{2πi k·t/n}) over the half band for every
+    /// shift t within `max_shift` voxels per axis: a cube of side 2·s + 1 in
+    /// z, y, x order with shift 0 at its middle. Not divided by anything.
+    pub(super) fn shifts(&self, x: &Prepared, p: &Turned, max_shift: usize) -> Vec<f32> {
+        let n = self.n;
         let s = max_shift.min(n / 2 - 1) as i32;
         let side = (2 * s + 1) as usize;
         let reach = self.band.reach;
@@ -371,37 +428,7 @@ impl Engine {
         if current != i16::MIN {
             flush(current, &mut plane, &mut cube);
         }
-        let at = |x: i32, y: i32, z: i32| cube[(((z + s) as usize * side) + (y + s) as usize) * side + (x + s) as usize];
-        let mut best = (f32::MIN, [0i32; 3]);
-        for z in -s..=s {
-            for y in -s..=s {
-                for x in -s..=s {
-                    let v = at(x, y, z);
-                    if v > best.0 {
-                        best = (v, [x, y, z]);
-                    }
-                }
-            }
-        }
-        // Parabola through the peak and its two neighbours along each axis.
-        let [x, y, z] = best.1;
-        let sub = |lo: f32, hi: f32| -> f64 {
-            let d = lo - 2.0 * best.0 + hi;
-            if d < 0.0 { (0.5 * (lo - hi) / d).clamp(-0.5, 0.5) as f64 } else { 0.0 }
-        };
-        let inside = |v: i32| v > -s && v < s;
-        let mut t = [x as f64, y as f64, z as f64];
-        if inside(x) {
-            t[0] += sub(at(x - 1, y, z), at(x + 1, y, z));
-        }
-        if inside(y) {
-            t[1] += sub(at(x, y - 1, z), at(x, y + 1, z));
-        }
-        if inside(z) {
-            t[2] += sub(at(x, y, z - 1), at(x, y, z + 1));
-        }
-        // Both norms are sums over the half band, as the correlation is.
-        ((best.0 as f64 / denom) as f32, t)
+        cube
     }
 
     /// Every particle against every rotation of one list (a global

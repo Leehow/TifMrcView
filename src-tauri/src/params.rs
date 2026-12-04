@@ -187,6 +187,20 @@ pub static PARAMS: &[Param] = &[
     Param { command: "sta", name: "only", step: "sta", kind: Kind::Flag, default: "off", audience: Everyone, effect: "With circled examples: average just what was circled, searching for nothing.", ..BASE },
     Param { command: "sta", name: "out", step: "sta", kind: Kind::Path, value: "DIR", audience: Everyone, auto: "4_sta/ of the first input's project", effect: "Where the cards and averages go.", ..BASE },
     Param { command: "sta", name: "pixel", step: "sta", kind: Kind::Real, value: "Å", unit: "Å", audience: Everyone, effect: "Pixel size when a file does not say it.", ..BASE },
+    Param { command: "sta", name: "start-map", step: "sta", kind: Kind::Path, value: "map.mrc", unit: "", default: "", audience: Everyone, effect: "A map the alignment of given or found places starts from (low-passed to --align-start-res) instead of their own average.", ..BASE },
+    Param { command: "sta", name: "align-mask", step: "sta", kind: Kind::Real, value: "Å", unit: "Å", default: "auto", min: Some(20.0), max: Some(5000.0), audience: Agent, settings: true, effect: "Diameter of the disc of each tilt patch that is scored (auto: the particle and two pixels around it). Smaller keeps neighbours out; too small cuts the particle.", ..BASE },
+    Param { command: "sta", name: "align-shift-sigma", step: "sta", kind: Kind::Real, value: "Å", unit: "Å", default: "auto", min: Some(1.0), max: Some(500.0), audience: Agent, settings: true, effect: "Deviation of the prior of how far a pick is off its particle at the start (auto: a tenth of the diameter); measured again every round.", ..BASE },
+    Param { command: "sta", name: "align-global-step", step: "sta", kind: Kind::Real, value: "°", unit: "°", default: "15", min: Some(3.0), max: Some(60.0), audience: Agent, settings: true, effect: "Step of the search over all orientations. Finer costs time as its cube.", ..BASE },
+    Param { command: "sta", name: "align-local-steps", step: "sta", kind: Kind::Text, value: "7.5,7.5,3.75", unit: "°", default: "7.5,7.5,7.5,7.5,3.75,3.75,1.875,1.875", audience: Agent, settings: true, effect: "Step of the finer grids about the best poses, one per round: their number is the number of rounds.", ..BASE },
+    Param { command: "sta", name: "align-global-rounds", step: "sta", kind: Kind::Int, value: "N", unit: "rounds", default: "6", min: Some(0.0), max: Some(40.0), audience: Agent, settings: true, effect: "The first N rounds search all orientations; the rest only about the poses the particles have.", ..BASE },
+    Param { command: "sta", name: "align-start-res", step: "sta", kind: Kind::Real, value: "Å", unit: "Å", default: "60", min: Some(8.0), max: Some(200.0), audience: Agent, settings: true, effect: "A start map is trusted (low-passed) to this resolution.", ..BASE },
+    Param { command: "sta", name: "align-model-res", step: "sta", kind: Kind::Text, value: "80,70,60", unit: "Å", default: "80,80,70,60,55,50", audience: Agent, settings: true, effect: "Without a start map: the resolution of each round of the first model.", ..BASE },
+    Param { command: "sta", name: "align-extra-shells", step: "sta", kind: Kind::Real, value: "N", unit: "shells", default: "1", min: Some(0.0), max: Some(10.0), audience: Agent, settings: true, effect: "Shells compared beyond the one where the halves fall below FSC 0.143.", ..BASE },
+    Param { command: "sta", name: "align-top", step: "sta", kind: Kind::Int, value: "N", unit: "poses", default: "48", min: Some(1.0), max: Some(500.0), audience: Agent, settings: true, effect: "Candidates of the grid search that are scored exactly on the tilt images.", ..BASE },
+    Param { command: "sta", name: "align-mass", step: "sta", kind: Kind::Real, value: "0.999", unit: "", default: "0.999", min: Some(0.5), max: Some(1.0), audience: Agent, settings: true, effect: "Share of the weight of a particle that its kept poses must hold (the fewest that do enter the average).", ..BASE },
+    Param { command: "sta", name: "align-keep", step: "sta", kind: Kind::Int, value: "N", unit: "poses", default: "24", min: Some(1.0), max: Some(500.0), audience: Agent, settings: true, effect: "Poses of one particle that enter the average at most.", ..BASE },
+    Param { command: "sta", name: "align-patience", step: "sta", kind: Kind::Int, value: "N", unit: "rounds", default: "2", min: Some(1.0), max: Some(40.0), audience: Agent, settings: true, effect: "The rounds stop when this many in a row have not bettered the best; the poses of the best round are kept.", ..BASE },
+    Param { command: "sta", name: "align-seed", step: "sta", kind: Kind::Int, value: "N", unit: "", default: "1", min: Some(0.0), max: Some(1e9), audience: Agent, settings: true, effect: "Seed of what the alignment draws at random (the turn of each round's grid of orientations; without a start map the first orientations). Two runs that differ only in the seed show how much of the poses is the search's own.", ..BASE },
     Param { command: "spa", name: "kind", step: "spa", kind: Kind::Int, value: "N[,M]", audience: Everyone, effect: "The particle kind the user chose.", ..BASE },
     Param { command: "spa", name: "symmetry", step: "spa", kind: Kind::Text, value: "C1|D7|…", default: "C1", audience: Everyone, effect: "Point-group symmetry imposed on the reconstruction.", ..BASE },
     Param { command: "spa", name: "pixel", step: "spa", kind: Kind::Real, value: "Å", unit: "Å", audience: Everyone, effect: "Pixel size of the raw data.", ..BASE },
@@ -434,6 +448,22 @@ mod tests {
         for p in PARAMS.iter().filter(|p| !p.name.contains('.')) {
             assert!(src.contains(&format!("\"{}\"", p.name)), "params.rs lists --{} but cli.rs never reads it", p.name);
         }
+    }
+
+    /// Every `--align-…` of the table is a setting the aligner takes, at its default.
+    #[test]
+    fn the_alignment_settings_listed_are_the_ones_taken() {
+        let mut set = crate::sta::tilt_align::Settings::default();
+        let listed: Vec<&Param> = PARAMS.iter().filter(|p| p.command == "sta" && p.name.starts_with("align-")).collect();
+        assert_eq!(listed.len(), 13);
+        for p in listed {
+            assert!(p.audience == Agent, "{}", p.name);
+            if p.default != "auto" {
+                assert!(set.set(p.name.strip_prefix("align-").unwrap(), p.default).unwrap(), "{}", p.name);
+            }
+        }
+        assert_eq!(set, crate::sta::tilt_align::Settings::default());
+        assert!(!set.set("nothing", "1").unwrap());
     }
 
     #[test]

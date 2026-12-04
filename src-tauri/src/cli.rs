@@ -1374,6 +1374,21 @@ fn sta(o: &Opts) -> Result<Value> {
         opts.start_map = Some(path.to_string_lossy().into_owned());
         crate::sta::options::save(&out, &opts)?;
     }
+    // `--align-<name> V`: the settings of the alignment on the tilt images
+    // (`tmv params sta`; for agents), kept the same way.
+    const ALIGN: [&str; 13] = ["align-mask", "align-shift-sigma", "align-global-step", "align-local-steps", "align-global-rounds", "align-start-res", "align-model-res", "align-extra-shells", "align-top", "align-mass", "align-keep", "align-patience", "align-seed"];
+    if let Some((k, _)) = o.named.iter().find(|(k, _)| k.starts_with("align-") && !ALIGN.contains(&k.as_str())) {
+        bail!("--{k}: no such alignment setting (see tmv params sta)");
+    }
+    if ALIGN.iter().any(|k| o.get(k).is_some()) {
+        let mut opts = crate::sta::options::load(&out);
+        for key in ALIGN {
+            if let Some(value) = o.get(key) {
+                opts.align.set(&key["align-".len()..], value)?;
+            }
+        }
+        crate::sta::options::save(&out, &opts)?;
+    }
     let progress = Progress::new();
     let note = |n: auto_sta::Note| sta_note(&n, &progress);
 

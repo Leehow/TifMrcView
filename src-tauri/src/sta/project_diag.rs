@@ -11,6 +11,11 @@
 //!             rlnOrigin*Angst from the position), default "tomo:0:0"
 //! DIAG_N      box (default 64)       DIAG_VOXEL   voxel Å (default 6.7404)
 //! DIAG_LIMIT  use only the first k particles
+//! DIAG_START  `tilt_align_from_picks`: a start map (absent: de novo)
+//! DIAG_START_RES the start is trusted to this, Å (60); DIAG_START_RAW: set, the start map is taken as it is
+//! DIAG_PROBE  `tilt_align_from_picks`: set, every round also scores RELION's poses
+//! DIAG_CENTRED `tilt_align_from_picks`: set, start at RELION's centres
+//! DIAG_DZ     Å added along Z to RELION's refined centres
 
 use super::*;
 use crate::spa::geom::{axis_angle, euler, grid, mul, transpose};
@@ -53,7 +58,10 @@ fn read_star(path: &str) -> Vec<Row> {
 /// centre (dims/2 in X and Y, 130 voxels in Z), measured against the ground truth.
 fn position(r: &Row, org: f64, voxel: f64, dims: [usize; 3]) -> [f64; 3] {
     let c = [dims[0] as f64 / 2.0, dims[1] as f64 / 2.0, 130.0];
-    std::array::from_fn(|k| (r.cen[k] - org * r.org[k]) / voxel + c[k])
+    // DIAG_DZ: Å added along Z wherever RELION's shift is taken (see NOTES.md: its Z stands a
+    // constant off where the tilt images have the particles in tmv's geometry).
+    let dz: f64 = if org != 0.0 { std::env::var("DIAG_DZ").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0) } else { 0.0 };
+    std::array::from_fn(|k| (r.cen[k] - org * r.org[k] + if k == 2 { dz } else { 0.0 }) / voxel + c[k])
 }
 
 fn env(k: &str) -> String {
@@ -285,4 +293,114 @@ fn score_landscape_at_relion_poses() {
         line += &format!("  | transposed R: {:.4}  random R: {:.4}", tsum / truth.len() as f64, rsum / truth.len() as f64);
         eprintln!("{line}");
     }
+}
+
+/// tmv's own alignment on the tilt images (`tilt_aligned`, what `run_places` runs), from the
+/// picks alone: the star's coordinates without RELION's refined shifts, no angle of it. With
+/// DIAG_START a start map (as `--start-map`), without it de novo from the picks' own average
+/// as they lie. RELION's poses are only compared with, after every round: the angle between
+/// the two orientations of each particle as they are, and up to one common turn of the
+/// frame (a de novo model lies as it likes), and how far the centres are apart. Then the
+/// average from the tilt images at the poses found, and its half-map FSC.
+#[test]
+#[ignore]
+fn tilt_align_from_picks() {
+    use crate::sta::tilt_align::Round;
+    let started = std::time::Instant::now();
+    let rows = read_star(&env("DIAG_STAR"));
+    let out = env("DIAG_OUT");
+    std::fs::create_dir_all(&out).unwrap();
+    let limit: usize = std::env::var("DIAG_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+    let rows: Vec<&Row> = rows.iter().take(limit).collect();
+    let (tomo, series) = (env("DIAG_TOMO"), env("DIAG_SERIES"));
+    let info = pipeline::open(&tomo).unwrap();
+    let dims = [info.info().width, info.info().height, info.info().size_z];
+    let voxel = 6.7404;
+    let sources = vec![Source { path: tomo.clone(), tilts: [-50.0, 50.0], look: None, series: Some(series) }];
+    // DIAG_CENTRED: start at RELION's centres (to tell the search of orientations from that of places).
+    let centred = if std::env::var("DIAG_CENTRED").is_ok() { 1.0 } else { 0.0 };
+    let cuts: Vec<Cut> = rows.iter().enumerate().map(|(i, r)| Cut { source: 0, at: position(r, centred, voxel, dims), bin: 1, score: 0.0, strength: 0.0, darkest: 0.0, half: (i % 2) as u8, cube: vec![] }).collect();
+    // RELION's answer, for comparing only.
+    let truth: Vec<Mat> = rows.iter().map(|r| euler(r.ang[0], r.ang[1], r.ang[2])).collect();
+    let truth_at: Vec<[f64; 3]> = rows.iter().map(|r| position(r, 1.0, voxel, dims)).collect();
+    let start_res: f64 = std::env::var("DIAG_START_RES").ok().and_then(|s| s.parse().ok()).unwrap_or(60.0);
+    let mut start_n = BOX;
+    let (start, start_voxel, de_novo) = match std::env::var("DIAG_START") {
+        // An oracle: a map taken as it is (cubic, its own voxel, contrast and centre), e.g. the
+        // average at RELION's poses, to see what the search finds from the best possible start.
+        Ok(path) if std::env::var("DIAG_START_RAW").is_ok() => {
+            let map = crate::sta::own_map::read(&path).unwrap();
+            start_n = map.n[0];
+            (map.v, map.voxel_a.unwrap(), false)
+        }
+        Ok(path) => {
+            let map = crate::sta::own_map::read(&path).unwrap();
+            let fitted = crate::sta::own_map::cube_fit(&map.v, map.n, map.voxel_a.unwrap(), voxel, Some(3.0 * voxel)).unwrap();
+            eprintln!("DIAG start map {path}, inverted {}", fitted.inverted);
+            (fitted.cube, fitted.voxel_a, false)
+        }
+        Err(_) => {
+            let (vol, d, coarse, bin) = binned(&tomo, 3.0 * voxel).unwrap();
+            let wedge = cc::wedge(BOX, -50.0, 50.0);
+            let mut sum = crate::sta::average::Sum::new(BOX);
+            for c in &cuts {
+                let q = c.at.map(|x| ((x - (bin as f64 - 1.0) / 2.0) / bin as f64).round().max(0.0) as usize);
+                if let Some(cube) = cube(&vol, d, q) {
+                    sum.add(&cube, &wedge, &Pose { r: IDENTITY, t: [0.0; 3], score: 0.0 });
+                }
+            }
+            eprintln!("DIAG de novo: the start is the average of {} picks as they lie", sum.count);
+            (sum.finish(), coarse, true)
+        }
+    };
+    let compare = |tag: &str, r: &[Mat], at: &[[f64; 3]]| {
+        let direct: Vec<f64> = r.iter().zip(&truth).map(|(a, b)| crate::spa::geom::distance(a, b)).collect();
+        hist(&format!("{tag}: as they are"), &direct);
+        // R_relion = R_tmv·G for one G when the two references differ by a turn: the G
+        // (one of the particles' own) that most of the others agree with.
+        let rel: Vec<Mat> = r.iter().zip(&truth).map(|(a, b)| mul(&transpose(a), b)).collect();
+        let spread = |g: &Mat| -> Vec<f64> { rel.iter().map(|q| crate::spa::geom::distance(q, g)).collect() };
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let best = rel.iter().step_by((rel.len() / 80).max(1)).min_by(|a, b| median(spread(a)).total_cmp(&median(spread(b)))).unwrap();
+        hist(&format!("{tag}: up to one common turn"), &spread(best));
+        // The two references may have their centres apart by g (in the reference's frame):
+        // then the centres differ by R·g. g as the mean, and what is left.
+        let m = at.len() as f64;
+        let g: [f64; 3] = std::array::from_fn(|k| at.iter().zip(&truth_at).zip(&truth).map(|((a, b), r)| (0..3).map(|j| r[j][k] * (a[j] - b[j])).sum::<f64>()).sum::<f64>() / m);
+        let off: Vec<f64> = at.iter().zip(&truth_at).zip(&truth).map(|((a, b), r)| (0..3).map(|j| (a[j] - b[j] - (0..3).map(|k| r[j][k] * g[k]).sum::<f64>()).powi(2)).sum::<f64>().sqrt() * voxel).collect();
+        let raw: Vec<f64> = at.iter().zip(&truth_at).map(|(a, b)| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt() * voxel).collect();
+        let axis = |k: usize| -> (f64, f64) {
+            let d: Vec<f64> = at.iter().zip(&truth_at).map(|(a, b)| (a[k] - b[k]) * voxel).collect();
+            (d.iter().sum::<f64>() / m, median(d.iter().map(|v| v.abs()).collect()))
+        };
+        let (x, y, z) = (axis(0), axis(1), axis(2));
+        eprintln!("DIAG {tag}: centres less RELION's, Å, per axis mean (median of the size): x {:.1} ({:.1}), y {:.1} ({:.1}), z {:.1} ({:.1})", x.0, x.1, y.0, y.1, z.0, z.1);
+        eprintln!("DIAG {tag}: centres {:.1} Å from RELION's (median; {:.1} Å after taking off a common offset of the references of {:.1} Å; the picks: {:.1} Å)", median(raw), median(off), g.iter().map(|x| x * x).sum::<f64>().sqrt() * voxel, median(cuts.iter().zip(&truth_at).map(|(c, b)| (0..3).map(|k| (c.at[k] - b[k]).powi(2)).sum::<f64>().sqrt() * voxel).collect()));
+    };
+    let watch = |round: &Round| {
+        let r: Vec<Mat> = round.particles.iter().map(|p| p.r).collect();
+        let at: Vec<[f64; 3]> = round.particles.iter().map(|p| p.at).collect();
+        compare(&format!("{} [{:.0} s]", round.metrics.round, started.elapsed().as_secs_f64()), &r, &at);
+    };
+    let probe: Vec<crate::sta::tilt::Particle> = truth.iter().zip(&truth_at).map(|(r, at)| crate::sta::tilt::Particle { at: *at, r: *r, half: 0 }).collect();
+    let settings = crate::sta::tilt_align::Settings { start_res_a: start_res, ..Default::default() };
+    let poses = tilt_aligned(&sources, &cuts, &start, start_n, start_voxel, de_novo, &settings, 260.0, &[IDENTITY], std::env::var("DIAG_PROBE").is_ok().then_some(&probe[..]), Some(&watch), &|_, _, _| {}, &|_| {}).unwrap();
+    eprintln!("DIAG aligned in {:.0} s", started.elapsed().as_secs_f64());
+    let got = from_tilts(&sources, &cuts, &poses, 64, voxel, 260.0, &[], None, false, &|_, _, _| {}).unwrap();
+    let tag = if de_novo { "aligned_denovo" } else { "aligned_start" };
+    say_fsc(tag, &got.fsc, 64, voxel);
+    let file = |s: &str| Path::new(&out).join(format!("{tag}_{s}")).to_string_lossy().into_owned();
+    output::write_mrc(&file("avg.mrc"), &got.map, [64, 64, 64], voxel, false).unwrap();
+    output::write_mrc(&file("h1.mrc"), &got.halves[0], [64, 64, 64], voxel, false).unwrap();
+    output::write_mrc(&file("h2.mrc"), &got.halves[1], [64, 64, 64], voxel, false).unwrap();
+    let mut csv = String::from("x,y,z,rot,tilt,psi,score\n");
+    for (c, p) in cuts.iter().zip(&poses) {
+        let a = crate::spa::geom::angles(&p.r);
+        csv += &format!("{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}\n", c.at[0] + p.t[0], c.at[1] + p.t[1], c.at[2] + p.t[2], a[0], a[1], a[2], p.score);
+    }
+    std::fs::write(file("poses.csv"), csv).unwrap();
+    eprintln!("DIAG total {:.0} s", started.elapsed().as_secs_f64());
 }

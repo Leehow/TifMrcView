@@ -55,6 +55,7 @@ pub mod shape;
 pub mod sheet;
 pub mod taught;
 pub mod tilt;
+pub mod tilt_align;
 #[cfg(test)]
 mod real;
 #[cfg(test)]

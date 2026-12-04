@@ -226,7 +226,7 @@ impl Series {
     /// The transform of the patch of `b` pixels (each `fold` of the view's)
     /// about `centre` in view `i`, and how far the centre lies from pixel
     /// b/2 of it, in those pixels.
-    fn patch(&self, i: usize, centre: [f64; 2], b: usize, fft: &Fft) -> Option<(Vec<f32>, Vec<f32>, [f64; 2])> {
+    pub(super) fn patch(&self, i: usize, centre: [f64; 2], b: usize, fft: &Fft) -> Option<(Vec<f32>, Vec<f32>, [f64; 2])> {
         let f = self.fold.max(1);
         let (cut, off) = self.patch_at(i, centre, f * b)?;
         let (re, im) = ft2(fft, f * b, &cut);
@@ -322,7 +322,7 @@ impl Series {
 
     /// Effective transfer `sin γ · w_dose(k)` at the half plane's frequencies
     /// for view `i` with `extra` Å of defocus (pure dose weight or 1 without CTF).
-    fn transfer(&self, i: usize, extra: f64, half: &Half) -> Vec<f32> {
+    pub(super) fn transfer(&self, i: usize, extra: f64, half: &Half) -> Vec<f32> {
         let scale = 1.0 / (half.b as f64 * self.pixel_a * self.fold.max(1) as f64);
         let dose = self.views[i].dose;
         let kv = self.optics[0];
@@ -1016,15 +1016,15 @@ pub fn refine_poses(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::spa::geom::axis_angle;
     use crate::spa::Rng;
 
-    const N: usize = 32;
+    pub(in crate::sta) const N: usize = 32;
 
     /// Three balls with no symmetry, about the centre N/2.
-    fn phantom() -> Vec<f32> {
+    pub(in crate::sta) fn phantom() -> Vec<f32> {
         let c = (N / 2) as f64;
         (0..N * N * N)
             .map(|i| {
@@ -1035,7 +1035,7 @@ mod tests {
             .collect()
     }
 
-    fn corr(a: &[f32], b: &[f32]) -> f64 {
+    pub(in crate::sta) fn corr(a: &[f32], b: &[f32]) -> f64 {
         let c = (N / 2) as f64;
         let inside: Vec<usize> = (0..a.len())
             .filter(|i| {
@@ -1059,7 +1059,7 @@ mod tests {
     /// every voxel of every copy is dropped onto the detector where the
     /// reconstruction says it projects. `ctf`: (defocus at the axis per
     /// view, Å) applied to the whole image.
-    fn series(particles: &[Particle], thetas: &[f64], ctf: Option<&[f64]>) -> Series {
+    pub(in crate::sta) fn series(particles: &[Particle], thetas: &[f64], ctf: Option<&[f64]>) -> Series {
         series_at(particles, thetas, ctf, 1)
     }
 
@@ -1131,7 +1131,7 @@ mod tests {
         s
     }
 
-    fn particles(count: usize) -> Vec<Particle> {
+    pub(in crate::sta) fn particles(count: usize) -> Vec<Particle> {
         let mut rng = Rng(3);
         // On a lattice with room between copies, off the voxel grid.
         (0..count)
