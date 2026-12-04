@@ -54,6 +54,9 @@ fn angle(a: f64) -> String {
     format!("{a:+.0}°")
 }
 
+/// The label `select.rs` gives a view left out as a candidate ("leave out +50°").
+pub const LEAVE_OUT: &str = "leave out";
+
 /// Alignment: from `auto::report`'s `series` and `views`.
 pub fn align(report: &Value) -> (String, Value) {
     let s = &report["series"];
@@ -72,18 +75,18 @@ pub fn align(report: &Value) -> (String, Value) {
         "excluded": excluded,
     });
     let mut t = match mean {
-        Some(m) => format!("对齐：{}/{total} 张，平均残差 {m:.2} px", used.len()),
-        None => "对齐：还没有结果".to_string(),
+        Some(m) => format!("Alignment: {} of {total} views, mean residual {m:.2} px", used.len()),
+        None => "Alignment: no result yet".to_string(),
     };
     if let Some(a) = num(s, "axis") {
-        t += &format!("，倾转轴 {a:.1}°");
+        t += &format!(", tilt axis {a:.1}°");
     }
     if let Some(p) = s["patch"].as_object() {
-        t += &format!("，图块 {}x{}/{}", p["nx"], p["ny"], p["size"]);
+        t += &format!(", patch layout {}x{}/{}", p["nx"], p["ny"], p["size"]);
     }
     if !excluded.is_empty() {
         let names: Vec<String> = excluded.iter().filter_map(|e| e["angle"].as_f64()).map(angle).collect();
-        t += &format!("，去掉 {} 张（{}）", excluded.len(), names.join("、"));
+        t += &format!(", {} view{} left out ({})", excluded.len(), if excluded.len() == 1 { "" } else { "s" }, names.join(", "));
     }
     (t, metrics)
 }
@@ -98,9 +101,9 @@ pub fn ctf(report: &Value) -> (String, Value) {
             "astigmatismAngle": v["astigmatismAngle"], "fitA": v["ctfFitA"], "score": v["ctfScore"]})).collect::<Vec<_>>(),
     });
     let t = match (num(s, "defocusUm"), num(s, "ctfFitA")) {
-        (Some(d), Some(f)) => format!("CTF：离焦中位 {d:.2} µm，拟合到约 {f:.1} Å"),
-        (Some(d), None) => format!("CTF：离焦中位 {d:.2} µm（拟合分辨率未知）"),
-        _ => "CTF：还没有结果".to_string(),
+        (Some(d), Some(f)) => format!("CTF: median defocus {d:.2} µm, fit reaches about {f:.1} Å"),
+        (Some(d), None) => format!("CTF: median defocus {d:.2} µm (fit resolution unknown)"),
+        _ => "CTF: no result yet".to_string(),
     };
     (t, metrics)
 }
@@ -121,19 +124,19 @@ pub fn select(batches: &[Batch], sigma: f64, final_patch: Option<[usize; 3]>, fi
     });
     let tried = cands.len();
     if tried == 0 {
-        return ("精对齐：没有要比较的候选".into(), metrics);
+        return ("Fine alignment: no candidates to compare".into(), metrics);
     }
-    let mut t = format!("精对齐：比较了 {tried} 个候选（留出 {sigma:.0} 倍标准误为门槛）");
+    let mut t = format!("Fine alignment: compared {tried} candidates (bar: {sigma} standard errors)");
     let mut told = false;
     for b in batches {
         let Some(k) = b.kept.as_deref() else { continue };
         let m = b.moves.iter().find(|m| m.0 == k);
-        let how = m.map_or(String::new(), |m| format!("，留出视图的断层图好 {:.4} ± {:.4}", m.1, m.2));
-        t += &if k.starts_with("去掉") { format!("；{k}{how}") } else { format!("；图块 {k} 被选中{how}") };
+        let how = m.map_or(String::new(), |m| format!(", because its held-out tomogram was better by {:.4} ± {:.4}", m.1, m.2));
+        t += &if k.starts_with(LEAVE_OUT) { format!("; {k}{how}") } else { format!("; patch layout {k} chosen{how}") };
         told = true;
     }
     if !told {
-        t += "；都没有比现在的更好，保持不变";
+        t += "; none beat the current choice, so it stays";
     }
     (t, metrics)
 }
@@ -141,7 +144,7 @@ pub fn select(batches: &[Batch], sigma: f64, final_patch: Option<[usize; 3]>, fi
 /// Levelling and thickness (`level_as`).
 pub fn level(thickness: usize, z_offset: f64, tilt_offset: f64, y_slope_deg: f64) -> (String, Value) {
     let metrics = json!({"thickness": thickness, "zOffset": z_offset, "tiltOffset": tilt_offset, "ySlopeDeg": y_slope_deg});
-    (format!("定位：厚度约 {thickness} 个体素，深度偏移 {z_offset:+.1}，转平 {tilt_offset:+.1}° / 斜率 {y_slope_deg:+.1}°"), metrics)
+    (format!("Placement: thickness about {thickness} voxels, depth offset {z_offset:+.1}, levelled by {tilt_offset:+.1}° with a depth slope of {y_slope_deg:+.1}°"), metrics)
 }
 
 pub struct Recon<'a> {
@@ -158,25 +161,25 @@ pub struct Recon<'a> {
 pub fn reconstruct(r: &Recon) -> (String, Value) {
     let metrics = json!({"method": r.method, "iterations": r.iterations, "lambda": r.lambda, "bin": r.bin, "voxelA": r.voxel_a,
         "size": r.size, "thickness": r.size[2], "viewsUsed": r.views_used, "phaseFlip": r.phase_flip});
-    let how = if r.method == "wbp" { "wbp".to_string() } else { format!("{} {} 轮（λ={}）", r.method, r.iterations, r.lambda) };
-    (format!("重构：{how}，{} 张，bin {}（{:.1} Å/体素），{}×{}×{}{}", r.views_used, r.bin, r.voxel_a, r.size[0], r.size[1], r.size[2], if r.phase_flip { "，已相位翻转" } else { "" }), metrics)
+    let how = if r.method == "wbp" { "wbp".to_string() } else { format!("{} {} rounds (lambda {})", r.method, r.iterations, r.lambda) };
+    (format!("Reconstruction: {how}, {} views, bin {} ({:.1} Å per voxel), {}×{}×{}{}", r.views_used, r.bin, r.voxel_a, r.size[0], r.size[1], r.size[2], if r.phase_flip { ", phase flipped" } else { "" }), metrics)
 }
 
 pub fn n2n(steps: usize, loss: Option<f64>) -> (String, Value) {
-    (format!("Noise2Noise：训练 {steps} 步{}", loss.map_or(String::new(), |l| format!("，末尾损失 {l:.4}"))), json!({"steps": steps, "lossFinal": loss}))
+    (format!("Noise2Noise: trained {steps} steps{}", loss.map_or(String::new(), |l| format!(", final loss {l:.4}"))), json!({"steps": steps, "lossFinal": loss}))
 }
 
 pub fn wedge(done: bool, denoised_too: bool, projected_hours: Option<f64>) -> (String, Value) {
     let t = match (done, projected_hours) {
-        (true, _) => format!("缺失楔：完成{}", if denoised_too { "（同时降噪）" } else { "" }),
-        (false, Some(h)) => format!("缺失楔：预计 {h:.1} 小时，已跳过"),
-        _ => "缺失楔：已跳过".to_string(),
+        (true, _) => format!("Missing wedge: done{}", if denoised_too { " (denoised at the same time)" } else { "" }),
+        (false, Some(h)) => format!("Missing wedge: skipped, projected {h:.1} hours"),
+        _ => "Missing wedge: skipped".to_string(),
     };
     (t, json!({"done": done, "projectedHours": projected_hours, "denoisedToo": denoised_too}))
 }
 
 pub fn export(format: &str, views: usize, folder: &str) -> (String, Value) {
-    (format!("导出：{format}，{views} 张，在 {folder}"), json!({"format": format, "views": views, "folder": folder}))
+    (format!("Export: {format}, {views} views, in {folder}"), json!({"format": format, "views": views, "folder": folder}))
 }
 
 #[cfg(test)]
@@ -186,7 +189,7 @@ mod tests {
     fn example_report() -> Value {
         let views: Vec<Value> = (0..5)
             .map(|z| json!({"z": z, "angle": -40.0 + 20.0 * z as f64, "residual": 1.0 + z as f64 * 0.5, "excluded": z == 4,
-                "why": if z == 4 { json!("残差大") } else { Value::Null }, "defocusUm": 3.0, "astigmatismUm": 0.1, "astigmatismAngle": 10.0, "ctfFitA": 20.0, "ctfScore": 0.3}))
+                "why": if z == 4 { json!("large residual") } else { Value::Null }, "defocusUm": 3.0, "astigmatismUm": 0.1, "astigmatismAngle": 10.0, "ctfFitA": 20.0, "ctfScore": 0.3}))
             .collect();
         json!({"series": {"axis": -85.5, "patch": {"nx": 9, "ny": 9, "size": 80}, "residual": 1.8, "defocusUm": 3.0, "ctfFitA": 20.0, "ctfGradient": 0.01, "tiltOffset": 0.0, "alignBin": 4}, "views": views})
     }
@@ -194,18 +197,18 @@ mod tests {
     #[test]
     fn alignment_summary_and_metrics_from_a_report() {
         let (t, m) = align(&example_report());
-        assert_eq!(t, "对齐：4/5 张，平均残差 1.80 px，倾转轴 -85.5°，图块 9x9/80，去掉 1 张（+40°）");
+        assert_eq!(t, "Alignment: 4 of 5 views, mean residual 1.80 px, tilt axis -85.5°, patch layout 9x9/80, 1 view left out (+40°)");
         assert_eq!(m["views"], json!({"used": 4, "total": 5}));
         assert_eq!(m["residualMax"], json!(2.5));
         assert!((m["residualRms"].as_f64().unwrap() - (3.375f64).sqrt()).abs() < 1e-9);
         assert_eq!(m["perView"].as_array().unwrap().len(), 5);
-        assert_eq!(m["excluded"][0]["why"], json!("残差大"));
+        assert_eq!(m["excluded"][0]["why"], json!("large residual"));
     }
 
     #[test]
     fn ctf_summary() {
         let (t, m) = ctf(&example_report());
-        assert_eq!(t, "CTF：离焦中位 3.00 µm，拟合到约 20.0 Å");
+        assert_eq!(t, "CTF: median defocus 3.00 µm, fit reaches about 20.0 Å");
         assert_eq!(m["perView"][0]["fitA"], json!(20.0));
     }
 
@@ -213,24 +216,24 @@ mod tests {
     fn selection_names_the_winner_and_its_evidence() {
         let b = vec![Batch { base: 0.31, moves: vec![("9x9/80".into(), 0.0014, 0.0006), ("5x5/400".into(), -0.001, 0.0005)], kept: Some("9x9/80".into()) }];
         let (t, m) = select(&b, 2.0, Some([9, 9, 80]), &[3]);
-        assert!(t.contains("图块 9x9/80 被选中，留出视图的断层图好 0.0014 ± 0.0006"), "{t}");
+        assert!(t.contains("patch layout 9x9/80 chosen, because its held-out tomogram was better by 0.0014 ± 0.0006"), "{t}");
         assert_eq!(m["candidates"].as_array().unwrap().len(), 2);
         assert_eq!(m["candidates"][0]["kept"], json!(true));
         assert_eq!(m["candidates"][1]["kept"], json!(false));
         assert_eq!(m["excludedFinal"], json!([3]));
-        let none = vec![Batch { base: 0.3, moves: vec![("去掉 +50°".into(), 0.0, 0.1)], kept: None }];
-        assert!(select(&none, 2.0, None, &[]).0.contains("保持不变"));
-        assert!(select(&[], 2.0, None, &[]).0.contains("没有要比较"));
+        let none = vec![Batch { base: 0.3, moves: vec![("leave out +50°".into(), 0.0, 0.1)], kept: None }];
+        assert!(select(&none, 2.0, None, &[]).0.contains("it stays"));
+        assert!(select(&[], 2.0, None, &[]).0.contains("no candidates"));
     }
 
     #[test]
     fn later_steps() {
         let (t, m) = reconstruct(&Recon { method: "sart", iterations: 3, lambda: 0.5, bin: 4, voxel_a: 9.0, size: [900, 960, 300], views_used: 41, phase_flip: true });
-        assert!(t.contains("sart 3 轮") && t.contains("41 张") && t.contains("900×960×300"), "{t}");
+        assert!(t.contains("sart 3 rounds") && t.contains("41 views") && t.contains("900×960×300"), "{t}");
         assert_eq!(m["size"], json!([900, 960, 300]));
-        assert_eq!(n2n(1000, None).0, "Noise2Noise：训练 1000 步");
-        assert!(wedge(false, false, Some(2.5)).0.contains("2.5 小时"));
-        assert!(level(300, -12.0, 1.5, 0.0).0.contains("厚度约 300"));
+        assert_eq!(n2n(1000, None).0, "Noise2Noise: trained 1000 steps");
+        assert!(wedge(false, false, Some(2.5)).0.contains("2.5 hours"));
+        assert!(level(300, -12.0, 1.5, 0.0).0.contains("thickness about 300"));
         assert_eq!(export("relion5", 41, "/x").1["views"], json!(41));
     }
 

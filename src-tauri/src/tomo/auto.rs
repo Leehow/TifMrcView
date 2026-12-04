@@ -292,7 +292,7 @@ pub fn report(d: &Dataset) -> serde_json::Value {
             _ => c.and_then(|c| c.bad.clone()),
         };
         if excluded {
-            left.push(format!("{:+.0}°{}", d.angles[z], why.as_ref().map_or(String::new(), |w| format!("（{w}）"))));
+            left.push(format!("{:+.0}°{}", d.angles[z], why.as_ref().map_or(String::new(), |w| format!(" ({w})"))));
         }
         views.push(json!({
             "z": z,
@@ -329,19 +329,19 @@ pub fn report(d: &Dataset) -> serde_json::Value {
     let fit = median(d.ctf.as_ref().map_or(vec![], |c| c.tilts.iter().filter(|t| used.contains(&t.z) && !t.estimated).map(|t| t.fit_res).collect()));
     let mut summary = vec![];
     if let Some(a) = a {
-        summary.push(format!("对齐：平均残差 {:.2} px（{}），倾转轴 {:.1}°，跟踪 {}×{} 块、每块 {} px", a.residual, a.quality, a.axis, a.patch.nx, a.patch.ny, a.patch.size));
+        summary.push(format!("Alignment: mean residual {:.2} px ({}), tilt axis {:.1}°, tracked in {}x{} patches of {} px", a.residual, a.quality, a.axis, a.patch.nx, a.patch.ny, a.patch.size));
     } else {
-        summary.push("还没有对齐".to_string());
+        summary.push("Not aligned yet".to_string());
     }
-    summary.push(if left.is_empty() { format!("{n} 张全部用上") } else { format!("用了 {}/{n} 张；去掉 {}", used.len(), left.join("、")) });
+    summary.push(if left.is_empty() { format!("All {n} views used") } else { format!("{} of {n} views used; left out: {}", used.len(), left.join(", ")) });
     match (df, fit) {
-        (Some(df), Some(fit)) => summary.push(format!("离焦中位 {df:.2} µm，CTF 拟合到约 {fit:.1} Å")),
-        (Some(df), None) => summary.push(format!("离焦中位 {df:.2} µm")),
-        _ => summary.push("还没有测 CTF".to_string()),
+        (Some(df), Some(fit)) => summary.push(format!("Median defocus {df:.2} µm, CTF fit reaches about {fit:.1} Å")),
+        (Some(df), None) => summary.push(format!("Median defocus {df:.2} µm")),
+        _ => summary.push("CTF not measured yet".to_string()),
     }
     if let Some(v) = &d.verdict {
-        let what = if !v.usable { "不能用" } else if v.attention { "能用，但要看一眼" } else { "能用" };
-        summary.push(format!("整体：{what}{}", v.reason.as_ref().map_or(String::new(), |r| format!("（{r}）"))));
+        let what = if !v.usable { "not usable" } else if v.attention { "usable, but take a look" } else { "usable" };
+        summary.push(format!("Overall: {what}{}", v.reason.as_ref().map_or(String::new(), |r| format!(" ({r})"))));
     }
     json!({
         "summary": summary,

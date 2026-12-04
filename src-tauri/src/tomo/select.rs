@@ -127,7 +127,7 @@ pub fn exclude_views(img: &std::sync::Arc<crate::image::OpenImage>, d: &Dataset,
             let s = score(&al)?;
             let (gain, se) = s.better(&base);
             let angle = a.views.iter().find(|v| v.file_index == c).map_or(0.0, |v| v.angle);
-            moves.push((format!("去掉 {angle:+.0}°"), gain, se));
+            moves.push((format!("{} {angle:+.0}°", super::notes::LEAVE_OUT), gain, se));
             if gain > cfg.sigma * se && best.as_ref().is_none_or(|b| gain > b.3) {
                 best = Some((c, al, s, gain));
             }
