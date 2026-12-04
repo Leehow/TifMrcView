@@ -516,19 +516,19 @@ mod cube {
         let mut sum = 0.0f32;
         let zz = z * stride + kz;
         if zz >= pad && zz < pad + d {
-            let oy_start = if pad > ky { (pad - ky + stride - 1) / stride } else { 0 };
+            let oy_start = if pad > ky { (pad - ky + stride - 1) / stride } else { 0usize };
             let oy_end = if pad + h > ky {
                 let lim = (pad + h - 1 - ky) / stride + 1;
                 if lim < oh { lim } else { oh }
             } else {
-                0
+                0usize
             };
-            let ox_start = if pad > kx { (pad - kx + stride - 1) / stride } else { 0 };
+            let ox_start = if pad > kx { (pad - kx + stride - 1) / stride } else { 0usize };
             let ox_end = if pad + w > kx {
                 let lim = (pad + w - 1 - kx) / stride + 1;
                 if lim < ow { lim } else { ow }
             } else {
-                0
+                0usize
             };
             for oy in oy_start..oy_end {
                 let yy = oy * stride + ky - pad;
@@ -600,19 +600,19 @@ mod cube {
         let mut a33 = 0.0f32;
         let zz = z * stride + kz;
         if zz >= pad && zz < pad + d {
-            let oy_start = if pad > ky { (pad - ky + stride - 1) / stride } else { 0 };
+            let oy_start = if pad > ky { (pad - ky + stride - 1) / stride } else { 0usize };
             let oy_end = if pad + h > ky {
                 let lim = (pad + h - 1 - ky) / stride + 1;
                 if lim < oh { lim } else { oh }
             } else {
-                0
+                0usize
             };
-            let ox_start = if pad > kx { (pad - kx + stride - 1) / stride } else { 0 };
+            let ox_start = if pad > kx { (pad - kx + stride - 1) / stride } else { 0usize };
             let ox_end = if pad + w > kx {
                 let lim = (pad + w - 1 - kx) / stride + 1;
                 if lim < ow { lim } else { ow }
             } else {
-                0
+                0usize
             };
             for oy in oy_start..oy_end {
                 let yy = oy * stride + ky - pad;
@@ -753,7 +753,7 @@ mod cube {
             unsafe {
                 if four {
                     tmv_wgrad_4::launch_unchecked(
-                        &x.client,
+                        &out.client,
                         count,
                         dim,
                         addr,
@@ -777,7 +777,7 @@ mod cube {
                     );
                 } else {
                     tmv_wgrad_1::launch_unchecked(
-                        &x.client,
+                        &out.client,
                         count,
                         dim,
                         addr,
@@ -838,7 +838,7 @@ mod cube {
                     let dim = CubeDim::new(&x.client, units);
                     let count = calculate_cube_count_elemwise(&x.client, units, dim);
                     tmv_leaky::launch_unchecked(
-                        &x.client,
+                        &out.client,
                         count,
                         dim,
                         addr_type(&[&x, &out]),
@@ -892,7 +892,7 @@ mod cube {
                     let dim = CubeDim::new(&grad.client, units);
                     let count = calculate_cube_count_elemwise(&grad.client, units, dim);
                     tmv_leaky_grad::launch_unchecked(
-                        &grad.client,
+                        &out.client,
                         count,
                         dim,
                         addr_type(&[&y, &grad, &out]),
@@ -926,7 +926,7 @@ mod cube {
                 let count = calculate_cube_count_elemwise(&x.client, units, dim);
                 unsafe {
                     tmv_double::launch_unchecked(
-                        &x.client,
+                        &out.client,
                         count,
                         dim,
                         addr_type(&[&x, &out]),
@@ -948,7 +948,7 @@ mod cube {
                 let count = calculate_cube_count_elemwise(&x.client, units, dim);
                 unsafe {
                     tmv_double::launch_unchecked(
-                        &x.client,
+                        &out.client,
                         count,
                         dim,
                         addr_type(&[&x, &out]),
@@ -984,7 +984,7 @@ mod cube {
                 let count = calculate_cube_count_elemwise(&grad.client, units, dim);
                 unsafe {
                     tmv_halve::launch_unchecked(
-                        &grad.client,
+                        &out.client,
                         count,
                         dim,
                         addr_type(&[&grad, &out]),
@@ -1006,7 +1006,7 @@ mod cube {
                 let count = calculate_cube_count_elemwise(&grad.client, units, dim);
                 unsafe {
                     tmv_halve::launch_unchecked(
-                        &grad.client,
+                        &out.client,
                         count,
                         dim,
                         addr_type(&[&grad, &out]),
