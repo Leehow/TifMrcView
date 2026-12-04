@@ -449,14 +449,22 @@ mod cube {
         unsafe { BufferArg::from_raw_parts(t.handle.clone(), t.meta.shape().num_elements()) }
     }
 
+    /// A new tensor whose values lie one after another, as the kernels
+    /// write them. `float_empty` would not do: on CUDA (and HIP) CubeCL
+    /// pads each row of a new tensor to an aligned pitch (a last axis of 48
+    /// floats is stored as 64), and a kernel that writes value i at place i
+    /// then leaves them in the wrong places. Metal and the CPU runtime do
+    /// not pad, which is why the kernels were right there and wrong on the
+    /// RTX 5080.
     fn fresh(like: &CubeTensor, shape: Shape) -> CubeTensor {
-        Cube::float_empty(shape, &like.device, burn::tensor::FloatDType::F32)
+        burn_cubecl::ops::numeric::empty_device_contiguous_dtype(like.client.clone(), like.device.clone(), shape, DType::F32)
     }
 
     /// Whether this module's own CubeCL kernels run: only with
     /// TMV_CONV_KERNELS=1. On an RTX 5080 (CUDA) they gave wrong results
-    /// and the training around them went wrong too, though they match on
-    /// CubeCL's CPU runtime; until that is understood, Burn's operations.
+    /// and the training around them went wrong too (their outputs were
+    /// allocated with padded rows: see `fresh`); until that fix has been
+    /// checked on CUDA, Burn's operations.
     fn kernels() -> bool {
         static ON: AtomicU8 = AtomicU8::new(0);
         match ON.load(Ordering::Relaxed) {
