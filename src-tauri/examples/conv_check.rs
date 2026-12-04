@@ -15,7 +15,7 @@
 use anyhow::Result;
 use burn::nn::conv::{Conv3d, Conv3dConfig};
 use burn::nn::PaddingConfig3d;
-use burn::optim::{AdamConfig, GradientsParams};
+use burn::optim::GradientsParams;
 use burn::tensor::{Device, Distribution, Tensor};
 use tifmrcview_lib::conv_grad::{self, Op};
 use tifmrcview_lib::wedge::Net;
@@ -97,7 +97,7 @@ fn main() -> Result<()> {
         // Conv + leaky + double + halve (NDHWC flow) on non-power-of-two / ci=1 shapes
         let cout = if c == 1 { 16 } else if c == 3 { 5 } else { c };
         let conv: Conv3d = Conv3dConfig::new([c, cout], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(&ad);
-        let r2 = Tensor::<5>::random([b, cout, 2 * d, 2 * h, 2 * w], Distribution::Normal(0.0, 1.0), &dev);
+        let r2 = Tensor::<5>::random([b, 2 * cout, 2 * d, 2 * h, 2 * w], Distribution::Normal(0.0, 1.0), &dev);
         for wform in ["kernel", "tiles"] {
             let run_chain = |stock: bool| {
                 conv_grad::set_stock(stock);
@@ -105,7 +105,8 @@ fn main() -> Result<()> {
                 conv_grad::force(Op::XGrad, Some("flip"));
                 conv_grad::force(Op::WeightGrad, Some(wform));
                 let xa = x.clone().autodiff().require_grad();
-                let y = conv_grad::double(conv_grad::conv3d_act(&conv, xa.clone(), 0.1));
+                let h = conv_grad::conv3d_act(&conv, xa.clone(), 0.1);
+                let y = conv_grad::cat_channels(conv_grad::double(h.clone()), conv_grad::double(h));
                 let grads = (y.clone() * r2.clone().autodiff()).sum().backward();
                 let bgrad = read1(conv.bias.as_ref().unwrap().val().grad(&grads).unwrap());
                 conv_grad::force(Op::Forward, None);
@@ -220,7 +221,7 @@ fn main() -> Result<()> {
     // Step 0 + Adam step under our auto path (from fresh `forget()`), so step 0 tuning runs with `head = 0`.
     conv_grad::set_stock(false);
     conv_grad::forget();
-    let mut opt = AdamConfig::new().init();
+    let mut opt = conv_grad::adam();
     let loss0 = ((net0.forward(x.clone().autodiff()) - r.clone().autodiff()).powf_scalar(2.0)).mean();
     let grads0 = GradientsParams::from_grads(loss0.backward(), &net0);
     let stepped: Net = opt.step(1e-3, net0, grads0);

@@ -49,7 +49,7 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{bail, Result};
 use burn::module::Module;
-use burn::optim::{AdamConfig, GradientsParams};
+use burn::optim::GradientsParams;
 use burn::tensor::{Device, Tensor, TensorData};
 use rayon::prelude::*;
 
@@ -352,7 +352,7 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
     let ad = dev.clone().autodiff();
     ad.seed(cfg.seed);
     let mut net = Net::new(cfg.base, cfg.levels, &ad);
-    let mut opt = AdamConfig::new().init();
+    let mut opt = crate::conv_grad::adam();
     let mut rng = Rng(cfg.seed | 1);
     let m = (cfg.batch / 2).max(1);
     let mm = 2 * m;

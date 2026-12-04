@@ -35,12 +35,12 @@ use anyhow::{bail, Result};
 use burn::module::Module;
 use burn::nn::conv::{Conv3d, Conv3dConfig};
 use burn::nn::PaddingConfig3d;
-use burn::optim::{AdamConfig, GradientsParams};
+use burn::optim::GradientsParams;
 use burn::tensor::{Device, Tensor, TensorData};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::conv_grad::{conv3d, conv3d_act, double};
+use crate::conv_grad::{adam, cat_channels, conv3d, conv3d_act, double};
 use crate::fft::Fft;
 use crate::image::OpenImage;
 
@@ -650,7 +650,7 @@ impl Net {
         x = self.bottom.forward(x);
         for (r, b) in self.raise.iter().zip(&self.up) {
             x = conv3d_act(r, double(x), 0.1);
-            x = b.forward(Tensor::cat(vec![x, skips.pop().unwrap()], 1));
+            x = b.forward(cat_channels(x, skips.pop().unwrap()));
         }
         input + conv3d(&self.head, x)
     }
@@ -776,7 +776,7 @@ pub fn train_live(dev: &Device, vol: &Vol, g: &Geometry, cfg: &TrainConfig, mut 
     let ad = dev.clone().autodiff();
     ad.seed(cfg.seed);
     let mut net = Net::new(cfg.base, cfg.levels, &ad);
-    let mut opt = AdamConfig::new().init();
+    let mut opt = adam();
     let mut rng = Rng(cfg.seed | 1);
     let total = cfg.iterations * cfg.steps;
     let mut loss_avg = 0f32;
@@ -1157,7 +1157,7 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
             Net::new(cfg.base, cfg.levels, &ads[0])
         }
     };
-    let mut opt = AdamConfig::new().init();
+    let mut opt = adam();
     let mut rng = Rng((cfg.seed ^ (span.start as u64).wrapping_mul(0x9E37_79B9)) | 1);
     let total = cfg.iterations * cfg.steps;
     let equi_start = (cfg.equi_from.clamp(0.0, 1.0) * total as f32) as usize;

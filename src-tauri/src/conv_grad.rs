@@ -59,8 +59,9 @@ use burn::backend::autodiff::ops::{Backward, Ops, OpsKind};
 use burn::backend::tensor::FloatTensor;
 use burn::backend::{backend_extension, Autodiff, Backend, Cube, Dispatch, Flex, TensorMetadata};
 use burn::nn::conv::Conv3d;
+use burn::optim::{Adam, AdamConfig, AdamState, LearningRate, ModuleOptimizer, Optimizer};
 use burn::tensor::ops::ConvOptions;
-use burn::tensor::{Distribution, Shape, Slice, Tensor};
+use burn::tensor::{Device, Distribution, Shape, Slice, Tensor};
 
 /// 0: not read yet, 1: the gradients of this module, 2: Burn's.
 static MODE: AtomicU8 = AtomicU8::new(0);
@@ -226,6 +227,15 @@ pub trait Algo: Backend {
     fn bias_grad(grad: FloatTensor<Self>, shape: Shape) -> FloatTensor<Self> {
         bias_grad_plain::<Self>(grad, shape)
     }
+    /// Concatenate `[B, C1, D, H, W]` and `[B, C2, D, H, W]` along axis 1,
+    /// preserving channels-last memory order when inputs are NDHWC.
+    fn cat_channels(a: FloatTensor<Self>, b: FloatTensor<Self>) -> FloatTensor<Self> {
+        Self::float_cat(vec![a, b], 1)
+    }
+    /// Backward of `cat_channels`: split `grad` `[B, C1 + C2, D, H, W]` into `(ga, gb)`.
+    fn split_channels(grad: FloatTensor<Self>, c1: usize) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        split_channels_plain::<Self>(grad, c1)
+    }
 }
 
 /// 1 where the output is not negative (as Burn's `leaky_relu` has it at 0),
@@ -255,6 +265,14 @@ fn bias_grad_plain<B: Backend>(grad: FloatTensor<B>, shape: Shape) -> FloatTenso
     let [n, co, d, h, w] = grad.shape().dims();
     let spatial = B::float_sum_dim(B::float_reshape(grad, Shape::new([n, co, d * h * w])), 2);
     B::float_reshape(B::float_sum_dim(spatial, 0), shape)
+}
+
+fn split_channels_plain<B: Backend>(grad: FloatTensor<B>, c1: usize) -> (FloatTensor<B>, FloatTensor<B>) {
+    let [b, c, d, h, w] = grad.shape().dims();
+    (
+        B::float_slice(grad.clone(), &[all(b), Slice::from(0..c1), all(d), all(h), all(w)]),
+        B::float_slice(grad, &[all(b), Slice::from(c1..c), all(d), all(h), all(w)]),
+    )
 }
 
 impl Algo for Flex {}
@@ -418,6 +436,114 @@ mod cube {
             }
         }
         out.write(i, sum);
+    }
+
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_bgrad_part<N: Size>(
+        grad: LinearView<'_, Vector<f32, N>>,
+        mut part: LinearViewMut<'_, Vector<f32, N>>,
+        total_vecs: usize,
+        units: usize,
+        steps: usize,
+    ) {
+        let i = ABSOLUTE_POS;
+        if !part.is_in_bounds(i) {
+            terminate!();
+        }
+        let mut acc = Vector::new(0.0f32);
+        for s in 0..steps {
+            let idx = s * units + i;
+            if idx < total_vecs {
+                acc += grad.read(idx);
+            }
+        }
+        part.write(i, acc);
+    }
+
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_cat2<N: Size>(
+        a: LinearView<'_, Vector<f32, N>>,
+        b: LinearView<'_, Vector<f32, N>>,
+        mut out: LinearViewMut<'_, Vector<f32, N>>,
+        ia: usize,
+        io: usize,
+    ) {
+        let i = ABSOLUTE_POS;
+        if !out.is_in_bounds(i) {
+            terminate!();
+        }
+        let c = i % io;
+        let vox = i / io;
+        let val = if c < ia {
+            a.read(vox * ia + c)
+        } else {
+            b.read(vox * (io - ia) + (c - ia))
+        };
+        out.write(i, val);
+    }
+
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_split2<N: Size>(
+        grad: LinearView<'_, Vector<f32, N>>,
+        mut ga: LinearViewMut<'_, Vector<f32, N>>,
+        mut gb: LinearViewMut<'_, Vector<f32, N>>,
+        units: usize,
+        ia: usize,
+        io: usize,
+    ) {
+        let i = ABSOLUTE_POS;
+        if i >= units {
+            terminate!();
+        }
+        let c = i % io;
+        let vox = i / io;
+        let val = grad.read(i);
+        if c < ia {
+            ga.write(vox * ia + c, val);
+        } else {
+            gb.write(vox * (io - ia) + (c - ia), val);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_adam<N: Size>(
+        g: LinearView<'_, Vector<f32, N>>,
+        mut p: LinearViewMut<'_, Vector<f32, N>>,
+        mut m1: LinearViewMut<'_, Vector<f32, N>>,
+        mut m2: LinearViewMut<'_, Vector<f32, N>>,
+        units: usize,
+        first: u32,
+        beta1: f32,
+        beta2: f32,
+        lr: f32,
+        combined_factor: f32,
+        eps_scaled: f32,
+    ) {
+        let i = ABSOLUTE_POS;
+        if i >= units {
+            terminate!();
+        }
+        let gv = g.read(i);
+        let b1 = Vector::new(beta1);
+        let b1c = Vector::new(1.0f32 - beta1);
+        let b2 = Vector::new(beta2);
+        let b2c = Vector::new(1.0f32 - beta2);
+        let m1_new = if first != 0u32 {
+            gv * b1c
+        } else {
+            m1.read(i) * b1 + gv * b1c
+        };
+        let m2_new = if first != 0u32 {
+            gv * gv * b2c
+        } else {
+            m2.read(i) * b2 + gv * gv * b2c
+        };
+        let step_dir = (m1_new * Vector::new(combined_factor)) / (Vector::sqrt(m2_new) + Vector::new(eps_scaled));
+        let p_new = p.read(i) - step_dir * Vector::new(lr);
+        m1.write(i, m1_new);
+        m2.write(i, m2_new);
+        p.write(i, p_new);
     }
 
     /// Builds one slab of `tiles` columns `[m·n, oh·ow, taps·ci]` directly from
@@ -1023,14 +1149,117 @@ mod cube {
             }
         }
         fn bias_grad(grad: CubeTensor, shape: Shape) -> CubeTensor {
+            if !kernels_enabled() || grad.dtype != DType::F32 {
+                return bias_grad_plain::<Cube>(grad, shape);
+            }
             let [n, co, d, h, w] = grad.meta.shape().dims();
-            if is_ndhwc(&grad) {
-                let ndhwc = into_contiguous(Cube::float_permute(grad, &[0, 2, 3, 4, 1]));
-                let flat = Cube::float_reshape(ndhwc, Shape::new([n * d * h * w, co]));
-                Cube::float_reshape(Cube::float_sum_dim(flat, 0), shape)
+            let voxels = n * d * h * w;
+            if co == 0 || voxels == 0 {
+                return bias_grad_plain::<Cube>(grad, shape);
+            }
+            if is_ndhwc(&grad) || co == 1 {
+                let ndhwc = if co == 1 {
+                    into_contiguous(grad)
+                } else {
+                    into_contiguous(Cube::float_permute(grad, &[0, 2, 3, 4, 1]))
+                };
+                let flat = Cube::float_reshape(ndhwc, Shape::new([voxels, co]));
+                let blocks = (8192 / co.max(1)).clamp(1, 512).min(voxels);
+                let part = fresh_contiguous(&flat, Shape::new([blocks, co]));
+                let v = vec_size(&flat).min(vec_size(&part));
+                let iv = co / v as usize;
+                let units = blocks * iv;
+                let total_vecs = voxels * iv;
+                let steps = total_vecs.div_ceil(units);
+                let dim = CubeDim::new(&part.client, units);
+                let count = calculate_cube_count_elemwise(&part.client, units, dim);
+                unsafe {
+                    tmv_bgrad_part::launch_unchecked(
+                        &part.client,
+                        count,
+                        dim,
+                        addr_type(&[&flat, &part]),
+                        v,
+                        flat.into_linear_view(),
+                        part.clone().into_linear_view(),
+                        total_vecs,
+                        units,
+                        steps,
+                    );
+                }
+                Cube::float_reshape(Cube::float_sum_dim(part, 0), shape)
             } else {
                 bias_grad_plain::<Cube>(grad, shape)
             }
+        }
+        fn cat_channels(a: CubeTensor, b: CubeTensor) -> CubeTensor {
+            if !kernels_enabled() || a.dtype != DType::F32 || b.dtype != DType::F32 {
+                return Cube::float_cat(vec![a, b], 1);
+            }
+            let [batch, c1, d, h, w] = a.meta.shape().dims();
+            let [_, c2, _, _, _] = b.meta.shape().dims();
+            if batch * (c1 + c2) * d * h * w == 0 || !((is_ndhwc(&a) || c1 == 1) && (is_ndhwc(&b) || c2 == 1)) {
+                return Cube::float_cat(vec![a, b], 1);
+            }
+            let pa = into_contiguous(Cube::float_permute(a, &[0, 2, 3, 4, 1]));
+            let pb = into_contiguous(Cube::float_permute(b, &[0, 2, 3, 4, 1]));
+            let out = fresh_contiguous(&pa, Shape::new([batch, d, h, w, c1 + c2]));
+            let v = vec_size(&pa).min(vec_size(&pb)).min(vec_size(&out));
+            let ia = c1 / v as usize;
+            let io = (c1 + c2) / v as usize;
+            let units = out.meta.shape().num_elements() / v as usize;
+            let dim = CubeDim::new(&out.client, units);
+            let count = calculate_cube_count_elemwise(&out.client, units, dim);
+            unsafe {
+                tmv_cat2::launch_unchecked(
+                    &out.client,
+                    count,
+                    dim,
+                    addr_type(&[&pa, &pb, &out]),
+                    v,
+                    pa.into_linear_view(),
+                    pb.into_linear_view(),
+                    out.clone().into_linear_view(),
+                    ia,
+                    io,
+                );
+            }
+            Cube::float_permute(out, &[0, 4, 1, 2, 3])
+        }
+        fn split_channels(grad: CubeTensor, c1: usize) -> (CubeTensor, CubeTensor) {
+            if !kernels_enabled() || grad.dtype != DType::F32 {
+                return split_channels_plain::<Cube>(grad, c1);
+            }
+            let [batch, c, d, h, w] = grad.meta.shape().dims();
+            let c2 = c - c1;
+            if batch * c1 * d * h * w == 0 || c2 == 0 || !is_ndhwc(&grad) {
+                return split_channels_plain::<Cube>(grad, c1);
+            }
+            let pg = into_contiguous(Cube::float_permute(grad, &[0, 2, 3, 4, 1]));
+            let ga = fresh_contiguous(&pg, Shape::new([batch, d, h, w, c1]));
+            let gb = fresh_contiguous(&pg, Shape::new([batch, d, h, w, c2]));
+            let v = vec_size(&pg).min(vec_size(&ga)).min(vec_size(&gb));
+            let ia = c1 / v as usize;
+            let io = c / v as usize;
+            let units = pg.meta.shape().num_elements() / v as usize;
+            let dim = CubeDim::new(&ga.client, units);
+            let count = calculate_cube_count_elemwise(&ga.client, units, dim);
+            unsafe {
+                tmv_split2::launch_unchecked(
+                    &ga.client,
+                    count,
+                    dim,
+                    addr_type(&[&pg, &ga, &gb]),
+                    v,
+                    pg.into_linear_view(),
+                    ga.clone().into_linear_view(),
+                    gb.clone().into_linear_view(),
+                    units,
+                    ia,
+                    io,
+                );
+            }
+            (Cube::float_permute(ga, &[0, 4, 1, 2, 3]), Cube::float_permute(gb, &[0, 4, 1, 2, 3]))
         }
         fn gemm_forward(x: CubeTensor, weight: CubeTensor, bias: Option<CubeTensor>, options: ConvOptions<3>) -> Option<CubeTensor> {
             if !has(&x) {
@@ -1050,6 +1279,77 @@ mod cube {
             }
             conv_weight_backward::<3>(x, grad, weight, options, ConvStrategy::ImplicitGemm).ok()
         }
+    }
+
+    pub(super) fn adam_step<const D: usize>(
+        lr: f64,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        tensor: Tensor<D>,
+        grad: Tensor<D>,
+        state: Option<AdamState<D>>,
+    ) -> (Tensor<D>, Option<AdamState<D>>) {
+        let p = tensor.try_into_primitive::<Cube>().expect("checked Cube device");
+        let g = grad.try_into_primitive::<Cube>().expect("checked Cube device");
+        let num_elems = p.meta.shape().num_elements();
+        let ensure_unique = |t: CubeTensor| -> CubeTensor {
+            if t.can_mut() && t.is_nonoverlapping() {
+                t
+            } else {
+                Cube::float_add_scalar(t, 0.0f32.into())
+            }
+        };
+        let p = ensure_unique(p);
+        let (time, m1, m2, first) = match state {
+            Some(s) => {
+                let m1 = ensure_unique(s.momentum.moment_1.try_into_primitive::<Cube>().expect("checked Cube device"));
+                let m2 = ensure_unique(s.momentum.moment_2.try_into_primitive::<Cube>().expect("checked Cube device"));
+                (s.momentum.time + 1, m1, m2, 0u32)
+            }
+            None => {
+                let m1 = empty_device_dtype(p.client.clone(), p.device.clone(), p.meta.shape().clone(), DType::F32);
+                let m2 = empty_device_dtype(p.client.clone(), p.device.clone(), p.meta.shape().clone(), DType::F32);
+                (1usize, m1, m2, 1u32)
+            }
+        };
+        if num_elems > 0 {
+            let bc2_sqrt = (1.0f32 - beta2.powi(time as i32)).sqrt();
+            let combined_factor = bc2_sqrt / (1.0f32 - beta1.powi(time as i32));
+            let eps_scaled = eps * bc2_sqrt;
+            let v = vec_size(&p).min(vec_size(&m1)).min(vec_size(&m2)).min(vec_size(&g));
+            let units = num_elems / v as usize;
+            let dim = CubeDim::new(&p.client, units);
+            let count = calculate_cube_count_elemwise(&p.client, units, dim);
+            let addr = addr_type(&[&g, &p, &m1, &m2]);
+            let client = p.client.clone();
+            unsafe {
+                tmv_adam::launch_unchecked(
+                    &client,
+                    count,
+                    dim,
+                    addr,
+                    v,
+                    g.into_linear_view_like(&p),
+                    p.clone().into_linear_view(),
+                    m1.clone().into_linear_view_like(&p),
+                    m2.clone().into_linear_view_like(&p),
+                    units,
+                    first,
+                    beta1,
+                    beta2,
+                    lr as f32,
+                    combined_factor,
+                    eps_scaled,
+                );
+            }
+        }
+        let next_state = AdamState::new(burn::optim::AdaptiveMomentumState::new(
+            time,
+            Tensor::<D>::from_primitive::<Cube>(m1),
+            Tensor::<D>::from_primitive::<Cube>(m2),
+        ));
+        (Tensor::<D>::from_primitive::<Cube>(p), Some(next_state))
     }
 }
 
@@ -1190,9 +1490,17 @@ pub trait ConvGrad: Backend {
     fn double3d(x: FloatTensor<Self>) -> FloatTensor<Self> {
         double_plain::<Self>(x)
     }
+    /// Concatenate `[B, C1, D, H, W]` and `[B, C2, D, H, W]` along axis 1.
+    fn cat3d(a: FloatTensor<Self>, b: FloatTensor<Self>) -> FloatTensor<Self> {
+        Self::float_cat(vec![a, b], 1)
+    }
 }
 
-impl ConvGrad for Cube {}
+impl ConvGrad for Cube {
+    fn cat3d(a: FloatTensor<Self>, b: FloatTensor<Self>) -> FloatTensor<Self> {
+        <Self as Algo>::cat_channels(a, b)
+    }
+}
 impl ConvGrad for Flex {}
 
 impl<B: Algo, C: CheckpointStrategy> ConvGrad for Autodiff<B, C> {
@@ -1259,6 +1567,36 @@ impl<B: Algo, C: CheckpointStrategy> ConvGrad for Autodiff<B, C> {
                 prep.finish((), out)
             }
             OpsKind::UnTracked(prep) => prep.finish(B::double(x.into_primitive())),
+        }
+    }
+
+    fn cat3d(a: FloatTensor<Self>, b: FloatTensor<Self>) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct Cat3d;
+
+        impl<B: Algo> Backward<B, 2> for Cat3d {
+            type State = usize;
+
+            fn backward(self, ops: Ops<Self::State, 2>, grads: &mut Gradients, _checkpointer: &mut Checkpointer) {
+                let [node_a, node_b] = ops.parents;
+                let grad = grads.consume::<B>(&ops.node);
+                let (ga, gb) = B::split_channels(grad, ops.state);
+                if let Some(node) = node_a {
+                    grads.register::<B>(node.id, ga);
+                }
+                if let Some(node) = node_b {
+                    grads.register::<B>(node.id, gb);
+                }
+            }
+        }
+
+        let c1 = a.shape().dims::<5>()[1];
+        match Cat3d.prepare::<C>([a.node(), b.node()]).compute_bound().stateful() {
+            OpsKind::Tracked(prep) => {
+                let out = B::cat_channels(a.primitive().clone(), b.primitive().clone());
+                prep.finish(c1, out)
+            }
+            OpsKind::UnTracked(prep) => prep.finish(B::cat_channels(a.into_primitive(), b.into_primitive())),
         }
     }
 }
@@ -1558,13 +1896,64 @@ pub fn double(x: Tensor<5>) -> Tensor<5> {
     Tensor::from_dispatch(<Dispatch as ConvGrad>::double3d(x.into_dispatch()))
 }
 
+/// Concatenate `[B, C1, D, H, W]` and `[B, C2, D, H, W]` along axis 1,
+/// keeping channels-last memory order when fused kernels are active.
+pub fn cat_channels(a: Tensor<5>, b: Tensor<5>) -> Tensor<5> {
+    if plain() || !fused() {
+        return Tensor::cat(vec![a, b], 1);
+    }
+    Tensor::from_dispatch(<Dispatch as ConvGrad>::cat3d(a.into_dispatch(), b.into_dispatch()))
+}
+
+#[derive(Clone)]
+struct FusedAdam {
+    fallback: Adam,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+}
+
+impl Optimizer for FusedAdam {
+    type State<const D: usize> = AdamState<D>;
+
+    fn step<const D: usize>(
+        &self,
+        lr: LearningRate,
+        tensor: Tensor<D>,
+        grad: Tensor<D>,
+        state: Option<Self::State<D>>,
+    ) -> (Tensor<D>, Option<Self::State<D>>) {
+        #[cfg(not(feature = "train-fusion"))]
+        if !plain() && fused() && kernels_enabled() && tensor.dtype() == burn::tensor::DType::F32 && tensor.device() != Device::flex() {
+            return cube::adam_step(lr, self.beta1, self.beta2, self.eps, tensor, grad, state);
+        }
+        self.fallback.step(lr, tensor, grad, state)
+    }
+
+    fn to_device<const D: usize>(state: Self::State<D>, device: &Device) -> Self::State<D> {
+        <Adam as Optimizer>::to_device(state, device)
+    }
+}
+
+/// Adam optimizer (`AdamConfig::new()`) using a single in-place CubeCL kernel
+/// per parameter when custom kernels and fusion are enabled.
+pub fn adam() -> ModuleOptimizer {
+    let cfg = AdamConfig::new();
+    ModuleOptimizer::from(FusedAdam {
+        fallback: cfg.build(),
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-5,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use burn::backend::ops::ModuleOps;
     use burn::nn::conv::Conv3dConfig;
     use burn::nn::PaddingConfig3d;
-    use burn::tensor::{Device, Distribution};
+    use burn::optim::GradientsParams;
 
     fn close(what: &str, a: &[f32], b: &[f32]) {
         assert_eq!(a.len(), b.len(), "{what}");
@@ -1739,9 +2128,52 @@ mod tests {
 
             let bshape = Shape::new([dims[1], 1, 1, 1]);
             let want_bgrad = Tensor::<4>::from_primitive::<Flex>(bias_grad_plain::<Flex>(flat(&g), bshape.clone())).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
-            let got_bgrad_cl = Tensor::<4>::from_primitive::<Cube>(<Cube as Algo>::bias_grad(raw_ndhwc(&g), bshape)).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+            let got_bgrad_cl = Tensor::<4>::from_primitive::<Cube>(<Cube as Algo>::bias_grad(raw_ndhwc(&g), bshape.clone())).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
             close(&format!("bias_grad ndhwc {dims:?}"), &want_bgrad, &got_bgrad_cl);
+            if dims[1] == 1 {
+                let got_bgrad_c1 = Tensor::<4>::from_primitive::<Cube>(<Cube as Algo>::bias_grad(raw(&g), bshape)).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+                close(&format!("bias_grad c1 {dims:?}"), &want_bgrad, &got_bgrad_c1);
+            }
+
+            let y = Tensor::<5>::random(dims, normal, &flex);
+            let want_cat = read(Tensor::cat(vec![x.clone(), y.clone()], 1));
+            let got_cat = back(<Cube as Algo>::cat_channels(raw_ndhwc(&x), raw_ndhwc(&y)));
+            close(&format!("cat_channels ndhwc {dims:?}"), &want_cat, &got_cat);
+            if dims[1] > 1 {
+                let gcat = Tensor::<5>::random([dims[0], 2 * dims[1], dims[2], dims[3], dims[4]], normal, &flex);
+                let (wa, wb) = split_channels_plain::<Flex>(flat(&gcat), dims[1]);
+                let (ga, gb) = <Cube as Algo>::split_channels(raw_ndhwc(&gcat), dims[1]);
+                close(&format!("split_channels a {dims:?}"), &from_flex(wa), &back(ga));
+                close(&format!("split_channels b {dims:?}"), &from_flex(wb), &back(gb));
+            }
         }
+
+        // Fused single-kernel Adam matches stock Burn Adam over multiple steps (including permuted wgrad).
+        let ad = cube.clone().autodiff();
+        ad.seed(42);
+        let c_ref = Conv3dConfig::new([4, 8], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(&ad);
+        let (mut c_stock, mut c_fused) = (c_ref.clone(), c_ref);
+        let mut opt_stock = AdamConfig::new().init();
+        let mut opt_fused = adam();
+        for step in 0..4 {
+            let x_in = Tensor::<5>::random([2, 4, 5, 6, 7], normal, &cube);
+            let target = Tensor::<5>::random([2, 8, 5, 6, 7], normal, &cube);
+            let lr = 1e-3 * (step + 1) as f64;
+            set_stock(true);
+            let d1 = conv3d_act(&c_stock, x_in.clone().autodiff(), 0.1) - target.clone().autodiff();
+            let g1 = GradientsParams::from_grads((d1.clone() * d1).mean().backward(), &c_stock);
+            c_stock = opt_stock.step(lr, c_stock, g1);
+
+            set_stock(false);
+            set_fused(true);
+            let d2 = conv3d_act(&c_fused, x_in.autodiff(), 0.1) - target.autodiff();
+            let g2 = GradientsParams::from_grads((d2.clone() * d2).mean().backward(), &c_fused);
+            c_fused = opt_fused.step(lr, c_fused, g2);
+        }
+        close("fused adam weight", &read(c_stock.weight.val().inner()), &read(c_fused.weight.val().inner()));
+        let b_stock = c_stock.bias.unwrap().val().inner().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let b_fused = c_fused.bias.unwrap().val().inner().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        close("fused adam bias", &b_stock, &b_fused);
 
         // Step-0 zero-gradient regression: tuning when incoming `grad` is all zeros must still reject a wrong form.
         forget();

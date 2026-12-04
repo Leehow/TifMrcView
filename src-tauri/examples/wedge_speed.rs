@@ -16,10 +16,10 @@
 //! TMV_SPEED_STEPS 100, TMV_SPEED_COUNT 120, TMV_SPEED_EQUI 0 (2: the
 //! ICECREAM-style steps instead), TMV_SPEED_ONLY host|card|network.
 use anyhow::Result;
-use burn::optim::{AdamConfig, GradientsParams};
+use burn::optim::GradientsParams;
 use burn::tensor::{Tensor, TensorData};
 use std::time::Instant;
-use tifmrcview_lib::wedge;
+use tifmrcview_lib::{conv_grad, wedge};
 
 fn env<T: std::str::FromStr>(key: &str, default: T) -> T {
     std::env::var(key).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
@@ -76,7 +76,7 @@ fn main() -> Result<()> {
     if only.is_empty() || only == "network" {
         let ad = dev.clone().autodiff();
         let mut net = wedge::Net::new(base, levels, &ad);
-        let mut opt = AdamConfig::new().init();
+        let mut opt = conv_grad::adam();
         let n3 = cube * cube * cube;
         let mut cubes = |k: f32| Tensor::<5>::from_data(TensorData::new((0..batch * n3).map(|i| wave(i) * k + noise()).collect::<Vec<f32>>(), [batch, 1, cube, cube, cube]), &ad);
         let (x, t) = (cubes(1.0), cubes(0.9));
