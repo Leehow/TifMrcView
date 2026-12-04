@@ -25,7 +25,7 @@
 //!                    recorded as mode TMV_D1_SCORE_NAME (default external);
 //!                    TMV_D1_MODE=none skips the training
 //!   TMV_D1_MAP 0     side of the boxes of the check by place (rounded down
-//!                    to a power of two; 0: none)
+//!                    to a power of two)
 //!                    (`wedge::trust_map`; 0: off): map_median, and per class
 //!                    of phantom_shapes <class>_map
 //!   TMV_D1_HOLD      "LO,HI": tilts in that range (degrees) are left out of
