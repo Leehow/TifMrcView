@@ -244,6 +244,103 @@ pub struct AutoResult {
     pub ms: f64,
 }
 
+/// What a tilt series' processing found, in two forms: `summary`, a few
+/// lines for a person, and `views`, every number per section for an agent
+/// (angle, refined tilt, alignment residual, shift, rotation,
+/// magnification, correlation, whether and why it was left out, defocus,
+/// astigmatism, CTF fit resolution and score, dose, drift, dark fraction),
+/// plus `series` (axis, patch layout, mean residual, CTF gradient, counts).
+pub fn report(d: &Dataset) -> serde_json::Value {
+    use serde_json::json;
+    let n = d.angles.len();
+    let a = d.alignment.as_ref();
+    let check = |z: usize| d.checks.iter().find(|c| c.z == z);
+    let ctf = |z: usize| d.ctf.as_ref().and_then(|c| c.tilts.iter().find(|t| t.z == z));
+    let mut views = Vec::with_capacity(n);
+    let mut left = vec![];
+    for z in 0..n {
+        let v = a.and_then(|a| a.views.iter().find(|v| v.file_index == z));
+        let c = check(z);
+        let t = ctf(z);
+        let excluded = v.map_or_else(|| c.is_some_and(|c| c.bad.is_some()), |v| v.excluded);
+        let why = match d.picks.get(&z) {
+            Some(false) => Some("用户去掉".to_string()),
+            _ => c.and_then(|c| c.bad.clone()),
+        };
+        if excluded {
+            left.push(format!("{:+.0}°{}", d.angles[z], why.as_ref().map_or(String::new(), |w| format!("（{w}）"))));
+        }
+        views.push(json!({
+            "z": z,
+            "angle": d.angles[z],
+            "tilt": v.map(|v| v.refined()),
+            "residual": v.map(|v| v.residual),
+            "shift": v.map(|v| v.shift),
+            "rotation": v.map(|v| v.rotation),
+            "mag": v.map(|v| v.mag),
+            "cc": v.map(|v| v.cc),
+            "contours": v.map(|v| v.contours),
+            "flagged": v.map(|v| v.flagged),
+            "excluded": excluded,
+            "why": why,
+            "userPick": d.picks.get(&z),
+            "defocusUm": t.map(|t| 0.5 * (t.df1 + t.df2) / 1e4),
+            "astigmatismUm": t.map(|t| (t.df1 - t.df2).abs() / 1e4),
+            "astigmatismAngle": t.map(|t| t.angle),
+            "ctfFitA": t.map(|t| t.fit_res),
+            "ctfScore": t.map(|t| t.score),
+            "ctfEstimated": t.map(|t| t.estimated),
+            "dose": c.and_then(|c| c.dose).or_else(|| d.doses.get(z).copied().flatten()),
+            "driftA": c.and_then(|c| c.drift_a),
+            "dark": c.map(|c| c.dark),
+        }));
+    }
+    let median = |mut x: Vec<f64>| -> Option<f64> {
+        x.retain(|v| v.is_finite());
+        x.sort_by(f64::total_cmp);
+        (!x.is_empty()).then(|| x[x.len() / 2])
+    };
+    let used: Vec<usize> = (0..n).filter(|z| !views[*z]["excluded"].as_bool().unwrap_or(false)).collect();
+    let df = median(d.ctf.as_ref().map_or(vec![], |c| c.tilts.iter().filter(|t| used.contains(&t.z)).map(|t| 0.5 * (t.df1 + t.df2) / 1e4).collect()));
+    let fit = median(d.ctf.as_ref().map_or(vec![], |c| c.tilts.iter().filter(|t| used.contains(&t.z) && !t.estimated).map(|t| t.fit_res).collect()));
+    let mut summary = vec![];
+    if let Some(a) = a {
+        summary.push(format!("对齐：平均残差 {:.2} px（{}），倾转轴 {:.1}°，跟踪 {}×{} 块、每块 {} px", a.residual, a.quality, a.axis, a.patch.nx, a.patch.ny, a.patch.size));
+    } else {
+        summary.push("还没有对齐".to_string());
+    }
+    summary.push(if left.is_empty() { format!("{n} 张全部用上") } else { format!("用了 {}/{n} 张；去掉 {}", used.len(), left.join("、")) });
+    match (df, fit) {
+        (Some(df), Some(fit)) => summary.push(format!("离焦中位 {df:.2} µm，CTF 拟合到约 {fit:.1} Å")),
+        (Some(df), None) => summary.push(format!("离焦中位 {df:.2} µm")),
+        _ => summary.push("还没有测 CTF".to_string()),
+    }
+    if let Some(v) = &d.verdict {
+        let what = if !v.usable { "不能用" } else if v.attention { "能用，但要看一眼" } else { "能用" };
+        summary.push(format!("整体：{what}{}", v.reason.as_ref().map_or(String::new(), |r| format!("（{r}）"))));
+    }
+    json!({
+        "summary": summary,
+        "series": {
+            "sections": n,
+            "used": used.len(),
+            "axis": a.map(|a| a.axis),
+            "patch": a.map(|a| a.patch),
+            "residual": a.map(|a| a.residual),
+            "alignBin": a.map(|a| a.bin),
+            "tiltOffset": a.map(|a| a.tilt_offset),
+            "ctfGradient": d.ctf.as_ref().map(|c| c.gradient),
+            "defocusUm": df,
+            "ctfFitA": fit,
+            "pixelA": d.optics.pixel_a,
+            "fineAligned": d.fine_aligned,
+            "take": d.take,
+            "verdict": d.verdict,
+        },
+        "views": views,
+    })
+}
+
 /// Processed display volumes are not independent halves. Use the original
 /// reconstruction's observations when available, without relabelling them
 /// as halves of the processed image.

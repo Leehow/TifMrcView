@@ -698,6 +698,154 @@ fn tune_opts(o: &Opts) -> Result<crate::tomo::auto::Tune> {
     })
 }
 
+/// Deep-merges `over` onto `base` (objects key by key; anything else replaces).
+fn merged(mut base: Value, over: &Value) -> Value {
+    match (&mut base, over) {
+        (Value::Object(b), Value::Object(o)) => {
+            for (k, v) in o {
+                let next = merged(b.remove(k).unwrap_or(Value::Null), v);
+                b.insert(k.clone(), next);
+            }
+            base
+        }
+        _ => over.clone(),
+    }
+}
+
+/// The request each step of `tmv tomo --step` takes when nothing is given:
+/// the same settings the window's step-by-step tools (「高级设置」) start
+/// from. `--req` changes any of them.
+fn step_defaults(step: &str, d: &crate::tomo::dataset::Dataset) -> Result<Value> {
+    let px = d.optics.pixel_a.unwrap_or(1.0);
+    let ctf = crate::ctf::Params {
+        voltage_kv: d.optics.kv,
+        cs_mm: d.optics.cs_mm,
+        amp_contrast: d.optics.amplitude,
+        pixel_a: px,
+        res_low_a: 30.0,
+        res_high_a: (2.5 * px).max(5.0),
+        df_min_a: 5000.0,
+        df_max_a: 80000.0,
+        max_astig_a: 2000.0,
+        phase: false,
+        backend: None,
+    };
+    Ok(match step {
+        "report" => json!({}),
+        "align" => json!({"token": 0, "angles": d.angles, "start": null, "step": null, "axis": d.axis_hint, "bin": 0, "sweep": true, "patch": null, "excluded": crate::tomo::triage::excluded(d), "groups": null, "previous": null}),
+        "ctf" => json!({"n": 512, "params": ctf}),
+        "reconstruct" => {
+            let params = crate::tomo::recon::Params { method: crate::tomo::recon::Method::Sart, iterations: 3, lambda: 0.5, thickness: 300, ..Default::default() };
+            json!({"bin": 4, "params": params, "halves": d.even.is_some() && d.odd.is_some(), "phaseFlip": d.ctf.is_some(), "ctf3d": false, "label": null})
+        }
+        "denoise" => json!({"source": null, "steps": 1000}),
+        "wedge" => json!({"source": null, "cfg": null, "single": false, "budgetS": null, "_cfgExample": crate::wedge::TrainConfig::default()}),
+        "export" => json!({"format": "relion5", "dir": null, "bin": 1}),
+        "pick" => json!({"z": null, "keep": null}),
+        "take" => json!({"take": null}),
+        s => bail!("--step {s}: use report, align, ctf, reconstruct, denoise, wedge, export, pick or take (--step help lists each one's settings)"),
+    })
+}
+
+const STEPS: [&str; 9] = ["report", "align", "ctf", "reconstruct", "denoise", "wedge", "export", "pick", "take"];
+
+/// `tmv tomo <stack> --step NAME [--req JSON | --req-file F]`: one step of a
+/// tilt series' processing, as the window's step-by-step tools run it, with
+/// every setting open (`--step help` lists them with their starting values).
+/// The answer has the step's own result and the series' `report` after it.
+fn tomo_step(o: &Opts, stack: &str, step: &str) -> Result<Value> {
+    use crate::tomo::{dataset::Dataset, pipeline};
+    let img = pipeline::open(stack)?;
+    let info = img.info();
+    let px = require_pixel("tomo", stack, &img, o.number("pixel")?)?;
+    let mut d = Dataset::open(&info.path, info.size_z, Some(px))?;
+    if d.optics.pixel_a.is_none() {
+        d.optics.pixel_a = Some(px);
+    }
+    if step == "help" {
+        let mut all = serde_json::Map::new();
+        for s in STEPS {
+            all.insert(s.into(), step_defaults(s, &d)?);
+        }
+        return Ok(json!({"ok": true, "steps": all, "note": "tmv tomo STACK --step NAME --req '{…}' changes any of these (objects are merged key by key). report runs nothing."}));
+    }
+    let given: Value = match (o.get("req"), o.get("req-file")) {
+        (Some(j), _) => serde_json::from_str(j).with_context(|| "--req: not JSON")?,
+        (None, Some(f)) => serde_json::from_slice(&std::fs::read(f).with_context(|| format!("--req-file {f}"))?).with_context(|| format!("--req-file {f}: not JSON"))?,
+        _ => json!({}),
+    };
+    let req = merged(step_defaults(step, &d)?, &given);
+    let progress = Progress::new();
+    let report = |s: &str, i: usize, n: usize| progress.report(s, i, n);
+    let bad = |e: serde_json::Error| anyhow!("--req for {step}: {e} (tmv tomo STACK --step help shows the settings)");
+    let result: Value = match step {
+        "report" => Value::Null,
+        "align" => {
+            let r: crate::tomo::AlignReq = serde_json::from_value(req).map_err(bad)?;
+            let a = crate::tomo::align(&img, &r, &|i, n| report("倾转对齐", i, n))?;
+            let mut angles = vec![0.0; a.views.len()];
+            for v in &a.views {
+                angles[v.file_index] = v.angle;
+            }
+            d.angles = angles;
+            d.alignment = Some(a);
+            d.aligned = None;
+            d.fine_aligned = None;
+            d.save()?;
+            json!({"residual": d.alignment.as_ref().map(|a| a.residual)})
+        }
+        "ctf" => {
+            let n = req["n"].as_u64().unwrap_or(512) as usize;
+            let p: crate::ctf::Params = serde_json::from_value(req["params"].clone()).map_err(bad)?;
+            serde_json::to_value(pipeline::ctf(&mut d, &p, n, &report)?)?
+        }
+        "reconstruct" => {
+            let r: pipeline::ReconStep = serde_json::from_value(req).map_err(bad)?;
+            serde_json::to_value(pipeline::reconstruct(&mut d, &r, &report)?)?
+        }
+        "denoise" | "wedge" => {
+            let (dev, backend) = device();
+            let made = if step == "denoise" {
+                let r: pipeline::DenoiseStep = serde_json::from_value(req).map_err(bad)?;
+                crate::ctf_gpu::guarded(|| pipeline::denoise(dev, &mut d, &r, &report))??
+            } else {
+                let mut req = req;
+                if let Value::Object(m) = &mut req {
+                    m.remove("_cfgExample");
+                }
+                let r: pipeline::WedgeStep = serde_json::from_value(req).map_err(bad)?;
+                crate::ctf_gpu::guarded(|| pipeline::wedge(dev, &mut d, &r, &report))??
+            };
+            let mut v = serde_json::to_value(made)?;
+            v["backend"] = json!(backend);
+            v
+        }
+        "export" => {
+            let format = req["format"].as_str().unwrap_or("relion5").to_string();
+            let dir = match req["dir"].as_str() {
+                Some(d) => d.to_string(),
+                None => crate::project_dirs::dir_for(&d.stack, crate::project_dirs::STA).to_string_lossy().into_owned(),
+            };
+            std::fs::create_dir_all(&dir)?;
+            let bin = req["bin"].as_u64().unwrap_or(1) as usize;
+            json!({"files": crate::tomo::export::run(&d, &format, &dir, bin, &|i, n| report("导出", i, n))?})
+        }
+        "pick" => {
+            let z = req["z"].as_u64().context("--req for pick: give {\"z\": section, \"keep\": true|false|null}")? as usize;
+            d = crate::tomo::session::pick(stack, z, req["keep"].as_bool())?;
+            Value::Null
+        }
+        "take" => {
+            d = crate::tomo::session::take(stack, req["take"].as_bool())?;
+            Value::Null
+        }
+        _ => unreachable!(),
+    };
+    progress.done();
+    let d = Dataset::open(&info.path, info.size_z, Some(px)).unwrap_or(d);
+    Ok(json!({"ok": true, "step": step, "result": result, "report": crate::tomo::auto::report(&d), "dataset": crate::tomo::dataset::path_for(&d.stack)}))
+}
+
 /// `tmv tomo`: motion correction (from an mdoc), then the one-click
 /// reconstruction of `tomo::auto` for the chosen purpose.
 fn tomo(o: &Opts) -> Result<Value> {
@@ -718,6 +866,12 @@ fn tomo(o: &Opts) -> Result<Value> {
     let tune = tune_opts(o)?;
     let progress = Progress::new();
     let report = |s: &str, i: usize, n: usize| progress.report(s, i, n);
+    if let Some(step) = o.get("step") {
+        if Path::new(input).is_dir() || ext(input) == "mdoc" {
+            bail!("--step works on one tilt-series stack (.mrc/.st/.tif), not a folder or .mdoc: run tmv tomo on the .mdoc once to make the stack");
+        }
+        return tomo_step(o, input, step);
+    }
     if !tune.is_empty() && Path::new(input).is_dir() {
         bail!("settings such as --patch or --thickness are for one tilt series: give its stack or .mdoc, not a folder");
     }
@@ -781,6 +935,7 @@ fn tomo(o: &Opts) -> Result<Value> {
     }
     v["backend"] = json!(backend);
     v["dataset"] = json!(crate::tomo::dataset::path_for(&d.stack));
+    v["report"] = crate::tomo::auto::report(&d);
     if !motion.is_null() {
         v["motion"] = motion;
     }
