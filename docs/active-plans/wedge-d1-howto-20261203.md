@@ -298,3 +298,106 @@ TS_01，用 −58°…+39° 重构，留出 42°…62° 共 7 张，投影 FRC 0
 5. 任何报错原文、任何偏离本文命令的地方。
 
 结果放到 `/mnt/project-files/denoise-compare/d1-results/`（jsonl、txt、PNG；MRC 太大就不放，写明在 leehowpc 上的路径）。
+
+---
+
+## 7. 产品路径实测（12 月 4 日加）
+
+D1 之后产品路径改了（本分支最新提交，报告里写提交号）：
+
+- `tomo::pipeline::wedge` 的两半训练从"halves 2/3 + ICECREAM 式 1/3"换成 D1 的模式 a：**每一步在线回填**（冻结的网络先填每个子块自己的楔，补噪声到数据的水平，旋转、再切楔，分区损失 + ω）。实现是 `wedge.rs` 的 `TrainConfig::refill`，数据集里记的 `method` 是 `halves-refill`。没有用户参数。
+- **留出倾转验证**（每个断层图自带的可信度）：训练的前 30% 步（`wedge::CHECK_PART`）用**去掉两端最高倾转**（≥30 张视图时每端 2 张，否则每端 1 张）重构的两个半断层图训练，把这时的网络用到这两个半断层图上，沿留出的视图投影，和留出的视图本身算 FRC（偶结果对奇视图、奇结果对偶视图，`quality::score_halves`，0.05–0.25 周期/像素）；之后同一个网络接着用完整的半断层图训练到底。代价是两次额外的重构 + 两次整体推理，不需要第二次训练。量到的是"只训了 30%、楔还宽了几度"的网络，所以是结果的**下界**，不能直接和 D0 的 0.799 比（留出的角度、训练量都不同）；和 D0 可比的数用 7.3。
+  结果记在数据集 JSON 里 wedge 断层图的 `trust` 字段，界面和 `tmv tomo` 的 `done` 里显示一行"留出倾转验证 FRC x.xx（SART y.yy）"。按位置的置信图**还没有做**（`trust.confidenceMap` 为 null）。沿 Y 做过倾斜展平的断层图（`zOffset` 为 null）目前**不做验证**，`trust.reason` 会写明。
+- wedge 的输出不再做 Wiener 反卷积。`restore_low`（最低频取自数据）由验证决定：还原后在留出视图上不变差才用；`TMV_WEDGE_RESTORE_LOW=0|1` 强制关/开。
+- 没有 GPU 时 wedge 步不训练，直接说明需要 GPU（或 SSH）。`TMV_WEDGE_ALLOW_CPU=1` 只给没有显卡时试跑用。
+- 预算（`pipeline::halves_config`，按显存）：≥20 GB：cube 64、4200 步、batch 6；11–20 GB（5080）：cube 64、4200 步、batch 4；更小：cube 48、6000 步；Mac：cube 48、3000 步。5080 的估算：网络 cube 48 约 0.15 s/步，回填多一次无梯度前向约 0.2 s，cube 64 约 0.47 s/步，4200 步约 33 分钟，加上两次重构、验证、两遍整体推理，目标 ≤ 45 分钟。**这些全是估算，没有在 GPU 上跑过**，7.2 要量的第一件事就是它。
+
+### 7.1 编译
+
+```bash
+cd ~/tmv-d1 && git pull && git log --oneline -3
+cd src-tauri
+# tmv 命令行（feature cli = pro，但和上面的 --features pro 不是同一组，库会重新编译一遍，约 10–20 分钟）
+cargo build --release --no-default-features --features cli --bin tmv
+cargo build --release --no-default-features --features pro --example wedge_holdout --example wedge_prepare
+T=~/tmv-d1/src-tauri/target/release/tmv; B=~/tmv-d1/src-tauri/target/release/examples
+$T info        # 必须显示 CUDA 和 5080；显示 CPU 就停
+mkdir -p ~/d1-out/product
+```
+
+### 7.2 完整的 `tmv tomo`（TS_01 和 Nav24 各一次）
+
+在项目的**副本**上跑，不要动 `/home/box/denoise-compare/` 里已有的结果（D0 的对照都在那里）：
+
+```bash
+for NAME in ts01 nav24; do
+  J=<这个序列的 .tomo.json，见第 3 节>
+  PROJ=$(dirname "$(dirname "$J")")           # 项目目录（2_tomograms 的上一级）
+  du -sh "$PROJ"; df -h ~                      # 空间不够就只复制 1_motion（叠层和奇偶半叠层）和 2_tomograms 里的 .tomo.json
+  cp -r "$PROJ" ~/d1-out/product/$NAME
+  STACK=$(jq -r .stack "$J" | sed "s#^$PROJ#$HOME/d1-out/product/$NAME#")
+  nvidia-smi --query-gpu=memory.used --format=csv -l 5 > ~/d1-out/product/$NAME-mem.csv & MON=$!
+  ( time $T tomo "$STACK" ) 2>&1 | tee ~/d1-out/product/$NAME-run.txt
+  kill $MON
+  D=$(find ~/d1-out/product/$NAME -name '*.tomo.json')
+  jq '.tomograms[] | select(.kind=="wedge") | {path, method, bin, thickness, trust}' "$D" | tee ~/d1-out/product/$NAME-trust.json
+done
+```
+
+（项目搬过位置时数据集会自己改写路径。副本里已有对齐，`tmv tomo` 会沿用，重构、wedge 重新做。输出里 `note` 说"skipped / needs a GPU"就是没跑成，停下查。）
+
+每个序列报：
+
+1. 总时间；wedge 步的时间（进度行里"缺失楔补偿：验证用的…半"开始到"应用"结束）；其中训练的秒/步；显存峰值（`*-mem.csv` 的最大值）。**超过 45 分钟要写明超在哪一段**（两次验证重构 / 训练 / 推理）。
+2. `trust` 原文：`line`、`frc ± frcSe`、`baseFrc`、`gain ± gainSe`、`passed`、`heldTilts`、`perView`、`usedFrc` / `usedBaseFrc`、`lowFrc` / `lowFrcRestored` / `restoredLow`、`steps`。`checked` 为 false 时报 `reason`。
+3. 输出的 `*_wedge.mrc` 中间的 XZ 切片（和同一位置的重构并排），以及用测量脚本（5.0 节那个）量的 VLP 环闭合度（TS_01）。
+4. 和旧产品结果（`/home/box/denoise-compare/` 里原来的 `*_wedge*.mrc`，带反卷积）并排看一眼：对比度、有没有变糊、有没有 Z 向拉长。
+
+`restore_low` 开/关（TS_01 上做；同一个种子，训练相同，只差最后一步）：
+
+```bash
+for R in 0 1; do
+  ( time TMV_WEDGE_RESTORE_LOW=$R $T tomo "$STACK" ) 2>&1 | tee ~/d1-out/product/ts01-low$R.txt
+  W=$(jq -r '[.tomograms[] | select(.kind=="wedge")] | last | .path' "$D")
+  cp "$W" ~/d1-out/product/ts01_wedge_low$R.mrc      # 同名输出会被下一次覆盖，先存走
+done
+```
+
+两个体各量一次环闭合度，并排看 XZ 和 XY 的大尺度明暗（`restore_low` 是为了保住冰厚/大尺度对比度的）。对 `trust.restoredLow`（程序自己的决定）是否和你量到的一致下个结论。
+
+### 7.3 和 D0 可比的数（TS_01，留出 42°…62°）
+
+`wedge_holdout` 加了产品配置（`HOLDOUT_PRODUCT=1`：用 `pipeline::halves_config` 按这张卡选的配置训练，位置参数 STEPS、CUBE 不起作用；两半是保留视图隔一张取一张，和 D0 表里"我们现在的产品路径 0.709"那一行的做法相同）：
+
+```bash
+P=~/d1-out/ts01-prep      # 第 3 节 wedge_prepare 的输出
+for R in 0 1; do
+  mkdir -p ~/d1-out/product/ts01-hold-low$R
+  HOLDOUT_PRODUCT=1 TMV_WEDGE_RESTORE_LOW=$R $B/wedge_holdout $P/aligned.mrc $P/tilts.tlt 42 62 <thickness> 0 0 ~/d1-out/product/ts01-hold-low$R \
+    | tee ~/d1-out/product/ts01-hold-low$R.txt
+done
+```
+
+- 先核对 `WBP` 一行的宽带均值落在 0.362 ± 0.038 附近（保留的倾转要和 D0 一样是 −58°…+39°，见 5.0）。
+- `product (refill)` 一行最后的 `(0.05, 0.25): 均值±标准误` 就是留出倾转 FRC；`product__refill_.mrc` 用测量脚本量环闭合度；实测视图 FRC 用同一个脚本（或 4.3 的 `used_frc`）。
+- 偶/奇帧两半的版本就是 4.3 的模式 a（`TMV_D1_MODE=a`，把 `TMV_D1_CUBE=64 TMV_D1_STEPS=4200 TMV_D1_COUNT=240` 设成产品配置再跑一个种子），两个数都报。
+- Nav24：同样先 `wedge_prepare`，留出范围取它倾转范围高端约 20° 的一段（写明取了哪几张），没有 IsoNet2 的对照，只和同一次运行的 WBP 行比。
+
+填这张表：
+
+| TS_01 留出 42°…62° | 留出倾转 FRC | 环闭合度 | 实测视图 FRC | 5080 上的时间 |
+|---|---|---|---|---|
+| WBP（D0） | 0.362 ± 0.038 | 0.67 | 0.946 | |
+| 旧产品路径（D0） | 0.709 ± 0.033 | 0.55 | 约 0.85 | |
+| IsoNet2 n2n（D0） | 0.799 ± 0.025 | 0.79 | 约 0.85 | |
+| 新产品路径，`restore_low` 关 | | | | |
+| 新产品路径，`restore_low` 开 | | | | |
+| D1 模式 a，产品配置，偶/奇帧两半 | | | | |
+
+### 7.4 判定
+
+- 目标线不变：留出倾转 FRC ≥ 0.799 且环闭合度 ≥ 0.79，实测视图 FRC ≥ 0.85，整步 ≤ 45 分钟。差多少照实写；差在 1–2 倍标准误内写"未定"。
+- `restore_low`：开的那一行留出倾转 FRC 不低于关的一行减一个标准误、环闭合度不变差，才算"不伤害"；否则建议默认关，并报程序自己的 `restoredLow` 判断对不对。
+- 7.2 的 `trust.frc` 应当明显高于 `trust.baseFrc`（`passed` 为 true），并且**低于或接近** 7.3 的数（它是下界）。如果 `trust.frc` 反而高出很多，或者 `passed` 为 false 而 7.3 明显优于 WBP，说明验证方案本身有问题，原样报上来。
+- 显存：11–20 GB 一档在 5080 上若超过 14 GB 或报显存不足，报峰值，不要自己改配置。
+- 其他后端（Metal、Vulkan）这次不测；训练步只用了普通的张量运算（矩阵乘、轴置换、镜像、cat），和 4.1 冒烟里的模式 a 是同一套。

@@ -40,9 +40,10 @@
       : t.halves
         ? "Noise2Noise：用这次重构的奇偶两半断层互为训练目标（信号相同、噪声独立），两半都去噪后取平均。"
         : "这个断层没有奇偶两半（运动校正时写出奇偶帧并在④勾选重构两半即可），改用相邻切片互为训练目标。";
-    $("pp-wedge-note").textContent = t?.halves
-      ? "有奇偶两半：补楔同时去噪，不需要另做 Noise2Noise。"
-      : "";
+    // A filled tomogram says how far to trust it (`WedgeTrust.line`: the
+    // check on tilt views kept back); else what the step will do.
+    $("pp-wedge-note").textContent = t?.trust?.line
+      || (t?.halves ? "有奇偶两半：补楔同时去噪，不需要另做 Noise2Noise。需要 GPU（没有时可通过 SSH 在服务器上运行）。" : "");
   }
   $("pp-source").onchange = note;
 

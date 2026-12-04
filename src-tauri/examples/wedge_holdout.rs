@@ -11,6 +11,10 @@
 //! Methods: WBP, WBP + Gaussian σ1, IsoNet on the one tomogram, halves,
 //! halves then ICECREAM-style equivariance for the last third
 //! (HOLDOUT_EQUI_FROM, default 0.67), full ICECREAM with HOLDOUT_FULL_ICECREAM=1.
+//! HOLDOUT_PRODUCT=1: instead of those, the training the pipeline runs
+//! (`pipeline::halves_config`: refill, sized by this card; STEPS and CUBE
+//! are not used), with the data's lowest frequencies or without as
+//! TMV_WEDGE_RESTORE_LOW says (1 or unset: with; 0: without).
 use anyhow::{bail, Context, Result};
 use std::{path::Path, time::Instant};
 use tifmrcview_lib::{formats, image::OpenImage, tomo::{quality, recon}, wedge};
@@ -85,7 +89,24 @@ fn main() -> Result<()> {
     if let Some(seed) = seed {
         halves_cfg.seed = seed;
     }
-    if !only_warm {
+    let product = std::env::var("HOLDOUT_PRODUCT").is_ok();
+    if product {
+        let t = Instant::now();
+        let mut cfg = tifmrcview_lib::tomo::pipeline::halves_config(tifmrcview_lib::tomo::pipeline::card_mb());
+        if let Some(seed) = seed {
+            cfg.seed = seed;
+        }
+        let total = cfg.iterations * cfg.steps;
+        println!("product: cube {}, {total} steps, batch {}, {} cubes, restore_low {}", cfg.cube, cfg.batch, cfg.count, std::env::var("TMV_WEDGE_RESTORE_LOW").unwrap_or_else(|_| "1 (default without a check)".into()));
+        methods.push(("product (refill)", wedge::train_halves_and_apply(&dev, &a, &b, dims, &kept_tilts, &cfg, |p| {
+            if p.iteration <= p.iterations && (p.step % 100 == 0 || p.step == p.steps) {
+                let done = (p.iteration - 1) * p.steps + p.step;
+                println!("  step {done}/{total} loss {:.6} at {:.1} s ({:.3} s/step)", p.loss, t.elapsed().as_secs_f64(), t.elapsed().as_secs_f64() / done as f64);
+            }
+        })?));
+        println!("product (refill) in {:.0} s", t.elapsed().as_secs_f64());
+    }
+    if !only_warm && !product {
     let t1 = Instant::now();
     let single_cfg = wedge::TrainConfig { cube: 32, iterations: 3, steps: steps / 3, smooth: 1.0, ..Default::default() };
     methods.push(("IsoNet (one tomogram)", wedge::train_and_apply(&dev, &full, dims, range, &single_cfg, |_| {})?));
@@ -96,6 +117,7 @@ fn main() -> Result<()> {
     }
     // Halves first, equivariance for the last third (half the pairs per step).
     let from: f32 = std::env::var("HOLDOUT_EQUI_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0.67);
+    if !product {
     let t3 = Instant::now();
     let warm = wedge::TrainConfig { equivariant: equi_w, equi_from: from, ..halves_cfg.clone() };
     methods.push(("halves → equivariant", wedge::train_halves_and_apply(&dev, &a, &b, dims, &kept_tilts, &warm, |p| {
@@ -104,7 +126,8 @@ fn main() -> Result<()> {
         }
     })?));
     println!("halves → equivariant (from {from}, weight {equi_w}, seed {}) in {:.0} s", warm.seed, t3.elapsed().as_secs_f64());
-    if std::env::var("HOLDOUT_FULL_ICECREAM").is_ok() {
+    }
+    if !product && std::env::var("HOLDOUT_FULL_ICECREAM").is_ok() {
         let t4 = Instant::now();
         let cfg = wedge::TrainConfig { equivariant: 2.0, ..halves_cfg };
         methods.push(("ICECREAM", wedge::train_halves_and_apply(&dev, &a, &b, dims, &kept_tilts, &cfg, |_| {})?));

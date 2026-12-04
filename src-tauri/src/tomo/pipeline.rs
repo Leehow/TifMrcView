@@ -580,22 +580,28 @@ impl std::error::Error for NoGpu {}
 
 /// Even/odd halves: trained across the halves with each input's wedge
 /// refilled (`TrainConfig::refill`), on cubes where the specimen shows.
-/// The size follows the card's memory (MB; None: unknown), for about 45
-/// minutes a tomogram on a 16 GB desktop card at 0.45 s a step of cube 64
-/// (0.2 s of cube 48). A Mac's GPU takes several times as long per step and
-/// keeps the smaller training. Slower cards run the same steps, longer.
-fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
+/// No settings for the user: the size follows the card's memory (MB;
+/// None: unknown), for at most about 45 minutes a tomogram on a 16 GB
+/// desktop card (RTX 5080). The sum: a network step of cube 48 takes about
+/// 0.15 s there, the refill's extra pass (no gradients) a third more,
+/// 0.2 s; cube 64 has 2.4 times the voxels, 0.47 s; 4200 steps make 33
+/// minutes, the two extra reconstructions, the check and the two passes
+/// over the tomogram the rest. Not measured yet with this training
+/// (docs/active-plans/wedge-d1-howto-20261203.md, §7). A Mac's GPU takes
+/// several times as long per step and keeps the smaller training. Slower
+/// cards run the same steps, longer.
+pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
     let base = crate::wedge::TrainConfig { refill: true, signal: true, iterations: 3, ..Default::default() };
     match card_mb {
         _ if cfg!(target_os = "macos") => crate::wedge::TrainConfig { cube: 48, steps: 1000, ..base },
-        Some(mb) if mb >= 20_000 => crate::wedge::TrainConfig { cube: 64, steps: 1500, batch: 6, count: 240, ..base },
-        Some(mb) if mb >= 11_000 => crate::wedge::TrainConfig { cube: 64, steps: 1500, count: 240, ..base },
+        Some(mb) if mb >= 20_000 => crate::wedge::TrainConfig { cube: 64, steps: 1400, batch: 6, count: 240, ..base },
+        Some(mb) if mb >= 11_000 => crate::wedge::TrainConfig { cube: 64, steps: 1400, count: 240, ..base },
         _ => crate::wedge::TrainConfig { cube: 48, steps: 2000, count: 240, ..base },
     }
 }
 
 /// Memory of the card the training runs on, MB.
-fn card_mb() -> Option<u64> {
+pub fn card_mb() -> Option<u64> {
     let cards = crate::resources::discover();
     let mask = std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_default();
     let first = mask.split(',').next().unwrap_or("").trim().to_string();
@@ -934,11 +940,12 @@ mod wedge_acceptance {
     #[test]
     fn wedge_stage_preserves_source_grid_and_records_the_selected_method() {
         let dev = burn::tensor::Device::flex();
-        for (halves, single, method) in [(false,false,"isonet"),(true,true,"isonet"),(true,false,"icecream")] {
+        for (halves, single, method) in [(false,false,"isonet"),(true,true,"isonet"),(true,false,"icecream"),(true,false,"halves-refill")] {
             let dir = tempfile::tempdir().unwrap();
             let mut d = fixture(dir.path(), halves);
             let original = std::fs::read(&d.tomograms[0].path).unwrap();
-            let req = WedgeStep { source:None, cfg:Some(settings()), single, budget_s:None };
+            let cfg = if method == "halves-refill" { crate::wedge::TrainConfig { refill:true, equivariant:0.0, ..settings() } } else { settings() };
+            let req = WedgeStep { source:None, cfg:Some(cfg), single, budget_s:None };
             let made = wedge(&dev, &mut d, &req, &|_,_,_| {}).unwrap();
             let (values, shape, px) = load(&made.paths[0]).unwrap();
             assert_eq!(shape, [16;3]);
@@ -1005,7 +1012,7 @@ mod wedge_acceptance {
         assert!(t.line.starts_with("缺失楔补偿：留出倾转验证 FRC ") && t.line.contains("（WBP "), "{}", t.line);
         assert_eq!(made.note.as_deref(), Some(t.line.as_str()));
         // Kept with the dataset.
-        let again = Dataset::open(&d.stack, 5, None).unwrap();
+        let again = Dataset::open(&d.stack, angles.len(), None).unwrap();
         assert_eq!(again.tomograms.last().unwrap().trust.as_ref().unwrap().line, t.line);
         // Without half stacks the step still runs, and says why it made no check.
         d.even = None;
@@ -1028,10 +1035,10 @@ mod wedge_acceptance {
         assert!(d.tomograms.last().unwrap().halves.is_none());
         let (selected, paired) = super::super::auto::display_wedge_source(&d, &raw, &display);
         assert!(paired);
-        let req = WedgeStep { source:Some(selected.to_owned()),cfg:Some(settings()),single:false,budget_s:None };
-        let corrected = wedge(&dev, &mut d, &req, &|_,_,_| {}).unwrap().paths.remove(0);
-        assert_eq!(d.tomograms.last().unwrap().method, "icecream");
-        let final_path = deconvolve(&mut d, Some(&corrected), &|_,_,_| {}).unwrap().paths.remove(0);
+        let req = WedgeStep { source:Some(selected.to_owned()),cfg:Some(crate::wedge::TrainConfig { refill:true, equivariant:0.0, ..settings() }),single:false,budget_s:None };
+        // The step's result is the display tomogram: nothing deconvolved after it.
+        let final_path = wedge(&dev, &mut d, &req, &|_,_,_| {}).unwrap().paths.remove(0);
+        assert_eq!(d.tomograms.last().unwrap().method, "halves-refill");
         let (values, shape, px) = load(&final_path).unwrap();
         assert_eq!(shape, [16;3]);
         assert!((px-11.0).abs()<1e-5 && values.iter().all(|x|x.is_finite()));
