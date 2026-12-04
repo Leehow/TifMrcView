@@ -122,6 +122,12 @@ pub struct Fitted {
 /// `tomogram_a`: that of the tomograms it will be looked for in (the cube's
 /// voxel is a whole multiple of it, as the tomograms are binned).
 pub fn cube_of(map: &[f32], n: [usize; 3], voxel_a: f64, tomogram_a: f64) -> Result<Fitted> {
+    cube_fit(map, n, voxel_a, tomogram_a, None)
+}
+
+/// `cube_of`, with the cube's voxel given (`cube_a`, Å) instead of chosen
+/// from the particle's size: a start model for particles cut at that voxel.
+pub fn cube_fit(map: &[f32], n: [usize; 3], voxel_a: f64, tomogram_a: f64, cube_a: Option<f64>) -> Result<Fitted> {
     let count = n[0] * n[1] * n[2];
     if count == 0 || map.len() != count || n.iter().any(|&x| x < 8) {
         bail!("this map is too small to be a template");
@@ -201,7 +207,7 @@ pub fn cube_of(map: &[f32], n: [usize; 3], voxel_a: f64, tomogram_a: f64) -> Res
     let diameter_a = *LADDER.iter().min_by(|a, b| (*a - FILL * measured_a).abs().total_cmp(&(*b - FILL * measured_a).abs())).unwrap();
     // The voxel the tomograms are binned to for this size.
     let bin = ((diameter_a / SPAN / tomogram_a).round()).max(1.0);
-    let cube_a = bin * tomogram_a;
+    let cube_a = cube_a.unwrap_or(bin * tomogram_a);
     // Map voxels per cube voxel; smooth first when the cube is coarser.
     let step = cube_a / voxel_a;
     let source = if step > 1.0 { blur(map, n, 0.4 * step) } else { map.to_vec() };

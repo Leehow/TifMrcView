@@ -36,6 +36,11 @@ pub struct Options {
     pub custom_size_a: Option<f64>,
     #[serde(default = "default_true")]
     pub refine_2d_poses: bool,
+    /// A map to start the alignment of given or found places from (instead
+    /// of their own average at the orientations they came with): the same
+    /// start a reference-based run elsewhere gets. Low-passed by the rounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_map: Option<String>,
 }
 
 impl Default for Options {
@@ -45,6 +50,7 @@ impl Default for Options {
             max_particles: DEFAULT_MAX_PARTICLES,
             custom_size_a: None,
             refine_2d_poses: true,
+            start_map: None,
         }
     }
 }
@@ -97,6 +103,7 @@ pub fn save(out: &Path, opts: &Options) -> Result<Options> {
         max_particles: opts.max_particles,
         custom_size_a,
         refine_2d_poses: opts.refine_2d_poses,
+        start_map: opts.start_map.clone(),
     };
     std::fs::create_dir_all(out)?;
     std::fs::write(file_of(out), serde_json::to_vec_pretty(&clean)?)?;
@@ -119,7 +126,7 @@ mod tests {
     #[test]
     fn options_round_trip_and_inherit_from_parent() {
         let dir = tempfile::tempdir().unwrap();
-        let saved = save(dir.path(), &Options { symmetry: "c6".into(), max_particles: 8000, custom_size_a: Some(180.0), refine_2d_poses: true }).unwrap();
+        let saved = save(dir.path(), &Options { symmetry: "c6".into(), max_particles: 8000, custom_size_a: Some(180.0), refine_2d_poses: true, start_map: None }).unwrap();
         assert_eq!(saved.symmetry, "C6");
         let sub = dir.path().join("drawn");
         std::fs::create_dir_all(&sub).unwrap();

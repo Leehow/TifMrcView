@@ -3508,8 +3508,18 @@ pub fn run_places(
     let (template, poses, mut diameter_a) = if found.frames.is_empty() {
         (template, poses, diameter_a)
     } else {
-        let own_average = set.average(&poses, |_| true).finish();
-        settled = super::refine::settled_on(Some(dev), &set, &own_average, 1, progress, live)?;
+        // A start map given (`options.json` `startMap`): the rounds start
+        // from it instead of the places' own average.
+        let start = match super::options::load(Path::new(out_dir)).start_map {
+            Some(m) => {
+                let map = super::own_map::read(&m).with_context(|| format!("start map {m}"))?;
+                let fitted = super::own_map::cube_fit(&map.v, map.n, map.voxel_a.unwrap_or(voxel), voxel, Some(voxel))?;
+                eprintln!("sta: aligning from the start map {m} (resampled to {voxel:.2} Å), not from the places' own average");
+                fitted.cube
+            }
+            None => set.average(&poses, |_| true).finish(),
+        };
+        settled = super::refine::settled_on(Some(dev), &set, &start, 1, progress, live)?;
         // The circle is as wide as it was drawn; the masks from here on
         // follow the body that stands in the average (never wider than the
         // circle, and not less than half of it: a poor average says little).

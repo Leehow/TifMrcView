@@ -119,7 +119,9 @@ USAGE
   --only nothing is searched for and just what was circled, four or more, is
   averaged), or --template map.mrc|.em (a density map the user already
   has is the template: everything like it is found and averaged without
-  stopping, into <out>/own/). --kinds (on a folder that already holds an
+  stopping, into <out>/own/). --start-map map.mrc: the alignment of circled
+  or found places starts from this map (low-passed by the rounds) instead of
+  their own average, as a reference-based run elsewhere would. --kinds (on a folder that already holds an
   average; give the same tomograms and --out) sorts its particles into kinds
   (<out>/…/kinds/kind_N.mrc, kinds.json; JSON "kinds": [{id, count, share, map}],
   empty when the particles are all of one kind) and prints them; --kinds --keep 1,3
@@ -1363,6 +1365,15 @@ fn sta(o: &Opts) -> Result<Value> {
     }
     let mode = sta_mode(o)?;
     let out = sta_out(o, &inputs[0])?;
+    // `--start-map MAP`: the alignment of the places starts from this map
+    // (kept in the output folder's options, as the window keeps its own).
+    if let Some(m) = o.get("start-map") {
+        let path = std::path::absolute(m).with_context(|| format!("--start-map {m}"))?;
+        crate::sta::own_map::read(&path.to_string_lossy()).with_context(|| format!("--start-map {m}: cannot read this map"))?;
+        let mut opts = crate::sta::options::load(&out);
+        opts.start_map = Some(path.to_string_lossy().into_owned());
+        crate::sta::options::save(&out, &opts)?;
+    }
     let progress = Progress::new();
     let note = |n: auto_sta::Note| sta_note(&n, &progress);
 
