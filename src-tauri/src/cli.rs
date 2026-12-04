@@ -965,7 +965,12 @@ fn tomo(o: &Opts) -> Result<Value> {
         let req = crate::motion::series::SeriesReq { mdoc: input.into(), folder: None, output, params: Default::default(), drop_tilts: true, fresh: false, preview: purpose != auto::Purpose::Sta };
         let r = crate::motion::series::run(&req, &report)?;
         progress.done();
-        let Some(path) = r.path.clone() else { bail!("no movies found beside the mdoc") };
+        let Some(path) = r.path.clone() else {
+            // Say why: no movie found, or every movie failed (and how).
+            let why: Vec<String> = r.records.iter().filter_map(|x| x.skipped.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().take(3).collect();
+            if why.is_empty() { bail!("no movies found beside the mdoc") }
+            bail!("no tilt could be motion-corrected ({} of {} skipped): {}", r.records.iter().filter(|x| x.skipped.is_some()).count(), r.records.len(), why.join("; "))
+        };
         if r.angles.len() < 3 {
             bail!("fewer than 3 tilts found: cannot reconstruct");
         }
