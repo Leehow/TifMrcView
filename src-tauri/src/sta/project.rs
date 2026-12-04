@@ -3894,6 +3894,10 @@ fn from_tilts(
 }
 
 #[cfg(test)]
+#[path = "project_diag.rs"]
+mod diag;
+
+#[cfg(test)]
 mod card_tests {
     use super::*;
 
