@@ -74,18 +74,102 @@ fn color_of(l: &Labels, k: u16) -> [u8; 3] {
     l.materials.iter().find(|m| m.label == k).and_then(|m| m.color).unwrap_or(crate::label_marks::palette(k))
 }
 
-/// The PNG and what it shows: `region` [x, y, w, h] in image pixels, the
-/// scale (screen pixels per image pixel) and the grid step.
-pub fn look(img: &Arc<OpenImage>, labels: Option<&Labels>, z: usize, region: Option<[usize; 4]>, size: usize) -> Result<(Vec<u8>, Value)> {
-    let info = img.info();
-    let (w, h) = (info.width, info.height);
-    if z >= info.size_z {
-        bail!("z={z} 超出范围（0–{}）", info.size_z.saturating_sub(1));
+/// Which plane of a volume a picture shows: XY (a section, `z` fixed),
+/// XZ (`y` fixed: a side view along the depth) or YZ (`x` fixed).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Axis {
+    Xy,
+    Xz,
+    Yz,
+}
+
+impl Axis {
+    pub fn parse(s: &str) -> Result<Axis> {
+        match s.to_ascii_lowercase().as_str() {
+            "xy" | "z" => Ok(Axis::Xy),
+            "xz" | "y" => Ok(Axis::Xz),
+            "yz" | "x" => Ok(Axis::Yz),
+            _ => bail!("--axis {s}: use xy (a section, the default), xz or yz (side views)"),
+        }
     }
+    pub fn name(self) -> &'static str {
+        match self {
+            Axis::Xy => "xy",
+            Axis::Xz => "xz",
+            Axis::Yz => "yz",
+        }
+    }
+    /// The image axes along the picture's right and down directions, and the fixed one.
+    fn axes(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Axis::Xy => ("x", "y", "z"),
+            Axis::Xz => ("x", "z", "y"),
+            Axis::Yz => ("y", "z", "x"),
+        }
+    }
+    /// How many positions there are along the fixed axis of an image.
+    pub fn count(self, w: usize, h: usize, d: usize) -> usize {
+        match self {
+            Axis::Xy => d,
+            Axis::Xz => h,
+            Axis::Yz => w,
+        }
+    }
+}
+
+/// One plane cut out of the volume: values (and labels) with their size.
+struct Plane {
+    vals: Vec<f32>,
+    labels: Option<Vec<u16>>,
+    w: usize,
+    h: usize,
+}
+
+fn plane(img: &Arc<OpenImage>, labels: Option<&Labels>, axis: Axis, at: usize) -> Result<Plane> {
+    let info = img.info();
+    let (w, h, d) = (info.width, info.height, info.size_z);
+    if at >= axis.count(w, h, d) {
+        bail!("{}={at} 超出范围（0–{}）", axis.axes().2, axis.count(w, h, d).saturating_sub(1));
+    }
+    let values = crate::labels::ChannelValues { img: img.clone(), c: 0, t: 0 };
+    if axis == Axis::Xy {
+        return Ok(Plane { vals: values.slice(at)?, labels: labels.and_then(|l| l.slice(at)).map(|s| s.to_vec()), w, h });
+    }
+    let (pw, ph) = if axis == Axis::Xz { (w, d) } else { (h, d) };
+    let mut vals = Vec::with_capacity(pw * ph);
+    let mut lab = labels.map(|_| Vec::with_capacity(pw * ph));
+    for z in 0..d {
+        let s = values.slice(z)?;
+        if axis == Axis::Xz {
+            vals.extend_from_slice(&s[at * w..(at + 1) * w]);
+        } else {
+            vals.extend((0..h).map(|y| s[y * w + at]));
+        }
+        if let (Some(l), Some(out)) = (labels, lab.as_mut()) {
+            match l.slice(z) {
+                Some(ls) if axis == Axis::Xz => out.extend_from_slice(&ls[at * w..(at + 1) * w]),
+                Some(ls) => out.extend((0..h).map(|y| ls[y * w + at])),
+                None => out.extend(std::iter::repeat_n(0, pw)),
+            }
+        }
+    }
+    Ok(Plane { vals, labels: lab, w: pw, h: ph })
+}
+
+struct Drawn {
+    canvas: Canvas,
+    region: [usize; 4],
+    scale: f64,
+    step: usize,
+}
+
+/// Draws `p` (the region asked for, contrast stretched, labels, grid).
+fn draw(p: &Plane, labels: Option<&Labels>, region: Option<[usize; 4]>, size: usize) -> Drawn {
+    let (w, h) = (p.w, p.h);
     let [rx, ry, rw, rh] = region.unwrap_or([0, 0, w, h]);
     let (rx, ry) = (rx.min(w - 1), ry.min(h - 1));
     let (rw, rh) = (rw.clamp(1, w - rx), rh.clamp(1, h - ry));
-    let vals = crate::labels::ChannelValues { img: img.clone(), c: 0, t: 0 }.slice(z)?;
+    let vals = &p.vals;
     let mut s: Vec<f32> = (ry..ry + rh).flat_map(|y| vals[y * w + rx..y * w + rx + rw].iter().copied()).filter(|v| v.is_finite()).collect();
     s.sort_by(f32::total_cmp);
     let (lo, hi) = if s.is_empty() { (0.0, 1.0) } else { (s[s.len() / 100], s[(s.len() - 1) * 99 / 100]) };
@@ -104,8 +188,7 @@ pub fn look(img: &Arc<OpenImage>, labels: Option<&Labels>, z: usize, region: Opt
         }
     }
     // Label layers: a light fill and a solid outline.
-    if let Some(slice) = labels.and_then(|l| l.slice(z)) {
-        let l = labels.unwrap();
+    if let (Some(slice), Some(l)) = (p.labels.as_ref(), labels) {
         let k = |ox: usize, oy: usize| {
             let (x, y) = at(ox, oy);
             slice[y.min(h - 1) * w + x.min(w - 1)]
@@ -142,18 +225,137 @@ pub fn look(img: &Arc<OpenImage>, labels: Option<&Labels>, z: usize, region: Opt
         c.number(1, MARGIN_T + oy + 1, gy, [90, 200, 255]);
         gy += step;
     }
+    Drawn { canvas: c, region: [rx, ry, rw, rh], scale, step }
+}
+
+fn encode(c: &Canvas) -> Result<Vec<u8>> {
     let mut png = Vec::new();
-    {
-        use image::ImageEncoder;
-        let raw: Vec<u8> = c.px.iter().flatten().copied().collect();
-        image::codecs::png::PngEncoder::new(&mut png).write_image(&raw, c.w as u32, c.h as u32, image::ExtendedColorType::Rgb8)?;
+    use image::ImageEncoder;
+    let raw: Vec<u8> = c.px.iter().flatten().copied().collect();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(&raw, c.w as u32, c.h as u32, image::ExtendedColorType::Rgb8)?;
+    Ok(png)
+}
+
+/// The numbers that turn a point of one picture (or one tile of a montage)
+/// into image voxel coordinates: `x = origin + (px - offset) / scale` along
+/// each of the picture's two directions; `fixed` is the third coordinate.
+fn read_meta(axis: Axis, at: usize, d: &Drawn, tile: [usize; 2]) -> Value {
+    let (h, v, f) = axis.axes();
+    json!({
+        "axis": axis.name(), "index": at, "fixed": {f: at},
+        "region": d.region, "scale": (d.scale * 1000.0).round() / 1000.0, "gridStep": d.step,
+        "right": h, "down": v,
+        "toVoxel": {
+            h: {"origin": d.region[0], "pictureOffset": tile[0] + MARGIN_L, "scale": d.scale},
+            v: {"origin": d.region[1], "pictureOffset": tile[1] + MARGIN_T, "scale": d.scale},
+        },
+        "howToRead": format!("blue numbers are image voxels ({h} along the top, {v} down the left); a point at picture pixel (px, py) is {h} = origin + (px - pictureOffset) / scale with the numbers in toVoxel"),
+    })
+}
+
+/// The PNG and what it shows: `region` [x, y, w, h] in image pixels, the
+/// scale (screen pixels per image pixel) and the grid step. `axis`/`at`:
+/// which plane (section `z` for XY, row `y` for XZ, column `x` for YZ).
+pub fn look_axis(img: &Arc<OpenImage>, labels: Option<&Labels>, axis: Axis, at: usize, region: Option<[usize; 4]>, size: usize) -> Result<(Vec<u8>, Value)> {
+    let info = img.info();
+    let p = plane(img, labels, axis, at)?;
+    let d = draw(&p, labels, region, size);
+    let mut meta = read_meta(axis, at, &d, [0, 0]);
+    meta["z"] = json!(if axis == Axis::Xy { json!(at) } else { Value::Null });
+    meta["imageSize"] = json!([info.width, info.height, info.size_z]);
+    Ok((encode(&d.canvas)?, meta))
+}
+
+/// Section `z` (as before).
+pub fn look(img: &Arc<OpenImage>, labels: Option<&Labels>, z: usize, region: Option<[usize; 4]>, size: usize) -> Result<(Vec<u8>, Value)> {
+    look_axis(img, labels, Axis::Xy, z, region, size)
+}
+
+/// Several planes in one picture, in rows of tiles: `at` lists the planes;
+/// `size` is the width of the whole picture. Each tile has its own grid and
+/// numbers; `tiles` in the answer gives where each one is and how to read it.
+pub fn montage(img: &Arc<OpenImage>, labels: Option<&Labels>, axis: Axis, at: &[usize], region: Option<[usize; 4]>, size: usize) -> Result<(Vec<u8>, Value)> {
+    let info = img.info();
+    if at.is_empty() {
+        bail!("a montage needs at least one plane");
     }
-    let meta = json!({
-        "z": z, "region": [rx, ry, rw, rh], "scale": (scale * 1000.0).round() / 1000.0, "gridStep": step,
-        "imageSize": [w, h, info.size_z],
-        "howToRead": "blue numbers are image pixels (x along the top, y down the left); a point at picture pixel (px, py) is image x = region[0] + (px - 34) / scale, y = region[1] + (py - 16) / scale",
-    });
-    Ok((png, meta))
+    let cols = (at.len() as f64).sqrt().ceil() as usize;
+    let rows = at.len().div_ceil(cols);
+    let tile_size = (size.clamp(256, 4096) / cols).max(96);
+    let mut drawn = vec![];
+    for &a in at {
+        let p = plane(img, labels, axis, a)?;
+        drawn.push((a, draw(&p, labels, region, tile_size)));
+    }
+    let (tw, th) = drawn.iter().fold((0, 0), |m, (_, d)| (m.0.max(d.canvas.w), m.1.max(d.canvas.h)));
+    let mut c = Canvas { w: tw * cols, h: th * rows, px: vec![[0, 0, 0]; tw * cols * th * rows] };
+    let mut tiles = vec![];
+    for (i, (a, d)) in drawn.iter().enumerate() {
+        let (ox, oy) = ((i % cols) * tw, (i / cols) * th);
+        for y in 0..d.canvas.h {
+            let dst = (oy + y) * c.w + ox;
+            c.px[dst..dst + d.canvas.w].copy_from_slice(&d.canvas.px[y * d.canvas.w..(y + 1) * d.canvas.w]);
+        }
+        // The plane's number in yellow at the lower left of its tile.
+        c.number(ox + MARGIN_L + 4, oy + d.canvas.h.saturating_sub(14), *a, [255, 220, 60]);
+        let mut t = read_meta(axis, *a, d, [ox, oy]);
+        t["tileOrigin"] = json!([ox, oy]);
+        tiles.push(t);
+    }
+    let meta = json!({"axis": axis.name(), "montage": true, "columns": cols, "tiles": tiles, "imageSize": [info.width, info.height, info.size_z],
+        "howToRead": "each tile is one plane (its number in yellow, lower left); read a point with that tile's toVoxel"});
+    Ok((encode(&c)?, meta))
+}
+
+/// `n` planes spread evenly over `count` (the middle of each of n equal parts).
+pub fn spread(count: usize, n: usize) -> Vec<usize> {
+    let n = n.clamp(1, count.max(1));
+    let mut v: Vec<usize> = (0..n).map(|i| ((i as f64 + 0.5) * count as f64 / n as f64) as usize).map(|x| x.min(count.saturating_sub(1))).collect();
+    v.dedup();
+    v
+}
+
+/// Where a point of a picture of the volume `path` lies in the other
+/// volumes of its tilt series: the tilt series' stack (pixels), the raw
+/// tomogram, the tomograms of other binnings and the look tomogram, all in
+/// voxel indices. `size` is the volume's [x, y, z] size. Uses `auto::look_map`
+/// (the one mapping between reconstruction grids). Null when the volume is
+/// not a tomogram of a tilt series made here.
+pub fn coordinates(path: &str, size: [usize; 3]) -> Value {
+    use crate::tomo::auto::{look_map, Grid};
+    let Some(d) = crate::sta::auto::dataset_of(path) else { return Value::Null };
+    let name = std::path::Path::new(path).file_name();
+    let Some(me) = d.tomograms.iter().find(|t| std::path::Path::new(&t.path).file_name() == name) else { return Value::Null };
+    let grid_of = |t: &crate::tomo::dataset::Tomogram, n: [usize; 3]| Grid { bin: t.bin, n, z_offset: t.z_offset.unwrap_or(0.0) };
+    let mine = grid_of(me, size);
+    let mut targets = vec![];
+    let stack = crate::tomo::pipeline::open(&d.stack).ok().map(|i| (i.info().width, i.info().height, i.info().size_z));
+    if let Some((sw, sh, _)) = stack {
+        let b = me.bin as f64;
+        // From the doc of `look_map`: voxel x lies bin·(x − (n−1)/2) stack pixels from the image centre; the same along Y.
+        targets.push(json!({"name": "stack", "path": d.stack, "unit": "stack pixels (x, y of the tilt images); depth is z_from_axis",
+            "scale": [b, b, b], "offset": [(sw as f64 - 1.0) / 2.0 - b * (size[0] as f64 - 1.0) / 2.0, (sh as f64 - 1.0) / 2.0 - b * (size[1] as f64 - 1.0) / 2.0, -b * ((size[2] as f64 - 1.0) / 2.0 - mine.z_offset)],
+            "note": "stack = scale * voxel + offset; for z the result is the depth in stack pixels from the tilt axis, not an image coordinate"}));
+    }
+    let mut add = |name: &str, t: &crate::tomo::dataset::Tomogram, n: [usize; 3]| {
+        let (k, off) = look_map(grid_of(t, n), mine);
+        targets.push(json!({"name": name, "path": t.path, "bin": t.bin, "size": n, "scale": [k, k, k], "offset": off, "note": "voxel in that volume = scale * voxel here + offset"}));
+    };
+    let dims = |t: &crate::tomo::dataset::Tomogram| -> Option<[usize; 3]> {
+        let i = crate::tomo::pipeline::open(&t.path).ok()?;
+        Some([i.info().width, i.info().height, i.info().size_z])
+    };
+    for t in d.tomograms.iter().filter(|t| t.kind == "full" && t.path != me.path) {
+        if let Some(n) = dims(t) {
+            add(if t.look.is_some() { "raw (made for averaging)" } else { "tomogram" }, t, n);
+        }
+    }
+    if let Some(l) = &me.look {
+        // `Look` maps look voxels onto this one: this = scale * look + offset; the inverse is what is wanted here.
+        let inv: Vec<f64> = (0..3).map(|a| -l.offset[a] / l.scale).collect();
+        targets.push(json!({"name": "look", "path": l.path, "scale": [1.0 / l.scale, 1.0 / l.scale, 1.0 / l.scale], "offset": inv, "note": "voxel in the look tomogram = scale * voxel here + offset"}));
+    }
+    json!({"this": {"path": path, "bin": me.bin, "size": size, "zOffset": mine.z_offset}, "to": targets})
 }
 
 /// Where a picture for an agent goes: a temporary folder the tools read from.
