@@ -63,6 +63,34 @@ pub struct Verdict {
     pub attention: bool,
 }
 
+/// A view's or series' reason (`ViewCheck::bad`, `Verdict::reason`, which
+/// the window shows in its own language) in English, for the command line
+/// and agents. Text it does not know is passed on as it is.
+pub fn english(reason: &str) -> String {
+    // The numbers in the text, in order (e.g. "12", "350").
+    let nums: Vec<&str> = reason.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).filter(|t| !t.is_empty() && t.chars().any(|c| c.is_ascii_digit())).collect();
+    let n = |i: usize| nums.get(i).copied().unwrap_or("?");
+    if let Some(rest) = reason.strip_prefix("0° 附近的图不能用：") {
+        return format!("views near 0° unusable: {}", english(rest));
+    }
+    match reason {
+        "没有信号" => "no signal".into(),
+        "和相邻的图对不上（跟踪丢了）" => "does not match its neighbour (tracking lost)".into(),
+        "看不到 Thon 环（可能拍糊了）" => "no Thon rings (probably blurred)".into(),
+        "和其他图对不齐，去掉后断层图更清楚" => "does not align with the others; the tomogram is clearer without it".into(),
+        "用户去掉" => "left out by the user".into(),
+        "已去掉" => "left out".into(),
+        r if r.starts_with("被挡住了") => format!("{}% of the field blocked", n(0)),
+        r if r.starts_with("太暗") => format!("too dark: {}% of the expected brightness", n(0)),
+        r if r.starts_with("漂移太大") => format!("too much drift ({} Å)", n(0)),
+        r if r.starts_with("能用的图只有") => format!("only {} usable views", n(0)),
+        r if r.contains("张里能用的只有") => format!("only {} of {} views usable", n(1), n(0)),
+        r if r.starts_with("能用的倾角范围只有") => format!("usable tilt range only {}°", n(0)),
+        r if r.starts_with("去掉了") => format!("{} views left out", n(0)),
+        r => r.to_string(),
+    }
+}
+
 /// Blocks along each side for `measure`.
 const BLOCKS: usize = 16;
 /// A block darker than this fraction of the view's bright level is opaque:
@@ -342,6 +370,8 @@ mod tests {
         assert_eq!(bad, [-24.0, 51.0, 54.0, 57.0, 60.0]);
         assert!(c[12].bad.as_ref().unwrap().contains("太暗"), "{:?}", c[12].bad);
         assert!(c[40].bad.as_ref().unwrap().contains("挡住"));
+        assert!(english(c[12].bad.as_ref().unwrap()).starts_with("too dark: "), "{}", english(c[12].bad.as_ref().unwrap()));
+        assert!(english(c[40].bad.as_ref().unwrap()).ends_with("% of the field blocked"));
         assert_eq!(v, Verdict { usable: true, reason: None, attention: false });
     }
 
