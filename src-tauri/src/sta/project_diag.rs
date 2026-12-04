@@ -425,10 +425,12 @@ fn tilt_align_from_picks() {
         settings.seed = seed;
     }
     if let Some(rounds) = std::env::var("DIAG_ROUNDS").ok().and_then(|s| s.parse::<usize>().ok()) {
-        settings.local_steps.truncate(rounds.max(1));
+        // At most this many rounds over all orientations, and none after them.
+        settings.global_rounds = rounds.max(1);
+        settings.local_steps.clear();
     }
     let plant = planted.as_ref().map(|(map, amp)| crate::sta::tilt_align::Plant { map: &map.v, n: map.n[0], voxel_a: map.voxel_a.unwrap(), amp: *amp, poses: &probe });
-    let poses = tilt_aligned(&sources, &cuts, &start, start_n, start_voxel, de_novo, &settings, 260.0, &[IDENTITY], (std::env::var("DIAG_PROBE").is_ok() || plant.is_some()).then_some(&probe[..]), plant.as_ref(), Some(&watch), &|_, _, _| {}, &|_| {}).unwrap();
+    let poses = tilt_aligned(&sources, &cuts, &start, start_n, start_voxel, de_novo, &settings, 260.0, &[IDENTITY], None, (std::env::var("DIAG_PROBE").is_ok() || plant.is_some()).then_some(&probe[..]), plant.as_ref(), Some(&watch), &|_, _, _| {}, &|_| {}).unwrap();
     eprintln!("DIAG aligned in {:.0} s", started.elapsed().as_secs_f64());
     if plant.is_some() {
         // The planted particles are not in the views: there is no average to make of them.

@@ -3527,7 +3527,7 @@ pub fn run_places(
                 crate::jobs::note_here(&format!("align{}", all.len()), &round.metrics.summary, &serde_json::to_value(round.metrics).unwrap_or_default());
                 let _ = std::fs::write(Path::new(out_dir).join("align_rounds.json"), serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "rounds": *all })).unwrap_or_default());
             };
-            let found = tilt_aligned(sources, &cuts, &start, BOX, voxel, de_novo, &opts.align, diameter_a, &sym, None, None, Some(&watch), progress, live)?;
+            let found = tilt_aligned(sources, &cuts, &start, BOX, voxel, de_novo, &opts.align, diameter_a, &sym, (!found.frames.is_empty()).then_some(&poses[..]), None, None, Some(&watch), progress, live)?;
             // The average at half the voxel of the cubes, as the fine pass below makes it.
             let px = pixel_of(&sources[cuts[0].source].path)?;
             let fine_voxel = px * ((0.5 * voxel / px).round() as usize).max(1) as f64;
@@ -3908,6 +3908,7 @@ pub(super) fn tilt_aligned(
     settings: &super::tilt_align::Settings,
     diameter_a: f64,
     sym: &[Mat],
+    oriented: Option<&[Pose]>,
     probe: Option<&[super::tilt::Particle]>,
     plant: Option<&super::tilt_align::Plant>,
     watch: Option<&(dyn Fn(&super::tilt_align::Round) + Sync)>,
@@ -3924,9 +3925,11 @@ pub(super) fn tilt_aligned(
     let source_of: Vec<usize> = cuts.iter().map(|c| c.source).collect();
     let open = |i: usize| series_of(&sources[i], pixel, b, diameter_a, "reading the tilt images", progress);
     let input = Input { b, sources: sources.len(), source_of: &source_of, open: &open };
-    let mut particles: Vec<Particle> = cuts.iter().map(|c| Particle { at: c.at, r: super::IDENTITY, half: (c.half & 1) as usize }).collect();
+    // The orientations the places came with (a template found them) are
+    // where the search starts looking, beside all the others.
+    let mut particles: Vec<Particle> = cuts.iter().enumerate().map(|(i, c)| Particle { at: c.at, r: oriented.map_or(super::IDENTITY, |p| p[i].r), half: (c.half & 1) as usize }).collect();
     let seed = rescale_cube(start, start_n, start_voxel, b, pixel);
-    let out = align(&input, &mut particles, &seed, sym, &Params { diameter_a, settings, de_novo, seed: settings.seed, probe, watch, plant }, progress, live)?;
+    let out = align(&input, &mut particles, &seed, sym, &Params { diameter_a, settings, de_novo, oriented: oriented.is_some() && !de_novo, seed: settings.seed, probe, watch, plant }, progress, live)?;
     Ok(particles.iter().zip(cuts).zip(&out.scores).map(|((p, c), s)| Pose { r: p.r, t: std::array::from_fn(|k| (p.at[k] - c.at[k]) / c.bin as f64), score: *s }).collect())
 }
 

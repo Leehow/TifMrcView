@@ -1376,7 +1376,7 @@ fn sta(o: &Opts) -> Result<Value> {
     }
     // `--align-<name> V`: the settings of the alignment on the tilt images
     // (`tmv params sta`; for agents), kept the same way.
-    const ALIGN: [&str; 13] = ["align-mask", "align-shift-sigma", "align-global-step", "align-local-steps", "align-global-rounds", "align-start-res", "align-model-res", "align-extra-shells", "align-top", "align-mass", "align-keep", "align-patience", "align-seed"];
+    const ALIGN: [&str; 14] = ["align-mask", "align-shift-sigma", "align-global-step", "align-local-steps", "align-global-rounds", "align-start-res", "align-model-res", "align-extra-shells", "align-top", "align-mass", "align-keep", "align-patience", "align-held-out", "align-seed"];
     if let Some((k, _)) = o.named.iter().find(|(k, _)| k.starts_with("align-") && !ALIGN.contains(&k.as_str())) {
         bail!("--{k}: no such alignment setting (see tmv params sta)");
     }
