@@ -22,7 +22,7 @@
 use anyhow::Result;
 use burn::nn::conv::Conv3dConfig;
 use burn::nn::PaddingConfig3d;
-use burn::optim::{AdamConfig, GradientsParams};
+use burn::optim::GradientsParams;
 use burn::tensor::{Device, Distribution, Tensor};
 use std::time::Instant;
 use tifmrcview_lib::conv_grad::{self, Op};
@@ -179,7 +179,7 @@ fn main() -> Result<()> {
             let mut net = Some(wedge::Net::new(base, levels, &ad));
             // The head starts at zero: a few steps so that every layer has
             // a gradient (and, for "auto", every shape its form).
-            let mut opt = AdamConfig::new().init();
+            let mut opt = conv_grad::adam();
             let mut step = |net: wedge::Net| {
                 let d = net.forward(xa.clone()) - ta.clone();
                 let grads = GradientsParams::from_grads((d.clone() * d).mean().backward(), &net);
