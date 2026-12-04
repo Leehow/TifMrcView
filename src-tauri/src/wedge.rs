@@ -1671,12 +1671,18 @@ impl TrustMap {
 }
 
 /// The check by place of `net` on the standardised halves `a`, `b`, in
-/// boxes of side `side` (the training cube); None when the tomogram is
+/// boxes of the largest power of two up to `side` (`side` is the training
+/// cube, the side of the cubes at `trained`); None when the tomogram is
 /// thinner than one box. Each box is scored both ways round (even → odd,
 /// odd → even) under `MAP_TURNS` rotations.
 #[allow(clippy::too_many_arguments)]
 pub fn trust_map(dev: &Device, net: &Net, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], side: usize, trained: &[[isize; 3]]) -> Result<Option<TrustMap>> {
-    let n = side;
+    // Boxes of the largest power of two up to `side` (the training cube,
+    // which may be 48): the Fourier transforms take nothing else.
+    let n = if side.is_power_of_two() { side } else { side.next_power_of_two() / 2 };
+    if n < 2 {
+        return Ok(None);
+    }
     if a.n != b.n || a.n.iter().any(|&d| d < n) || !n.is_multiple_of(net.align()) {
         return Ok(None);
     }
@@ -1733,7 +1739,7 @@ pub fn trust_map(dev: &Device, net: &Net, a: &Vol, b: &Vol, g: &Geometry, tilts:
                 // Nothing guessed there (an identity network) scores 0, not
                 // the correlation of rounding errors.
                 corr.push(if s[2] <= 0.0 { f32::NAN } else if s[1] <= 1e-8 * s[2] { 0.0 } else { (s[0] / (s[1] * s[2]).sqrt()) as f32 });
-                let overlap = |t: &[isize; 3]| (0..3).map(|k| (t[k] + n as isize).min(corner[k] + n as isize) - t[k].max(corner[k])).map(|d| d.max(0) as f64).product::<f64>();
+                let overlap = |t: &[isize; 3]| (0..3).map(|k| (t[k] + side as isize).min(corner[k] + n as isize) - t[k].max(corner[k])).map(|d| d.max(0) as f64).product::<f64>();
                 seen.push(trained.iter().any(|t| overlap(t) > 0.5 * n3 as f64));
             }
         }
@@ -2255,6 +2261,12 @@ mod tests {
         // Thinner than one box: no map.
         let thin = Vol { n: [40, 36, 8], v: crate::bigbuf::Buf::zeros(40 * 36 * 8) };
         assert!(trust_map(&dev, &net, &thin, &thin, &g, &tilts, n, &[]).unwrap().is_none());
+        // A training cube that is no power of two (48 on a Mac): boxes of
+        // the power of two below it; the cube at [4, 2, 1] of side 24 holds
+        // more than half of the first box of 16.
+        let m = trust_map(&dev, &net, &a, &b, &g, &tilts, 24, &[[4, 2, 1]]).unwrap().expect("a map");
+        assert_eq!((m.boxes, m.side), ([2, 2, 1], 16));
+        assert_eq!(m.seen, vec![true, false, false, false]);
     }
 
     /// The pipeline's training: each input's wedge refilled with the
