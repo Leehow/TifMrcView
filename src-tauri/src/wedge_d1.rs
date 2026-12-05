@@ -54,7 +54,7 @@ use burn::tensor::{Device, Distribution, Tensor, TensorData};
 use rayon::prelude::*;
 
 use crate::tomo::recon;
-use crate::wedge::{self, fill, turn_dev, Bank, Geometry, Net, NetArch, NormKind, Rng, Spectral, Vol};
+use crate::wedge::{self, fill, turn_dev, Bank, Geometry, Net, NetArch, NormKind, Rng, SkipKind, Spectral, Vol};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MaskKind {
@@ -225,8 +225,8 @@ pub struct Config {
     pub tta: usize,
     /// Variance-preserving intra-block residual skip `(h_last + h1) / sqrt(2)`.
     pub resblock: bool,
-    /// Global residual skip `input + head(x)` (`true` = legacy default; `false` = direct U-Net output).
-    pub global_skip: bool,
+    /// Global skip mode (`On` = legacy `input + head(x)`, `Off` = `head(x)`, `Auto` = learnable gate).
+    pub skip: SkipKind,
     /// Blend of complex Fourier Charbonnier loss (`0.0` = pure L2, `0.5` = hybrid, `1.0` = pure Charbonnier).
     pub spec_l1: f32,
 }
@@ -271,7 +271,7 @@ impl Default for Config {
             oct: false,
             tta: 1,
             resblock: false,
-            global_skip: true,
+            skip: SkipKind::On,
             spec_l1: 0.0,
         }
     }
@@ -577,8 +577,8 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         mask_cubes_host = mch;
     }
 
-    // Self-supervised 1D radial spectrum from `(a, b)` for SNR-gated spectral whitening and/or colored refill noise.
-    let rad_spec: Option<wedge::RadialSpectrum> = if cfg.freq_weight > 0.0 || cfg.color_noise {
+    // Self-supervised 1D radial spectrum from `(a, b)` for spectral weighting (whitening >0 or FSC damping <0) and/or colored refill noise.
+    let rad_spec: Option<wedge::RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise {
         let rs = wedge::RadialSpectrum::measure(dev, a, b, &origins, n, &keep, &taper, &c, &s);
         let (_, w_shell) = rs.spectral_weight_cube(cfg.freq_weight);
         let at_w = |f: f32| w_shell[((f * n as f32).round() as usize).min(w_shell.len() - 1)];
@@ -598,7 +598,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         None
     };
     let rad_w: Vec<f32> = match &rad_spec {
-        Some(rs) if cfg.freq_weight > 0.0 => rs.spectral_weight_cube(cfg.freq_weight).0,
+        Some(rs) if cfg.freq_weight != 0.0 => rs.spectral_weight_cube(cfg.freq_weight).0,
         _ => vec![1.0; n3],
     };
 
@@ -700,7 +700,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
 
     let ad = dev.clone().autodiff();
     ad.seed(cfg.seed);
-    let arch = NetArch { norm: cfg.norm, n_conv: cfg.n_conv, slope: cfg.slope, resblock: cfg.resblock, global_skip: cfg.global_skip };
+    let arch = NetArch { norm: cfg.norm, n_conv: cfg.n_conv, slope: cfg.slope, resblock: cfg.resblock, skip: cfg.skip };
     let mut net = Net::new_with_arch(cfg.base, cfg.levels, arch, &ad);
     let mut ema_net: Option<Net> = (cfg.ema > 0.0).then(|| net.valid());
     let mut opt = crate::conv_grad::adamw(cfg.weight_decay);
@@ -951,6 +951,9 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         }
         None => net.valid(),
     };
+    if let Some(alpha) = final_net.skip_alpha() {
+        eprintln!("skip_auto: learned alpha = {alpha:.4}");
+    }
     let seconds = started.elapsed().as_secs_f64();
     Ok(Fit {
         net: final_net,
@@ -1985,7 +1988,7 @@ mod tests {
             oct: true,
             tta: 4,
             resblock: true,
-            global_skip: false,
+            skip: SkipKind::Auto,
             spec_l1: 0.5,
             ..Default::default()
         };

@@ -812,9 +812,13 @@ impl ContCropper {
         }
     }
 
-    /// Samples one continuous integer cube origin `[x0, y0, z0]` inside the volume.
+    /// Samples one continuous integer cube origin `[x0, y0, z0]` inside the volume,
+    /// using best-of-4 tournament selection over valid candidates so continuous
+    /// sub-voxel diversity never dilutes signal-rich specimen regions with empty ice.
     pub(crate) fn sample(&self, rng: &mut Rng) -> [usize; 3] {
-        let mut best = [0usize; 3];
+        let mut best_valid: Option<([usize; 3], f64)> = None;
+        let mut valid_hits = 0usize;
+        let mut best_fallback = [0usize; 3];
         let mut best_score = f64::NEG_INFINITY;
         let span = |ax: usize| -> (usize, usize) {
             let n = self.dims[ax];
@@ -841,15 +845,22 @@ impl ContCropper {
             let sig_ok = !self.signal || cov > 0.0;
             let out_ok = out_frac < 0.005;
             if mask_ok && sig_ok && out_ok {
-                return o;
-            }
-            let score = (if mask_ok { 1.0 } else { mask_cov }) + cov.max(-1.0) - 20.0 * out_frac;
-            if score > best_score {
-                best_score = score;
-                best = o;
+                valid_hits += 1;
+                if best_valid.is_none_or(|(_, sc)| cov > sc) {
+                    best_valid = Some((o, cov));
+                }
+                if valid_hits >= 4 {
+                    break;
+                }
+            } else {
+                let score = (if mask_ok { 1.0 } else { mask_cov }) + cov.max(-1.0) - 20.0 * out_frac;
+                if score > best_score {
+                    best_score = score;
+                    best_fallback = o;
+                }
             }
         }
-        best
+        best_valid.map_or(best_fallback, |(o, _)| o)
     }
 }
 
@@ -965,36 +976,49 @@ impl RadialSpectrum {
     }
 
     /// Builds an isotropic 3D Fourier spectral weight cube `W(r)` for
-    /// `spectral_error`: inverse-power whitening `(P_ref / P(r))^gamma` gated
-    /// smoothly by `FSC(r) / 0.15` above 1.0 so high-SNR datasets amplify
-    /// under-trained mid/high frequencies while low-SNR datasets stay near 1.0
-    /// where only noise remains (still denoising, never amplifying noise).
+    /// `spectral_error`:
+    /// - `gamma == 0.0`: flat `1.0` everywhere.
+    /// - `gamma > 0.0`: inverse-power whitening `(P_ref / P(r))^gamma` gated by `FSC(r) / 0.15`.
+    /// - `gamma < 0.0`: pure FSC corner-noise damping `FSC(r)^(-gamma)` (attenuates
+    ///   pure-noise `>0.35` Nyquist cube corners while preserving `0.02..0.30` signal).
     pub(crate) fn spectral_weight_cube(&self, gamma: f32) -> (Vec<f32>, Vec<f32>) {
         let n = self.n;
         let max_r = self.power.len();
-        if gamma <= 0.0 {
+        if gamma == 0.0 {
             return (vec![1.0; n * n * n], vec![1.0; max_r]);
         }
-        let r_lo = ((0.06 * n as f32).round() as usize).max(1).min(max_r - 1);
-        let r_hi = ((0.14 * n as f32).round() as usize).max(r_lo).min(max_r - 1);
-        let mut log_sum = 0.0f64;
-        let mut log_cnt = 0usize;
-        for r in r_lo..=r_hi {
-            if self.power[r] > 1e-20 {
-                log_sum += (self.power[r] as f64).ln();
-                log_cnt += 1;
-            }
-        }
-        let p_ref = if log_cnt > 0 { (log_sum / log_cnt as f64).exp() as f32 } else { 1.0 };
-        let p_floor = (p_ref * 1e-4).max(1e-20);
         let nyq = n / 2;
         let mut w_shell = vec![1.0f32; max_r];
-        w_shell[0] = 0.5;
-        for r in 1..max_r {
-            let fsc_eff = if r <= nyq { self.fsc[r] } else { self.fsc[nyq.min(max_r - 1)] * 0.5 };
-            let raw = (p_ref / self.power[r].max(p_floor)).powf(gamma).clamp(0.35, 8.0);
-            let gate = (fsc_eff / 0.15).clamp(0.0, 1.0);
-            w_shell[r] = if raw > 1.0 { 1.0 + gate * (raw - 1.0) } else { raw };
+        if gamma < 0.0 {
+            let beta = -gamma;
+            w_shell[0] = 1.0;
+            for r in 1..max_r {
+                if r <= nyq {
+                    w_shell[r] = self.fsc[r].max(0.05).powf(beta).clamp(0.10, 1.0);
+                } else {
+                    w_shell[r] = (self.fsc[nyq.min(max_r - 1)] * 0.5).max(0.05).powf(beta).clamp(0.05, 0.50);
+                }
+            }
+        } else {
+            let r_lo = ((0.06 * n as f32).round() as usize).max(1).min(max_r - 1);
+            let r_hi = ((0.14 * n as f32).round() as usize).max(r_lo).min(max_r - 1);
+            let mut log_sum = 0.0f64;
+            let mut log_cnt = 0usize;
+            for r in r_lo..=r_hi {
+                if self.power[r] > 1e-20 {
+                    log_sum += (self.power[r] as f64).ln();
+                    log_cnt += 1;
+                }
+            }
+            let p_ref = if log_cnt > 0 { (log_sum / log_cnt as f64).exp() as f32 } else { 1.0 };
+            let p_floor = (p_ref * 1e-4).max(1e-20);
+            w_shell[0] = 0.5;
+            for r in 1..max_r {
+                let fsc_eff = if r <= nyq { self.fsc[r] } else { self.fsc[nyq.min(max_r - 1)] * 0.5 };
+                let raw = (p_ref / self.power[r].max(p_floor)).powf(gamma).clamp(0.35, 8.0);
+                let gate = (fsc_eff / 0.15).clamp(0.0, 1.0);
+                w_shell[r] = if raw > 1.0 { 1.0 + gate * (raw - 1.0) } else { raw };
+            }
         }
         let sf = |i: usize| if i <= n / 2 { i as f32 } else { i as f32 - n as f32 };
         let mut cube = vec![1.0f32; n * n * n];
@@ -1548,6 +1572,28 @@ impl NormKind {
     }
 }
 
+/// Global skip-connection mode on [`Net`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SkipKind {
+    /// No global skip: direct U-Net output `head(x)` (best on very low SNR).
+    Off,
+    /// Fixed residual skip `input + head(x)` (legacy default).
+    On,
+    /// Learnable scalar gate `sigmoid(logit) * input + head(x)` (adapts to SNR automatically).
+    Auto,
+}
+
+impl SkipKind {
+    pub fn parse(s: &str) -> Result<SkipKind> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "none" => SkipKind::Off,
+            "1" | "on" | "true" => SkipKind::On,
+            "2" | "auto" | "learn" | "gate" => SkipKind::Auto,
+            other => bail!("TMV_D1_SKIP: 0/off, 1/on or 2/auto, not {other:?}"),
+        })
+    }
+}
+
 /// Optional architectural variants for [`Net`]. The default matches the
 /// production unnormalized 2-conv U-Net with leaky ReLU slope 0.1.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1561,13 +1607,13 @@ pub struct NetArch {
     pub slope: f32,
     /// Variance-preserving intra-block residual skip `(h_last + h1) / sqrt(2)`.
     pub resblock: bool,
-    /// Global residual skip `input + head(x)` (`true` = legacy default; `false` = direct U-Net output like IsoNet2/DeepDeWedge).
-    pub global_skip: bool,
+    /// Global input skip mode (`On` = legacy `input + head(x)`, `Off` = `head(x)`, `Auto` = learnable gate).
+    pub skip: SkipKind,
 }
 
 impl Default for NetArch {
     fn default() -> Self {
-        Self { norm: NormKind::None, n_conv: 2, slope: 0.1, resblock: false, global_skip: true }
+        Self { norm: NormKind::None, n_conv: 2, slope: 0.1, resblock: false, skip: SkipKind::On }
     }
 }
 
@@ -1737,6 +1783,7 @@ pub struct Net {
     raise: Vec<Conv3d>,
     up: Vec<Block>,
     head: Conv3d,
+    skip_logit: Option<Param<Tensor<1>>>,
     slope: f32,
     global_skip: bool,
 }
@@ -1756,13 +1803,23 @@ impl Net {
         // which transposed convolutions leave.
         let raise = (0..levels).rev().map(|l| Conv3dConfig::new([w(l + 1), w(l)], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(dev)).collect();
         let up = (0..levels).rev().map(|l| Block::new(2 * w(l), w(l), arch, dev)).collect();
-        // With global skip, head starts at zero (identity); without global skip, use standard init.
-        let head = if arch.global_skip {
+        let head = if arch.skip == SkipKind::On {
             Conv3dConfig::new([base, 1], [1, 1, 1]).with_initializer(burn::nn::Initializer::Zeros).init(dev)
         } else {
             Conv3dConfig::new([base, 1], [1, 1, 1]).init(dev)
         };
-        Net { down, pool, pool_norm, bottom, raise, up, head, slope: arch.slope, global_skip: arch.global_skip }
+        let skip_logit = (arch.skip == SkipKind::Auto).then(|| {
+            Param::from_tensor(Tensor::<1>::zeros([1], dev).require_grad())
+        });
+        Net { down, pool, pool_norm, bottom, raise, up, head, skip_logit, slope: arch.slope, global_skip: arch.skip == SkipKind::On }
+    }
+
+    /// Learned global skip weight `sigmoid(4 * skip_logit)` when `SkipKind::Auto` is active.
+    pub(crate) fn skip_alpha(&self) -> Option<f32> {
+        self.skip_logit.as_ref().map(|p| {
+            let z = p.val().into_data().convert::<f32>().try_into_vec::<f32>().unwrap()[0];
+            1.0 / (1.0 + (-4.0 * z).exp())
+        })
     }
 
     /// Sides fed in are multiples of this.
@@ -1789,7 +1846,10 @@ impl Net {
             x = b.forward_cat(x, skips.pop().unwrap());
         }
         let out = from_amp(conv3d(&self.head, x));
-        if self.global_skip {
+        if let Some(logit) = &self.skip_logit {
+            let alpha = burn::tensor::activation::sigmoid(logit.val() * 4.0).reshape([1, 1, 1, 1, 1]);
+            input * alpha + out
+        } else if self.global_skip {
             input + out
         } else {
             out
@@ -1818,6 +1878,9 @@ impl Net {
             d.ema_update(s, decay);
         }
         ema_conv3d(&mut self.head, &src.head, decay);
+        if let (Some(dl), Some(sl)) = (&mut self.skip_logit, &src.skip_logit) {
+            *dl = Param::initialized(dl.id, dl.val() * decay + sl.val().detach() * (1.0 - decay));
+        }
     }
 }
 
@@ -4353,7 +4416,7 @@ mod bench {
     fn net_resblock_and_ema_update_work() {
         let dev = Device::flex();
         let ad = dev.clone().autodiff();
-        let arch = NetArch { norm: NormKind::Batch, n_conv: 2, slope: 0.01, resblock: true, global_skip: false };
+        let arch = NetArch { norm: NormKind::Batch, n_conv: 2, slope: 0.01, resblock: true, skip: SkipKind::Auto };
         ad.seed(11);
         let net1 = Net::new_with_arch(4, 2, arch, &ad);
         ad.seed(22);

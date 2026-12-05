@@ -44,7 +44,7 @@
 //!   TMV_D1_OCT 0          1 = all 40/44 zero-interpolation octahedral symmetries O_h (ICECREAM)
 //!   TMV_D1_TTA 1          exact wedge-preserving inference TTA folds (1 = off, 4 = universal, 8 = sym)
 //!   TMV_D1_RESBLOCK 0     1 = variance-preserving intra-block residual skip (h_last + h1) / sqrt(2)
-//!   TMV_D1_SKIP 1         1 = legacy global input + head(x) skip; 0 = direct U-Net output head(x)
+//!   TMV_D1_SKIP 1         1/on = input + head(x); 0/off = head(x); 2/auto = learnable sigmoid gate
 //!   TMV_D1_SPEC_L1 0.0    complex Fourier Charbonnier blend (0.0 = L2, 0.5 = hybrid, 1.0 = Charbonnier)
 //!   TMV_D1_PYRAMID 0 above 0: two scales (`wedge_d1::run_pyramid`): the
 //!                    halves binned by 2 first (cube TMV_D1_COARSE_CUBE 48),
@@ -295,6 +295,7 @@ fn main() -> Result<()> {
     let mask = wedge_d1::MaskKind::parse(&std::env::var("TMV_D1_MASK").unwrap_or_else(|_| "tilts".into()))?;
     let norm = wedge::NormKind::parse(&std::env::var("TMV_D1_NORM").unwrap_or_else(|_| "none".into()))?;
     let specimen_mask = wedge_d1::SpecimenMaskMode::parse(&std::env::var("TMV_D1_SPECIMEN_MASK").unwrap_or_else(|_| "0".into()))?;
+    let skip = wedge::SkipKind::parse(&std::env::var("TMV_D1_SKIP").unwrap_or_else(|_| "1".into()))?;
     let base = Config {
         steps: env("TMV_D1_STEPS", 3000),
         cube: env("TMV_D1_CUBE", 48),
@@ -330,7 +331,7 @@ fn main() -> Result<()> {
         oct: env("TMV_D1_OCT", 0) != 0,
         tta: env("TMV_D1_TTA", 1),
         resblock: env("TMV_D1_RESBLOCK", 0) != 0,
-        global_skip: env("TMV_D1_SKIP", 1) != 0,
+        skip,
         spec_l1: env("TMV_D1_SPEC_L1", 0.0),
         ..Default::default()
     };
