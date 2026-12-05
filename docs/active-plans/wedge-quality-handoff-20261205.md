@@ -14,9 +14,16 @@ code, how to run things, and the plan. Read the whole file first.
   - Use `[skip ci]` on dev pushes.
   - Never use amax (it is reserved for benchmarks).
   - **leehowpc limits:**
-    - Keep VRAM use **below ~12 GB** on the 16 GB RTX 5080. At ~14.9 GB
-      (cube 96 / base 32 / 4 levels / 120 cubes) Windows blue-screened
-      twice (bugcheck 0x133) on 2026-12-05.
+    - Windows blue-screened twice (bugcheck 0x133, DPC_WATCHDOG_VIOLATION)
+      on 2026-12-05 during the cube 96 / base 32 / 4 levels / 120 cubes run
+      (~14.9 of 16 GB VRAM). **The cause is not proven.** 0x133 means a
+      driver held the CPU too long. Likely suspects are the NVIDIA driver
+      under long saturated load, or the storage driver (Disk 1 logs I/O
+      retries, a known 0x133 cause). Full VRAM alone usually gives a TDR
+      (0x116/0x117), and a power fault usually gives a plain reset
+      (Kernel-Power 41) or 0x124. Read `C:\Windows\Minidump` with WinDbg
+      `!analyze -v` to see which driver it was. Until then, keep VRAM below
+      ~12 GB and don't rerun that size there.
     - Its WSL root disk is ~96 % full. Clean build outputs only, never
       data or results.
     - Disk 1 (WD 1 TB SATA SSD) logs many I/O retries. Long jobs may be
