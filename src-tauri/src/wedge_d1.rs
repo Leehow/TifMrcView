@@ -678,27 +678,36 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         };
         let apply_taper = |d: Tensor<5>| if cfg.taper { d * taper.clone().repeat_dim(0, mm).autodiff() } else { d };
         let weights = |w: &[Tensor<4>]| Tensor::cat((0..mm).map(|j| w[picks[j % m].1].clone()).collect(), 0);
+        let mask_weight = || -> Option<Tensor<5>> {
+            spec_mask.as_ref()?;
+            let m_half = match &mask_bank {
+                Some(mb) => Tensor::cat(picks.iter().map(|&(i, _)| mb.cube(i)).collect(), 0),
+                None => {
+                    let host = mask_cubes_host.as_ref().unwrap();
+                    let flat: Vec<f32> = picks.iter().flat_map(|&(i, _)| host[i].iter().copied()).collect();
+                    Tensor::<5>::from_data(TensorData::new(flat, [m, 1, n, n, n]), dev)
+                }
+            };
+            let m_rot = turn_all(&m_half.repeat_dim(0, 2), false).clamp(0.0, 1.0);
+            let w_soft = m_rot * 0.85 + 0.15;
+            Some(w_soft.clone() / w_soft.mean().clamp_min(1e-6).unsqueeze::<5>())
+        };
         let l = match &loss {
             Loss::Tomogram(_) if cfg.full => {
                 let err = apply_taper(v - swap(turned).autodiff());
-                if spec_mask.is_some() {
-                    let m_half = match &mask_bank {
-                        Some(mb) => Tensor::cat(picks.iter().map(|&(i, _)| mb.cube(i)).collect(), 0),
-                        None => {
-                            let host = mask_cubes_host.as_ref().unwrap();
-                            let flat: Vec<f32> = picks.iter().flat_map(|&(i, _)| host[i].iter().copied()).collect();
-                            Tensor::<5>::from_data(TensorData::new(flat, [m, 1, n, n, n]), dev)
-                        }
-                    };
-                    let m_rot = turn_all(&m_half.repeat_dim(0, 2), false).clamp(0.0, 1.0);
-                    let w_soft = m_rot * 0.85 + 0.15;
-                    let w_norm = (w_soft.clone() / w_soft.mean().clamp_min(1e-6).unsqueeze::<5>()).autodiff();
-                    (err.clone() * err * w_norm).sum() / (mm * n3) as f32
+                if let Some(w_norm) = mask_weight() {
+                    (err.clone() * err * w_norm.autodiff()).sum() / (mm * n3) as f32
                 } else {
                     (err.clone() * err).sum() / (mm * n3) as f32
                 }
             }
-            Loss::Tomogram(w) => wedge::spectral_error(apply_taper(v - swap(turned).autodiff()), &c_ad, &s_ad, weights(w)) / (mm as f32 * n3 as f32 * (1.0 + cfg.omega)),
+            Loss::Tomogram(w) => {
+                let mut err = apply_taper(v - swap(turned).autodiff());
+                if let Some(w_norm) = mask_weight() {
+                    err = err * w_norm.sqrt().autodiff();
+                }
+                wedge::spectral_error(err, &c_ad, &s_ad, weights(w)) / (mm as f32 * n3 as f32 * (1.0 + cfg.omega))
+            }
             Loss::Slices(w) => wedge::spectral_error(apply_taper(v - swap(turn_all(&x, false)).autodiff()), &c_ad, &s_ad, weights(w)) / (mm * n3) as f32,
             Loss::Projection(p) => p.energy(apply_taper(turn_all(&v, true) - swap(x).autodiff())) / (mm * n * p.views * p.wd) as f32,
         };
