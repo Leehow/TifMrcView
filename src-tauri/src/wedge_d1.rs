@@ -113,11 +113,18 @@ pub struct Config {
     /// Every `probe` steps (0: never), note how much of the loss's gradient
     /// on the network's result lies inside the wedge of its input.
     pub probe: usize,
+    /// `Mode::Tomogram`: plain squared error over the whole (tapered) cube,
+    /// as IsoNet2 trains, instead of the Fourier-weighted error that only
+    /// counts what the target half measured.
+    pub full: bool,
+    /// `Mode::Tomogram`: share of the steps' cubes turned by any angle
+    /// (`wedge::free_turns`) instead of a right-angle turn.
+    pub free: f32,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { mode: Mode::Tomogram, refill: true, steps: 3000, cube: 48, count: 120, batch: 4, lr: 4e-4, base: 16, levels: 3, seed: 1, omega: 2.0, signal: true, ramp: true, probe: 0 }
+        Config { mode: Mode::Tomogram, refill: true, steps: 3000, cube: 48, count: 120, batch: 4, lr: 4e-4, base: 16, levels: 3, seed: 1, omega: 2.0, signal: true, ramp: true, probe: 0, full: false, free: 0.0 }
     }
 }
 
@@ -278,6 +285,8 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
     let n3 = n * n * n;
     let keep = wedge::tilt_mask(n, g, tilts);
     let rots = wedge::rotations(g);
+    let nr = rots.len();
+    let free = if cfg.mode == Mode::Tomogram && cfg.free > 0.0 { wedge::free_turns(n, &keep, wedge::free_turn_count(n, 512 << 20), cfg.seed, dev) } else { vec![] };
     let origins = if cfg.signal {
         wedge::signal_cubes(a, Some(b), n, cfg.count.max(1), cfg.seed, false).0
     } else {
@@ -317,8 +326,9 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
     let loss = if cfg.mode == Mode::Tomogram {
         Loss::Tomogram(per_rot(
             rots.iter()
-                .map(|r| {
-                    let target = wedge::turn_mask(&keep, n, r);
+                .map(|r| wedge::turn_mask(&keep, n, r))
+                .chain(free.iter().map(|f| f.mask.clone()))
+                .map(|target| {
                     let both = target.iter().zip(&keep).filter(|(&t, &k)| t > 0.0 && k > 0.0).count().max(1) as f32;
                     let new = target.iter().zip(&keep).filter(|(&t, &k)| t > 0.0 && k == 0.0).count().max(1) as f32;
                     target.iter().zip(&keep).map(|(&t, &k)| t * if k > 0.0 { 1.0 / both } else { cfg.omega / new }).collect()
@@ -368,13 +378,32 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
         }
         // The same picks whatever the mode and the refill: runs of one
         // seed see the same cubes, turned alike.
-        let picks: Vec<(usize, usize)> = (0..m).map(|_| (rng.below(origins.len()), rng.below(rots.len()))).collect();
+        let picks: Vec<(usize, usize)> = (0..m)
+            .map(|_| {
+                let i = rng.below(origins.len());
+                let r = if !free.is_empty() && (rng.below(1 << 20) as f32) < cfg.free * (1 << 20) as f32 { nr + rng.below(free.len()) } else { rng.below(nr) };
+                (i, r)
+            })
+            .collect();
         let noise_picks: Vec<(usize, usize)> = (0..mm).map(|_| (rng.below(noise.len()), rng.below(rots.len()))).collect();
-        let rot = |j: usize| &rots[picks[j % m].1];
+        let rot = |j: usize| &rots[picks[j % m].1.min(nr - 1)];
         // Sample j: half j / m at position j % m; its target is the other half.
         let x = Tensor::cat((0..2).flat_map(|h| picks.iter().map(move |&(i, _)| (h, i))).map(|(h, i)| bank[h].cube(i)).collect(), 0);
         let swap = |t: Tensor<5>| Tensor::cat(vec![t.clone().narrow(0, m, m), t.narrow(0, 0, m)], 0);
-        let turn_all = |t: &Tensor<5>, back: bool| Tensor::cat((0..mm).map(|j| turn_dev(t.clone().narrow(0, j, 1), &if back { rot(j).inverse() } else { *rot(j) })).collect(), 0);
+        let turn_all = |t: &Tensor<5>, back: bool| {
+            Tensor::cat(
+                (0..mm)
+                    .map(|j| {
+                        let one = t.clone().narrow(0, j, 1);
+                        match picks[j % m].1.checked_sub(nr) {
+                            Some(f) if !back => wedge::free_turn_dev(one, &free[f]),
+                            _ => turn_dev(one, &if back { rot(j).inverse() } else { *rot(j) }),
+                        }
+                    })
+                    .collect(),
+                0,
+            )
+        };
         let filled = if cfg.refill {
             // The network as it is now, without gradients, on both halves at once.
             let p = net.valid().forward(x.clone());
@@ -400,6 +429,7 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
         let window = taper.clone().repeat_dim(0, mm).autodiff();
         let weights = |w: &[Tensor<4>]| Tensor::cat((0..mm).map(|j| w[picks[j % m].1].clone()).collect(), 0);
         let l = match &loss {
+            Loss::Tomogram(_) if cfg.full => ((v - swap(turned).autodiff()) * window).powf_scalar(2.0).sum() / (mm * n3) as f32,
             Loss::Tomogram(w) => wedge::spectral_error((v - swap(turned).autodiff()) * window, &c_ad, &s_ad, weights(w)) / (mm as f32 * n3 as f32 * (1.0 + cfg.omega)),
             Loss::Slices(w) => wedge::spectral_error((v - swap(turn_all(&x, false)).autodiff()) * window, &c_ad, &s_ad, weights(w)) / (mm * n3) as f32,
             Loss::Projection(p) => p.energy((turn_all(&v, true) - swap(x).autodiff()) * window) / (mm * n * p.views * p.wd) as f32,

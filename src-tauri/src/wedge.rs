@@ -338,6 +338,103 @@ pub(crate) fn turn_dev(x: Tensor<5>, r: &Rot) -> Tensor<5> {
     x
 }
 
+/// A rotation by any angle (not only the right angles of `Rot`), for
+/// training: cubes [1, 1, n, n, n] are turned about their centre on the
+/// device by one gather of the eight neighbours of each voxel's source
+/// (trilinear; outside the cube counts as 0). Flat sheets and other things
+/// that the 20 right-angle turns only ever show at 0° or 90° to the beam
+/// are then seen at every angle, as IsoNet2 and DeepDeWedge do.
+pub(crate) struct FreeTurn {
+    /// Source voxel of each of the 8 neighbours, [8·n³].
+    idx: Tensor<1, burn::tensor::Int>,
+    /// Their trilinear weights, [8·n³].
+    w: Tensor<1>,
+    /// The tomogram's measured part, turned likewise (nearest frequency),
+    /// unshifted frequencies, n³.
+    pub(crate) mask: Vec<f32>,
+    #[cfg(test)]
+    r: [[f64; 3]; 3],
+}
+
+/// `count` turns drawn uniformly over all rotations (unit quaternions).
+pub(crate) fn free_turns(n: usize, keep: &[f32], count: usize, seed: u64, dev: &Device) -> Vec<FreeTurn> {
+    let mut rng = Rng((seed ^ 0x51F7_0C0D_E5EE) | 1);
+    (0..count)
+        .map(|_| {
+            let q = [rng.gauss() as f64, rng.gauss() as f64, rng.gauss() as f64, rng.gauss() as f64];
+            free_turn(n, keep, q, dev)
+        })
+        .collect()
+}
+
+/// The turn by quaternion `q` (w, x, y, z over the volume axes X, Y, Z; need not be unit).
+fn free_turn(n: usize, keep: &[f32], q: [f64; 4], dev: &Device) -> FreeTurn {
+    let n3 = n * n * n;
+    let l = q.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
+    let [w, x, y, z] = q.map(|v| v / l);
+    // R (row-major) of the quaternion; a point p of the result comes from Rᵀp.
+    let r = [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+    ];
+    let back = |p: [f64; 3]| -> [f64; 3] { [0, 1, 2].map(|a| r[0][a] * p[0] + r[1][a] * p[1] + r[2][a] * p[2]) };
+    let c = (n as f64 - 1.0) / 2.0;
+    let mut idx = vec![0i32; 8 * n3];
+    let mut wt = vec![0f32; 8 * n3];
+    for o in 0..n3 {
+        let p = [(o % n) as f64 - c, ((o / n) % n) as f64 - c, (o / (n * n)) as f64 - c];
+        let s = back(p).map(|v| v + c);
+        let f = s.map(|v| (v + 1e-9).floor());
+        for corner in 0..8 {
+            let at = [0, 1, 2].map(|a| f[a] as i64 + ((corner >> a) & 1) as i64);
+            let weight: f64 = (0..3).map(|a| if (corner >> a) & 1 == 1 { s[a] - f[a] } else { 1.0 - (s[a] - f[a]) }).product();
+            if at.iter().all(|&v| v >= 0 && v < n as i64) && weight > 1e-9 {
+                idx[corner * n3 + o] = ((at[2] as usize * n + at[1] as usize) * n + at[0] as usize) as i32;
+                wt[corner * n3 + o] = weight as f32;
+            }
+        }
+    }
+    // The spectrum turns with the cube: frequency k of the result is Rᵀk of the source.
+    let mask = turn_freq_mask(keep, n, &back);
+    FreeTurn {
+        idx: Tensor::<1, burn::tensor::Int>::from_data(TensorData::new(idx, [8 * n3]), dev),
+        w: Tensor::<1>::from_data(TensorData::new(wt, [8 * n3]), dev),
+        mask,
+        #[cfg(test)]
+        r,
+    }
+}
+
+/// `keep` (unshifted frequencies) seen through a turn: frequency k of the
+/// result is `back(k)` of the source, taken at the nearest frequency.
+fn turn_freq_mask(keep: &[f32], n: usize, back: &dyn Fn([f64; 3]) -> [f64; 3]) -> Vec<f32> {
+    let sf = |i: usize| if i <= n / 2 { i as f64 } else { i as f64 - n as f64 };
+    let half = (n / 2) as i64;
+    (0..n * n * n)
+        .map(|o| {
+            let k = back([sf(o % n), sf((o / n) % n), sf(o / (n * n))]).map(|v| v.round() as i64);
+            if k.iter().any(|&v| v < -half || v > half) {
+                return 0.0;
+            }
+            let u = k.map(|v| v.rem_euclid(n as i64) as usize);
+            keep[(u[2] * n + u[1]) * n + u[0]]
+        })
+        .collect()
+}
+
+/// How many free turns fit in about `budget` bytes of card memory.
+pub(crate) fn free_turn_count(n: usize, budget: usize) -> usize {
+    (budget / (8 * 8 * n * n * n).max(1)).clamp(4, 32)
+}
+
+/// x [1, 1, n, n, n] turned by `t` (no gradients needed through it).
+pub(crate) fn free_turn_dev(x: Tensor<5>, t: &FreeTurn) -> Tensor<5> {
+    let n = x.dims()[2];
+    let n3 = n * n * n;
+    (x.reshape([n3]).gather(0, t.idx.clone()) * t.w.clone()).reshape([8, n3]).sum_dim(0).reshape([1, 1, n, n, n])
+}
+
 /// Where a training step's time goes, with TMV_WEDGE_PROFILE=1: each part
 /// is closed by a wait for the card, so the parts add up to a step (and the
 /// step is slower than without). Printed at the end of a training stretch.
@@ -2212,6 +2309,46 @@ mod tests {
         let gappy: Vec<f32> = dense.iter().copied().filter(|t| !(10.0..30.0).contains(t)).collect();
         let holes = tilt_mask(n, &g, &gappy).iter().zip(&sp.keep).filter(|(a, b)| a != b).count();
         assert!(holes > 0);
+    }
+
+    #[test]
+    fn free_turns_carry_the_wedge_with_them() {
+        let n = 16;
+        let g = Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: Some(-50.0) };
+        let sp = Spectral::new(n, &g);
+        let dev = Device::flex();
+        let v = phantom(n, 8).v;
+        let run = |t: &FreeTurn, x: &[f32]| -> Vec<f32> {
+            let x = Tensor::<5>::from_data(TensorData::new(x.to_vec(), [1, 1, n, n, n]), &dev);
+            free_turn_dev(x, t).into_data().convert::<f32>().to_vec::<f32>().unwrap()
+        };
+        // A quarter turn about each axis, both ways, is one of the exact
+        // right-angle turns, voxel for voxel, and so is its mask.
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let mut matched = 0;
+        for axis in 0..3 {
+            for sign in [1.0, -1.0] {
+                let mut q = [h, 0.0, 0.0, 0.0];
+                q[1 + axis] = sign * h;
+                let t = free_turn(n, &sp.keep, q, &dev);
+                let got = run(&t, &v);
+                for r in rotations(&g).into_iter().chain([Rot { perm: [0, 1, 2], flip: [false; 3] }]) {
+                    let want = r.apply(&v, n);
+                    if got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4) {
+                        matched += 1;
+                        let tm = turn_mask(&sp.keep, n, &r);
+                        let differ = t.mask.iter().zip(&tm).filter(|(a, b)| a != b).count();
+                        assert!(differ * 50 < n * n * n, "axis {axis} sign {sign}: {differ} mask voxels differ");
+                    }
+                }
+            }
+        }
+        assert_eq!(matched, 6);
+        // Random turns keep most of a centred object.
+        for t in free_turns(n, &sp.keep, 4, 11, &dev) {
+            let e = run(&t, &v).iter().map(|a| a * a).sum::<f32>() / v.iter().map(|a| a * a).sum::<f32>();
+            assert!((0.4..1.05).contains(&e), "{e} {:?}", t.r);
+        }
     }
 
     #[test]
