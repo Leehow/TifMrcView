@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{bail, Result};
 use burn::module::Module;
 use burn::nn::conv::{Conv3d, Conv3dConfig};
-use burn::nn::{GroupNorm, GroupNormConfig, PaddingConfig3d};
+use burn::nn::{BatchNorm, BatchNormConfig, GroupNorm, GroupNormConfig, PaddingConfig3d};
 use burn::optim::{GradientsParams, ModuleOptimizer};
 use burn::tensor::activation::leaky_relu;
 use burn::tensor::{Device, Tensor, TensorData};
@@ -700,6 +700,12 @@ pub(crate) fn signal_cubes(a: &Vol, b: Option<&Vol>, side: usize, count: usize, 
     peaks.sort_by(f32::total_cmp);
     let usual = peaks.get(peaks.len() / 2).copied().unwrap_or(1.0).max(1e-6);
     cands.retain(|c| c.3 > 1e-6 && c.2 <= 3.0 * usual);
+    if b.is_some() {
+        let positive = cands.iter().filter(|c| c.1 > 0.0).count();
+        if positive >= count.min(8) {
+            cands.retain(|c| c.1 > 0.0);
+        }
+    }
     cands.sort_by(|x, y| y.1.total_cmp(&x.1));
     let overlap = |p: &[isize; 3], q: &[isize; 3]| (0..3).all(|ax| (p[ax] - q[ax]).unsigned_abs() < side);
     let want_val = if validate { (count / 8).max(2) } else { 0 };
@@ -797,13 +803,40 @@ pub fn detect(vol: &Vol) -> Detected {
 
 // ---- The network ----
 
+/// Normalization layer choice for [`NetArch`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NormKind {
+    None,
+    Group,
+    Batch,
+}
+
+impl NormKind {
+    pub fn parse(s: &str) -> Result<NormKind> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "none" | "false" | "off" => NormKind::None,
+            "1" | "gn" | "group" => NormKind::Group,
+            "bn" | "batch" => NormKind::Batch,
+            other => bail!("TMV_D1_NORM: 0/none, 1/gn or bn, not {other:?}"),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            NormKind::None => "none",
+            NormKind::Group => "gn",
+            NormKind::Batch => "bn",
+        }
+    }
+}
+
 /// Optional architectural variants for [`Net`]. The default matches the
 /// production unnormalized 2-conv U-Net with leaky ReLU slope 0.1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NetArch {
-    /// Place a `GroupNorm` (in `f32`, AMP-safe and batch/tile-independent)
-    /// between each convolution and its activation.
-    pub norm: bool,
+    /// Optional normalization between each convolution and its activation
+    /// (`Group` or dataset-wide `Batch`, both wrapped in `f32` for AMP safety).
+    pub norm: NormKind,
     /// Number of 3×3×3 convolutions per block (`2` or `3`).
     pub n_conv: usize,
     /// Negative slope of `LeakyReLU`.
@@ -812,7 +845,7 @@ pub struct NetArch {
 
 impl Default for NetArch {
     fn default() -> Self {
-        Self { norm: false, n_conv: 2, slope: 0.1 }
+        Self { norm: NormKind::None, n_conv: 2, slope: 0.1 }
     }
 }
 
@@ -821,19 +854,43 @@ fn make_group_norm(channels: usize, dev: &Device) -> GroupNorm {
     GroupNormConfig::new(groups, channels).init(dev)
 }
 
-fn norm_act(x: Tensor<5>, gn: &GroupNorm, slope: f32) -> Tensor<5> {
-    to_amp(leaky_relu(gn.forward(from_amp(x)), slope as f64))
+#[derive(Module, Debug)]
+struct NormLayer {
+    gn: Option<GroupNorm>,
+    bn: Option<BatchNorm>,
 }
 
-/// Two (or three) 3×3×3 convolutions with leaky ReLU and optional GroupNorm.
+impl NormLayer {
+    fn new(kind: NormKind, channels: usize, dev: &Device) -> Option<NormLayer> {
+        match kind {
+            NormKind::None => None,
+            NormKind::Group => Some(NormLayer { gn: Some(make_group_norm(channels, dev)), bn: None }),
+            NormKind::Batch => Some(NormLayer { gn: None, bn: Some(BatchNormConfig::new(channels).init(dev)) }),
+        }
+    }
+
+    fn forward(&self, x: Tensor<5>, slope: f32) -> Tensor<5> {
+        let h = from_amp(x);
+        let h = if let Some(bn) = &self.bn {
+            bn.forward(h)
+        } else if let Some(gn) = &self.gn {
+            gn.forward(h)
+        } else {
+            h
+        };
+        to_amp(leaky_relu(h, slope as f64))
+    }
+}
+
+/// Two (or three) 3×3×3 convolutions with leaky ReLU and optional normalization.
 #[derive(Module, Debug)]
 struct Block {
     c1: Conv3d,
     c2: Conv3d,
     c3: Option<Conv3d>,
-    gn1: Option<GroupNorm>,
-    gn2: Option<GroupNorm>,
-    gn3: Option<GroupNorm>,
+    n1: Option<NormLayer>,
+    n2: Option<NormLayer>,
+    n3: Option<NormLayer>,
     slope: f32,
 }
 
@@ -845,25 +902,25 @@ impl Block {
             c1: conv(i, o),
             c2: conv(o, o),
             c3: has3.then(|| conv(o, o)),
-            gn1: arch.norm.then(|| make_group_norm(o, dev)),
-            gn2: arch.norm.then(|| make_group_norm(o, dev)),
-            gn3: (arch.norm && has3).then(|| make_group_norm(o, dev)),
+            n1: NormLayer::new(arch.norm, o, dev),
+            n2: NormLayer::new(arch.norm, o, dev),
+            n3: if has3 { NormLayer::new(arch.norm, o, dev) } else { None },
             slope: arch.slope,
         }
     }
 
     fn forward(&self, x: Tensor<5>) -> Tensor<5> {
-        let mut h = match &self.gn1 {
-            Some(gn) => norm_act(conv3d(&self.c1, x), gn, self.slope),
+        let mut h = match &self.n1 {
+            Some(n) => n.forward(conv3d(&self.c1, x), self.slope),
             None => conv3d_act(&self.c1, x, self.slope),
         };
-        h = match &self.gn2 {
-            Some(gn) => norm_act(conv3d(&self.c2, h), gn, self.slope),
+        h = match &self.n2 {
+            Some(n) => n.forward(conv3d(&self.c2, h), self.slope),
             None => conv3d_act(&self.c2, h, self.slope),
         };
         if let Some(c3) = &self.c3 {
-            h = match &self.gn3 {
-                Some(gn) => norm_act(conv3d(c3, h), gn, self.slope),
+            h = match &self.n3 {
+                Some(n) => n.forward(conv3d(c3, h), self.slope),
                 None => conv3d_act(c3, h, self.slope),
             };
         }
@@ -871,17 +928,17 @@ impl Block {
     }
 
     fn forward_cat(&self, a: Tensor<5>, b: Tensor<5>) -> Tensor<5> {
-        let mut h = match &self.gn1 {
-            Some(gn) => norm_act(conv3d_cat_act(&self.c1, a, b, 1.0), gn, self.slope),
+        let mut h = match &self.n1 {
+            Some(n) => n.forward(conv3d_cat_act(&self.c1, a, b, 1.0), self.slope),
             None => conv3d_cat_act(&self.c1, a, b, self.slope),
         };
-        h = match &self.gn2 {
-            Some(gn) => norm_act(conv3d(&self.c2, h), gn, self.slope),
+        h = match &self.n2 {
+            Some(n) => n.forward(conv3d(&self.c2, h), self.slope),
             None => conv3d_act(&self.c2, h, self.slope),
         };
         if let Some(c3) = &self.c3 {
-            h = match &self.gn3 {
-                Some(gn) => norm_act(conv3d(c3, h), gn, self.slope),
+            h = match &self.n3 {
+                Some(n) => n.forward(conv3d(c3, h), self.slope),
                 None => conv3d_act(c3, h, self.slope),
             };
         }
@@ -895,7 +952,7 @@ impl Block {
 pub struct Net {
     down: Vec<Block>,
     pool: Vec<Conv3d>,
-    pool_gn: Vec<Option<GroupNorm>>,
+    pool_norm: Vec<Option<NormLayer>>,
     bottom: Block,
     raise: Vec<Conv3d>,
     up: Vec<Block>,
@@ -912,7 +969,7 @@ impl Net {
         let w = |l: usize| base << l;
         let down = (0..levels).map(|l| Block::new(if l == 0 { 1 } else { w(l - 1) }, w(l), arch, dev)).collect();
         let pool = (0..levels).map(|l| Conv3dConfig::new([w(l), w(l)], [2, 2, 2]).with_stride([2, 2, 2]).init(dev)).collect();
-        let pool_gn = (0..levels).map(|l| arch.norm.then(|| make_group_norm(w(l), dev))).collect();
+        let pool_norm = (0..levels).map(|l| NormLayer::new(arch.norm, w(l), dev)).collect();
         let bottom = Block::new(w(levels - 1), w(levels), arch, dev);
         // Nearest-neighbour doubling then a 3×3×3 convolution: no checkerboard,
         // which transposed convolutions leave.
@@ -920,7 +977,7 @@ impl Net {
         let up = (0..levels).rev().map(|l| Block::new(2 * w(l), w(l), arch, dev)).collect();
         // The head starts at zero: the network starts as the identity.
         let head = Conv3dConfig::new([base, 1], [1, 1, 1]).with_initializer(burn::nn::Initializer::Zeros).init(dev);
-        Net { down, pool, pool_gn, bottom, raise, up, head, slope: arch.slope }
+        Net { down, pool, pool_norm, bottom, raise, up, head, slope: arch.slope }
     }
 
     /// Sides fed in are multiples of this.
@@ -933,11 +990,11 @@ impl Net {
         let input = x.clone();
         let mut skips = vec![];
         let mut x = to_amp(x);
-        for ((b, p), pgn) in self.down.iter().zip(&self.pool).zip(&self.pool_gn) {
+        for ((b, p), pn) in self.down.iter().zip(&self.pool).zip(&self.pool_norm) {
             x = b.forward(x);
             skips.push(x.clone());
-            x = match pgn {
-                Some(gn) => norm_act(conv3d(p, x), gn, self.slope),
+            x = match pn {
+                Some(n) => n.forward(conv3d(p, x), self.slope),
                 None => conv3d(p, x),
             };
         }
@@ -2585,24 +2642,29 @@ mod tests {
     #[test]
     fn net_with_group_norm_and_three_convs_trains_with_adamw() {
         let dev = Device::flex().autodiff();
-        dev.seed(7);
-        let arch = NetArch { norm: true, n_conv: 3, slope: 0.01 };
-        let mut net = Net::new_with_arch(8, 2, arch, &dev);
-        let x = Tensor::<5>::random([2, 1, 8, 8, 8], burn::tensor::Distribution::Normal(0.0, 1.0), &dev);
-        let y = Tensor::<5>::random([2, 1, 8, 8, 8], burn::tensor::Distribution::Normal(0.0, 1.0), &dev);
-        let mut opt = crate::conv_grad::adamw(0.01);
-        let mut scaler = LossScaler::new();
-        let before = net.down[0].c1.weight.val().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
-        for _ in 0..2 {
-            let pred = net.forward(x.clone());
-            let diff = pred - y.clone();
-            let loss = (diff.clone() * diff).mean();
-            let grads = GradientsParams::from_grads(scaler.scale(loss).backward(), &net);
-            net = scaler.step(&mut opt, 1e-2, net, grads);
+        for norm in [NormKind::Group, NormKind::Batch] {
+            dev.seed(7);
+            let arch = NetArch { norm, n_conv: 3, slope: 0.01 };
+            let mut net = Net::new_with_arch(8, 2, arch, &dev);
+            let x = Tensor::<5>::random([2, 1, 8, 8, 8], burn::tensor::Distribution::Normal(0.0, 1.0), &dev);
+            let y = Tensor::<5>::random([2, 1, 8, 8, 8], burn::tensor::Distribution::Normal(0.0, 1.0), &dev);
+            let mut opt = crate::conv_grad::adamw(0.01);
+            let mut scaler = LossScaler::new();
+            let before = net.down[0].c1.weight.val().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+            for _ in 0..2 {
+                let pred = net.forward(x.clone());
+                let diff = pred - y.clone();
+                let loss = (diff.clone() * diff).mean();
+                let grads = GradientsParams::from_grads(scaler.scale(loss).backward(), &net);
+                net = scaler.step(&mut opt, 1e-2, net, grads);
+            }
+            let after = net.down[0].c1.weight.val().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+            assert!(after.iter().all(|v| v.is_finite()), "{norm:?} produced non-finite weights");
+            assert!(before.iter().zip(&after).any(|(a, b)| (a - b).abs() > 1e-5), "{norm:?} did not update");
+            // Inference (non-autodiff `valid()`) must also succeed cleanly.
+            let val_out = net.valid().forward(x.inner()).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+            assert!(val_out.iter().all(|v| v.is_finite()), "{norm:?} inference non-finite");
         }
-        let after = net.down[0].c1.weight.val().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
-        assert!(after.iter().all(|v| v.is_finite()));
-        assert!(before.iter().zip(&after).any(|(a, b)| (a - b).abs() > 1e-5));
     }
 
     #[test]

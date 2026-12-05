@@ -54,7 +54,7 @@ use burn::tensor::{Device, Distribution, Tensor, TensorData};
 use rayon::prelude::*;
 
 use crate::tomo::recon;
-use crate::wedge::{self, fill, turn_dev, Bank, Geometry, Net, NetArch, Rng, Spectral, Vol};
+use crate::wedge::{self, fill, turn_dev, Bank, Geometry, Net, NetArch, NormKind, Rng, Spectral, Vol};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MaskKind {
@@ -168,8 +168,8 @@ pub struct Config {
     pub apply_mask: bool,
     /// Sample fresh Gaussian noise on device each step instead of reusing `NoiseBank`.
     pub fresh_noise: bool,
-    /// Enable AMP-safe `GroupNorm` in `Net`.
-    pub norm: bool,
+    /// Optional AMP-safe normalization in `Net` (`None`, `Group`, or `Batch`).
+    pub norm: NormKind,
     /// Number of 3×3×3 convolutions per block (`2` or `3`).
     pub n_conv: usize,
     /// Negative slope for `LeakyReLU`.
@@ -206,7 +206,7 @@ impl Default for Config {
             std_match: false,
             apply_mask: false,
             fresh_noise: false,
-            norm: false,
+            norm: NormKind::None,
             n_conv: 2,
             slope: 0.1,
             weight_decay: 0.0,
