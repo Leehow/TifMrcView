@@ -24,6 +24,8 @@ const EMBEDDED: &[u8] = &[];
 #[cfg(not(feature = "pro"))]
 const ENGINE_SHA256: &str = "";
 const ENGINE_SIZE: &str = env!("TMV_SSH_ENGINE_SIZE");
+/// The newest glibc the engine needs ("2.34"; build.rs reads it from the package).
+const ENGINE_GLIBC: &str = env!("TMV_SSH_ENGINE_GLIBC");
 
 static URLS: OnceLock<Vec<String>> = OnceLock::new();
 static FETCHING: AtomicBool = AtomicBool::new(false);
@@ -107,7 +109,7 @@ fn engine_dir(session: &Session) -> Result<(std::path::PathBuf, std::path::PathB
     let installed = exec(
         session,
         &format!(
-            "uname -sm; test -f {} && printf ready || true",
+            "uname -sm; (getconf GNU_LIBC_VERSION || ldd --version) 2>&1 | head -n 1; test -f {} && printf ready || true",
             quote(&dir.join("ready").to_string_lossy())
         ),
         &[],
@@ -116,7 +118,88 @@ fn engine_dir(session: &Session) -> Result<(std::path::PathBuf, std::path::PathB
         installed.starts_with(b"Linux x86_64"),
         "远程计算支持 Linux x86_64；此服务器平台不匹配"
     );
+    let text = String::from_utf8_lossy(&installed);
+    let system = text.lines().nth(1).unwrap_or("");
+    if let Some(need) = parse_version(ENGINE_GLIBC) {
+        if system.to_ascii_lowercase().contains("musl") {
+            anyhow::bail!(
+                "这台服务器的系统用的是 musl（例如 Alpine Linux），远程计算引擎需要 glibc {}.{} 或更高的常见 Linux 发行版。{}",
+                need.0, need.1, upgrade_advice(need)
+            );
+        }
+        if let Some(have) = server_glibc(system) {
+            ensure!(have >= need, "{}", too_old(need, Some(have)));
+        }
+    }
     Ok((base, dir, installed.ends_with(b"ready")))
+}
+
+/// "2.34" → (2, 34).
+fn parse_version(s: &str) -> Option<(u32, u32)> {
+    let mut it = s.trim().split('.');
+    let major = it.next()?.parse().ok()?;
+    let minor = it.next()?.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    Some((major, minor))
+}
+
+/// The server's glibc from `getconf GNU_LIBC_VERSION` ("glibc 2.35") or the first
+/// line of `ldd --version` ("ldd (Ubuntu GLIBC 2.35-0ubuntu3) 2.35").
+fn server_glibc(line: &str) -> Option<(u32, u32)> {
+    let lower = line.to_ascii_lowercase();
+    if !(lower.contains("glibc") || lower.contains("gnu libc")) {
+        return None;
+    }
+    line.split_whitespace().rev().find_map(parse_version)
+}
+
+/// Releases that ship at least this glibc, oldest first.
+fn new_enough_systems(need: (u32, u32)) -> String {
+    const SYSTEMS: &[((u32, u32), &str)] = &[
+        ((2, 34), "Rocky / AlmaLinux / RHEL 9"),
+        ((2, 35), "Ubuntu 22.04"),
+        ((2, 36), "Debian 12"),
+        ((2, 39), "Ubuntu 24.04"),
+        ((2, 39), "Rocky / AlmaLinux / RHEL 10"),
+        ((2, 41), "Debian 13"),
+    ];
+    let list: Vec<&str> = SYSTEMS.iter().filter(|(v, _)| *v >= need).map(|(_, n)| *n).collect();
+    if list.is_empty() {
+        format!("glibc {}.{} 或更高的发行版", need.0, need.1)
+    } else {
+        list.join("、") + " 或更新的版本"
+    }
+}
+
+fn upgrade_advice(need: (u32, u32)) -> String {
+    format!(
+        "glibc 是系统自带的基础库，不能单独升级，要把服务器系统升级到 {}。\
+         升级方法：Ubuntu 运行 sudo do-release-upgrade；Debian 把软件源换成新版本后运行 sudo apt full-upgrade；\
+         CentOS / RHEL / Rocky 7、8 用 leapp 升级或重装为 9 以上。\
+         没有管理员权限的话，请联系服务器管理员，或者换一台系统较新的服务器，也可以先在本机处理。",
+        new_enough_systems(need)
+    )
+}
+
+fn too_old(need: (u32, u32), have: Option<(u32, u32)>) -> String {
+    let have = have.map_or("更旧的版本".to_owned(), |(a, b)| format!("glibc {a}.{b}"));
+    format!(
+        "这台服务器的系统太旧，跑不了远程计算引擎：引擎需要 glibc {}.{} 或更高，服务器是 {have}。{}",
+        need.0,
+        need.1,
+        upgrade_advice(need)
+    )
+}
+
+/// The loader's own complaint when the system is older than the engine
+/// ("version `GLIBC_2.39' not found"), for servers checked before the app
+/// knew the engine's needs.
+fn loader_too_old(err: &str) -> Option<String> {
+    let at = err.find("`GLIBC_")?;
+    if !err.contains("not found") {
+        return None;
+    }
+    let need = parse_version(&err[at + 7..])?;
+    Some(too_old(need, None))
 }
 
 /// Whether the server already has this engine (then nothing is downloaded).
@@ -137,8 +220,14 @@ fn exec(s: &Session, cmd: &str, input: &[u8]) -> Result<Vec<u8>> {
     let mut err = String::new();
     c.stderr().take(8192).read_to_string(&mut err)?;
     c.wait_close()?;
+    let status = c.exit_status()?;
+    if status != 0 {
+        if let Some(message) = loader_too_old(&err) {
+            anyhow::bail!("{message}");
+        }
+    }
     ensure!(
-        c.exit_status()? == 0,
+        status == 0,
         "服务器处理引擎不可用：{} {}",
         err.trim(),
         String::from_utf8_lossy(&out)
@@ -263,4 +352,29 @@ pub(super) fn call(session: &Session, args: &Value, root: &Path) -> Result<Value
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_server_glibc() {
+        assert_eq!(server_glibc("glibc 2.35"), Some((2, 35)));
+        assert_eq!(server_glibc("ldd (Ubuntu GLIBC 2.39-0ubuntu8.3) 2.39"), Some((2, 39)));
+        assert_eq!(server_glibc("ldd (GNU libc) 2.17"), Some((2, 17)));
+        assert_eq!(server_glibc("musl libc (x86_64)"), None);
+        assert_eq!(server_glibc(""), None);
+    }
+
+    #[test]
+    fn explains_old_systems() {
+        let m = too_old((2, 34), Some((2, 17)));
+        assert!(m.contains("glibc 2.34") && m.contains("glibc 2.17") && m.contains("Ubuntu 22.04"));
+        let m = too_old((2, 39), Some((2, 35)));
+        assert!(m.contains("Ubuntu 24.04") && !m.contains("Ubuntu 22.04"));
+        let e = "./tmv: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.39' not found (required by ./tmv)";
+        assert!(loader_too_old(e).unwrap().contains("glibc 2.39"));
+        assert!(loader_too_old("permission denied").is_none());
+    }
 }
