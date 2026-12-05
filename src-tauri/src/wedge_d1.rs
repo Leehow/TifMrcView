@@ -577,8 +577,8 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         mask_cubes_host = mch;
     }
 
-    // Self-supervised 1D radial spectrum from `(a, b)` for spectral weighting (whitening >0 or FSC damping <0) and/or colored refill noise.
-    let rad_spec: Option<wedge::RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise {
+    // Self-supervised 1D radial spectrum from `(a, b)` for spectral weighting, colored refill noise, and/or physics-based SkipKind::Auto.
+    let rad_spec: Option<wedge::RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto {
         let rs = wedge::RadialSpectrum::measure(dev, a, b, &origins, n, &keep, &taper, &c, &s);
         let (_, w_shell) = rs.spectral_weight_cube(cfg.freq_weight);
         let at_w = |f: f32| w_shell[((f * n as f32).round() as usize).min(w_shell.len() - 1)];
@@ -698,9 +698,18 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         }
     };
 
+    let resolved_skip = match cfg.skip {
+        SkipKind::Auto => {
+            let fsc20 = rad_spec.as_ref().map_or(0.0, |rs| rs.fsc_at(0.20));
+            let s = if fsc20 >= 0.55 { SkipKind::On } else { SkipKind::Off };
+            eprintln!("skip_auto: fsc(0.20)={fsc20:.3} -> {s:?}");
+            s
+        }
+        other => other,
+    };
     let ad = dev.clone().autodiff();
     ad.seed(cfg.seed);
-    let arch = NetArch { norm: cfg.norm, n_conv: cfg.n_conv, slope: cfg.slope, resblock: cfg.resblock, skip: cfg.skip };
+    let arch = NetArch { norm: cfg.norm, n_conv: cfg.n_conv, slope: cfg.slope, resblock: cfg.resblock, skip: resolved_skip };
     let mut net = Net::new_with_arch(cfg.base, cfg.levels, arch, &ad);
     let mut ema_net: Option<Net> = (cfg.ema > 0.0).then(|| net.valid());
     let mut opt = crate::conv_grad::adamw(cfg.weight_decay);
@@ -940,9 +949,12 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
                         let idxs: Vec<usize> = (0..m).map(|_| rng.below(origins.len())).collect();
                         Tensor::cat((0..2).flat_map(|h| idxs.iter().map(move |&i| bk[h].cube(i))).collect(), 0)
                     };
-                    let r_picks: Vec<usize> = (0..m).map(|_| rng.below(nr)).collect();
-                    let turned = Tensor::cat((0..mm).map(|j| turn_dev(x.clone().narrow(0, j, 1), &rots[r_picks[j % m]])).collect(), 0);
-                    let inp = wedge::spectral_cut(turned.reshape([mm, n, n, n]), &c, &s, &keep_t).reshape([mm, 1, n, n, n]);
+                    // Match exact inference input distribution (no random rotation / no double missing-wedge cut).
+                    let inp = if cfg.apply_mask {
+                        wedge::spectral_cut(x.reshape([mm, n, n, n]), &c, &s, &keep_t).reshape([mm, 1, n, n, n])
+                    } else {
+                        x
+                    };
                     let _ = ema_ad.forward(inp.autodiff());
                 }
                 ema = ema_ad.valid();
@@ -1065,7 +1077,9 @@ fn apply_cubic_masked(dev: &Device, net: &Net, vol: &Vol, cube: usize, keep: &[f
     let pad = margin - blend;
     let starts: [Vec<usize>; 3] = std::array::from_fn(|a| (0..dims[a]).step_by(step).collect());
     let len = dims[0] * dims[1] * dims[2];
+    let cube3 = cube * cube * cube;
     let (mut acc, mut wsum) = (vec![0f32; len], vec![0f32; len]);
+    let mut tiles: Vec<([usize; 3], [usize; 3], [usize; 3], [isize; 3])> = Vec::new();
     for &z0 in &starts[2] {
         for &y0 in &starts[1] {
             for &x0 in &starts[0] {
@@ -1073,27 +1087,38 @@ fn apply_cubic_masked(dev: &Device, net: &Net, vol: &Vol, cube: usize, keep: &[f
                 let lo: [usize; 3] = std::array::from_fn(|a| o[a].saturating_sub(blend));
                 let hi: [usize; 3] = std::array::from_fn(|a| (o[a] + step + blend).min(dims[a]));
                 let corner: [isize; 3] = std::array::from_fn(|a| lo[a] as isize - pad as isize);
-                let tile = vol.cube(corner, [cube; 3]);
-                let x = Tensor::<4>::from_data(TensorData::new(tile, [1, cube, cube, cube]), dev);
-                let x = wedge::spectral_cut(x, &c, &s, &keep_t).reshape([1, 1, cube, cube, cube]);
-                let r = net.forward(x).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
-                let ramp = |a: usize, i: usize| -> f32 {
-                    let rise = if o[a] == 0 { 1.0 } else { ((i + 1) as f32 / (2 * blend + 1) as f32).min(1.0) };
-                    let left = hi[a] - lo[a] - 1 - i;
-                    let fall = if hi[a] == dims[a] { 1.0 } else { ((left + 1) as f32 / (2 * blend + 1) as f32).min(1.0) };
-                    rise.min(fall)
-                };
-                for z in 0..hi[2] - lo[2] {
-                    let wz = ramp(2, z);
-                    for y in 0..hi[1] - lo[1] {
-                        let wzy = wz * ramp(1, y);
-                        let src = ((z + pad) * cube + y + pad) * cube + pad;
-                        let dst = ((lo[2] + z) * dims[1] + lo[1] + y) * dims[0] + lo[0];
-                        for x in 0..hi[0] - lo[0] {
-                            let w = wzy * ramp(0, x);
-                            acc[dst + x] += w * r[src + x];
-                            wsum[dst + x] += w;
-                        }
+                tiles.push((o, lo, hi, corner));
+            }
+        }
+    }
+    let batch_sz = if cube >= 96 { 2 } else { 4 };
+    for chunk in tiles.chunks(batch_sz) {
+        let b = chunk.len();
+        let mut flat = Vec::with_capacity(b * cube3);
+        for &(_, _, _, corner) in chunk {
+            flat.extend_from_slice(&vol.cube(corner, [cube; 3]));
+        }
+        let x = Tensor::<4>::from_data(TensorData::new(flat, [b, cube, cube, cube]), dev);
+        let x = wedge::spectral_cut(x, &c, &s, &keep_t).reshape([b, 1, cube, cube, cube]);
+        let r_all = net.forward(x).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        for (bi, &(o, lo, hi, _)) in chunk.iter().enumerate() {
+            let r = &r_all[bi * cube3..(bi + 1) * cube3];
+            let ramp = |a: usize, i: usize| -> f32 {
+                let rise = if o[a] == 0 { 1.0 } else { ((i + 1) as f32 / (2 * blend + 1) as f32).min(1.0) };
+                let left = hi[a] - lo[a] - 1 - i;
+                let fall = if hi[a] == dims[a] { 1.0 } else { ((left + 1) as f32 / (2 * blend + 1) as f32).min(1.0) };
+                rise.min(fall)
+            };
+            for z in 0..hi[2] - lo[2] {
+                let wz = ramp(2, z);
+                for y in 0..hi[1] - lo[1] {
+                    let wzy = wz * ramp(1, y);
+                    let src = ((z + pad) * cube + y + pad) * cube + pad;
+                    let dst = ((lo[2] + z) * dims[1] + lo[1] + y) * dims[0] + lo[0];
+                    for x in 0..hi[0] - lo[0] {
+                        let w = wzy * ramp(0, x);
+                        acc[dst + x] += w * r[src + x];
+                        wsum[dst + x] += w;
                     }
                 }
             }

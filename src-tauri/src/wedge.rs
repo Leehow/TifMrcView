@@ -788,7 +788,7 @@ impl ContCropper {
                     va[ci] = ua;
                     vb[ci] = ub;
                     vab[ci] = ua * ub;
-                    if (0.5 * (ua + ub)).abs() > 4.5 {
+                    if (0.5 * (ua + ub)).abs() > 12.0 {
                         vout[ci] = 1.0;
                     }
                     if let (Some(m), Some(vm)) = (mask, vmask.as_mut()) {
@@ -813,8 +813,9 @@ impl ContCropper {
     }
 
     /// Samples one continuous integer cube origin `[x0, y0, z0]` inside the volume,
-    /// using best-of-4 tournament selection over valid candidates so continuous
-    /// sub-voxel diversity never dilutes signal-rich specimen regions with empty ice.
+    /// using best-of-6 tournament selection over valid candidates (matching
+    /// `signal_cubes`'s top-1/6 signal density) so continuous sub-voxel diversity
+    /// never dilutes signal-rich specimen regions with empty ice.
     pub(crate) fn sample(&self, rng: &mut Rng) -> [usize; 3] {
         let mut best_valid: Option<([usize; 3], f64)> = None;
         let mut valid_hits = 0usize;
@@ -831,7 +832,7 @@ impl ContCropper {
         let (x_lo, x_cnt) = span(0);
         let (y_lo, y_cnt) = span(1);
         let (z_lo, z_cnt) = span(2);
-        for _ in 0..32 {
+        for _ in 0..48 {
             let o = [x_lo + rng.below(x_cnt), y_lo + rng.below(y_cnt), z_lo + rng.below(z_cnt)];
             let lo = o.map(|c| c / self.stride);
             let hi = [0, 1, 2].map(|a| ((o[a] + self.side).div_ceil(self.stride)).max(lo[a] + 1).min(self.sat_a.n[a]));
@@ -849,7 +850,7 @@ impl ContCropper {
                 if best_valid.is_none_or(|(_, sc)| cov > sc) {
                     best_valid = Some((o, cov));
                 }
-                if valid_hits >= 4 {
+                if valid_hits >= 6 {
                     break;
                 }
             } else {
