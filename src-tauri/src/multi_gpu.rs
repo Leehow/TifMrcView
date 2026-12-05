@@ -135,13 +135,24 @@ where
     M: Module + Clone + Send,
     P: Send,
 {
+    step_grads_scaled(net, ads, parts, 1.0, loss)
+}
+
+/// As [`step_grads`], multiplying each card's backward loss by `scale` while
+/// returning the unscaled batch loss `lv`.
+pub fn step_grads_scaled<M, P>(net: &M, ads: &[Device], parts: Vec<(P, usize)>, scale: f32, loss: &(dyn Fn(&M, P, usize) -> Tensor<1> + Sync)) -> (GradientsParams, f32)
+where
+    M: Module + Clone + Send,
+    P: Send,
+{
     let total = parts.iter().map(|p| p.1).sum::<usize>().max(1);
     let mut parts = parts.into_iter();
     let first = parts.next().expect("one part per card");
+    let scaled = |l: Tensor<1>| if scale != 1.0 { l * scale } else { l };
     if ads.len() == 1 {
         let l = loss(net, first.0, 0);
         let v: f32 = l.clone().into_scalar();
-        return (GradientsParams::from_grads(l.backward(), net), v);
+        return (GradientsParams::from_grads(scaled(l).backward(), net), v);
     }
     let primary = ads[0].clone().inner();
     std::thread::scope(|s| {
@@ -155,7 +166,7 @@ where
                     let r = replica.fork(&ad);
                     let l = loss(&r, p, k) * (n as f32 / total as f32);
                     let v: f32 = l.clone().into_scalar();
-                    (GradientsParams::from_grads(l.backward(), &r).to_device(&primary, &r), v)
+                    (GradientsParams::from_grads(scaled(l).backward(), &r).to_device(&primary, &r), v)
                 })
             })
             .collect();
@@ -164,7 +175,7 @@ where
         if first.1 > 0 {
             let l = loss(net, first.0, 0) * (first.1 as f32 / total as f32);
             lv += l.clone().into_scalar::<f32>();
-            acc.accumulate(net, GradientsParams::from_grads(l.backward(), net));
+            acc.accumulate(net, GradientsParams::from_grads(scaled(l).backward(), net));
         }
         for h in handles {
             match h.join() {
