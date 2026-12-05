@@ -215,3 +215,52 @@
   - `32>16 @64`：前向 **`2.21 ms`**（紧贴 PyTorch AMP `2.11 ms`），`xgrad` **`1.25 ms` 反超 PyTorch AMP cuDNN（`1.96 ms`）1.57×**！
   - **剩余唯一瓶颈彻底暴露**：在 `AMP=1` 整步 `93.5 ms` 中，前向仅 `14.7 ms`、`xgrad` 仅 `~12 ms`，而标量 `tmv_wgrad_4` 一项独吞 **`~64 ms`（占整步 68%！）**。一旦叠加 Track A 的 Tensor Core `wgrad` + Track B 的多相分解 + 面向 `C=16..32` 的并行 Split-K `f16` Tensor-Core `wgrad`，整步耗时将直接冲进 PyTorch AMP 同档甚至反超！
 
+---
+
+## 5. 阶段 4：合并分支（Tracks A + B + C，`agy/conv-speed-v2` @ `788acd1`）三后端与双卡实测验收
+
+### 5.1 合并期实测抓出的关键大块精度问题（`788acd1`）
+
+- **现象**：合并三轨在 Colab L4 跑 `96³ (base=32, L4, batch=4, AMP=1)` 时，`wgrad` 在 `K = 4 × 96³ = 3,538,944` 下 `gemm` 与 `gemm-mma` 同时相对 `tiles`/`kernel` 漂移 **`6.4e-3 ~ 6.8e-3`**（超过 `TOLERANCE_F16 = 5e-3` 被 `pick()` 剔除；而 `b=2` 时减半至 `~3.3e-3` 未触发）。
+- **根因**：此前 `gemm_weight_grad_kind` 仅对 `DType::F32` 开启 Split-K；`f16` 走单次 kernel 沿 `K = 3.54M` 连续做 `221,184` 次 NVIDIA Tensor Core MMA（`f32` 累加采用 RTZ 向零截断），在 `|acc| ~ 10³` 量级上每步截断偏置累积到 `~6.6e-3`（若放大到 `256³`、`K = 16.8M` 将漂移 >3%）。
+- **修复（`788acd1`）**：对 `f16` 同样开启零拷贝 Split-K，默认 `max_k = 262,144 (= 64³)`（保留 `TMV_CONV_WGRAD_SPLIT_K` 覆盖能力）：`48³`/`64³` 纯按 batch 切分无深度片开销，`96³–256³` 将单次 MMA 连续步数压到 `≤ 16,384`，RTZ 误差压至 `< 5e-4`（比容差低 10×）。修复后在 RTX 5080 全尺寸基准（含 `96³ b32 b4` 与 `128³ b32 b1`）下 **`0` 个 `wgrad left out`**。
+
+### 5.2 三后端编译与正确性硬门禁结果（全部通过）
+
+| 检查项 | 平台 / 后端 | 结果 |
+|---|---|---|
+| CPU 单元测试 `conv_grad` (`train-cpu`) | Linux x86_64 | **7 passed; 0 failed**（含 `f16` polyphase、`depth_slabs`、`LossScaler`） |
+| macOS Metal 编译 (`--features pro`) | Apple Silicon | **0 errors**（无新增警告） |
+| Linux Vulkan 编译 (`--features train-vulkan`) | Linux (`leehowpc`) | **0 errors** |
+| Linux CUDA+Vulkan 编译 (`--release --features pro`) | Colab L4 & `leehowpc` | **0 errors**（WSL2 逐例 `LTO=false -j 4` 零 OOM） |
+| `conv_check 48`（默认 & `wgrad=gemm`） | Colab L4 & RTX 5080 | **`f32: 0`（`<1e-3`），`amp: 0`（`<1.5e-2`）**（5080 `out 9.5e-7, xgrad 7.8e-6`） |
+| `conv_check 96`（`base 32, L4`，默认 & `wgrad=gemm`） | Colab L4 (`b=2`) & RTX 5080 (`b=1`) | **`f32: 0`（`<1e-3`），`amp: 0`（`<1.5e-2`）**（5080 `out 2.7e-7, residual 8.4e-4, xgrad 9.3e-6`, `7.0 GB`） |
+
+### 5.3 双卡实测速度与峰值显存（A + B + C 协同收益）
+
+#### A. Colab NVIDIA L4（24 GB, SM 8.9）
+
+| 配置 | Baseline `3e40d33` (`f32`) | A+B+C `f32` | **A+B+C `AMP=1`** | 相对基线提速 | 峰值显存（`f32` → `AMP=1`） |
+|---|---:|---:|---:|---:|---:|
+| `cube 48` (`b16 L3 b4`) | 52.5 ms | 40.0 ms (1.31×) | **30.3 ms** | **1.73×**（快过 PyTorch `f32` `34.3 ms`） | `2,058` → **`1,838 MiB`** |
+| `cube 64` (`b16 L3 b4`) | 128.5 ms | 93.9 ms (1.37×) | **70.1 ms** | **1.83×**（快过 PyTorch `f32` `91.7 ms` 1.31×） | `4,428` → **`3,726 MiB`** |
+| `cube 96` (`b32 L4 b4`) | 1451.4 ms | 991.7 ms (1.46×) | **679.8 ms** | **2.14×** | `14,440` → **`9,696 MiB` (`-4.74 GB`!)** |
+| `cube 128` (`b16 L3 b1`) | — | — | **167.1 ms** | — | **`4,044 MiB`** |
+| `cube 128` (`b32 L4 b1`) | — | — | **440.3 ms** | — | **`7,992 MiB`** |
+
+#### B. 本地 RTX 5080（16 GB, Blackwell SM 12.0, `P0 2880 MHz`, `<12 GB` 安全守卫）
+
+| 配置 | Baseline `3e40d33` (`f32`) | A+B+C `f32` | **A+B+C `AMP=1`** | 相对基线提速 | 峰值显存（`AMP=1`） | 备注 |
+|---|---:|---:|---:|---:|---:|---|
+| `cube 48` network (`b16 L3 b4`) | 31.9 ms | **23.9 ms** (1.33×) | 28.2 ms (`conv_bench`: `fwd 5.2 / fwd+bwd 21.5 / step 25.8`) | **1.33×** (`f32`) / **1.81× fwd** | `3,279 MiB` | `48³` 上 `LossScaler::all_finite` 同步占 `+4.3 ms`，后续可优化为异步/间隔检测 |
+| `cube 64` network (`b16 L3 b4`) | 71.6 ms | 52.8 ms (1.36×) | **48.6 ms** | **1.47×** | `5,161 MiB` | 比 `f32` 省 `692 MiB` |
+| `refill 48` card (`b16 L3 b4`) | 48.8 ms | **37.9 ms** (1.29×) | 39.0 ms | **1.29×** | `3,369 MiB` | — |
+| `refill 64` card (`b16 L3 b4`) | 99.4 ms | 74.4 ms (1.34×) | **67.4 ms** | **1.47×** | `5,485 MiB` | 4200 步仅需 **~4.7 分钟** |
+| `cube 96` network (`b16 L4 b4`) | — | — | **139.5 ms** | — | **`6,427 MiB`** | — |
+| `refill 96` card (`b16 L4 b4`, `ctx96`) | — | — | **183.6 ms** | — | **`8,303 MiB`** | 4200 步仅需 **~12.8 分钟**，稳在 12 GB 红线内 |
+| `cube 96` network (`b24 L4 b4`) | — | — | **246.8 ms** | — | **`9,323 MiB`** | 安全低于 12 GB |
+| `cube 96` network (`b32 L4 b4`, IsoNet2 容量) | 632.5 ms (`14.9 GB` 蓝屏 `0x133`) | — | **341.3 ms** | **1.85×** | **`11,139 MiB`** | 省 ~3.8 GB，脱离蓝屏边缘；训练时 `b=2` 更宽裕 |
+| `cube 128` network (`b16 L3 b1`) | — | — | **113.1 ms** | — | **`5,479 MiB`** | ~9 steps/s |
+| `cube 128` network (`b32 L4 b1`) | — | — | **246.9 ms** | — | **`9,427 MiB`** | 4 steps/s，完整 4 层 `base=32` |
+
+
