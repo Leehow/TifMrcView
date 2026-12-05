@@ -16,21 +16,22 @@
 //!
 //! Here each of the three has several forms, across CUDA, Metal and Vulkan:
 //!
-//! * forward: `direct`, or Burn's implicit-GEMM kernel (`gemm`) where the
-//!   device has matrix instructions;
+//! * forward: `direct`, or `cubek`'s implicit-GEMM routines (`gemm`, `gemm-mma`,
+//!   `gemm-async`, `gemm-async-mma`) where the device has matrix instructions;
 //! * input gradient (stride 1): the convolution of the output gradient by
 //!   the flipped kernel with its channel axes swapped, through the direct
-//!   kernel (`flip`) or the GEMM one (`flip-gemm`), or Burn's GEMM gradient
-//!   (`gemm`);
+//!   kernel (`flip`) or the GEMM routines (`flip-gemm*`), or `cubek`'s own
+//!   backward-data GEMM routines (`gemm*`);
 //! * weight gradient: `grouped` (the depth axis in the groups of a 2D direct
 //!   convolution: D times the threads, 1/D the loop; best for few channels),
-//!   `tiles` (a batched matrix product per depth slice of the output gradient
-//!   with the input's columns built in one CubeCL kernel slab by slab within
-//!   `TMV_CONV_TILE_MB`, 256 by default), `kernel` (this module's CubeCL
-//!   weight-gradient kernel with no column matrix), or Burn's implicit-GEMM
-//!   gradient (`gemm`, off unless `TMV_CONV_WGRAD_GEMM=1` because
-//!   `cubek-convolution` 0.3.1 swaps row/col bounds checks under `Transpose`
-//!   in `WeightLayout` and `OutLayout`).
+//!   `tiles` (grouped-K batched matrix products with the input's columns built
+//!   in one CubeCL kernel slab by slab within `TMV_CONV_TILE_MB`, 256 by
+//!   default, and zero-copy NHWC gradient views), `gemm*` (`cubek`'s
+//!   Tensor-Core implicit-GEMM backward-weight routines with explicit
+//!   `(m, n, k)` bounds checks, pre-padded `n`, corrected operand strides, and
+//!   zero-copy Split-K for f32 precision; `TMV_CONV_WGRAD_GEMM=0` turns them
+//!   off), or `kernel` (this module's CubeCL weight-gradient kernel with no
+//!   column matrix).
 //!
 //! Which is fastest depends on the layer and on the card, so on a GPU the
 //! first call for a shape times each form once on non-zero probe tensors
@@ -182,21 +183,101 @@ pub fn forget() {
     CHOICES.lock().unwrap().clear();
 }
 
+/// Implicit-GEMM routine variants exposed by `cubek-convolution`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GemmKind {
+    /// Synchronous cyclic global loading + cooperative warp-matrix (`Cmma`).
+    SyncCmma,
+    /// Synchronous strided global loading + warp-level `mma.sync` (`Mma`).
+    SyncMma,
+    /// Asynchronous (`cp.async`) cyclic loading + `Cmma`.
+    AsyncCmma,
+    /// Asynchronous (`cp.async`) strided loading + `Mma`.
+    AsyncMma,
+}
+
+const GEMM_FORMS: [(&str, GemmKind); 4] = [
+    ("gemm", GemmKind::SyncCmma),
+    ("gemm-mma", GemmKind::SyncMma),
+    ("gemm-async", GemmKind::AsyncCmma),
+    ("gemm-async-mma", GemmKind::AsyncMma),
+];
+
+const FLIP_GEMM_FORMS: [(&str, GemmKind); 4] = [
+    ("flip-gemm", GemmKind::SyncCmma),
+    ("flip-gemm-mma", GemmKind::SyncMma),
+    ("flip-gemm-async", GemmKind::AsyncCmma),
+    ("flip-gemm-async-mma", GemmKind::AsyncMma),
+];
+
+/// For output depth slice range `z0..z1` (`0 <= z0 < z1`), computes `(in_z0, in_z1, pad_z)`
+/// on input depth `0..d` so a sub-convolution on `x[:, in_z0..in_z1, ...]` with begin-padding
+/// `pad_z` produces the exact partial weight gradient of `grad[:, z0..z1, ...]`.
+fn wgrad_depth_slab(
+    z0: usize,
+    z1: usize,
+    d: usize,
+    kd: usize,
+    stride: usize,
+    pad: usize,
+    dilation: usize,
+) -> Option<(usize, usize, i32)> {
+    let kd_ext = dilation * (kd - 1) + 1;
+    let (in_z0, pad_z) = if z0 * stride >= pad {
+        (z0 * stride - pad, 0i32)
+    } else {
+        (0usize, (pad - z0 * stride) as i32)
+    };
+    let raw_end = (z1 - 1) * stride + kd_ext;
+    if in_z0 >= d || raw_end <= pad {
+        return None;
+    }
+    let in_z1 = (raw_end - pad).min(d);
+    (in_z1 > in_z0).then_some((in_z0, in_z1, pad_z))
+}
+
 /// What a backend has beside Burn's defaults.
 pub trait Algo: Backend {
     /// Whether timing the forms on this device says anything.
     fn tunes() -> bool {
         false
     }
-    /// Burn's implicit-GEMM convolution, where the device has one.
-    fn gemm_forward(_x: FloatTensor<Self>, _weight: FloatTensor<Self>, _bias: Option<FloatTensor<Self>>, _options: ConvOptions<3>) -> Option<FloatTensor<Self>> {
+    /// `cubek`'s implicit-GEMM convolution for `kind`, where the device supports it.
+    fn gemm_forward_kind(
+        _x: FloatTensor<Self>,
+        _weight: FloatTensor<Self>,
+        _bias: Option<FloatTensor<Self>>,
+        _options: ConvOptions<3>,
+        _kind: GemmKind,
+    ) -> Option<FloatTensor<Self>> {
         None
     }
-    fn gemm_x_grad(_grad: FloatTensor<Self>, _weight: FloatTensor<Self>, _x: Shape, _options: ConvOptions<3>) -> Option<FloatTensor<Self>> {
+    fn gemm_forward(x: FloatTensor<Self>, weight: FloatTensor<Self>, bias: Option<FloatTensor<Self>>, options: ConvOptions<3>) -> Option<FloatTensor<Self>> {
+        Self::gemm_forward_kind(x, weight, bias, options, GemmKind::SyncCmma)
+    }
+    fn gemm_x_grad_kind(
+        _grad: FloatTensor<Self>,
+        _weight: FloatTensor<Self>,
+        _x: Shape,
+        _options: ConvOptions<3>,
+        _kind: GemmKind,
+    ) -> Option<FloatTensor<Self>> {
         None
     }
-    fn gemm_weight_grad(_x: FloatTensor<Self>, _grad: FloatTensor<Self>, _weight: Shape, _options: ConvOptions<3>) -> Option<FloatTensor<Self>> {
+    fn gemm_x_grad(grad: FloatTensor<Self>, weight: FloatTensor<Self>, x: Shape, options: ConvOptions<3>) -> Option<FloatTensor<Self>> {
+        Self::gemm_x_grad_kind(grad, weight, x, options, GemmKind::SyncCmma)
+    }
+    fn gemm_weight_grad_kind(
+        _x: FloatTensor<Self>,
+        _grad: FloatTensor<Self>,
+        _weight: Shape,
+        _options: ConvOptions<3>,
+        _kind: GemmKind,
+    ) -> Option<FloatTensor<Self>> {
         None
+    }
+    fn gemm_weight_grad(x: FloatTensor<Self>, grad: FloatTensor<Self>, weight: Shape, options: ConvOptions<3>) -> Option<FloatTensor<Self>> {
+        Self::gemm_weight_grad_kind(x, grad, weight, options, GemmKind::SyncCmma)
     }
     /// Batched-matmul weight gradient with a single-kernel im2col per slab.
     fn tiles_weight_grad(_x: FloatTensor<Self>, _weight: Shape, _grad: FloatTensor<Self>, _stride: usize, _pad: usize, _budget: usize) -> Option<FloatTensor<Self>> {
@@ -278,6 +359,8 @@ fn split_channels_plain<B: Backend>(grad: FloatTensor<B>, c1: usize) -> (FloatTe
 impl Algo for Flex {}
 
 #[cfg(feature = "train-fusion")]
+use cubek as _;
+#[cfg(feature = "train-fusion")]
 impl Algo for Cube {}
 
 #[cfg(not(feature = "train-fusion"))]
@@ -286,42 +369,103 @@ mod cube {
     use burn::backend::ops::{ActivationOps, FloatTensorOps};
     use burn::tensor::DType;
     use burn_cubecl::cubecl;
+    use burn_cubecl::cubecl::client::Client;
     use burn_cubecl::cubecl::ir::{AddressType, ElemType, FloatKind, VectorSize};
     use burn_cubecl::cubecl::prelude::*;
     use burn_cubecl::cubecl::std::tensor::layout::linear::{LinearView, LinearViewMut};
+    use burn_cubecl::cubecl::zspace::metadata::Metadata;
     use burn_cubecl::cubecl::{calculate_cube_count_elemwise, tensor_vector_size_parallel};
-    use burn_cubecl::kernel::conv::{conv_data_backward, conv_forward, conv_weight_backward, ConvStrategy};
-    use burn_cubecl::kernel::{into_contiguous, untile};
+    use burn_cubecl::kernel::{into_contiguous, slice as cube_slice, untile};
     use burn_cubecl::ops::numeric::{empty_device_contiguous_dtype, empty_device_dtype};
     use burn_cubecl::tensor::CubeTensor;
+    use cubek::convolution::{
+        AcceleratedTileKind, ConvAlgorithm, ConvolutionArgs, ConvolutionInputs, Strategy,
+        backward_weight::args::{ConcreteArgs as WgradConcreteArgs, ConcreteInputsFactory, ConcreteOutputFactory},
+        components::{ConvSetupError, ConvolutionOperation, ConvolutionProblem, Dimensionality, global::args::RuntimeArgs},
+        routines::{
+            Routine as ConvRoutine,
+            simple::{SimpleAsyncCyclicConv, SimpleAsyncStridedConv, SimpleSyncCyclicConv, SimpleSyncStridedConv},
+        },
+    };
+    use cubek::matmul::{
+        definition::{AccumulatorOperand, AvailableVectorSizes, MatmulElems, MatmulGlobalElems},
+        multi_level::{
+            BatchMatmulRoutine,
+            args::{InputArg, OutputArg},
+            components::tile::TileMatmulKind,
+            definition::BatchMatmulBlueprint,
+            routines::TilingArgs,
+        },
+        routine::BlueprintStrategy,
+    };
+    use cubek::std::{InputBinding, MatrixLayout};
+
+    fn dtype_elem(dtype: DType) -> Option<ElemType> {
+        match dtype {
+            DType::F32 => Some(ElemType::Float(FloatKind::F32)),
+            DType::F16 => Some(ElemType::Float(FloatKind::F16)),
+            DType::BF16 => Some(ElemType::Float(FloatKind::BF16)),
+            _ => None,
+        }
+    }
+
+    fn gemm_spec(kind: GemmKind) -> (ConvAlgorithm, AcceleratedTileKind) {
+        match kind {
+            GemmKind::SyncCmma => (ConvAlgorithm::SimpleSyncCyclic, AcceleratedTileKind::Cmma),
+            GemmKind::SyncMma => (ConvAlgorithm::SimpleSyncStrided, AcceleratedTileKind::Mma),
+            GemmKind::AsyncCmma => (ConvAlgorithm::SimpleAsyncCyclic, AcceleratedTileKind::Cmma),
+            GemmKind::AsyncMma => (ConvAlgorithm::SimpleAsyncStrided, AcceleratedTileKind::Mma),
+        }
+    }
 
     /// CUDA answers a convolution it has no matrix kernel for with an error
     /// (and the caller takes another form). On wgpu (Metal, Vulkan) only
-    /// what the device lists is tried: f32 matrix instructions.
-    fn has(t: &CubeTensor) -> bool {
+    /// what the device lists is tried; async forms require `copy_async`.
+    fn has_gemm(t: &CubeTensor, kind: GemmKind) -> bool {
+        let Some(elem) = dtype_elem(t.dtype) else { return false };
+        let (_, tile_kind) = gemm_spec(kind);
+        let props = t.client.properties();
+        if matches!(kind, GemmKind::AsyncCmma | GemmKind::AsyncMma) && !props.features.copy_async {
+            return false;
+        }
         if !t.client.name().starts_with("wgpu") {
             return true;
         }
-        let f32 = ElemType::Float(FloatKind::F32);
-        t.dtype == DType::F32
-            && t.client
-                .properties()
-                .features
-                .matmul
-                .cmma
-                .iter()
-                .any(|c| c.a_type == f32 && c.b_type == f32 && c.cd_type == f32)
+        let f32_ty = ElemType::Float(FloatKind::F32);
+        let list = match tile_kind {
+            AcceleratedTileKind::Cmma => &props.features.matmul.cmma,
+            AcceleratedTileKind::Mma => &props.features.matmul.mma,
+        };
+        list.iter()
+            .any(|c| c.a_type == elem && c.b_type == elem && (c.cd_type == elem || c.cd_type == f32_ty))
     }
 
+    /// Tensor-Core implicit-GEMM `wgrad` is enabled by default (`TMV_CONV_WGRAD_GEMM=0` turns it off).
     fn wgrad_gemm_enabled() -> bool {
         static ON: AtomicU8 = AtomicU8::new(0);
         match ON.load(Ordering::Relaxed) {
             0 => {
-                let on = std::env::var("TMV_CONV_WGRAD_GEMM").is_ok_and(|v| v.trim() == "1");
-                ON.store(if on { 1 } else { 2 }, Ordering::Relaxed);
-                on
+                let off = std::env::var("TMV_CONV_WGRAD_GEMM").is_ok_and(|v| v.trim() == "0");
+                ON.store(if off { 2 } else { 1 }, Ordering::Relaxed);
+                !off
             }
             v => v == 1,
+        }
+    }
+
+    fn wgrad_split_k() -> usize {
+        static SPLIT: AtomicUsize = AtomicUsize::new(0);
+        match SPLIT.load(Ordering::Relaxed) {
+            0 => {
+                let v = std::env::var("TMV_CONV_WGRAD_SPLIT_K")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or(65_536);
+                SPLIT.store(v, Ordering::Relaxed);
+                v
+            }
+            v => v,
         }
     }
 
@@ -350,6 +494,169 @@ mod cube {
     /// Whether a 5D `[N, C, D, H, W]` tensor is physically channels-last in memory.
     fn is_ndhwc(t: &CubeTensor) -> bool {
         t.meta.num_dims() == 5 && t.meta.shape()[1] > 1 && t.meta.strides()[1] == 1
+    }
+
+    /// `[N, C, D, H, W]` -> `[N, D, H, W, C]` without copying when `t` is already
+    /// physically NDHWC (`strides[1] == 1`) or `C == 1` with unit inner stride.
+    pub(super) fn to_nhwc(t: CubeTensor) -> CubeTensor {
+        let mut t = untile(t);
+        if t.meta.num_dims() == 5 {
+            let [n, c, d, h, w] = t.meta.shape().dims();
+            let s = t.meta.strides();
+            if c == 1 && s[4] == 1 {
+                let (s0, s2, s3) = (s[0], s[2], s[3]);
+                *t.meta = Metadata::new([n, d, h, w, 1], [s0, s2, s3, 1, 1]);
+                return t;
+            }
+        }
+        Cube::float_permute(t, &[0, 2, 3, 4, 1])
+    }
+
+    /// `[N, D, H, W, C]` -> `[N, C, D, H, W]`, preserving standard contiguous NCHW
+    /// when `C == 1` and unpitched, or logical NDHWC (`strides[1] == 1`) when `C > 1`.
+    pub(super) fn from_nhwc(t: CubeTensor) -> CubeTensor {
+        let mut t = untile(t);
+        if t.meta.num_dims() == 5 {
+            let [n, d, h, w, c] = t.meta.shape().dims();
+            let s = t.meta.strides();
+            if c == 1 && s[3] == 1 && s[4] == 1 {
+                let (s0, s1, s2) = (s[0], s[1], s[2]);
+                *t.meta = Metadata::new([n, 1, d, h, w], [s0, d.max(1) * s1, s1, s2, 1]);
+                return t;
+            }
+        }
+        Cube::float_permute(t, &[0, 4, 1, 2, 3])
+    }
+
+    /// Launches a `cubek` implicit-GEMM backward-weight routine with all three
+    /// `cubek-convolution 0.3.1` setup bugs fixed:
+    /// 1. `n` is padded to `taps * padded_channels` BEFORE `expand_blueprint`.
+    /// 2. `lhs_strides` (`out_grad`) and `rhs_strides` (`input`) match the actual
+    ///    `LHS = out_grad` (`ColMajor`) and `RHS = input` (`RowMajor`) operands.
+    /// 3. `check_{m,n,k}_bounds` are forced `true` on the expanded `BatchMatmulBlueprint`
+    ///    before `prepare` (while keeping `expand_info.dtypes`, because
+    ///    `SimpleAlgorithm::expand_blueprint` skips `adjust_dtypes` on `BlueprintStrategy::Forced`),
+    ///    preventing out-of-bounds corruption under `Transpose<WeightLayout>` and `Transpose<OutLayout>`.
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    fn launch_wgrad_routine<Rt>(
+        client: &Client,
+        mut input: InputBinding,
+        mut out_grad: InputBinding,
+        weight_grad: TensorBinding,
+        stride: [usize; 3],
+        padding: [i32; 3],
+        dilation: [usize; 3],
+        tile_kind: TileMatmulKind,
+        dtypes: MatmulElems,
+    ) -> Result<(), ConvSetupError>
+    where
+        Rt: ConvRoutine<Blueprint = BatchMatmulBlueprint>,
+        Rt::Args: WgradConcreteArgs<Rt::MatmulRoutine>,
+        Rt::Strategy: TilingArgs,
+    {
+        let rank = input.data().shape.len();
+        let dim_c = rank - 1;
+        let n = input.shape()[0];
+        let c = input.shape()[dim_c];
+        let out_c = out_grad.shape()[dim_c];
+        let in_shape: Vec<usize> = input.shape()[1..dim_c].to_vec();
+        let kernel_shape: Vec<usize> = weight_grad.shape[1..dim_c].to_vec();
+        let out_shape: Vec<usize> = out_grad.shape()[1..dim_c].to_vec();
+
+        let op = ConvolutionOperation::BackwardWeight;
+        let input_data = Rt::correct_layout(client, input.clone().into_data(), dtypes.lhs_global, op)?;
+        let out_grad_data = Rt::correct_layout(client, out_grad.clone().into_data(), dtypes.rhs_global, op)?;
+        *input.data_mut() = input_data;
+        *out_grad.data_mut() = out_grad_data;
+
+        let address_type = input
+            .required_address_type()
+            .max(out_grad.required_address_type())
+            .max(weight_grad.required_address_type(dtypes.acc_global.size()));
+
+        let io_width = client.properties().io_width() as usize;
+        let channel_align = (io_width / dtypes.lhs_global.size_bits()).max(1);
+        let padded_channels = c.next_multiple_of(channel_align);
+        let taps: usize = kernel_shape.iter().product();
+
+        let problem = ConvolutionProblem {
+            m: out_c,
+            n: taps * padded_channels,
+            k: n * out_shape.iter().product::<usize>(),
+            lhs_strides: out_grad.data().strides.clone(),
+            rhs_strides: input.data().strides.clone(),
+            lhs_layout: MatrixLayout::ColMajor,
+            rhs_layout: MatrixLayout::RowMajor,
+            kernel_size: kernel_shape.iter().map(|&it| it as u32).collect(),
+            stride: stride.iter().map(|&it| it as u32).collect(),
+            padding: padding.to_vec(),
+            dilation: dilation.iter().map(|&it| it as u32).collect(),
+            batches: n,
+            in_shape: in_shape.as_slice().into(),
+            out_shape: out_shape.as_slice().into(),
+            channels: c,
+            out_channels: out_c,
+            padded_channels,
+            operation: op,
+            dimensionality: Dimensionality::Dim3,
+            global_dtypes: dtypes.as_global_elems(),
+            address_type,
+        };
+
+        let vector_sizes = AvailableVectorSizes::from_type_sizes(
+            client,
+            input.data_elem_size(),
+            out_grad.data_elem_size(),
+            dtypes.acc_global.size(),
+        )
+        .filter_lhs_with_tensor(&out_grad.data().strides, &out_grad.data().shape, MatrixLayout::RowMajor)
+        .filter_rhs_with_tensor(&input.data().strides, &input.data().shape, MatrixLayout::RowMajor)
+        .filter_out_with_tensor(&weight_grad.strides, &weight_grad.shape);
+
+        let vector_sizes = Rt::filter_vector_sizes(vector_sizes).pick_max()?;
+
+        let matmul_problem = problem.as_matmul_problem(AccumulatorOperand::Absent);
+        let device_settings = <Rt::MatmulRoutine as BatchMatmulRoutine<RuntimeArgs>>::device_settings(client, vector_sizes);
+        let mut strategy_args = Rt::Strategy::default();
+        strategy_args.set_tile_matmul(tile_kind);
+        let blueprint_strategy = BlueprintStrategy::Inferred(strategy_args);
+
+        let mut expand_info = <Rt::MatmulRoutine as BatchMatmulRoutine<RuntimeArgs>>::expand_blueprint(
+            &matmul_problem,
+            &device_settings,
+            &blueprint_strategy,
+        )?;
+        expand_info.blueprint.check_m_bounds = true;
+        expand_info.blueprint.check_n_bounds = true;
+        expand_info.blueprint.check_k_bounds = true;
+
+        let launch_info = <Rt::MatmulRoutine as BatchMatmulRoutine<RuntimeArgs>>::prepare(
+            &matmul_problem,
+            &device_settings,
+            expand_info,
+        )?;
+
+        let (inputs, runtime_args) = <InputArg<Rt::Args> as ConcreteInputsFactory<Rt::MatmulRoutine>>::create(
+            input,
+            out_grad,
+            &launch_info.blueprint,
+            &problem,
+            &dtypes,
+        );
+        let output = <OutputArg<Rt::Args> as ConcreteOutputFactory<Rt::MatmulRoutine>>::create(
+            weight_grad,
+            &launch_info.blueprint,
+            &problem,
+        );
+
+        cubek::matmul::multi_level::launch_kernel::<Rt::Args, Rt::MatmulRoutine>(
+            client,
+            inputs,
+            output,
+            runtime_args,
+            launch_info,
+        )
+        .map_err(ConvSetupError::Matmul)
     }
 
     #[cube(launch_unchecked, address_type = "dynamic")]
@@ -546,18 +853,18 @@ mod cube {
         p.write(i, p_new);
     }
 
-    /// Builds one slab of `tiles` columns `[m·n, oh·ow, taps·ci]` directly from
-    /// contiguous NDHWC `x` `[n, d, h, w, ci]`.
+    /// Builds one slab of `tiles` columns `[m_planes, oh·ow, taps·ci]` directly from
+    /// contiguous NDHWC `x` `[n, d, h, w, ci]`, ordered by `p = p0 + mp = b·od + oz`.
     #[allow(clippy::too_many_arguments)]
     #[cube(launch_unchecked, address_type = "dynamic")]
     fn tmv_im2col_slab<N: Size>(
         x: LinearView<'_, Vector<f32, N>>,
         mut cols: LinearViewMut<'_, Vector<f32, N>>,
-        n: usize,
+        od: usize,
         d: usize,
         h: usize,
         w: usize,
-        z0: usize,
+        p0: usize,
         oh: usize,
         ow: usize,
         kd: usize,
@@ -578,12 +885,13 @@ mod cube {
         let t1 = t0 / taps;
         let spatial = oh * ow;
         let yx = t1 % spatial;
-        let mn = t1 / spatial;
+        let mp = t1 / spatial;
 
         let ox = yx % ow;
         let oy = yx / ow;
-        let b = mn % n;
-        let oz = z0 + mn / n;
+        let p = p0 + mp;
+        let oz = p % od;
+        let b = p / od;
 
         let kx = tap % kw;
         let ky = (tap / kw) % kh;
@@ -806,18 +1114,52 @@ mod cube {
             let [_, co, od, oh, ow] = grad.meta.shape().dims();
             let [_, _, kd, kh, kw] = weight.dims();
             let taps = kd * kh * kw;
+            let spatial = oh * ow;
+            let total_planes = n * od;
             let (slabs, _) = tile_plan(&x.shape(), &grad.shape(), taps, 4, budget);
-            let x_ndhwc = into_contiguous(Cube::float_permute(x, &[0, 2, 3, 4, 1]));
-            let grad_dn = Cube::float_reshape(into_contiguous(Cube::float_permute(grad, &[2, 0, 1, 3, 4])), Shape::new([od, n, co, oh * ow]));
+            let slab_planes = (slabs * n).clamp(1, total_planes);
+
+            // Both `x` and `grad` stay NDHWC across U-Net layers (and `to_nhwc` is zero-copy for `ci == 1`),
+            // so `into_contiguous` is a no-op during network training.
+            let x_ndhwc = into_contiguous(to_nhwc(x));
+            let grad_nhwc = Cube::float_reshape(into_contiguous(to_nhwc(grad)), Shape::new([total_planes, spatial, co]));
             let v_x = vec_size(&x_ndhwc);
+
+            // Group `g` planes into one contraction `K = g * oh * ow` (`<= 65_536`) while keeping
+            // enough batch tiles (`batches * ctas_mn >= 64`) to saturate SMs.
+            let ctas_mn = (co.div_ceil(32) * (taps * ci).div_ceil(64)).max(1);
+            let min_batches = (64usize / ctas_mn).max(1);
+            let max_g_k = (65_536usize / spatial.max(1)).max(1);
+
+            let matmul_chunk = |g_slice: CubeTensor, c_slice: CubeTensor, planes: usize, g: usize| -> CubeTensor {
+                let batches = planes / g;
+                let k_len = g * spatial;
+                if batches == 1 {
+                    let lhs = Cube::float_swap_dims(Cube::float_reshape(g_slice, Shape::new([k_len, co])), 0, 1);
+                    let rhs = Cube::float_reshape(c_slice, Shape::new([k_len, taps * ci]));
+                    Cube::float_matmul(lhs, rhs)
+                } else {
+                    let lhs = Cube::float_swap_dims(Cube::float_reshape(g_slice, Shape::new([batches, k_len, co])), 1, 2);
+                    let rhs = Cube::float_reshape(c_slice, Shape::new([batches, k_len, taps * ci]));
+                    Cube::float_reshape(Cube::float_sum_dim(Cube::float_matmul(lhs, rhs), 0), Shape::new([co, taps * ci]))
+                }
+            };
+
             let mut sum: Option<CubeTensor> = None;
-            for z0 in (0..od).step_by(slabs) {
-                let z1 = (z0 + slabs).min(od);
-                let m = z1 - z0;
-                let cols = fresh_contiguous(&x_ndhwc, Shape::new([m * n, oh * ow, taps * ci]));
+            let mut add_part = |part: CubeTensor| {
+                sum = Some(match sum.take() {
+                    Some(s) => Cube::float_add(s, part),
+                    None => part,
+                });
+            };
+
+            for p0 in (0..total_planes).step_by(slab_planes) {
+                let p1 = (p0 + slab_planes).min(total_planes);
+                let m_planes = p1 - p0;
+                let cols = fresh_contiguous(&x_ndhwc, Shape::new([m_planes, spatial, taps * ci]));
                 let v = v_x.min(vec_size(&cols));
                 let iv = ci / v as usize;
-                let units = m * n * oh * ow * taps * iv;
+                let units = m_planes * spatial * taps * iv;
                 let dim = CubeDim::new(&x_ndhwc.client, units);
                 let count = calculate_cube_count_elemwise(&x_ndhwc.client, units, dim);
                 unsafe {
@@ -829,11 +1171,11 @@ mod cube {
                         v,
                         x_ndhwc.clone().into_linear_view(),
                         cols.clone().into_linear_view(),
-                        n,
+                        od,
                         d,
                         h,
                         w,
-                        z0,
+                        p0,
                         oh,
                         ow,
                         kd,
@@ -844,17 +1186,31 @@ mod cube {
                         iv,
                     );
                 }
-                let slice = if z0 == 0 && z1 == od {
-                    grad_dn.clone()
+                let g_slab = if p0 == 0 && p1 == total_planes {
+                    grad_nhwc.clone()
                 } else {
-                    Cube::float_slice(grad_dn.clone(), &[Slice::from(z0..z1), all(n), all(co), all(oh * ow)])
+                    cube_slice(grad_nhwc.clone(), &[p0..p1, 0..spatial, 0..co])
                 };
-                let part = Cube::float_reshape(slice, Shape::new([m * n, co, oh * ow]));
-                let part = Cube::float_sum_dim(Cube::float_matmul(part, cols), 0);
-                sum = Some(match sum {
-                    Some(s) => Cube::float_add(s, part),
-                    None => part,
-                });
+
+                let max_g_occ = (m_planes / min_batches).max(1);
+                let g_cap = max_g_occ.min(max_g_k).min(m_planes);
+                let half_cap = (g_cap / 2).max(1);
+                let g = (half_cap..=g_cap)
+                    .rev()
+                    .find(|&cand| m_planes.is_multiple_of(cand))
+                    .unwrap_or(g_cap);
+                let main_planes = (m_planes / g) * g;
+                if main_planes == m_planes {
+                    add_part(matmul_chunk(g_slab, cols, m_planes, g));
+                } else {
+                    let g_main = cube_slice(g_slab.clone(), &[0..main_planes, 0..spatial, 0..co]);
+                    let c_main = cube_slice(cols.clone(), &[0..main_planes, 0..spatial, 0..taps * ci]);
+                    add_part(matmul_chunk(g_main, c_main, main_planes, g));
+                    let rem = m_planes - main_planes;
+                    let g_rem = cube_slice(g_slab, &[main_planes..m_planes, 0..spatial, 0..co]);
+                    let c_rem = cube_slice(cols, &[main_planes..m_planes, 0..spatial, 0..taps * ci]);
+                    add_part(matmul_chunk(g_rem, c_rem, rem, rem));
+                }
             }
             let sum = Cube::float_reshape(sum.expect("an output has a depth"), Shape::new([co, kd, kh, kw, ci]));
             Some(Cube::float_permute(sum, &[0, 4, 1, 2, 3]))
@@ -867,9 +1223,9 @@ mod cube {
             let [_, co, od, oh, ow] = grad.meta.shape().dims();
             let [_, _, kd, kh, kw] = weight.dims();
             let taps = kd * kh * kw;
-            // Channels last: when activations stay NDHWC across layers, into_contiguous is a no-op.
-            let x = into_contiguous(Cube::float_permute(x, &[0, 2, 3, 4, 1]));
-            let grad = into_contiguous(Cube::float_permute(grad, &[0, 2, 3, 4, 1]));
+            // Channels last: when activations stay NDHWC across layers (or `ci == 1`), into_contiguous is a no-op.
+            let x = into_contiguous(to_nhwc(x));
+            let grad = into_contiguous(to_nhwc(grad));
             let out = fresh_contiguous(&x, Shape::new([n * od, taps * ci * co]));
             let four = ci % 4 == 0 && co % 4 == 0;
             let units = n * od * taps * ci * co / if four { 16 } else { 1 };
@@ -1261,23 +1617,208 @@ mod cube {
             }
             (Cube::float_permute(ga, &[0, 4, 1, 2, 3]), Cube::float_permute(gb, &[0, 4, 1, 2, 3]))
         }
-        fn gemm_forward(x: CubeTensor, weight: CubeTensor, bias: Option<CubeTensor>, options: ConvOptions<3>) -> Option<CubeTensor> {
-            if !has(&x) {
+        fn gemm_forward_kind(
+            x: CubeTensor,
+            weight: CubeTensor,
+            bias: Option<CubeTensor>,
+            options: ConvOptions<3>,
+            kind: GemmKind,
+        ) -> Option<CubeTensor> {
+            if options.groups != 1 || !has_gemm(&x, kind) || x.dtype != weight.dtype {
                 return None;
             }
-            conv_forward::<3>(x, weight, bias, options, ConvStrategy::ImplicitGemm).ok()
+            let elem = dtype_elem(x.dtype)?;
+            if bias.as_ref().is_some_and(|b| b.dtype != x.dtype) {
+                return None;
+            }
+            let (algorithm, tile_kind) = gemm_spec(kind);
+            let input = to_nhwc(x);
+            let weight = to_nhwc(weight);
+            let [n, d, h, w, _] = input.meta.shape().dims();
+            let [co, kd, kh, kw, _] = weight.meta.shape().dims();
+            let out_dim = |sz: usize, k: usize, s: usize, (p0, p1): (usize, usize), dil: usize| {
+                (sz + p0 + p1 - dil * (k - 1) - 1) / s + 1
+            };
+            let od = out_dim(d, kd, options.stride[0], options.padding[0], options.dilation[0]);
+            let oh = out_dim(h, kh, options.stride[1], options.padding[1], options.dilation[1]);
+            let ow = out_dim(w, kw, options.stride[2], options.padding[2], options.dilation[2]);
+            let out_shape = Shape::new([n, od, oh, ow, co]);
+            let out = if co == 1 {
+                empty_device_contiguous_dtype(input.client.clone(), input.device.clone(), out_shape, input.dtype)
+            } else {
+                empty_device_dtype(input.client.clone(), input.device.clone(), out_shape, input.dtype)
+            };
+            let bias_binding = bias.map(|b| InputBinding::Normal(b.binding(), elem));
+            let client = input.client.clone();
+            let dtypes = MatmulElems::from_globals(&MatmulGlobalElems { lhs: elem, rhs: elem, out: elem });
+            let strategy = Strategy::Inferred { algorithm, tile_kind };
+            cubek::convolution::launch_ref::<3>(
+                &strategy,
+                &client,
+                ConvolutionInputs::Forward {
+                    input: InputBinding::new(input.binding(), elem),
+                    weight: InputBinding::new(weight.binding(), elem),
+                    bias: bias_binding,
+                    out: out.clone().binding(),
+                },
+                ConvolutionArgs {
+                    stride: options.stride,
+                    padding: options.padding.map(|(p, _)| p),
+                    dilation: options.dilation,
+                },
+                dtypes,
+            )
+            .ok()?;
+            Some(from_nhwc(out))
         }
-        fn gemm_x_grad(grad: CubeTensor, weight: CubeTensor, x: Shape, options: ConvOptions<3>) -> Option<CubeTensor> {
-            if !has(&grad) {
+        fn gemm_x_grad_kind(
+            grad: CubeTensor,
+            weight: CubeTensor,
+            x: Shape,
+            options: ConvOptions<3>,
+            kind: GemmKind,
+        ) -> Option<CubeTensor> {
+            if options.groups != 1
+                || options.stride.iter().any(|&s| s != 1)
+                || !has_gemm(&grad, kind)
+                || grad.dtype != weight.dtype
+            {
                 return None;
             }
-            conv_data_backward::<3>(grad, weight, x, options, ConvStrategy::ImplicitGemm).ok()
+            let elem = dtype_elem(grad.dtype)?;
+            let (algorithm, tile_kind) = gemm_spec(kind);
+            let out_grad = to_nhwc(grad);
+            let weights = to_nhwc(weight);
+            let [n, ci, d, h, w] = x.dims();
+            let in_nhwc_shape = Shape::new([n, d, h, w, ci]);
+            let in_grad = if ci == 1 {
+                empty_device_contiguous_dtype(out_grad.client.clone(), out_grad.device.clone(), in_nhwc_shape, out_grad.dtype)
+            } else {
+                empty_device_dtype(out_grad.client.clone(), out_grad.device.clone(), in_nhwc_shape, out_grad.dtype)
+            };
+            let client = out_grad.client.clone();
+            let dtypes = MatmulElems::from_globals(&MatmulGlobalElems { lhs: elem, rhs: elem, out: elem });
+            let strategy = Strategy::Inferred { algorithm, tile_kind };
+            cubek::convolution::launch_ref::<3>(
+                &strategy,
+                &client,
+                ConvolutionInputs::BackwardData {
+                    out_grad: InputBinding::new(out_grad.binding(), elem),
+                    weights: InputBinding::new(weights.binding(), elem),
+                    in_grad: in_grad.clone().binding(),
+                },
+                ConvolutionArgs {
+                    stride: options.stride,
+                    padding: options.padding.map(|(p, _)| p),
+                    dilation: options.dilation,
+                },
+                dtypes,
+            )
+            .ok()?;
+            Some(from_nhwc(in_grad))
         }
-        fn gemm_weight_grad(x: CubeTensor, grad: CubeTensor, weight: Shape, options: ConvOptions<3>) -> Option<CubeTensor> {
-            if !wgrad_gemm_enabled() || !has(&x) {
+        fn gemm_weight_grad_kind(
+            x: CubeTensor,
+            grad: CubeTensor,
+            weight: Shape,
+            options: ConvOptions<3>,
+            kind: GemmKind,
+        ) -> Option<CubeTensor> {
+            if !wgrad_gemm_enabled() || options.groups != 1 || !has_gemm(&x, kind) || x.dtype != grad.dtype {
                 return None;
             }
-            conv_weight_backward::<3>(x, grad, weight, options, ConvStrategy::ImplicitGemm).ok()
+            let elem = dtype_elem(x.dtype)?;
+            let pad = options.padding.map(|(p, _)| p);
+            let x_nhwc = to_nhwc(x);
+            let grad_nhwc = to_nhwc(grad);
+            let [n, d, h, w, ci] = x_nhwc.meta.shape().dims();
+            let [_, od, oh, ow, co] = grad_nhwc.meta.shape().dims();
+            let [_, _, kd, kh, kw] = weight.dims();
+            let out_nhwc_shape = Shape::new([co, kd, kh, kw, ci]);
+            let vol = od * oh * ow;
+            let max_k = wgrad_split_k();
+            let split = x_nhwc.dtype == DType::F32 && n * vol > max_k;
+
+            // Materialize contiguous NHWC once up front only if inputs arrived in NCDHW (`strides[4] != 1`)
+            // and Split-K will slice them multiple times; when already NDHWC (or `ci == 1`), zero-copy.
+            let x_nhwc = if split && x_nhwc.meta.strides()[4] != 1 { into_contiguous(x_nhwc) } else { x_nhwc };
+            let grad_nhwc = if split && grad_nhwc.meta.strides()[4] != 1 { into_contiguous(grad_nhwc) } else { grad_nhwc };
+
+            let run_one = |xi: CubeTensor, gi: CubeTensor, pad_z: i32| -> Result<CubeTensor, ConvSetupError> {
+                let out = empty_device_contiguous_dtype(
+                    xi.client.clone(),
+                    xi.device.clone(),
+                    out_nhwc_shape.clone(),
+                    xi.dtype,
+                );
+                let client = xi.client.clone();
+                let dtypes = MatmulElems::from_globals(&MatmulGlobalElems { lhs: elem, rhs: elem, out: elem });
+                let x_bind = InputBinding::new(xi.binding(), elem);
+                let g_bind = InputBinding::new(gi.binding(), elem);
+                let w_bind = out.clone().binding();
+                let p_arr = [pad_z, pad[1] as i32, pad[2] as i32];
+                match kind {
+                    GemmKind::SyncCmma => launch_wgrad_routine::<SimpleSyncCyclicConv>(
+                        &client, x_bind, g_bind, w_bind, options.stride, p_arr, options.dilation, TileMatmulKind::Cmma, dtypes,
+                    ),
+                    GemmKind::SyncMma => launch_wgrad_routine::<SimpleSyncStridedConv>(
+                        &client, x_bind, g_bind, w_bind, options.stride, p_arr, options.dilation, TileMatmulKind::Mma, dtypes,
+                    ),
+                    GemmKind::AsyncCmma => launch_wgrad_routine::<SimpleAsyncCyclicConv>(
+                        &client, x_bind, g_bind, w_bind, options.stride, p_arr, options.dilation, TileMatmulKind::Cmma, dtypes,
+                    ),
+                    GemmKind::AsyncMma => launch_wgrad_routine::<SimpleAsyncStridedConv>(
+                        &client, x_bind, g_bind, w_bind, options.stride, p_arr, options.dilation, TileMatmulKind::Mma, dtypes,
+                    ),
+                }?;
+                Ok(out)
+            };
+
+            if !split {
+                let out = run_one(x_nhwc, grad_nhwc, pad[0] as i32).ok()?;
+                return Some(Cube::float_permute(out, &[0, 4, 1, 2, 3]));
+            }
+
+            if vol <= max_k {
+                let chunks = (n * vol).div_ceil(max_k);
+                let b_step = n.div_ceil(chunks).max(1);
+                let mut acc: Option<CubeTensor> = None;
+                for b0 in (0..n).step_by(b_step) {
+                    let b1 = (b0 + b_step).min(n);
+                    let xi = cube_slice(x_nhwc.clone(), &[b0..b1, 0..d, 0..h, 0..w, 0..ci]);
+                    let gi = cube_slice(grad_nhwc.clone(), &[b0..b1, 0..od, 0..oh, 0..ow, 0..co]);
+                    let part = run_one(xi, gi, pad[0] as i32).ok()?;
+                    acc = Some(match acc {
+                        Some(s) => Cube::float_add(s, part),
+                        None => part,
+                    });
+                }
+                return Some(Cube::float_permute(acc?, &[0, 4, 1, 2, 3]));
+            }
+
+            let max_slices = (max_k / (oh * ow).max(1)).max(1);
+            let z_chunks = od.div_ceil(max_slices);
+            let z_step = od.div_ceil(z_chunks).max(1);
+            let mut acc: Option<CubeTensor> = None;
+            for b in 0..n {
+                for z0 in (0..od).step_by(z_step) {
+                    let z1 = (z0 + z_step).min(od);
+                    let Some((in_z0, in_z1, pad_z)) =
+                        wgrad_depth_slab(z0, z1, d, kd, options.stride[0], pad[0], options.dilation[0])
+                    else {
+                        continue;
+                    };
+                    let xi = cube_slice(x_nhwc.clone(), &[b..b + 1, in_z0..in_z1, 0..h, 0..w, 0..ci]);
+                    let gi = cube_slice(grad_nhwc.clone(), &[b..b + 1, z0..z1, 0..oh, 0..ow, 0..co]);
+                    let part = run_one(xi, gi, pad_z).ok()?;
+                    acc = Some(match acc {
+                        Some(s) => Cube::float_add(s, part),
+                        None => part,
+                    });
+                }
+            }
+            let out = acc.unwrap_or_else(|| Cube::float_zeros(out_nhwc_shape, &x_nhwc.device, x_nhwc.dtype.into()));
+            Some(Cube::float_permute(out, &[0, 4, 1, 2, 3]))
         }
     }
 
@@ -1625,23 +2166,30 @@ fn forward<B: Algo>(x: FloatTensor<B>, weight: FloatTensor<B>, bias: FloatTensor
     let (device, dtype) = (x.device(), x.dtype());
     let (xs, ws, bs) = (x.shape(), weight.shape(), bias.shape());
     let k = key::<B>("fwd", &xs, &ws, stride, pad, &device);
-    if needs_tune(Op::Forward, B::tunes(), 2, &k) {
+    let n_forms = 1 + GEMM_FORMS.len();
+    if needs_tune(Op::Forward, B::tunes(), n_forms, &k) {
         let dist = Distribution::Uniform(-1.0, 1.0);
         let (px, pw, pb) = (
             B::float_random(xs.clone(), dist, &device, dtype.into()),
             B::float_random(ws.clone(), dist, &device, dtype.into()),
             B::float_random(bs, dist, &device, dtype.into()),
         );
-        let probes: Vec<Form<'_, B>> = vec![
+        let mut probes: Vec<Form<'_, B>> = vec![
             ("direct", Box::new(|| Some(B::conv3d(px.clone(), pw.clone(), Some(pb.clone()), options(stride, pad))))),
-            ("gemm", Box::new(|| B::gemm_forward(px.clone(), pw.clone(), Some(pb.clone()), options(stride, pad)))),
         ];
+        for &(name, kind) in &GEMM_FORMS {
+            let (px, pw, pb) = (px.clone(), pw.clone(), pb.clone());
+            probes.push((name, Box::new(move || B::gemm_forward_kind(px.clone(), pw.clone(), Some(pb.clone()), options(stride, pad), kind))));
+        }
         let _ = pick::<B>(Op::Forward, true, || k.clone(), &|_| 0, &device, probes);
     }
-    let forms: Vec<Form<'_, B>> = vec![
+    let mut forms: Vec<Form<'_, B>> = vec![
         ("direct", Box::new(|| Some(B::conv3d(x.clone(), weight.clone(), Some(bias.clone()), options(stride, pad))))),
-        ("gemm", Box::new(|| B::gemm_forward(x.clone(), weight.clone(), Some(bias.clone()), options(stride, pad)))),
     ];
+    for &(name, kind) in &GEMM_FORMS {
+        let (x, weight, bias) = (x.clone(), weight.clone(), bias.clone());
+        forms.push((name, Box::new(move || B::gemm_forward_kind(x.clone(), weight.clone(), Some(bias.clone()), options(stride, pad), kind))));
+    }
     pick::<B>(Op::Forward, B::tunes(), || k, &|_| 0, &device, forms)
 }
 
@@ -1665,39 +2213,53 @@ fn x_grad<B: Algo>(x: FloatTensor<B>, weight: FloatTensor<B>, grad: FloatTensor<
     let (xs, ws, gs) = (x.shape(), weight.shape(), grad.shape());
     let k = key::<B>("xgrad", &xs, &ws, stride, pad, &device);
     let single = stride != 1 || pad >= kd.min(kh).min(kw);
-    if !single && needs_tune(Op::XGrad, B::tunes(), 3, &k) {
+    let n_forms = 1 + FLIP_GEMM_FORMS.len() + GEMM_FORMS.len();
+    if !single && needs_tune(Op::XGrad, B::tunes(), n_forms, &k) {
         let dist = Distribution::Uniform(-1.0, 1.0);
         let (pw, pg) = (
             B::float_random(ws.clone(), dist, &device, dtype.into()),
             B::float_random(gs, dist, &device, dtype.into()),
         );
-        let probes: Vec<Form<'_, B>> = vec![
+        let mut probes: Vec<Form<'_, B>> = vec![
             ("flip", Box::new(|| Some(x_grad_flip::<B>(pw.clone(), pg.clone(), pad)))),
-            (
-                "flip-gemm",
-                Box::new(|| {
-                    let (w, opts) = turned::<B>(pw.clone(), pad);
-                    B::gemm_forward(pg.clone(), w, None, opts)
-                }),
-            ),
-            ("gemm", Box::new(|| B::gemm_x_grad(pg.clone(), pw.clone(), xs.clone(), options(stride, pad)))),
         ];
+        for &(name, kind) in &FLIP_GEMM_FORMS {
+            let (pw, pg) = (pw.clone(), pg.clone());
+            probes.push((
+                name,
+                Box::new(move || {
+                    let (w, opts) = turned::<B>(pw.clone(), pad);
+                    B::gemm_forward_kind(pg.clone(), w, None, opts, kind)
+                }),
+            ));
+        }
+        for &(name, kind) in &GEMM_FORMS {
+            let (pw, pg, xs) = (pw.clone(), pg.clone(), xs.clone());
+            probes.push((name, Box::new(move || B::gemm_x_grad_kind(pg.clone(), pw.clone(), xs.clone(), options(stride, pad), kind))));
+        }
         let _ = pick::<B>(Op::XGrad, true, || k.clone(), &|_| 0, &device, probes);
     }
     let forms: Vec<Form<'_, B>> = if single {
         vec![("burn", Box::new(|| Some(B::conv3d_x_backward(x.clone(), weight.clone(), grad.clone(), options(stride, pad)))))]
     } else {
-        vec![
+        let mut list: Vec<Form<'_, B>> = vec![
             ("flip", Box::new(|| Some(x_grad_flip::<B>(weight.clone(), grad.clone(), pad)))),
-            (
-                "flip-gemm",
-                Box::new(|| {
-                    let (weight, options) = turned::<B>(weight.clone(), pad);
-                    B::gemm_forward(grad.clone(), weight, None, options)
+        ];
+        for &(name, kind) in &FLIP_GEMM_FORMS {
+            let (weight, grad) = (weight.clone(), grad.clone());
+            list.push((
+                name,
+                Box::new(move || {
+                    let (weight, opts) = turned::<B>(weight.clone(), pad);
+                    B::gemm_forward_kind(grad.clone(), weight, None, opts, kind)
                 }),
-            ),
-            ("gemm", Box::new(|| B::gemm_x_grad(grad.clone(), weight.clone(), xs.clone(), options(stride, pad)))),
-        ]
+            ));
+        }
+        for &(name, kind) in &GEMM_FORMS {
+            let (weight, grad, xs) = (weight.clone(), grad.clone(), xs.clone());
+            list.push((name, Box::new(move || B::gemm_x_grad_kind(grad.clone(), weight.clone(), xs.clone(), options(stride, pad), kind))));
+        }
+        list
     };
     pick::<B>(Op::XGrad, B::tunes(), || k, &|_| 0, &device, forms)
 }
@@ -1730,7 +2292,7 @@ fn weight_grad<B: Algo>(x: FloatTensor<B>, shape: Shape, grad: FloatTensor<B>, s
         _ => 0,
     };
     let k = key::<B>("wgrad", &xs, &shape, stride, pad, &device);
-    let n_forms = 3 + usize::from(grouped_ok);
+    let n_forms = 2 + GEMM_FORMS.len() + usize::from(grouped_ok);
     if needs_tune(Op::WeightGrad, B::tunes(), n_forms, &k) {
         let dist = Distribution::Uniform(-1.0, 1.0);
         let (px, pg) = (
@@ -1742,7 +2304,10 @@ fn weight_grad<B: Algo>(x: FloatTensor<B>, shape: Shape, grad: FloatTensor<B>, s
             probes.push(("grouped", Box::new(|| Some(weight_grad_grouped::<B>(px.clone(), shape.clone(), pg.clone(), stride, pad)))));
         }
         probes.push(("tiles", Box::new(|| Some(weight_grad_tiles::<B>(px.clone(), shape.clone(), pg.clone(), stride, pad, budget)))));
-        probes.push(("gemm", Box::new(|| B::gemm_weight_grad(px.clone(), pg.clone(), shape.clone(), options(stride, pad)))));
+        for &(name, kind) in &GEMM_FORMS {
+            let (px, pg, shape) = (px.clone(), pg.clone(), shape.clone());
+            probes.push((name, Box::new(move || B::gemm_weight_grad_kind(px.clone(), pg.clone(), shape.clone(), options(stride, pad), kind))));
+        }
         probes.push(("kernel", Box::new(|| B::kernel_weight_grad(px.clone(), pg.clone(), shape.clone(), stride, pad))));
         let _ = pick::<B>(Op::WeightGrad, true, || k.clone(), &bytes, &device, probes);
     }
@@ -1751,7 +2316,10 @@ fn weight_grad<B: Algo>(x: FloatTensor<B>, shape: Shape, grad: FloatTensor<B>, s
         forms.push(("grouped", Box::new(|| Some(weight_grad_grouped::<B>(x.clone(), shape.clone(), grad.clone(), stride, pad)))));
     }
     forms.push(("tiles", Box::new(|| Some(weight_grad_tiles::<B>(x.clone(), shape.clone(), grad.clone(), stride, pad, budget)))));
-    forms.push(("gemm", Box::new(|| B::gemm_weight_grad(x.clone(), grad.clone(), shape.clone(), options(stride, pad)))));
+    for &(name, kind) in &GEMM_FORMS {
+        let (x, grad, shape) = (x.clone(), grad.clone(), shape.clone());
+        forms.push((name, Box::new(move || B::gemm_weight_grad_kind(x.clone(), grad.clone(), shape.clone(), options(stride, pad), kind))));
+    }
     forms.push(("kernel", Box::new(|| B::kernel_weight_grad(x.clone(), grad.clone(), shape.clone(), stride, pad))));
     pick::<B>(Op::WeightGrad, B::tunes(), || k, &bytes, &device, forms)
 }
@@ -2110,7 +2678,39 @@ mod tests {
             for budget in [usize::MAX, 1] {
                 let tiles = <Cube as Algo>::tiles_weight_grad(raw_ndhwc(&x), shape.clone(), raw_ndhwc(&g), stride, pad, budget).expect("f32 has slab im2col");
                 close(&format!("tiles slab budget={budget} {channels:?} k{kernel} s{stride} p{pad}"), &burn, &back(tiles));
+                let tiles_nchw = <Cube as Algo>::tiles_weight_grad(raw(&x), shape.clone(), raw(&g), stride, pad, budget).expect("f32 has slab im2col");
+                close(&format!("tiles nchw budget={budget} {channels:?} k{kernel} s{stride} p{pad}"), &burn, &back(tiles_nchw));
             }
+        }
+
+        // Prime plane counts (e.g. batch=1, od=7 or 11) and large channel counts so grouped-K `tiles`
+        // exercises both exact-divisor and remainder paths.
+        for (channels, side, batch) in [([16, 32], [7, 5, 6], 1), ([1, 16], [11, 6, 5], 1)] {
+            let x = Tensor::<5>::random([batch, channels[0], side[0], side[1], side[2]], normal, &flex);
+            let g = Tensor::<5>::random([batch, channels[1], side[0], side[1], side[2]], normal, &flex);
+            let shape = Shape::new([channels[1], channels[0], 3, 3, 3]);
+            let w = Tensor::<5>::zeros(shape.clone(), &flex);
+            let burn = from_flex(Flex::conv3d_weight_backward(flat(&x), flat(&w), flat(&g), options(1, 1)));
+            let tiles = <Cube as Algo>::tiles_weight_grad(raw_ndhwc(&x), shape, raw_ndhwc(&g), 1, 1, usize::MAX).expect("f32 has slab im2col");
+            close(&format!("tiles prime {channels:?} {side:?}"), &burn, &back(tiles));
+        }
+
+        // Zero-copy `to_nhwc` / `from_nhwc` invariants for `c == 1` and `c > 1`.
+        {
+            let x1 = Tensor::<5>::random([2, 1, 4, 5, 6], normal, &flex);
+            let p1 = raw(&x1);
+            let nhwc1 = cube::to_nhwc(p1);
+            assert_eq!(nhwc1.meta.shape().dims::<5>(), [2, 4, 5, 6, 1]);
+            assert_eq!(nhwc1.meta.strides()[4], 1, "c == 1 to_nhwc has unit inner stride without copying");
+            let back1 = cube::from_nhwc(nhwc1);
+            assert_eq!(back1.meta.shape().dims::<5>(), [2, 1, 4, 5, 6]);
+            assert_eq!(back1.meta.strides()[4], 1, "c == 1 from_nhwc restores standard NCHW strides");
+            close("c == 1 to_nhwc/from_nhwc roundtrip", &read(x1), &back(back1));
+
+            let x4 = Tensor::<5>::random([2, 4, 3, 5, 6], normal, &flex);
+            let nhwc4 = cube::to_nhwc(raw_ndhwc(&x4));
+            assert_eq!(nhwc4.meta.strides()[4], 1, "NDHWC to_nhwc has unit inner stride");
+            close("c == 4 to_nhwc/from_nhwc roundtrip", &read(x4), &back(cube::from_nhwc(nhwc4)));
         }
 
         // Both NCHW and NDHWC layouts, including non-256 sizes (2*8*3*5*7 = 1680) and ci=1.
@@ -2251,5 +2851,56 @@ mod tests {
         assert_eq!(inside(2, 6, 1, 1, 0, 6), Some((0, 4)));
         assert_eq!(inside(0, 6, 1, 1, 2, 4), Some((2, 3)));
         assert_eq!(inside(1, 7, 2, 0, 0, 3), Some((0, 2)));
+    }
+
+    #[test]
+    fn depth_slabs_match_full_weight_backward() {
+        let dev = Device::flex();
+        let normal = Distribution::Normal(0.0, 1.0);
+        let raw = |t: &Tensor<5>| t.clone().try_into_primitive::<Flex>().unwrap();
+        let read = |t: FloatTensor<Flex>| Tensor::<5>::from_primitive::<Flex>(t).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+
+        for (channels, kernel, stride, pad, side, batch) in [
+            ([3, 4], 3, 1, 1, [7, 5, 6], 2),
+            ([1, 4], 3, 1, 1, [8, 4, 4], 2),
+            ([2, 3], 3, 1, 0, [6, 5, 5], 1),
+            ([4, 4], 2, 2, 0, [8, 4, 6], 2),
+            ([2, 2], 3, 2, 1, [7, 5, 5], 2),
+            ([4, 1], 1, 1, 0, [5, 4, 4], 2),
+        ] {
+            let od = (side[0] + 2 * pad - kernel) / stride + 1;
+            let oh = (side[1] + 2 * pad - kernel) / stride + 1;
+            let ow = (side[2] + 2 * pad - kernel) / stride + 1;
+            let x = Tensor::<5>::random([batch, channels[0], side[0], side[1], side[2]], normal, &dev);
+            let w = Tensor::<5>::zeros([channels[1], channels[0], kernel, kernel, kernel], &dev);
+            let g = Tensor::<5>::random([batch, channels[1], od, oh, ow], normal, &dev);
+            let want = read(Flex::conv3d_weight_backward(raw(&x), raw(&w), raw(&g), options(stride, pad)));
+
+            for z_step in [1usize, 2, 3] {
+                let mut acc: Option<FloatTensor<Flex>> = None;
+                for b in 0..batch {
+                    for z0 in (0..od).step_by(z_step) {
+                        let z1 = (z0 + z_step).min(od);
+                        let Some((in_z0, in_z1, pad_z)) = wgrad_depth_slab(z0, z1, side[0], kernel, stride, pad, 1) else {
+                            continue;
+                        };
+                        let xs = x.clone().slice([b..b + 1, 0..channels[0], in_z0..in_z1, 0..side[1], 0..side[2]]);
+                        let gs = g.clone().slice([b..b + 1, 0..channels[1], z0..z1, 0..oh, 0..ow]);
+                        let mut opts = options(stride, pad);
+                        opts.padding[0] = (pad_z as usize, 0);
+                        let part = Flex::conv3d_weight_backward(raw(&xs), raw(&w), raw(&gs), opts);
+                        acc = Some(match acc {
+                            Some(s) => Flex::float_add(s, part),
+                            None => part,
+                        });
+                    }
+                }
+                close(
+                    &format!("depth_slab z_step={z_step} {channels:?} k{kernel} s{stride} p{pad} d={}", side[0]),
+                    &want,
+                    &read(acc.unwrap()),
+                );
+            }
+        }
     }
 }
