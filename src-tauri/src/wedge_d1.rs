@@ -353,6 +353,7 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
     ad.seed(cfg.seed);
     let mut net = Net::new(cfg.base, cfg.levels, &ad);
     let mut opt = crate::conv_grad::adam();
+    let mut scaler = crate::conv_grad::LossScaler::new();
     let mut rng = Rng(cfg.seed | 1);
     let m = (cfg.batch / 2).max(1);
     let mm = 2 * m;
@@ -405,8 +406,11 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
             Loss::Projection(p) => p.energy((turn_all(&v, true) - swap(x).autodiff()) * window) / (mm * n * p.views * p.wd) as f32,
         };
         pending.push(l.clone().inner());
-        let grads = l.backward();
+        let scaled = scaler.scale(l);
+        let applied_scale = scaler.applied_scale();
+        let grads = scaled.backward();
         if let Some(d) = leaf.and_then(|z| z.grad(&grads)) {
+            let d = if applied_scale != 1.0 { d / applied_scale } else { d };
             let read = |t: Tensor<1>| t.into_data().convert::<f32>().try_into_vec::<f32>().map_or(f32::NAN, |v| v[0]);
             let lacking = (keep_t.clone().neg() + 1.0).repeat_dim(0, mm);
             let (inside, all) = (read(wedge::spectral_error(d.clone(), &c, &s, lacking.clone())), read(wedge::spectral_error(d, &c, &s, lacking.ones_like())));
@@ -414,7 +418,7 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
         }
         let grads = GradientsParams::from_grads(grads, &net);
         let lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * step as f64 / cfg.steps.max(1) as f64).cos()));
-        net = opt.step(lr, net, grads);
+        net = scaler.step(&mut opt, lr, net, grads);
         if step % 5 == 4 || step + 1 == cfg.steps {
             wedge::settle(&mut pending, &mut loss_avg, &mut seen);
             if !loss_avg.is_finite() {

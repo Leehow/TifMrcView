@@ -55,8 +55,9 @@ fn main() -> Result<()> {
     let ad = dev.clone().autodiff();
     let slow = std::env::var("TMV_BENCH_BURN").map_or(true, |v| v != "0");
     println!(
-        "device {backend}: cube {cube}, base {base}, levels {levels}, batch {batch}, {reps} calls each{}",
-        if cfg!(feature = "train-autotune") { ", autotune on" } else { "" }
+        "device {backend}: cube {cube}, base {base}, levels {levels}, batch {batch}, {reps} calls each{}{}",
+        if cfg!(feature = "train-autotune") { ", autotune on" } else { "" },
+        if conv_grad::amp_active_on(&dev) { ", amp" } else { "" }
     );
     let normal = Distribution::Normal(0.0, 1.0);
 
@@ -85,7 +86,8 @@ fn main() -> Result<()> {
                 continue;
             }
             let conv = Conv3dConfig::new([i, o], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(&ad);
-            let x = Tensor::<5>::random([batch, i, side, side, side], normal, &dev);
+            let x_f32 = Tensor::<5>::random([batch, i, side, side, side], normal, &dev);
+            let x = conv_grad::to_amp(x_f32.clone());
             let fwd = |name: &str| {
                 conv_grad::force(Op::Forward, Some(name));
                 let ms = time(&dev, reps, || {
@@ -94,11 +96,11 @@ fn main() -> Result<()> {
                 (conv_grad::last(Op::Forward) == name).then_some(ms)
             };
             // Forward and backward; with the input's gradient when `wanted`.
-            let back = |wanted: bool| {
-                let x = x.clone().autodiff();
+            let back = |wanted: bool, inp: &Tensor<5>| {
+                let x = inp.clone().autodiff();
                 let x = if wanted { x.require_grad() } else { x };
                 time(&dev, reps, || {
-                    let _ = conv_grad::conv3d(&conv, x.clone()).sum().backward();
+                    let _ = conv_grad::from_amp(conv_grad::conv3d(&conv, x.clone())).sum().backward();
                 })
             };
             conv_grad::set_stock(false);
@@ -108,15 +110,15 @@ fn main() -> Result<()> {
             // TMV_BENCH_BURN=0 leaves them out.
             let burn = slow.then(|| {
                 conv_grad::set_stock(true);
-                let burn_w = back(false);
-                let burn = (burn_w - direct, back(true) - burn_w);
+                let burn_w = back(false, &x_f32);
+                let burn = (burn_w - direct, back(true, &x_f32) - burn_w);
                 conv_grad::set_stock(false);
                 burn
             });
             let mut tiles = 0.0;
             let wgrad = ["grouped", "tiles", "gemm", "kernel"].map(|name| {
                 conv_grad::force(Op::WeightGrad, Some(name));
-                let ms = back(false);
+                let ms = back(false, &x);
                 if name == "tiles" {
                     tiles = ms;
                 }
@@ -125,12 +127,12 @@ fn main() -> Result<()> {
             conv_grad::force(Op::WeightGrad, Some("tiles"));
             let xgrad = ["flip", "flip-gemm", "gemm"].map(|name| {
                 conv_grad::force(Op::XGrad, Some(name));
-                let ms = back(true);
+                let ms = back(true, &x);
                 (conv_grad::last(Op::XGrad) == name).then_some(ms - tiles)
             });
             unforce();
             conv_grad::forget();
-            let auto = back(true);
+            let auto = back(true, &x);
             let chosen = conv_grad::choices();
             let name = |op: &str| chosen.iter().find(|(k, _)| k.starts_with(op)).map_or("first", |(_, c)| c.name);
             let mb = chosen.iter().map(|(_, c)| c.bytes).max().unwrap_or(0) >> 20;
@@ -180,10 +182,12 @@ fn main() -> Result<()> {
             // The head starts at zero: a few steps so that every layer has
             // a gradient (and, for "auto", every shape its form).
             let mut opt = conv_grad::adam();
+            let mut scaler = conv_grad::LossScaler::new();
             let mut step = |net: wedge::Net| {
                 let d = net.forward(xa.clone()) - ta.clone();
-                let grads = GradientsParams::from_grads((d.clone() * d).mean().backward(), &net);
-                opt.step(4e-4, net, grads)
+                let l = scaler.scale((d.clone() * d).mean());
+                let grads = GradientsParams::from_grads(l.backward(), &net);
+                scaler.step(&mut opt, 4e-4, net, grads)
             };
             for _ in 0..3 {
                 net = Some(step(net.take().unwrap()));

@@ -40,7 +40,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::conv_grad::{adam, cat_channels, conv3d, conv3d_act, double};
+use crate::conv_grad::{adam, cat_channels, conv3d, conv3d_act, double, from_amp, to_amp, LossScaler};
 use crate::fft::Fft;
 use crate::image::OpenImage;
 
@@ -696,7 +696,7 @@ impl Net {
     pub fn forward(&self, x: Tensor<5>) -> Tensor<5> {
         let input = x.clone();
         let mut skips = vec![];
-        let mut x = x;
+        let mut x = to_amp(x);
         for (b, p) in self.down.iter().zip(&self.pool) {
             x = b.forward(x);
             skips.push(x.clone());
@@ -707,7 +707,7 @@ impl Net {
             x = conv3d_act(r, double(x), 0.1);
             x = b.forward(cat_channels(x, skips.pop().unwrap()));
         }
-        input + conv3d(&self.head, x)
+        input + from_amp(conv3d(&self.head, x))
     }
 }
 
@@ -832,6 +832,7 @@ pub fn train_live(dev: &Device, vol: &Vol, g: &Geometry, cfg: &TrainConfig, mut 
     ad.seed(cfg.seed);
     let mut net = Net::new(cfg.base, cfg.levels, &ad);
     let mut opt = adam();
+    let mut scaler = LossScaler::new();
     let mut rng = Rng(cfg.seed | 1);
     let total = cfg.iterations * cfg.steps;
     let mut loss_avg = 0f32;
@@ -876,10 +877,10 @@ pub fn train_live(dev: &Device, vol: &Vol, g: &Geometry, cfg: &TrainConfig, mut 
             let loss = ((net.forward(x) - t).abs() * inner.clone()).sum() / inner_n;
             let lv: f32 = loss.clone().into_scalar();
             loss_avg += if it == 0 && step == 0 { lv - loss_avg } else { 0.05 * (lv - loss_avg) };
-            let grads = GradientsParams::from_grads(loss.backward(), &net);
+            let grads = GradientsParams::from_grads(scaler.scale(loss).backward(), &net);
             let k = it * cfg.steps + step;
             let lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * k as f64 / total.max(1) as f64).cos()));
-            net = opt.step(lr, net, grads);
+            net = scaler.step(&mut opt, lr, net, grads);
             if step % 5 == 4 || step + 1 == cfg.steps {
                 progress(Progress { iteration: it + 1, iterations: cfg.iterations, step: step + 1, steps: cfg.steps, loss: loss_avg });
             }
@@ -1213,6 +1214,7 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
         }
     };
     let mut opt = adam();
+    let mut scaler = LossScaler::new();
     let mut rng = Rng((cfg.seed ^ (span.start as u64).wrapping_mul(0x9E37_79B9)) | 1);
     let total = cfg.iterations * cfg.steps;
     let equi_start = (cfg.equi_from.clamp(0.0, 1.0) * total as f32) as usize;
@@ -1358,11 +1360,12 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
     let lazy = cards == 1 && !legacy;
     // One card: the loss stays there until `settle`; several: each card's
     // share is read as it finishes (`step_grads`).
-    fn one<P>(net: &Net, part: P, loss: &dyn Fn(&Net, P, usize) -> Tensor<1>, pending: &mut Vec<Tensor<1>>, dev: &Device) -> GradientsParams {
+    fn one<P>(net: &Net, part: P, loss: &dyn Fn(&Net, P, usize) -> Tensor<1>, pending: &mut Vec<Tensor<1>>, scaler: &mut LossScaler, dev: &Device) -> GradientsParams {
         let l = loss(net, part, 0);
         pending.push(l.clone().inner());
+        let scaled = scaler.scale(l);
         let mut t = std::time::Instant::now();
-        let g = GradientsParams::from_grads(l.backward(), net);
+        let g = GradientsParams::from_grads(scaled.backward(), net);
         profile::lap(dev, 5, &mut t);
         g
     }
@@ -1379,7 +1382,7 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
                 let extra = |rng: &mut Rng, m: usize| -> Vec<(usize, usize)> { if cfg.refill { (0..m).map(|_| (rng.below(1 << 16), rng.below(rots.len()))).collect() } else { vec![] } };
                 if lazy {
                     let noise = extra(&mut rng, picks.len());
-                    one(&net, [picks, noise].concat(), pair_loss, &mut pending, &devs[0])
+                    one(&net, [picks, noise].concat(), pair_loss, &mut pending, &mut scaler, &devs[0])
                 } else {
                     let mut parts = vec![];
                     let mut at = 0;
@@ -1388,14 +1391,15 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
                         parts.push(([picks[at..at + m].to_vec(), extra(&mut rng, m)].concat(), m));
                         at += m;
                     }
-                    let (grads, lv) = crate::multi_gpu::step_grads(&net, &ads, parts, pair_loss);
+                    let s = scaler.prepare_scale(&ads[0]);
+                    let (grads, lv) = crate::multi_gpu::step_grads_scaled(&net, &ads, parts, s, pair_loss);
                     track(&mut loss_avg, &mut seen, lv);
                     grads
                 }
             } else {
                 let picks: Vec<(usize, usize, usize)> = (0..batch).map(|_| (rng.below(origins.len()), rng.below(rots.len()), rng.below(2))).collect();
                 if lazy {
-                    one(&net, picks, &step_loss, &mut pending, &devs[0])
+                    one(&net, picks, &step_loss, &mut pending, &mut scaler, &devs[0])
                 } else {
                     let mut parts = vec![];
                     let mut at = 0;
@@ -1404,14 +1408,15 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
                         parts.push((picks[at..at + m].to_vec(), m));
                         at += m;
                     }
-                    let (grads, lv) = crate::multi_gpu::step_grads(&net, &ads, parts, &step_loss);
+                    let s = scaler.prepare_scale(&ads[0]);
+                    let (grads, lv) = crate::multi_gpu::step_grads_scaled(&net, &ads, parts, s, &step_loss);
                     track(&mut loss_avg, &mut seen, lv);
                     grads
                 }
             };
             let lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * k_all as f64 / total.max(1) as f64).cos()));
             let mut t = std::time::Instant::now();
-            net = opt.step(lr, net, grads);
+            net = scaler.step(&mut opt, lr, net, grads);
             profile::lap(&devs[0], 6, &mut t);
             profile::step_done();
             if step % 5 == 4 || step + 1 == cfg.steps || k_all + 1 == last {

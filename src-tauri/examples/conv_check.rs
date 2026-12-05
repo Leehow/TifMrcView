@@ -61,6 +61,7 @@ fn main() -> Result<()> {
     println!("device {backend}; cube {cube}, base {base}, levels {levels}, batch {batch}, input spread {scale}");
     let normal = Distribution::Normal(0.0, scale);
     let mut bad = 0;
+    conv_grad::set_amp(false);
 
     // 1. Direct GPU checks for each custom kernel (`double`/`halve`, `leaky`/`leaky_grad`,
     //    `wgrad=kernel`, `wgrad=tiles`) on non-256 element counts, CUDA-pitched widths
@@ -271,6 +272,142 @@ fn main() -> Result<()> {
             if off.is_empty() { String::new() } else { format!("  (left out: {})", off.join(", ")) }
         );
     }
+
+    // 4. Dedicated f16 AMP check (when the device supports hardware f16 matrix instructions):
+    //    verifies AMP forward + backward + LossScaler + FusedAdam within f16 tolerance (<= 1.5e-2).
+    if conv_grad::has_f16_mma(&dev) {
+        const AMP_TOL: f64 = 1.5e-2;
+        let mut amp_bad = 0;
+        conv_grad::set_amp(true);
+        conv_grad::set_stock(false);
+        conv_grad::forget();
+        println!("\n--- f16 AMP verification (tol {AMP_TOL:.1e}) ---");
+
+        let dims = [2, 16, 12, 12, 12];
+        let x_c = Tensor::<5>::random(dims, normal, &dev);
+        let conv_c: Conv3d = Conv3dConfig::new([16, 16], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(&ad);
+        let r_c = Tensor::<5>::random([2, 32, 24, 24, 24], Distribution::Normal(0.0, 1.0), &dev);
+        conv_grad::set_stock(true);
+        let want_c = {
+            let xa = x_c.clone().autodiff().require_grad();
+            let h = conv_grad::conv3d_act(&conv_c, xa.clone(), 0.1);
+            let y = conv_grad::cat_channels(conv_grad::double(h.clone()), conv_grad::double(h));
+            let grads = (y.clone() * r_c.clone().autodiff()).sum().backward();
+            let bgrad = read1(conv_c.bias.as_ref().unwrap().val().grad(&grads).unwrap());
+            (read(y.inner()), read(xa.grad(&grads).unwrap()), read(conv_c.weight.val().grad(&grads).unwrap()), bgrad)
+        };
+        conv_grad::set_stock(false);
+        for wform in ["kernel", "tiles"] {
+            conv_grad::force(Op::WeightGrad, Some(wform));
+            let xa = x_c.clone().autodiff().require_grad();
+            let h = conv_grad::conv3d_act(&conv_c, conv_grad::to_amp(xa.clone()), 0.1);
+            let y = conv_grad::from_amp(conv_grad::cat_channels(conv_grad::double(h.clone()), conv_grad::double(h)));
+            let grads = (y.clone() * r_c.clone().autodiff()).sum().backward();
+            let bgrad = read1(conv_c.bias.as_ref().unwrap().val().grad(&grads).unwrap());
+            conv_grad::force(Op::WeightGrad, None);
+            let got_c = (read(y.inner()), read(xa.grad(&grads).unwrap()), read(conv_c.weight.val().grad(&grads).unwrap()), bgrad);
+            let errs = [rel(&want_c.0, &got_c.0), rel(&want_c.1, &got_c.1), rel(&want_c.2, &got_c.2), rel(&want_c.3, &got_c.3)];
+            let worst = errs[0].max(errs[2]).max(errs[3]);
+            let xgrad_ok = got_c.1.iter().all(|v| v.is_finite());
+            if worst > AMP_TOL || !xgrad_ok {
+                amp_bad += 1;
+            }
+            println!(
+                "amp-chain {wform:<6} {dims:?}->16: out {:.1e} xgrad {:.1e} wgrad {:.1e} bgrad {:.1e}{}",
+                errs[0],
+                errs[1],
+                errs[2],
+                errs[3],
+                if worst > AMP_TOL || !xgrad_ok { "  BAD" } else { "" }
+            );
+        }
+
+        // Full U-Net AMP forward + backward + no-gradients against Burn's f32 reference `want`.
+        conv_grad::forget();
+        for round in 0..2 {
+            let got = run(&stepped);
+            let (e0, e1) = (rel(&want.0, &got.0), rel(&want.1, &got.1));
+            let xgrad_ok = got.1.iter().all(|v| v.is_finite());
+            if e0 > AMP_TOL || !xgrad_ok {
+                amp_bad += 1;
+            }
+            let note = if e0 > AMP_TOL || !xgrad_ok {
+                "  BAD"
+            } else if e1 > AMP_TOL {
+                "  (signs)"
+            } else {
+                ""
+            };
+            println!("amp network round {round}: out {e0:.1e} xgrad {e1:.1e}{note}");
+        }
+        let valid_amp = stepped.valid();
+        let e_valid = rel(&want.0, &read(valid_amp.forward(x.clone())));
+        if e_valid > AMP_TOL {
+            amp_bad += 1;
+        }
+        println!("amp network, no gradients: out {e_valid:.1e}{}", if e_valid > AMP_TOL { "  BAD" } else { "" });
+
+        // LossScaler + FusedAdam training steps vs f32 reference + Inf skip check.
+        let mut net_ref = stepped.clone();
+        let mut net_amp = stepped.clone();
+        let mut opt_ref = conv_grad::adam();
+        let mut opt_amp = conv_grad::adam();
+        let mut scaler = conv_grad::LossScaler::new();
+        for _ in 0..2 {
+            conv_grad::set_stock(true);
+            let l_ref = ((net_ref.forward(x.clone().autodiff()) - r.clone().autodiff()).powf_scalar(2.0)).mean();
+            let g_ref = GradientsParams::from_grads(l_ref.backward(), &net_ref);
+            net_ref = opt_ref.step(1e-3, net_ref, g_ref);
+
+            conv_grad::set_stock(false);
+            let l_amp = ((net_amp.forward(x.clone().autodiff()) - r.clone().autodiff()).powf_scalar(2.0)).mean();
+            let g_amp = GradientsParams::from_grads(scaler.scale(l_amp).backward(), &net_amp);
+            net_amp = scaler.step(&mut opt_amp, 1e-3, net_amp, g_amp);
+        }
+        conv_grad::set_stock(true);
+        let ref_out = read(net_ref.valid().forward(x.clone()));
+        conv_grad::set_stock(false);
+        let amp_out = read(net_amp.valid().forward(x.clone()));
+        let e_step = rel(&ref_out, &amp_out);
+        if e_step > AMP_TOL || scaler.skipped_steps() != 0 {
+            amp_bad += 1;
+        }
+        println!(
+            "amp scaler+adam 2 steps: out {e_step:.1e}, scale {}, skipped {}{}",
+            scaler.current_scale(),
+            scaler.skipped_steps(),
+            if e_step > AMP_TOL || scaler.skipped_steps() != 0 { "  BAD" } else { "" }
+        );
+
+        let inf_loss = (net_amp.forward(x.clone().autodiff()) * f32::INFINITY).sum();
+        let g_inf = GradientsParams::from_grads(scaler.scale(inf_loss).backward(), &net_amp);
+        net_amp = scaler.step(&mut opt_amp, 1e-1, net_amp, g_inf);
+        let after_skip = read(net_amp.valid().forward(x.clone()));
+        let skip_ok = after_skip == amp_out && scaler.skipped_steps() == 1 && scaler.current_scale() == 2048.0;
+        if !skip_ok {
+            amp_bad += 1;
+        }
+        println!(
+            "amp scaler inf-skip: unchanged {}, scale {}, skipped {}{}",
+            after_skip == amp_out,
+            scaler.current_scale(),
+            scaler.skipped_steps(),
+            if skip_ok { "" } else { "  BAD" }
+        );
+
+        for (key, c) in conv_grad::choices() {
+            let off: Vec<String> = c.off.iter().map(|(n, d)| format!("{n} {d:.1e}")).collect();
+            println!(
+                "  picked {:<10} for {key}{}",
+                c.name,
+                if off.is_empty() { String::new() } else { format!("  (left out: {})", off.join(", ")) }
+            );
+        }
+        println!("amp: {amp_bad} results off by more than {AMP_TOL:.1e}");
+        bad += amp_bad;
+        conv_grad::set_amp(false);
+    }
+
     println!("{bad} results off by more than 1e-3");
     Ok(())
 }

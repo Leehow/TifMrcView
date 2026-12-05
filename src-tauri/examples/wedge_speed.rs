@@ -36,7 +36,10 @@ fn main() -> Result<()> {
     let steps: usize = env::<usize>("TMV_SPEED_STEPS", 100).max(WARM + 10);
     let only = std::env::var("TMV_SPEED_ONLY").unwrap_or_default();
     let (dev, backend) = tifmrcview_lib::classify::device();
-    println!("device {backend}: cube {cube}, base {base}, levels {levels}, batch {batch}, {steps} steps ({WARM} not counted)");
+    println!(
+        "device {backend}: cube {cube}, base {base}, levels {levels}, batch {batch}, {steps} steps ({WARM} not counted){}",
+        if conv_grad::amp_active_on(&dev) { ", amp" } else { "" }
+    );
 
     // Two halves: waves plus each half's own noise.
     let side = (2 * cube).max(96);
@@ -81,6 +84,7 @@ fn main() -> Result<()> {
         let ad = dev.clone().autodiff();
         let mut net = wedge::Net::new(base, levels, &ad);
         let mut opt = conv_grad::adam();
+        let mut scaler = conv_grad::LossScaler::new();
         let n3 = cube * cube * cube;
         let mut cubes = |k: f32| Tensor::<5>::from_data(TensorData::new((0..batch * n3).map(|i| wave(i) * k + noise()).collect::<Vec<f32>>(), [batch, 1, cube, cube, cube]), &ad);
         let (x, t) = (cubes(1.0), cubes(0.9));
@@ -90,8 +94,8 @@ fn main() -> Result<()> {
             let d = net.forward(x.clone()) - t.clone();
             let l = (d.clone() * d).mean();
             let read = (step % 5 == 4).then(|| l.clone().inner());
-            let grads = GradientsParams::from_grads(l.backward(), &net);
-            net = opt.step(4e-4, net, grads);
+            let grads = GradientsParams::from_grads(scaler.scale(l).backward(), &net);
+            net = scaler.step(&mut opt, 4e-4, net, grads);
             // As the training does: wait for the card every fifth step.
             if let Some(l) = read {
                 let _: f32 = l.into_scalar();
