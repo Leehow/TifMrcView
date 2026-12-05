@@ -21,6 +21,8 @@
 //!                    half measured, the wedge × OMEGA)
 //!   TMV_D1_FREE 0    mode a: share of the cubes turned by any angle
 //!                    (IsoNet2 uses 0.2) instead of a right-angle turn
+//!   TMV_D1_PRECUT 0  cut the half tomograms' wedge out before training and
+//!                    applying, so the network sees at work what it trained on
 //!   TMV_D1_PROBE 100 every so many steps, the share of the loss's gradient
 //!                    that lies in the wedge of the network's input (0: off)
 //!   TMV_D1_OUT       directory for volumes, XZ sections and d1.jsonl
@@ -259,6 +261,7 @@ fn main() -> Result<()> {
         probe: env("TMV_D1_PROBE", 100),
         full: env("TMV_D1_FULL", 0) != 0,
         free: env("TMV_D1_FREE", 0.0),
+        precut: env("TMV_D1_PRECUT", 0) != 0,
         ..Default::default()
     };
     if d.dims.iter().any(|&k| k < base.cube) {
@@ -352,7 +355,7 @@ fn main() -> Result<()> {
             }
             record(serde_json::json!({
                 "data": d.name, "mode": mode.name(), "seed": seed, "backend": backend, "refill": cfg.refill, "steps": cfg.steps, "cube": cfg.cube,
-                "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "omega": cfg.omega, "signal": cfg.signal, "ramp": cfg.ramp, "full": cfg.full, "free": cfg.free, "wedgeShare": r.fit.wedge_share,
+                "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "omega": cfg.omega, "signal": cfg.signal, "ramp": cfg.ramp, "full": cfg.full, "free": cfg.free, "precut": cfg.precut, "wedgeShare": r.fit.wedge_share,
                 "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights, "heldPerView": per_view(&score),
             }))?;
             save(&format!("{}_s{seed}", mode.name()), &r.mean)?;

@@ -1581,6 +1581,80 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
     Ok((net, HalvesFit { net: made, loss: loss_avg, val, history, steps: ran, cards, origins, map: None }))
 }
 
+/// Removes from a tomogram (X fastest, beam along Z, tilt axis Y) what lies
+/// in its missing wedge: each XZ plane keeps only the directions within
+/// the tilt range. A reconstruction is never quite empty there
+/// (interpolation, the edges of the views), while the cubes a network
+/// trains on are cut exactly; cutting the volume first lets it see at work
+/// what it saw in training.
+pub fn cut_wedge(v: &mut [f32], dims: [usize; 3], tilts: &[f32]) {
+    let [w, h, d] = dims;
+    let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+    let (lo, hi) = (lo as f64 - 0.5, hi as f64 + 0.5);
+    let (px, pz) = (w.next_power_of_two(), d.next_power_of_two());
+    let f = |i: usize, n: usize| if i <= n / 2 { i as f64 } else { i as f64 - n as f64 };
+    let keep: Vec<f32> = (0..px * pz)
+        .map(|i| {
+            let (mut a, mut b) = (f(i % px, px) / px as f64, f(i / px, pz) / pz as f64);
+            if a < 0.0 || (a == 0.0 && b < 0.0) {
+                (a, b) = (-a, -b);
+            }
+            if a == 0.0 && b == 0.0 {
+                return 1.0;
+            }
+            // Within a frequency step of a measured direction counts as measured.
+            let r = (a * px as f64).hypot(b * pz as f64);
+            let angle = b.atan2(a).to_degrees();
+            let off = if angle < lo { lo - angle } else if angle > hi { angle - hi } else { 0.0 };
+            if r * off.to_radians().sin() <= 1.0 { 1.0 } else { 0.0 }
+        })
+        .collect();
+    // Kept with its mirror frequency only (the Nyquist rows have no
+    // opposite of their own), so the result stays real.
+    let keep: Vec<f32> = (0..px * pz).map(|i| keep[i] * keep[((pz - i / px) % pz) * px + (px - i % px) % px]).collect();
+    let (fx, fz) = (Fft::new(px), Fft::new(pz));
+    let planes: Vec<Vec<f32>> = (0..h)
+        .into_par_iter()
+        .map(|y| {
+            let mean = (0..d).flat_map(|z| (0..w).map(move |x| (z, x))).map(|(z, x)| v[(z * h + y) * w + x] as f64).sum::<f64>() / (w * d) as f64;
+            let mut re = vec![0f32; px * pz];
+            for z in 0..d {
+                for x in 0..w {
+                    re[z * px + x] = v[(z * h + y) * w + x] - mean as f32;
+                }
+            }
+            let mut im = vec![0f32; px * pz];
+            let pass = |re: &mut Vec<f32>, im: &mut Vec<f32>| {
+                for z in 0..pz {
+                    fx.run(&mut re[z * px..(z + 1) * px], &mut im[z * px..(z + 1) * px]);
+                }
+                for x in 0..px {
+                    let (mut cr, mut ci): (Vec<f32>, Vec<f32>) = ((0..pz).map(|z| re[z * px + x]).collect(), (0..pz).map(|z| im[z * px + x]).collect());
+                    fz.run(&mut cr, &mut ci);
+                    for z in 0..pz {
+                        re[z * px + x] = cr[z];
+                        im[z * px + x] = ci[z];
+                    }
+                }
+            };
+            pass(&mut re, &mut im);
+            for (i, &m) in keep.iter().enumerate() {
+                re[i] *= m;
+                im[i] = -im[i] * m;
+            }
+            pass(&mut re, &mut im);
+            let s = 1.0 / (px * pz) as f32;
+            (0..w * d).map(|i| re[(i / w) * px + i % w] * s + mean as f32).collect()
+        })
+        .collect();
+    v.par_chunks_mut(w * h).enumerate().for_each(|(z, slab)| {
+        for (y, plane) in planes.iter().enumerate() {
+            slab[y * w..(y + 1) * w].copy_from_slice(&plane[z * w..(z + 1) * w]);
+        }
+    });
+}
+
+
 /// `out` with its lowest measured frequencies (half power at |k| = `half`
 /// cycles/voxel, inside the tilt range only) taken from the mean of the
 /// half tomograms: there the data are far above noise, while the network
@@ -2388,6 +2462,25 @@ mod tests {
             let e = run(&t, &v).iter().map(|a| a * a).sum::<f32>() / v.iter().map(|a| a * a).sum::<f32>();
             assert!((0.4..1.05).contains(&e), "{e} {:?}", t.r);
         }
+    }
+
+    #[test]
+    fn cutting_the_wedge_twice_changes_nothing() {
+        // Sides that need no padding: then the cut is exact.
+        let dims = [32, 6, 16];
+        let mut rng = Rng(3);
+        let tilts: Vec<f32> = (-20..=13).map(|i| i as f32 * 3.0).collect();
+        let mut v: Vec<f32> = (0..32 * 6 * 16).map(|_| rng.gauss()).collect();
+        let before = v.iter().map(|x| x * x).sum::<f32>();
+        cut_wedge(&mut v, dims, &tilts);
+        let after = v.iter().map(|x| x * x).sum::<f32>();
+        // White noise loses about the wedge's share (37° of 180°, less padding).
+        assert!(after < 0.95 * before && after > 0.4 * before, "{after} {before}");
+        let once = v.clone();
+        cut_wedge(&mut v, dims, &tilts);
+        let worst = v.iter().zip(&once).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        let spread = (after / v.len() as f32).sqrt();
+        assert!(worst < 1e-3 * spread.max(1.0), "{worst} {spread}");
     }
 
     #[test]

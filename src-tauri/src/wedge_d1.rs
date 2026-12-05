@@ -120,11 +120,14 @@ pub struct Config {
     /// `Mode::Tomogram`: share of the steps' cubes turned by any angle
     /// (`wedge::free_turns`) instead of a right-angle turn.
     pub free: f32,
+    /// Cut the half tomograms' own wedge out first (`wedge::cut_wedge`), so
+    /// the network meets at work the wedge-free cubes it trained on.
+    pub precut: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { mode: Mode::Tomogram, refill: true, steps: 3000, cube: 48, count: 120, batch: 4, lr: 4e-4, base: 16, levels: 3, seed: 1, omega: 2.0, signal: true, ramp: true, probe: 0, full: false, free: 0.0 }
+        Config { mode: Mode::Tomogram, refill: true, steps: 3000, cube: 48, count: 120, batch: 4, lr: 4e-4, base: 16, levels: 3, seed: 1, omega: 2.0, signal: true, ramp: true, probe: 0, full: false, free: 0.0, precut: false }
     }
 }
 
@@ -485,7 +488,11 @@ pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f
     let ((m0, s0), (m1, s1)) = (wedge::stats(even), wedge::stats(odd));
     let (mean, std) = (0.5 * (m0 + m1), 0.5 * (s0 + s1));
     let vol = |v: &[f32]| Vol { n: dims, v: v.par_iter().map(|&x| if x.is_finite() { (x - mean) / std } else { 0.0 }).collect() };
-    let (a, b) = (vol(even), vol(odd));
+    let (mut a, mut b) = (vol(even), vol(odd));
+    if cfg.precut {
+        wedge::cut_wedge(&mut a.v, dims, tilts);
+        wedge::cut_wedge(&mut b.v, dims, tilts);
+    }
     let g = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
     let fit = train(dev, &a, &b, &g, tilts, cfg, progress)?;
     let apply = |v: &Vol| -> Result<Vec<f32>> { Ok(wedge::apply(dev, &fit.net, v, [0; 3], dims, &mut |_, _| Ok(()))?.into_par_iter().map(|x| x * std + mean).collect()) };
