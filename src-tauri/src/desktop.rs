@@ -2218,7 +2218,8 @@ async fn tomo_take(stack: String, take: Option<bool>) -> CmdResult<crate::tomo::
 #[tauri::command]
 async fn tomo_wedge(app: AppHandle, req: TomoStepReq<crate::tomo::pipeline::WedgeStep>, compute_id: Option<String>) -> CmdResult<serde_json::Value> {
     tomo_step(app, req, compute_id, |d, s, p| {
-        let Some((dev, _)) = crate::ctf_gpu::device() else { anyhow::bail!("没有可用 GPU") };
+        // No GPU: the step says what to do instead (another computer, or SSH).
+        let Some((dev, _)) = crate::ctf_gpu::device() else { return Err(crate::tomo::pipeline::NoGpu.into()) };
         crate::ctf_gpu::guarded(|| crate::tomo::pipeline::wedge(dev, d, s, p))?
     }).await
 }

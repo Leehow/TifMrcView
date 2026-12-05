@@ -9,10 +9,10 @@
 //!     with phase flipping and the deconvolution; no learned steps.
 //!   - display (default): as clear as possible, about 9 Å per voxel,
 //!     Noise2Noise, the deconvolution and missing-wedge correction, which
-//!     always runs to the end however long it takes on this computer (about
-//!     20 min on a desktop GPU; an M1 Max takes 2.5 h at 4.5 s a step) and
+//!     always runs to the end however long it takes on this computer's GPU
+//!     (about 45 min on a 16 GB desktop card; an M1 Max takes hours) and
 //!     however little memory it has (`bigbuf`): the user would rather wait
-//!     than have it skipped.
+//!     than have it skipped. Without a GPU it does not run, and says so.
 //!   - STA: the high resolution kept for subtomogram averaging, about
 //!     4.5 Å per voxel, linear steps only (nothing learned or filtered that
 //!     would change the high frequencies), and a RELION 5 folder beside
@@ -34,9 +34,11 @@
 //! - Noise2Noise on the even/odd half tomograms when motion correction made
 //!   them (else on neighbouring sections), then the Wiener-like
 //!   deconvolution of Warp and IsoNet (`deconv`), which restores the low
-//!   resolution contrast. This is also the display fallback if wedge training
-//!   exceeds the device budget. With halves, wedge training itself uses the
-//!   original independent reconstructions and its output is deconvolved.
+//!   resolution contrast. This is also the display fallback when the wedge
+//!   step cannot run (no GPU: it says so). With halves, wedge training
+//!   uses the original independent reconstructions; its result is kept as
+//!   the network gave it, without the deconvolution, and comes with a check
+//!   on tilt views kept back (`dataset::WedgeTrust`).
 
 use super::{check_cancel, dataset::Dataset, output, pipeline, recon};
 pub use super::dataset::Look;
@@ -454,15 +456,18 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
             let step = pipeline::WedgeStep { source: Some(source.to_owned()), cfg: None, single: false, budget_s: None };
             match pipeline::wedge(dev, d, &step, &stage(k)) {
                 Ok(mut m) => {
+                    // The network's result as it is: no deconvolution
+                    // after it (the filter boosts low frequencies the
+                    // network has already set, and changes what the check
+                    // on the views kept back measured).
                     path = m.paths.remove(0);
-                    if paired {
-                        path = pipeline::deconvolve(d, Some(&path), &stage(k))?.paths.remove(0);
-                    }
                     done.push(if paired && st.denoise { "去缺失楔（同时降噪）" } else { "去缺失楔" }.to_string());
+                    // The check's line: 留出倾转验证 FRC ….
+                    done.extend(m.note.take().map(|n| n.trim_start_matches("缺失楔补偿：").to_string()));
                 }
-                Err(e) => match e.downcast_ref::<pipeline::TooSlow>() {
-                    Some(slow) => {
-                        note = Some(format!("这台电脑的 GPU 补缺失楔约需 {:.1} 小时，已跳过（可在高级设置⑤里单独运行）", slow.projected_s / 3600.0));
+                Err(e) => match (e.downcast_ref::<pipeline::TooSlow>().map(|slow| format!("这台电脑的 GPU 补缺失楔约需 {:.1} 小时，已跳过（可在高级设置⑤里单独运行）", slow.projected_s / 3600.0)), e.downcast_ref::<pipeline::NoGpu>().map(|_| "这台电脑没有可用的 GPU，缺失楔补偿没有运行（可在有 GPU 的电脑上处理，或通过 SSH 在服务器上运行）".to_string())) {
+                    (Some(why), _) | (_, Some(why)) => {
+                        note = Some(why);
                         // Denoising was left to the wedge step: done now instead.
                         if st.denoise && wedge_denoises {
                             check_cancel()?;
@@ -471,7 +476,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
                             done.push("N2N 降噪".to_string());
                         }
                     }
-                    None => return Err(e),
+                    _ => return Err(e),
                 },
             }
         }

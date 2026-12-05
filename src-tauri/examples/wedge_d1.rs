@@ -1,0 +1,397 @@
+//! D1 bench: which target should a wedge-filling network be trained
+//! against? Runs `wedge_d1` in each mode and seed on the same data and
+//! scores every result alike (see `src/wedge_d1.rs` for the losses).
+//!
+//! cargo run --release --no-default-features --features pro --example wedge_d1
+//!
+//! Everything is set by environment variables:
+//!   TMV_D1_DATA      phantom (default) | phantom_shapes | stacks | tomograms
+//!   TMV_D1_MODE      modes to run, comma separated: a (tomogram target),
+//!                    b (projection target), bf (b in Fourier space); default a,b
+//!   TMV_D1_SEEDS     comma separated, default 1,2,3
+//!   TMV_D1_STEPS 3000  TMV_D1_CUBE 48  TMV_D1_BASE 16  TMV_D1_LEVELS 3
+//!   TMV_D1_BATCH 4  TMV_D1_COUNT 120  TMV_D1_LR 4e-4
+//!   TMV_D1_OMEGA 2   wedge weight of mode a
+//!   TMV_D1_REFILL 1  fill the inputs' wedge with the network's guess (0: off)
+//!   TMV_D1_SIGNAL 1  cubes where the halves agree (0: highest spread)
+//!   TMV_D1_RAMP 1    modes b and bf: weigh each view's residual by the ramp
+//!                    (0: plain squared projections, nearly all low frequencies)
+//!   TMV_D1_PROBE 100 every so many steps, the share of the loss's gradient
+//!                    that lies in the wedge of the network's input (0: off)
+//!   TMV_D1_OUT       directory for volumes, XZ sections and d1.jsonl
+//!   TMV_D1_SCORE     "EVEN.mrc,ODD.mrc": also score another program's
+//!                    results for the two halves (e.g. IsoNet2 run on the
+//!                    <data>_even/_odd.mrc this bench writes to TMV_D1_OUT),
+//!                    recorded as mode TMV_D1_SCORE_NAME (default external);
+//!                    TMV_D1_MODE=none skips the training
+//!   TMV_D1_MAP 0     side of the boxes of the check by place (rounded down
+//!                    to a power of two)
+//!                    (`wedge::trust_map`; 0: off): map_median, and per class
+//!                    of phantom_shapes <class>_map
+//!   TMV_D1_HOLD      "LO,HI": tilts in that range (degrees) are left out of
+//!                    the tomograms and scored against (phantom default 42,60)
+//! phantom:   TMV_D1_PHANTOM_N 64 (a power of two), TMV_D1_NOISE 1.0 (× the
+//!            views' spread, per half), TMV_D1_PHANTOM_SEED 21
+//! phantom_shapes: the same variables; round objects beside sheets, rods
+//!            and blobs that must not be made round, each class scored on
+//!            its own (<class>_missing_corr, _unrelated_power, _roundness,
+//!            _fidelity)
+//! stacks:    TMV_D1_EVEN_STACK, TMV_D1_ODD_STACK (aligned views of the even
+//!            and odd frames, as `wedge_prepare` writes them), TMV_D1_TLT,
+//!            TMV_D1_THICKNESS 128; the halves are WBPs of the kept tilts
+//! tomograms: TMV_D1_EVEN, TMV_D1_ODD (half tomograms), TMV_D1_TLT (the
+//!            tilts they were made from); nothing is left out, so no
+//!            held-out score
+use anyhow::{bail, Context, Result};
+use std::{path::Path, str::FromStr, time::Instant};
+use tifmrcview_lib::{
+    formats,
+    image::OpenImage,
+    tomo::{output, pipeline, quality},
+    wedge,
+    wedge_d1::{self, Config, Mode},
+};
+
+fn env<T: FromStr>(key: &str, default: T) -> T {
+    std::env::var(key).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+fn list<T: FromStr>(key: &str, default: &str) -> Vec<T> {
+    std::env::var(key).unwrap_or_else(|_| default.into()).split(',').filter_map(|v| v.trim().parse().ok()).collect()
+}
+
+/// Views left out of the tomograms: their tilts and, per half, the views.
+struct Held {
+    angles: Vec<f64>,
+    views: [Vec<f32>; 2],
+}
+
+struct Data {
+    name: String,
+    /// Width, height, thickness.
+    dims: [usize; 3],
+    halves: [Vec<f32>; 2],
+    /// Tilts the halves were made from.
+    tilts: Vec<f32>,
+    pixel_a: f64,
+    held: Option<Held>,
+    /// Some of the views the halves were made from (at most nine, spread
+    /// over the tilts): what a result kept of the measured signal.
+    used: Option<Held>,
+    truth: Option<Vec<f32>>,
+    /// The classes of the truth's objects (phantom_shapes).
+    classes: Vec<wedge_d1::Class>,
+}
+
+/// A stack's sections [view][y][x], its width, height, sections and pixel (Å).
+fn read_stack(path: &str) -> Result<(Vec<f32>, usize, usize, usize, f64)> {
+    let img = OpenImage::new(1, formats::open(Path::new(path))?, 1 << 30);
+    let info = img.info();
+    let (w, h, n) = (info.width, info.height, info.size_z);
+    let mut views = Vec::with_capacity(n * w * h);
+    for v in 0..n {
+        let (page, s) = info.locate(0, v, 0);
+        let p = img.page(page)?;
+        let p = &p[s.min(p.len() - 1)];
+        views.extend((0..w * h).map(|i| p.data.get_f64(i) as f32));
+    }
+    Ok((views, w, h, n, output::pixel_a(&img)))
+}
+
+fn read_tilts(path: &str) -> Result<Vec<f64>> {
+    Ok(std::fs::read_to_string(path).with_context(|| format!("tilt file {path}"))?.split_whitespace().filter_map(|s| s.parse().ok()).collect())
+}
+
+/// Splits the views of a series into those kept and those left out, makes
+/// the half tomograms of the kept ones.
+fn from_views(name: &str, views: [&[f32]; 2], w: usize, h: usize, z: usize, angles: &[f64], hold: Option<(f64, f64)>, pixel_a: f64, truth: Option<Vec<f32>>) -> Result<Data> {
+    let out = |v: usize| hold.is_some_and(|(lo, hi)| (lo..=hi).contains(&angles[v]));
+    let held: Vec<usize> = (0..angles.len()).filter(|&v| out(v)).collect();
+    let mut kept: Vec<usize> = (0..angles.len()).filter(|&v| !out(v)).collect();
+    kept.sort_by(|&a, &b| angles[a].total_cmp(&angles[b]));
+    if kept.len() < 6 {
+        bail!("only {} views kept", kept.len());
+    }
+    let t0 = Instant::now();
+    let halves = [wedge_d1::wbp(views[0], w, h, angles, &kept, z)?, wedge_d1::wbp(views[1], w, h, angles, &kept, z)?];
+    println!("{name}: {w}×{h}×{z}, {} views kept, {} left out; two WBPs in {:.1} s", kept.len(), held.len(), t0.elapsed().as_secs_f64());
+    let pick = |set: &[usize], src: &[f32]| -> Vec<f32> { set.iter().flat_map(|&v| src[v * w * h..(v + 1) * w * h].iter().copied()).collect() };
+    let some = |set: &[usize]| (set.len() >= 2).then(|| Held { angles: set.iter().map(|&v| angles[v]).collect(), views: [pick(set, views[0]), pick(set, views[1])] });
+    let spread: Vec<usize> = (0..9).map(|i| kept[i * (kept.len() - 1) / 8]).collect();
+    Ok(Data { name: name.into(), dims: [w, h, z], halves, tilts: kept.iter().map(|&v| angles[v] as f32).collect(), pixel_a, held: some(&held), used: some(&spread), truth, classes: vec![] })
+}
+
+fn load() -> Result<Data> {
+    let hold = |default: Option<(f64, f64)>| -> Option<(f64, f64)> {
+        match std::env::var("TMV_D1_HOLD") {
+            Ok(v) if v.trim().is_empty() || v.trim() == "none" => None,
+            Ok(_) => {
+                let r: Vec<f64> = list("TMV_D1_HOLD", "");
+                (r.len() == 2).then(|| (r[0].min(r[1]), r[0].max(r[1])))
+            }
+            Err(_) => default,
+        }
+    };
+    match std::env::var("TMV_D1_DATA").unwrap_or_else(|_| "phantom".into()).as_str() {
+        name @ ("phantom" | "phantom_shapes") => {
+            let n: usize = env("TMV_D1_PHANTOM_N", 64);
+            if !n.is_power_of_two() {
+                bail!("TMV_D1_PHANTOM_N must be a power of two");
+            }
+            let (seed, noise) = (env("TMV_D1_PHANTOM_SEED", 21), env("TMV_D1_NOISE", 1.0));
+            let ph = if name == "phantom" { wedge_d1::phantom(n, seed, noise)? } else { wedge_d1::phantom_shapes(n, seed, noise)? };
+            let mut d = from_views(name, [&ph.views[0], &ph.views[1]], n, n, n, &ph.angles, hold(Some((42.0, 60.0))), 1.0, Some(ph.truth))?;
+            d.classes = ph.classes;
+            Ok(d)
+        }
+        "stacks" => {
+            let (even, w, h, n, px) = read_stack(&std::env::var("TMV_D1_EVEN_STACK").context("TMV_D1_EVEN_STACK")?)?;
+            let (odd, w2, h2, n2, _) = read_stack(&std::env::var("TMV_D1_ODD_STACK").context("TMV_D1_ODD_STACK")?)?;
+            let angles = read_tilts(&std::env::var("TMV_D1_TLT").context("TMV_D1_TLT")?)?;
+            if (w, h, n) != (w2, h2, n2) || angles.len() != n {
+                bail!("even {w}×{h}×{n}, odd {w2}×{h2}×{n2}, {} tilts", angles.len());
+            }
+            from_views("stacks", [&even, &odd], w, h, env("TMV_D1_THICKNESS", 128), &angles, hold(None), px, None)
+        }
+        "tomograms" => {
+            let (even, dims, px) = pipeline::load(&std::env::var("TMV_D1_EVEN").context("TMV_D1_EVEN")?)?;
+            let (odd, dims2, _) = pipeline::load(&std::env::var("TMV_D1_ODD").context("TMV_D1_ODD")?)?;
+            let tilts: Vec<f32> = read_tilts(&std::env::var("TMV_D1_TLT").context("TMV_D1_TLT")?)?.iter().map(|&t| t as f32).collect();
+            if dims != dims2 || tilts.len() < 3 {
+                bail!("halves {dims:?} and {dims2:?}, {} tilts", tilts.len());
+            }
+            println!("tomograms: {dims:?}, {:.2} Å/voxel, {} tilts {:.1}°..{:.1}°", px, tilts.len(), tilts.iter().cloned().fold(f32::MAX, f32::min), tilts.iter().cloned().fold(f32::MIN, f32::max));
+            Ok(Data { name: "tomograms".into(), dims, halves: [even, odd], tilts, pixel_a: px, held: None, used: None, truth: None, classes: vec![] })
+        }
+        other => bail!("TMV_D1_DATA: phantom, phantom_shapes, stacks or tomograms, not {other:?}"),
+    }
+}
+
+/// Every measure of one result (the network's result for each half).
+fn measures(d: &Data, halves: [&[f32]; 2], input: Option<&quality::TiltScore>) -> Result<(Vec<(String, f64)>, Option<quality::TiltScore>)> {
+    let mean: Vec<f32> = halves[0].iter().zip(halves[1]).map(|(a, b)| 0.5 * (a + b)).collect();
+    let (lo, hi) = d.tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+    let g = wedge::Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
+    let mut out: Vec<(String, f64)> = vec![];
+    for (b, p) in wedge_d1::wedge_power(&mean, d.dims, &g).into_iter().enumerate() {
+        out.push((format!("wedge_power_{}-{}", wedge_d1::POWER_BANDS[b].0, wedge_d1::POWER_BANDS[b].1), p));
+    }
+    if let Some(truth) = &d.truth {
+        let t = wedge_d1::against_truth(&mean, truth, d.dims[0], &g);
+        out.extend([("overall_corr".into(), t.overall_corr), ("missing_corr".into(), t.missing_corr), ("missing_power".into(), t.missing_power), ("unrelated_power".into(), t.unrelated_power)]);
+        // Class by class: is anything made rounder than it is?
+        for c in wedge_d1::against_classes(&mean, truth, d.dims[0], &g, &d.classes) {
+            out.extend([(format!("{}_missing_corr", c.name), c.missing_corr), (format!("{}_unrelated_power", c.name), c.unrelated_power)]);
+            if c.roundness.is_finite() {
+                out.extend([(format!("{}_roundness", c.name), c.roundness), (format!("{}_fidelity", c.name), c.fidelity)]);
+            }
+        }
+    }
+    // Each half's result against the other half's views: those left out
+    // (what the result says about the wedge) and some of those used (what
+    // it kept of the measured signal).
+    let cross = |h: &Held| -> Result<quality::TiltScore> {
+        let views = |k: usize| quality::HeldViews { views: &h.views[k], w: d.dims[0], h: d.dims[1], angles: &h.angles, z_offset: 0.0, y_slope: 0.0 };
+        quality::score_halves(halves, d.dims, [&views(0), &views(1)])
+    };
+    let mut score = None;
+    if let Some(h) = &d.held {
+        let s = cross(h)?;
+        let (mean, se) = s.wide_mean();
+        out.extend([("held_frc".to_string(), mean), ("held_frc_se".to_string(), se)]);
+        if let Some(base) = input {
+            let (gain, se) = s.wide_better(base);
+            out.extend([("held_gain".to_string(), gain), ("held_gain_se".to_string(), se)]);
+        }
+        for (b, f) in s.frc().into_iter().enumerate() {
+            out.push((format!("held_frc_{}-{}", quality::HELD_BANDS[b].0, quality::HELD_BANDS[b].1), f));
+        }
+        score = Some(s);
+    }
+    if let Some(u) = &d.used {
+        let (mean, se) = cross(u)?.wide_mean();
+        out.extend([("used_frc".to_string(), mean), ("used_frc_se".to_string(), se)]);
+    }
+    Ok((out, score))
+}
+
+/// Each left-out view's tilt and FRC over the wide band.
+fn per_view(s: &Option<quality::TiltScore>) -> Vec<(f64, f64)> {
+    s.as_ref().map(|s| s.angles.iter().copied().zip(s.wide_per_view()).collect()).unwrap_or_default()
+}
+
+fn show(m: &[(String, f64)]) -> String {
+    m.iter().map(|(k, v)| format!("{k} {v:.4}")).collect::<Vec<_>>().join("  ")
+}
+
+/// The XZ section through the middle of Y, 1st to 99th percentile.
+fn save_xz(path: &str, vol: &[f32], [w, h, z]: [usize; 3]) -> Result<()> {
+    let xz: Vec<f32> = (0..z).flat_map(|k| vol[(k * h + h / 2) * w..(k * h + h / 2 + 1) * w].iter().copied()).collect();
+    let mut sorted = xz.clone();
+    sorted.sort_by(f32::total_cmp);
+    let (lo, hi) = (sorted[sorted.len() / 100], sorted[sorted.len() * 99 / 100]);
+    let pixels = xz.iter().map(|&v| ((v - lo) / (hi - lo).max(1e-20) * 255.0).clamp(0.0, 255.0) as u8).collect();
+    image::GrayImage::from_raw(w as u32, z as u32, pixels).context("PNG shape")?.save(path)?;
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let d = load()?;
+    let modes: Vec<Mode> = std::env::var("TMV_D1_MODE").unwrap_or_else(|_| "a,b".into()).split(',').filter(|m| *m != "none").map(Mode::parse).collect::<Result<_>>()?;
+    let seeds: Vec<u64> = list("TMV_D1_SEEDS", "1,2,3");
+    let base = Config {
+        steps: env("TMV_D1_STEPS", 3000),
+        cube: env("TMV_D1_CUBE", 48),
+        base: env("TMV_D1_BASE", 16),
+        levels: env("TMV_D1_LEVELS", 3),
+        batch: env("TMV_D1_BATCH", 4),
+        count: env("TMV_D1_COUNT", 120),
+        lr: env("TMV_D1_LR", 4e-4),
+        omega: env("TMV_D1_OMEGA", 2.0),
+        refill: env("TMV_D1_REFILL", 1) != 0,
+        signal: env("TMV_D1_SIGNAL", 1) != 0,
+        ramp: env("TMV_D1_RAMP", 1) != 0,
+        probe: env("TMV_D1_PROBE", 100),
+        ..Default::default()
+    };
+    if d.dims.iter().any(|&k| k < base.cube) {
+        bail!("cube {} does not fit the volume {:?}", base.cube, d.dims);
+    }
+    let out_dir = std::env::var("TMV_D1_OUT").ok();
+    if let Some(dir) = &out_dir {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut log = match &out_dir {
+        Some(dir) => Some(std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/d1.jsonl"))?),
+        None => None,
+    };
+    let mut record = |row: serde_json::Value| -> Result<()> {
+        use std::io::Write;
+        if let Some(f) = log.as_mut() {
+            writeln!(f, "{row}")?;
+        }
+        Ok(())
+    };
+    let save = |tag: &str, vol: &[f32]| -> Result<()> {
+        if let Some(dir) = &out_dir {
+            output::write_mrc(&format!("{dir}/{}_{tag}.mrc", d.name), vol, d.dims, d.pixel_a, false)?;
+            save_xz(&format!("{dir}/{}_{tag}.xz.png", d.name), vol, d.dims)?;
+        }
+        Ok(())
+    };
+    let (dev, backend) = tifmrcview_lib::classify::device();
+    println!("device {backend}; {base:?}");
+
+    // The halves as they are: what every result is compared with.
+    let (input, input_score) = measures(&d, [&d.halves[0], &d.halves[1]], None)?;
+    println!("input (mean of the halves): {}", show(&input));
+    println!("  left-out views (tilt, FRC {:?}): {:.3?}", quality::HELD_WIDE, per_view(&input_score));
+    record(serde_json::json!({"data": d.name, "mode": "input", "measures": input.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "heldPerView": per_view(&input_score)}))?;
+    let mean: Vec<f32> = d.halves[0].iter().zip(&d.halves[1]).map(|(a, b)| 0.5 * (a + b)).collect();
+    save("input", &mean)?;
+    if let Some(truth) = &d.truth {
+        save("truth", truth)?;
+    }
+    // The halves themselves, for another program to run on.
+    save("even", &d.halves[0])?;
+    save("odd", &d.halves[1])?;
+    if let Ok(paths) = std::env::var("TMV_D1_SCORE") {
+        let name = std::env::var("TMV_D1_SCORE_NAME").unwrap_or_else(|_| "external".into());
+        let vols: Vec<Vec<f32>> = paths.split(',').map(|p| -> Result<Vec<f32>> {
+            let (v, dims, _) = pipeline::load(p.trim())?;
+            if dims != d.dims {
+                bail!("{p}: {dims:?}, the data {:?}", d.dims);
+            }
+            Ok(v)
+        }).collect::<Result<_>>()?;
+        let (even, odd) = match &vols[..] { [one] => (one, one), [a, b] => (a, b), _ => bail!("TMV_D1_SCORE: one or two paths") };
+        let (m, score) = measures(&d, [even, odd], input_score.as_ref())?;
+        println!("{name}: {}", show(&m));
+        if score.is_some() {
+            println!("  left-out views (tilt, FRC): {:.3?}", per_view(&score));
+        }
+        record(serde_json::json!({"data": d.name, "mode": name, "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "heldPerView": per_view(&score)}))?;
+    }
+
+    let mut rows: Vec<(Mode, u64, Vec<(String, f64)>)> = vec![];
+    for &seed in &seeds {
+        for &mode in &modes {
+            let cfg = Config { mode, seed, ..base.clone() };
+            let t0 = Instant::now();
+            let r = wedge_d1::run(&dev, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &cfg, |step, steps, loss| {
+                if step % 500 == 0 || step == steps {
+                    println!("  {} seed {seed}: step {step}/{steps} loss {loss:.5} at {:.0} s", mode.name(), t0.elapsed().as_secs_f64());
+                }
+            })?;
+            let (mut m, score) = measures(&d, [&r.halves[0], &r.halves[1]], input_score.as_ref())?;
+            m.extend([("train_s".to_string(), r.fit.seconds), ("step_s".to_string(), r.fit.step_s), ("loss".to_string(), r.fit.loss as f64)]);
+            if !r.fit.wedge_share.is_empty() {
+                m.push(("wedge_share".to_string(), r.fit.wedge_share.iter().map(|s| s.1 as f64).sum::<f64>() / r.fit.wedge_share.len() as f64));
+            }
+            let map_side: usize = env("TMV_D1_MAP", 0);
+            if map_side > 0 {
+                let t1 = Instant::now();
+                if let Some((map, per)) = wedge_d1::map_by_class(&dev, &r.fit.net, &d.halves[0], &d.halves[1], d.dims, &d.tilts, map_side, &d.classes)? {
+                    let mut v: Vec<f32> = map.corr.iter().copied().filter(|c| c.is_finite()).collect();
+                    v.sort_by(f32::total_cmp);
+                    m.push(("map_median".to_string(), v.get(v.len() / 2).map_or(f64::NAN, |&c| c as f64)));
+                    m.extend(per.into_iter().map(|(name, c)| (format!("{name}_map"), c)));
+                    m.push(("map_s".to_string(), t1.elapsed().as_secs_f64()));
+                }
+            }
+            println!("{} seed {seed}: {}", mode.name(), show(&m));
+            if score.is_some() {
+                println!("  left-out views (tilt, FRC): {:.3?}", per_view(&score));
+            }
+            record(serde_json::json!({
+                "data": d.name, "mode": mode.name(), "seed": seed, "backend": backend, "refill": cfg.refill, "steps": cfg.steps, "cube": cfg.cube,
+                "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "omega": cfg.omega, "signal": cfg.signal, "ramp": cfg.ramp, "wedgeShare": r.fit.wedge_share,
+                "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights, "heldPerView": per_view(&score),
+            }))?;
+            save(&format!("{}_s{seed}", mode.name()), &r.mean)?;
+            rows.push((mode, seed, m));
+        }
+    }
+
+    // Per mode: mean over the seeds and the standard error of that mean.
+    let stat = |v: &[f64]| -> (f64, f64) {
+        let n = v.len().max(1) as f64;
+        let mean = v.iter().sum::<f64>() / n;
+        (mean, (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0) / n).sqrt())
+    };
+    let of = |mode: Mode, key: &str| -> Vec<f64> { seeds.iter().filter_map(|s| rows.iter().find(|r| r.0 == mode && r.1 == *s)).filter_map(|r| r.2.iter().find(|m| m.0 == key).map(|m| m.1)).collect() };
+    let keys: Vec<String> = rows.first().map(|r| r.2.iter().map(|m| m.0.clone()).collect()).unwrap_or_default();
+    println!("\nover {} seeds (mean ± standard error):", seeds.len());
+    for &mode in &modes {
+        println!("  {}: {}", mode.name(), keys.iter().map(|k| { let (m, se) = stat(&of(mode, k)); format!("{k} {m:.4}±{se:.4}") }).collect::<Vec<_>>().join("  "));
+    }
+    // Any two modes, seed by seed: the later one less the earlier one.
+    for (i, &p) in modes.iter().enumerate() {
+        for &q in &modes[i + 1..] {
+            println!("  {} − {} (paired by seed; * = beyond two standard errors):", q.name(), p.name());
+            for k in &keys {
+                let (x, y) = (of(p, k), of(q, k));
+                if x.len() != y.len() || x.len() < 2 {
+                    continue;
+                }
+                let (mean, se) = stat(&y.iter().zip(&x).map(|(b, a)| b - a).collect::<Vec<_>>());
+                println!("    {k:<28} {mean:+.4} ± {se:.4}{}", if mean.abs() > 2.0 * se { " *" } else { "" });
+            }
+        }
+    }
+    // The classes of phantom_shapes: the input beside every mode. A class
+    // whose roundness or unrelated power rose above the input's while its
+    // missing_corr did not is being made up.
+    if !d.classes.is_empty() {
+        println!("\nper class (input, then each mode's mean ± standard error over the seeds):");
+        for c in &d.classes {
+            for what in ["missing_corr", "unrelated_power", "roundness", "fidelity"] {
+                let key = format!("{}_{what}", c.name);
+                let Some(base) = input.iter().find(|m| m.0 == key).map(|m| m.1) else { continue };
+                let cells: Vec<String> = modes.iter().map(|&mode| { let (m, se) = stat(&of(mode, &key)); format!("{} {m:.4}±{se:.4}{}", mode.name(), if (what == "unrelated_power" || what == "roundness") && m - base > 2.0 * se.max(1e-4) { " (above input)" } else { "" }) }).collect();
+                println!("  {key:<24} input {base:.4}  {}", cells.join("  "));
+            }
+        }
+    }
+    Ok(())
+}
