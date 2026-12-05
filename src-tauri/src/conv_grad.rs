@@ -2826,7 +2826,7 @@ mod tests {
         ad.seed(99);
         let c1_ref = Conv3dConfig::new([1, 4], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(&ad);
         let c2_ref = Conv3dConfig::new([8, 1], [1, 1, 1]).init(&ad);
-        #[derive(Module, Debug, Clone)]
+        #[derive(Module, Debug)]
         struct TinyAmp {
             c1: Conv3d,
             c2: Conv3d,
