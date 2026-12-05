@@ -50,11 +50,40 @@ use std::sync::atomic::Ordering;
 use anyhow::{bail, Result};
 use burn::module::Module;
 use burn::optim::GradientsParams;
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{Device, Distribution, Tensor, TensorData};
 use rayon::prelude::*;
 
 use crate::tomo::recon;
-use crate::wedge::{self, fill, turn_dev, Bank, Geometry, Net, Rng, Spectral, Vol};
+use crate::wedge::{self, fill, turn_dev, Bank, Geometry, Net, NetArch, Rng, Spectral, Vol};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MaskKind {
+    /// Measured tilt central sections (`wedge::tilt_mask`).
+    Tilts,
+    /// Full angular wedge envelope (`Geometry::mask`), no inter-tilt spoke holes.
+    Envelope,
+    /// Angular wedge clipped to the spherical Nyquist ball `|k| <= n/2` (`wedge::sphere_mask`).
+    Sphere,
+}
+
+impl MaskKind {
+    pub fn parse(s: &str) -> Result<MaskKind> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "tilts" | "tilt" => MaskKind::Tilts,
+            "envelope" | "env" => MaskKind::Envelope,
+            "sphere" | "spherical" => MaskKind::Sphere,
+            other => bail!("TMV_D1_MASK: tilts, envelope or sphere, not {other:?}"),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MaskKind::Tilts => "tilts",
+            MaskKind::Envelope => "envelope",
+            MaskKind::Sphere => "sphere",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
@@ -127,11 +156,62 @@ pub struct Config {
     /// direction: a coarser scale has filled that part of the wedge
     /// (`run_pyramid`), so the cubes are not cut there and the loss scores it.
     pub known_low: f32,
+    /// Fourier mask construction for `keep` (default `Tilts`).
+    pub mask: MaskKind,
+    /// Apply the spatial Hann taper in the loss (default `true`).
+    pub taper: bool,
+    /// Pre-cut training inputs with `keep` and rescale each rotated+cut student
+    /// input back to the pre-cut input's per-cube mean and std (IsoNet2 `train.py:234-272`).
+    pub std_match: bool,
+    /// At inference (`run`), apply `keep` per cubic tile before the network
+    /// (IsoNet2 `apply_mw_x1=True`), with cubic tiling of side `cube`.
+    pub apply_mask: bool,
+    /// Sample fresh Gaussian noise on device each step instead of reusing `NoiseBank`.
+    pub fresh_noise: bool,
+    /// Enable AMP-safe `GroupNorm` in `Net`.
+    pub norm: bool,
+    /// Number of 3×3×3 convolutions per block (`2` or `3`).
+    pub n_conv: usize,
+    /// Negative slope for `LeakyReLU`.
+    pub slope: f32,
+    /// Decoupled AdamW weight decay on multi-dimensional kernels (`0.0` = Adam).
+    pub weight_decay: f32,
+    /// Cosine LR schedule floor as a fraction of `lr` (`0.1` default; `1.0` = constant LR).
+    pub lr_min_ratio: f64,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { mode: Mode::Tomogram, refill: true, steps: 3000, cube: 48, count: 120, batch: 4, lr: 4e-4, base: 16, levels: 3, seed: 1, omega: 2.0, signal: true, ramp: true, probe: 0, full: false, free: 0.0, precut: false, known_low: 0.0 }
+        Config {
+            mode: Mode::Tomogram,
+            refill: true,
+            steps: 3000,
+            cube: 48,
+            count: 120,
+            batch: 4,
+            lr: 4e-4,
+            base: 16,
+            levels: 3,
+            seed: 1,
+            omega: 2.0,
+            signal: true,
+            ramp: true,
+            probe: 0,
+            full: false,
+            free: 0.0,
+            precut: false,
+            known_low: 0.0,
+            mask: MaskKind::Tilts,
+            taper: true,
+            std_match: false,
+            apply_mask: false,
+            fresh_noise: false,
+            norm: false,
+            n_conv: 2,
+            slope: 0.1,
+            weight_decay: 0.0,
+            lr_min_ratio: 0.1,
+        }
     }
 }
 
@@ -290,16 +370,8 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
         bail!("子块边长须为 {} 的倍数，且至少三个倾转角", 1 << cfg.levels);
     }
     let n3 = n * n * n;
-    let mut keep = wedge::tilt_mask(n, g, tilts);
-    if cfg.known_low > 0.0 {
-        let f = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
-        for (i, k) in keep.iter_mut().enumerate() {
-            let r = (f(i % n).powi(2) + f((i / n) % n).powi(2) + f(i / (n * n)).powi(2)).sqrt();
-            if r < cfg.known_low {
-                *k = 1.0;
-            }
-        }
-    }
+    let mut keep = build_keep_mask(n, g, tilts, cfg.mask, cfg.known_low);
+    let _ = &mut keep;
     let keep = keep;
     let rots = wedge::rotations(g);
     let nr = rots.len();
@@ -314,11 +386,14 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
         bail!("{} 个边长 {n} 的子块放不进显存预算，请减少 TMV_D1_COUNT", origins.len());
     }
     let bank: [Bank; 2] = [a, b].map(|h| Bank::new(&origins.iter().map(|&o| h.cube(o, [n; 3])).collect::<Vec<_>>(), n, dev));
-    // Unit white noise for the refill, turned at random when used.
-    let mut nrng = Rng((cfg.seed ^ 0x9E37_79B9_7F4A) | 1);
-    let noise_cubes: Vec<Vec<f32>> = (0..(PART_BYTES / (4 * n3)).clamp(4, 32)).map(|_| (0..n3).map(|_| nrng.gauss()).collect()).collect();
-    let noise = Bank::new(&noise_cubes, n, dev);
-    drop(noise_cubes);
+    // Unit white noise for the refill, turned at random when used (skipped when fresh_noise=true).
+    let noise = if !cfg.fresh_noise {
+        let mut nrng = Rng((cfg.seed ^ 0x9E37_79B9_7F4A) | 1);
+        let noise_cubes: Vec<Vec<f32>> = (0..(PART_BYTES / (4 * n3)).clamp(4, 32)).map(|_| (0..n3).map(|_| nrng.gauss()).collect()).collect();
+        Some(Bank::new(&noise_cubes, n, dev))
+    } else {
+        None
+    };
     let (c, s) = wedge::dft(n, dev);
     let (c_ad, s_ad) = (c.clone().autodiff(), s.clone().autodiff());
     let keep_t = Tensor::<4>::from_data(TensorData::new(keep.clone(), [1, n, n, n]), dev);
@@ -341,17 +416,22 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
     }
     let mut view_weights = vec![1.0; tilts.len()];
     let loss = if cfg.mode == Mode::Tomogram {
-        Loss::Tomogram(per_rot(
-            rots.iter()
-                .map(|r| wedge::turn_mask(&keep, n, r))
-                .chain(free.iter().map(|f| f.mask.clone()))
-                .map(|target| {
-                    let both = target.iter().zip(&keep).filter(|(&t, &k)| t > 0.0 && k > 0.0).count().max(1) as f32;
-                    let new = target.iter().zip(&keep).filter(|(&t, &k)| t > 0.0 && k == 0.0).count().max(1) as f32;
-                    target.iter().zip(&keep).map(|(&t, &k)| t * if k > 0.0 { 1.0 / both } else { cfg.omega / new }).collect()
-                })
-                .collect(),
-        ))
+        if cfg.full {
+            // Whole-cube MSE does not index per-rotation Fourier weights; skip allocating them.
+            Loss::Tomogram(vec![])
+        } else {
+            Loss::Tomogram(per_rot(
+                rots.iter()
+                    .map(|r| wedge::turn_mask(&keep, n, r))
+                    .chain(free.iter().map(|f| f.mask.clone()))
+                    .map(|target| {
+                        let both = target.iter().zip(&keep).filter(|(&t, &k)| t > 0.0 && k > 0.0).count().max(1) as f32;
+                        let new = target.iter().zip(&keep).filter(|(&t, &k)| t > 0.0 && k == 0.0).count().max(1) as f32;
+                        target.iter().zip(&keep).map(|(&t, &k)| t * if k > 0.0 { 1.0 / both } else { cfg.omega / new }).collect()
+                    })
+                    .collect(),
+            ))
+        }
     } else {
         // Each view's noise, from what the halves disagree on in it: the
         // views count by 1/σ² (mean 1), in both forms of the loss.
@@ -378,10 +458,12 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
 
     let ad = dev.clone().autodiff();
     ad.seed(cfg.seed);
-    let mut net = Net::new(cfg.base, cfg.levels, &ad);
-    let mut opt = crate::conv_grad::adam();
+    let arch = NetArch { norm: cfg.norm, n_conv: cfg.n_conv, slope: cfg.slope };
+    let mut net = Net::new_with_arch(cfg.base, cfg.levels, arch, &ad);
+    let mut opt = crate::conv_grad::adamw(cfg.weight_decay);
     let mut scaler = crate::conv_grad::LossScaler::new();
-    let mut rng = Rng(cfg.seed | 1);
+    // Keep seed 1 identical to historical baselines while separating seeds 2, 3, ...
+    let mut rng = Rng(if cfg.seed == 1 { 1 } else { cfg.seed.wrapping_mul(2) | 1 });
     let m = (cfg.batch / 2).max(1);
     let mm = 2 * m;
     let (mut loss_avg, mut seen, mut pending) = (0f32, 0usize, vec![]);
@@ -403,7 +485,10 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
                 (i, r)
             })
             .collect();
-        let noise_picks: Vec<(usize, usize)> = (0..mm).map(|_| (rng.below(noise.len()), rng.below(rots.len()))).collect();
+        let noise_picks: Vec<(usize, usize)> = match &noise {
+            Some(nb) => (0..mm).map(|_| (rng.below(nb.len()), rng.below(rots.len()))).collect(),
+            None => vec![],
+        };
         let rot = |j: usize| &rots[picks[j % m].1.min(nr - 1)];
         // Sample j: half j / m at position j % m; its target is the other half.
         let x = Tensor::cat((0..2).flat_map(|h| picks.iter().map(move |&(i, _)| (h, i))).map(|(h, i)| bank[h].cube(i)).collect(), 0);
@@ -422,21 +507,45 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
                 0,
             )
         };
+        // Per-cube mean/std helper (population variance, matching IsoNet2 `std(correction=0)`).
+        let cube_stats = |t: &Tensor<5>| -> (Tensor<5>, Tensor<5>) {
+            let flat = t.clone().reshape([mm, n3]);
+            let mean = flat.clone().mean_dim(1);
+            let diff = flat - mean.clone();
+            let std = (diff.clone() * diff).mean_dim(1).clamp_min(1e-12).sqrt();
+            (mean.reshape([mm, 1, 1, 1, 1]), std.reshape([mm, 1, 1, 1, 1]))
+        };
+        let (x_work, orig_stats) = if cfg.std_match {
+            let xc = wedge::spectral_cut(x.clone().reshape([mm, n, n, n]), &c, &s, &keep_t).reshape([mm, 1, n, n, n]);
+            let st = cube_stats(&xc);
+            (xc, Some(st))
+        } else {
+            (x.clone(), None)
+        };
         let filled = if cfg.refill {
             // The network as it is now, without gradients, on both halves at once.
-            let p = net.valid().forward(x.clone());
+            let p = net.valid().forward(x_work.clone());
             // Noise of one half: what the halves disagree on; the guess
             // has less, and is topped up to the data's level.
             let spread = |t: &Tensor<5>| (t.clone().narrow(0, 0, m) - t.clone().narrow(0, m, m)).reshape([m, n3]).var(1);
             let short = ((spread(&x) - spread(&p)) * 0.5).clamp_min(0.0).sqrt().repeat_dim(0, 2).reshape([mm, 1, 1, 1, 1]);
-            let z = Tensor::cat(noise_picks.iter().map(|&(i, r)| turn_dev(noise.cube(i), &rots[r])).collect(), 0);
+            let z = match &noise {
+                Some(nb) => Tensor::cat(noise_picks.iter().map(|&(i, r)| turn_dev(nb.cube(i), &rots[r])).collect(), 0),
+                None => Tensor::<5>::random([mm, 1, n, n, n], Distribution::Normal(0.0, 1.0), dev),
+            };
             let guess = p + z * short;
-            fill(x.clone().reshape([mm, n, n, n]), guess.reshape([mm, n, n, n]), &c, &s, &keep_t).reshape([mm, 1, n, n, n])
+            fill(x_work.clone().reshape([mm, n, n, n]), guess.reshape([mm, n, n, n]), &c, &s, &keep_t).reshape([mm, 1, n, n, n])
         } else {
-            x.clone()
+            x_work.clone()
         };
         let turned = turn_all(&filled, false);
         let input = wedge::spectral_cut(turned.clone().reshape([mm, n, n, n]), &c, &s, &keep_t).reshape([mm, 1, n, n, n]);
+        let input = if let Some((orig_mean, orig_std)) = orig_stats {
+            let (in_mean, in_std) = cube_stats(&input);
+            (input - in_mean) / in_std * orig_std + orig_mean
+        } else {
+            input
+        };
         let v = net.forward(input.autodiff());
         // A zero added to the result: its gradient is the loss's on the result.
         let leaf = (cfg.probe > 0 && step % cfg.probe == 0).then(|| Tensor::<5>::zeros([mm, 1, n, n, n], &ad).require_grad());
@@ -444,13 +553,16 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
             Some(z) => v + z.clone(),
             None => v,
         };
-        let window = taper.clone().repeat_dim(0, mm).autodiff();
+        let apply_taper = |d: Tensor<5>| if cfg.taper { d * taper.clone().repeat_dim(0, mm).autodiff() } else { d };
         let weights = |w: &[Tensor<4>]| Tensor::cat((0..mm).map(|j| w[picks[j % m].1].clone()).collect(), 0);
         let l = match &loss {
-            Loss::Tomogram(_) if cfg.full => ((v - swap(turned).autodiff()) * window).powf_scalar(2.0).sum() / (mm * n3) as f32,
-            Loss::Tomogram(w) => wedge::spectral_error((v - swap(turned).autodiff()) * window, &c_ad, &s_ad, weights(w)) / (mm as f32 * n3 as f32 * (1.0 + cfg.omega)),
-            Loss::Slices(w) => wedge::spectral_error((v - swap(turn_all(&x, false)).autodiff()) * window, &c_ad, &s_ad, weights(w)) / (mm * n3) as f32,
-            Loss::Projection(p) => p.energy((turn_all(&v, true) - swap(x).autodiff()) * window) / (mm * n * p.views * p.wd) as f32,
+            Loss::Tomogram(_) if cfg.full => {
+                let err = apply_taper(v - swap(turned).autodiff());
+                (err.clone() * err).sum() / (mm * n3) as f32
+            }
+            Loss::Tomogram(w) => wedge::spectral_error(apply_taper(v - swap(turned).autodiff()), &c_ad, &s_ad, weights(w)) / (mm as f32 * n3 as f32 * (1.0 + cfg.omega)),
+            Loss::Slices(w) => wedge::spectral_error(apply_taper(v - swap(turn_all(&x, false)).autodiff()), &c_ad, &s_ad, weights(w)) / (mm * n3) as f32,
+            Loss::Projection(p) => p.energy(apply_taper(turn_all(&v, true) - swap(x).autodiff())) / (mm * n * p.views * p.wd) as f32,
         };
         pending.push(l.clone().inner());
         let scaled = scaler.scale(l);
@@ -464,7 +576,8 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
             wedge_share.push((step, inside / all.max(1e-30)));
         }
         let grads = GradientsParams::from_grads(grads, &net);
-        let lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * step as f64 / cfg.steps.max(1) as f64).cos()));
+        let floor = cfg.lr_min_ratio.clamp(0.0, 1.0);
+        let lr = cfg.lr * (floor + (1.0 - floor) * 0.5 * (1.0 + (std::f64::consts::PI * step as f64 / cfg.steps.max(1) as f64).cos()));
         net = scaler.step(&mut opt, lr, net, grads);
         if step % 5 == 4 || step + 1 == cfg.steps {
             wedge::settle(&mut pending, &mut loss_avg, &mut seen);
@@ -513,10 +626,89 @@ pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f
     }
     let g = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
     let fit = train(dev, &a, &b, &g, tilts, cfg, progress)?;
-    let apply = |v: &Vol| -> Result<Vec<f32>> { Ok(wedge::apply(dev, &fit.net, v, [0; 3], dims, &mut |_, _| Ok(()))?.into_par_iter().map(|x| x * std + mean).collect()) };
+    let apply = |v: &Vol| -> Result<Vec<f32>> {
+        let raw = if cfg.apply_mask {
+            let keep = build_keep_mask(cfg.cube, &g, tilts, cfg.mask, cfg.known_low);
+            apply_cubic_masked(dev, &fit.net, v, cfg.cube, &keep, dims)
+        } else {
+            wedge::apply(dev, &fit.net, v, [0; 3], dims, &mut |_, _| Ok(()))?
+        };
+        Ok(raw.into_par_iter().map(|x| x * std + mean).collect())
+    };
     let halves = [apply(&a)?, apply(&b)?];
     let mean = halves[0].par_iter().zip(&halves[1]).map(|(x, y)| 0.5 * (x + y)).collect();
     Ok(Output { fit, halves, mean })
+}
+
+fn build_keep_mask(n: usize, g: &Geometry, tilts: &[f32], kind: MaskKind, known_low: f32) -> Vec<f32> {
+    let mut keep = match kind {
+        MaskKind::Tilts => wedge::tilt_mask(n, g, tilts),
+        MaskKind::Envelope => g.mask(n),
+        MaskKind::Sphere => wedge::sphere_mask(n, g),
+    };
+    if known_low > 0.0 {
+        let f = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
+        for (i, k) in keep.iter_mut().enumerate() {
+            let r = (f(i % n).powi(2) + f((i / n) % n).powi(2) + f(i / (n * n)).powi(2)).sqrt();
+            if r < known_low {
+                *k = 1.0;
+            }
+        }
+    }
+    keep
+}
+
+/// Applies `net` on exact `cube³` tiles after cutting each tile's Fourier
+/// spectrum with `keep` on the device (matching IsoNet2's `predict_map` with
+/// `apply_mw_x1 = True`), linearly blending overlapping tile interiors.
+fn apply_cubic_masked(dev: &Device, net: &Net, vol: &Vol, cube: usize, keep: &[f32], dims: [usize; 3]) -> Vec<f32> {
+    let (c, s) = wedge::dft(cube, dev);
+    let keep_t = Tensor::<4>::from_data(TensorData::new(keep.to_vec(), [1, cube, cube, cube]), dev);
+    let net = net.clone().to_device(dev);
+    // Keep inner ~2/3 of each cube (matching IsoNet2 padding_factor=1.5),
+    // with a linear blend ramp across neighboring tiles.
+    let margin = (cube / 6).max(4);
+    let blend = (margin / 2).clamp(2, 8);
+    let step = cube.saturating_sub(2 * margin).max(1);
+    let pad = margin - blend;
+    let starts: [Vec<usize>; 3] = std::array::from_fn(|a| (0..dims[a]).step_by(step).collect());
+    let len = dims[0] * dims[1] * dims[2];
+    let (mut acc, mut wsum) = (vec![0f32; len], vec![0f32; len]);
+    for &z0 in &starts[2] {
+        for &y0 in &starts[1] {
+            for &x0 in &starts[0] {
+                let o = [x0, y0, z0];
+                let lo: [usize; 3] = std::array::from_fn(|a| o[a].saturating_sub(blend));
+                let hi: [usize; 3] = std::array::from_fn(|a| (o[a] + step + blend).min(dims[a]));
+                let corner: [isize; 3] = std::array::from_fn(|a| lo[a] as isize - pad as isize);
+                let tile = vol.cube(corner, [cube; 3]);
+                let x = Tensor::<4>::from_data(TensorData::new(tile, [1, cube, cube, cube]), dev);
+                let x = wedge::spectral_cut(x, &c, &s, &keep_t).reshape([1, 1, cube, cube, cube]);
+                let r = net.forward(x).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+                let ramp = |a: usize, i: usize| -> f32 {
+                    let rise = if o[a] == 0 { 1.0 } else { ((i + 1) as f32 / (2 * blend + 1) as f32).min(1.0) };
+                    let left = hi[a] - lo[a] - 1 - i;
+                    let fall = if hi[a] == dims[a] { 1.0 } else { ((left + 1) as f32 / (2 * blend + 1) as f32).min(1.0) };
+                    rise.min(fall)
+                };
+                for z in 0..hi[2] - lo[2] {
+                    let wz = ramp(2, z);
+                    for y in 0..hi[1] - lo[1] {
+                        let wzy = wz * ramp(1, y);
+                        let src = ((z + pad) * cube + y + pad) * cube + pad;
+                        let dst = ((lo[2] + z) * dims[1] + lo[1] + y) * dims[0] + lo[0];
+                        for x in 0..hi[0] - lo[0] {
+                            let w = wzy * ramp(0, x);
+                            acc[dst + x] += w * r[src + x];
+                            wsum[dst + x] += w;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    acc.par_iter_mut().zip(&wsum).for_each(|(a, &w)| *a /= w.max(1e-12));
+    acc
 }
 
 /// Two scales: the halves binned by 2 are corrected first (network cube
@@ -588,6 +780,7 @@ pub fn map_by_class(dev: &Device, net: &Net, even: &[f32], odd: &[f32], dims: [u
     let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
     let g = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
     let Some(map) = wedge::trust_map(dev, net, &vol(even), &vol(odd), &g, tilts, side, &[])? else { return Ok(None) };
+    let side = map.side;
     let [bx, by, bz] = map.boxes;
     let per = classes.iter().map(|c| {
         let (mut sum, mut weight) = (0f64, 0f64);

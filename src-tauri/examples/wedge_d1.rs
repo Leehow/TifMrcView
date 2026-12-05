@@ -23,6 +23,18 @@
 //!                    (IsoNet2 uses 0.2) instead of a right-angle turn
 //!   TMV_D1_PRECUT 0  cut the half tomograms' wedge out before training and
 //!                    applying, so the network sees at work what it trained on
+//!   TMV_D1_MASK tilts tilts | envelope | sphere (IsoNet2 spherical mw3D)
+//!   TMV_D1_TAPER 1   spatial Hann taper in loss (0: off, plain whole-cube MSE)
+//!   TMV_D1_STD_MATCH 0 pre-cut inputs + rescale rotated/cut student input to
+//!                    pre-cut per-cube mean/std (IsoNet2 train.py:234-272)
+//!   TMV_D1_APPLY_MASK 0 apply Fourier mask per cubic tile at inference
+//!                    (IsoNet2 apply_mw_x1=True)
+//!   TMV_D1_FRESH_NOISE 0 draw fresh Gaussian noise per step instead of NoiseBank
+//!   TMV_D1_NORM 0    enable AMP-safe GroupNorm in Net (1: on)
+//!   TMV_D1_CONVS 2   3x3x3 convolutions per U-Net block (2 or 3)
+//!   TMV_D1_SLOPE 0.1 LeakyReLU negative slope (IsoNet2 uses 0.01)
+//!   TMV_D1_WD 0.0    decoupled AdamW weight decay (IsoNet2 uses 0.01)
+//!   TMV_D1_LR_MIN_RATIO 0.1 cosine LR floor / lr (1.0 = constant LR)
 //!   TMV_D1_PYRAMID 0 above 0: two scales (`wedge_d1::run_pyramid`): the
 //!                    halves binned by 2 first (cube TMV_D1_COARSE_CUBE 48),
 //!                    that result fills the wedge below this many cycles per
@@ -251,6 +263,7 @@ fn main() -> Result<()> {
     let d = load()?;
     let modes: Vec<Mode> = std::env::var("TMV_D1_MODE").unwrap_or_else(|_| "a,b".into()).split(',').filter(|m| *m != "none").map(Mode::parse).collect::<Result<_>>()?;
     let seeds: Vec<u64> = list("TMV_D1_SEEDS", "1,2,3");
+    let mask = wedge_d1::MaskKind::parse(&std::env::var("TMV_D1_MASK").unwrap_or_else(|_| "tilts".into()))?;
     let base = Config {
         steps: env("TMV_D1_STEPS", 3000),
         cube: env("TMV_D1_CUBE", 48),
@@ -267,6 +280,16 @@ fn main() -> Result<()> {
         full: env("TMV_D1_FULL", 0) != 0,
         free: env("TMV_D1_FREE", 0.0),
         precut: env("TMV_D1_PRECUT", 0) != 0,
+        mask,
+        taper: env("TMV_D1_TAPER", 1) != 0,
+        std_match: env("TMV_D1_STD_MATCH", 0) != 0,
+        apply_mask: env("TMV_D1_APPLY_MASK", 0) != 0,
+        fresh_noise: env("TMV_D1_FRESH_NOISE", 0) != 0,
+        norm: env("TMV_D1_NORM", 0) != 0,
+        n_conv: env("TMV_D1_CONVS", 2),
+        slope: env("TMV_D1_SLOPE", 0.1),
+        weight_decay: env("TMV_D1_WD", 0.0),
+        lr_min_ratio: env("TMV_D1_LR_MIN_RATIO", 0.1),
         ..Default::default()
     };
     if d.dims.iter().any(|&k| k < base.cube) {
@@ -371,7 +394,9 @@ fn main() -> Result<()> {
             }
             record(serde_json::json!({
                 "data": d.name, "mode": mode.name(), "seed": seed, "backend": backend, "refill": cfg.refill, "steps": cfg.steps, "cube": cfg.cube,
-                "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "omega": cfg.omega, "signal": cfg.signal, "ramp": cfg.ramp, "full": cfg.full, "free": cfg.free, "precut": cfg.precut, "wedgeShare": r.fit.wedge_share,
+                "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "lr": cfg.lr, "omega": cfg.omega, "signal": cfg.signal, "ramp": cfg.ramp, "full": cfg.full, "free": cfg.free, "precut": cfg.precut,
+                "mask": cfg.mask.name(), "taper": cfg.taper, "stdMatch": cfg.std_match, "applyMask": cfg.apply_mask, "freshNoise": cfg.fresh_noise,
+                "norm": cfg.norm, "nConv": cfg.n_conv, "slope": cfg.slope, "weightDecay": cfg.weight_decay, "lrMinRatio": cfg.lr_min_ratio, "wedgeShare": r.fit.wedge_share,
                 "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights, "heldPerView": per_view(&score),
             }))?;
             save(&format!("{}_s{seed}", mode.name()), &r.mean)?;

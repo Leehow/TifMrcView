@@ -34,8 +34,9 @@ use std::sync::{Arc, Mutex};
 use anyhow::{bail, Result};
 use burn::module::Module;
 use burn::nn::conv::{Conv3d, Conv3dConfig};
-use burn::nn::PaddingConfig3d;
-use burn::optim::GradientsParams;
+use burn::nn::{GroupNorm, GroupNormConfig, PaddingConfig3d};
+use burn::optim::{GradientsParams, ModuleOptimizer};
+use burn::tensor::activation::leaky_relu;
 use burn::tensor::{Device, Tensor, TensorData};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -214,8 +215,62 @@ impl Geometry {
                 *m = if (lo..=hi).contains(&angle) { 1.0 } else { 0.0 };
             }
         });
+        symmetrize_mask(&mut out, n);
         out
     }
+}
+
+/// Enforces exact Hermitian conjugate symmetry `mask[k] == mask[-k mod n]`
+/// across Nyquist planes so Fourier filtering preserves real-valued cubes
+/// even for asymmetric tilt ranges.
+fn symmetrize_mask(mask: &mut [f32], n: usize) {
+    if n < 2 || !n.is_multiple_of(2) {
+        return;
+    }
+    let half = n / 2;
+    for iz in 0..n {
+        let jz = (n - iz) % n;
+        for iy in 0..n {
+            let jy = (n - iy) % n;
+            let on_nyq_zy = iz == half || iy == half;
+            for ix in 0..n {
+                if !on_nyq_zy && ix != half {
+                    continue;
+                }
+                let jx = (n - ix) % n;
+                let i = (iz * n + iy) * n + ix;
+                let j = (jz * n + jy) * n + jx;
+                if i < j {
+                    let v = mask[i].min(mask[j]);
+                    mask[i] = v;
+                    mask[j] = v;
+                }
+            }
+        }
+    }
+}
+
+/// Clean angular wedge clipped to the spherical Nyquist ball `|k| <= n/2`
+/// (IsoNet2's `mw3D` support, with no inter-tilt spoke holes and exact
+/// Nyquist conjugate symmetry).
+pub(crate) fn sphere_mask(n: usize, g: &Geometry) -> Vec<f32> {
+    let mut out = g.mask(n);
+    let r2_max = (n as f64 * 0.5).powi(2) + 1e-6;
+    let f = |i: usize| if i <= n / 2 { i as f64 } else { i as f64 - n as f64 };
+    out.par_chunks_mut(n * n).enumerate().for_each(|(z, plane)| {
+        let kz = f(z);
+        for (i, m) in plane.iter_mut().enumerate() {
+            if *m == 0.0 {
+                continue;
+            }
+            let (kx, ky) = (f(i % n), f(i / n));
+            if kx * kx + ky * ky + kz * kz > r2_max {
+                *m = 0.0;
+            }
+        }
+    });
+    symmetrize_mask(&mut out, n);
+    out
 }
 
 /// 3D FFT of a cube of side n in place: transforms along X, then turns the
@@ -529,9 +584,12 @@ impl Bank {
     }
 }
 
-/// The 24 rotations of a cube, less the 4 that leave the wedge where it is.
+/// The 24 rotations of a cube, less the ones that leave the wedge where it is
+/// (4 for a symmetric wedge → 20; 2 for an asymmetric wedge → 22, keeping the
+/// two 180° flips that reverse `min_tilt` and `max_tilt`).
 pub(crate) fn rotations(g: &Geometry) -> Vec<Rot> {
     const PERMS: [([usize; 3], bool); 6] = [([0, 1, 2], true), ([1, 2, 0], true), ([2, 0, 1], true), ([0, 2, 1], false), ([2, 1, 0], false), ([1, 0, 2], false)];
+    let asymmetric = g.min_tilt.is_some_and(|lo| (lo + g.max_tilt).abs() >= 1.0);
     let mut out = vec![];
     for (perm, even) in PERMS {
         for bits in 0..8 {
@@ -540,7 +598,7 @@ pub(crate) fn rotations(g: &Geometry) -> Vec<Rot> {
             if even == odd_flips {
                 continue; // a mirror image, not a rotation
             }
-            if perm[g.beam] == g.beam && perm[g.across()] == g.across() {
+            if perm[g.beam] == g.beam && perm[g.across()] == g.across() && (!asymmetric || flip[g.beam] == flip[g.across()]) {
                 continue;
             }
             out.push(Rot { perm, flip });
@@ -739,25 +797,95 @@ pub fn detect(vol: &Vol) -> Detected {
 
 // ---- The network ----
 
-/// Two 3×3×3 convolutions with leaky ReLU, no normalisation (so tiles join).
+/// Optional architectural variants for [`Net`]. The default matches the
+/// production unnormalized 2-conv U-Net with leaky ReLU slope 0.1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NetArch {
+    /// Place a `GroupNorm` (in `f32`, AMP-safe and batch/tile-independent)
+    /// between each convolution and its activation.
+    pub norm: bool,
+    /// Number of 3×3×3 convolutions per block (`2` or `3`).
+    pub n_conv: usize,
+    /// Negative slope of `LeakyReLU`.
+    pub slope: f32,
+}
+
+impl Default for NetArch {
+    fn default() -> Self {
+        Self { norm: false, n_conv: 2, slope: 0.1 }
+    }
+}
+
+fn make_group_norm(channels: usize, dev: &Device) -> GroupNorm {
+    let groups = [8, 4, 2, 1].into_iter().find(|&g| channels.is_multiple_of(g)).unwrap_or(1);
+    GroupNormConfig::new(groups, channels).init(dev)
+}
+
+fn norm_act(x: Tensor<5>, gn: &GroupNorm, slope: f32) -> Tensor<5> {
+    to_amp(leaky_relu(gn.forward(from_amp(x)), slope as f64))
+}
+
+/// Two (or three) 3×3×3 convolutions with leaky ReLU and optional GroupNorm.
 #[derive(Module, Debug)]
 struct Block {
     c1: Conv3d,
     c2: Conv3d,
+    c3: Option<Conv3d>,
+    gn1: Option<GroupNorm>,
+    gn2: Option<GroupNorm>,
+    gn3: Option<GroupNorm>,
+    slope: f32,
 }
 
 impl Block {
-    fn new(i: usize, o: usize, dev: &Device) -> Block {
-        let conv = |i, o| Conv3dConfig::new([i, o], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(dev);
-        Block { c1: conv(i, o), c2: conv(o, o) }
+    fn new(i: usize, o: usize, arch: NetArch, dev: &Device) -> Block {
+        let conv = |ci, co| Conv3dConfig::new([ci, co], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(dev);
+        let has3 = arch.n_conv >= 3;
+        Block {
+            c1: conv(i, o),
+            c2: conv(o, o),
+            c3: has3.then(|| conv(o, o)),
+            gn1: arch.norm.then(|| make_group_norm(o, dev)),
+            gn2: arch.norm.then(|| make_group_norm(o, dev)),
+            gn3: (arch.norm && has3).then(|| make_group_norm(o, dev)),
+            slope: arch.slope,
+        }
     }
 
     fn forward(&self, x: Tensor<5>) -> Tensor<5> {
-        conv3d_act(&self.c2, conv3d_act(&self.c1, x, 0.1), 0.1)
+        let mut h = match &self.gn1 {
+            Some(gn) => norm_act(conv3d(&self.c1, x), gn, self.slope),
+            None => conv3d_act(&self.c1, x, self.slope),
+        };
+        h = match &self.gn2 {
+            Some(gn) => norm_act(conv3d(&self.c2, h), gn, self.slope),
+            None => conv3d_act(&self.c2, h, self.slope),
+        };
+        if let Some(c3) = &self.c3 {
+            h = match &self.gn3 {
+                Some(gn) => norm_act(conv3d(c3, h), gn, self.slope),
+                None => conv3d_act(c3, h, self.slope),
+            };
+        }
+        h
     }
 
     fn forward_cat(&self, a: Tensor<5>, b: Tensor<5>) -> Tensor<5> {
-        conv3d_act(&self.c2, conv3d_cat_act(&self.c1, a, b, 0.1), 0.1)
+        let mut h = match &self.gn1 {
+            Some(gn) => norm_act(conv3d_cat_act(&self.c1, a, b, 1.0), gn, self.slope),
+            None => conv3d_cat_act(&self.c1, a, b, self.slope),
+        };
+        h = match &self.gn2 {
+            Some(gn) => norm_act(conv3d(&self.c2, h), gn, self.slope),
+            None => conv3d_act(&self.c2, h, self.slope),
+        };
+        if let Some(c3) = &self.c3 {
+            h = match &self.gn3 {
+                Some(gn) => norm_act(conv3d(c3, h), gn, self.slope),
+                None => conv3d_act(c3, h, self.slope),
+            };
+        }
+        h
     }
 }
 
@@ -767,25 +895,32 @@ impl Block {
 pub struct Net {
     down: Vec<Block>,
     pool: Vec<Conv3d>,
+    pool_gn: Vec<Option<GroupNorm>>,
     bottom: Block,
     raise: Vec<Conv3d>,
     up: Vec<Block>,
     head: Conv3d,
+    slope: f32,
 }
 
 impl Net {
     pub fn new(base: usize, levels: usize, dev: &Device) -> Net {
+        Self::new_with_arch(base, levels, NetArch::default(), dev)
+    }
+
+    pub fn new_with_arch(base: usize, levels: usize, arch: NetArch, dev: &Device) -> Net {
         let w = |l: usize| base << l;
-        let down = (0..levels).map(|l| Block::new(if l == 0 { 1 } else { w(l - 1) }, w(l), dev)).collect();
+        let down = (0..levels).map(|l| Block::new(if l == 0 { 1 } else { w(l - 1) }, w(l), arch, dev)).collect();
         let pool = (0..levels).map(|l| Conv3dConfig::new([w(l), w(l)], [2, 2, 2]).with_stride([2, 2, 2]).init(dev)).collect();
-        let bottom = Block::new(w(levels - 1), w(levels), dev);
+        let pool_gn = (0..levels).map(|l| arch.norm.then(|| make_group_norm(w(l), dev))).collect();
+        let bottom = Block::new(w(levels - 1), w(levels), arch, dev);
         // Nearest-neighbour doubling then a 3×3×3 convolution: no checkerboard,
         // which transposed convolutions leave.
         let raise = (0..levels).rev().map(|l| Conv3dConfig::new([w(l + 1), w(l)], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(dev)).collect();
-        let up = (0..levels).rev().map(|l| Block::new(2 * w(l), w(l), dev)).collect();
+        let up = (0..levels).rev().map(|l| Block::new(2 * w(l), w(l), arch, dev)).collect();
         // The head starts at zero: the network starts as the identity.
         let head = Conv3dConfig::new([base, 1], [1, 1, 1]).with_initializer(burn::nn::Initializer::Zeros).init(dev);
-        Net { down, pool, bottom, raise, up, head }
+        Net { down, pool, pool_gn, bottom, raise, up, head, slope: arch.slope }
     }
 
     /// Sides fed in are multiples of this.
@@ -798,14 +933,17 @@ impl Net {
         let input = x.clone();
         let mut skips = vec![];
         let mut x = to_amp(x);
-        for (b, p) in self.down.iter().zip(&self.pool) {
+        for ((b, p), pgn) in self.down.iter().zip(&self.pool).zip(&self.pool_gn) {
             x = b.forward(x);
             skips.push(x.clone());
-            x = conv3d(p, x);
+            x = match pgn {
+                Some(gn) => norm_act(conv3d(p, x), gn, self.slope),
+                None => conv3d(p, x),
+            };
         }
         x = self.bottom.forward(x);
         for (r, b) in self.raise.iter().zip(&self.up) {
-            x = raise3d_act(r, x, 0.1);
+            x = raise3d_act(r, x, self.slope);
             x = b.forward_cat(x, skips.pop().unwrap());
         }
         input + from_amp(conv3d(&self.head, x))
@@ -1082,6 +1220,7 @@ pub(crate) fn tilt_mask(n: usize, g: &Geometry, tilts: &[f32]) -> Vec<f32> {
             }
         }
     });
+    symmetrize_mask(&mut range, n);
     range
 }
 
@@ -1224,13 +1363,22 @@ pub fn train_halves_on(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &
 }
 
 /// The steps `span` of the `iterations × steps` of a halves training, on
-/// from the network `start` (a new one: None; the optimiser starts afresh
-/// either way, the learning rate goes on along its curve). Returns the
-/// network as it trains, to go on from, beside the result. A training may
-/// so change its data on the way (`train_halves_and_apply_on` with a
-/// `Check`).
-#[allow(clippy::too_many_arguments)]
-fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &TrainConfig, start: Option<Net>, span: std::ops::Range<usize>, progress: &mut dyn FnMut(Progress)) -> Result<(Net, HalvesFit)> {
+/// from the network and optimiser state `start` (a new one: None; the
+/// learning rate goes on along its curve). Returns the network and
+/// optimiser state as they train, to go on from without losing Adam moments
+/// across a `Check` boundary (`train_halves_and_apply_on`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn halves_stretch(
+    devs: &[Device],
+    a: &Vol,
+    b: &Vol,
+    g: &Geometry,
+    tilts: &[f32],
+    cfg: &TrainConfig,
+    start: Option<(Net, ModuleOptimizer, LossScaler)>,
+    span: std::ops::Range<usize>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<((Net, ModuleOptimizer, LossScaler), HalvesFit)> {
     g.check()?;
     if a.n != b.n {
         bail!("两个半断层尺寸不同");
@@ -1242,7 +1390,6 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
     }
     let keep = tilt_mask(n, g, tilts);
     let rots = rotations(g);
-    let nr = rots.len();
     let free_count = if cfg.refill && cfg.free_turns > 0.0 { free_turn_count(n, 512 << 20) } else { 0 };
     let free_seed = cfg.seed ^ 0x0F4E_E7A1;
     // Their masks, alike on every card (the turns themselves are made per card).
@@ -1326,15 +1473,13 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
     let batch = cfg.batch.max(cards);
     let n3 = n * n * n;
     drop(noise_cubes);
-    let mut net = match start {
-        Some(net) => net,
+    let (mut net, mut opt, mut scaler) = match start {
+        Some(state) => state,
         None => {
             ads[0].seed(cfg.seed);
-            Net::new(cfg.base, cfg.levels, &ads[0])
+            (Net::new(cfg.base, cfg.levels, &ads[0]), adam(), LossScaler::new())
         }
     };
-    let mut opt = adam();
-    let mut scaler = LossScaler::new();
     let mut rng = Rng((cfg.seed ^ (span.start as u64).wrapping_mul(0x9E37_79B9)) | 1);
     let total = cfg.iterations * cfg.steps;
     let equi_start = (cfg.equi_from.clamp(0.0, 1.0) * total as f32) as usize;
@@ -1587,7 +1732,7 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
         Some((sc, at, v)) => (Some((sc, at)), v),
         None => (None, net.valid()),
     };
-    Ok((net, HalvesFit { net: made, loss: loss_avg, val, history, steps: ran, cards, origins, map: None }))
+    Ok(((net, opt, scaler), HalvesFit { net: made, loss: loss_avg, val, history, steps: ran, cards, origins, map: None }))
 }
 
 /// Removes from a tomogram (X fastest, beam along Z, tilt axis Y) what lies
@@ -1929,7 +2074,7 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
     // result better without (TMV_WEDGE_RESTORE_LOW=0 or 1 decides instead,
     // to measure one against the other).
     let mut restore = true;
-    let mut begun: Option<(Net, usize)> = None;
+    let mut begun: Option<((Net, ModuleOptimizer, LossScaler), usize)> = None;
     if let Some(check) = check {
         if check.even.len() != len || check.odd.len() != len || check.tilts.len() < 2 {
             bail!("验证用的半断层与原半断层尺寸不符");
@@ -1939,9 +2084,9 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
         let first = ((total as f64 * CHECK_PART) as usize).clamp(1.min(total), total);
         let (va, vb) = (std_vol(check.even), std_vol(check.odd));
         // No early stop and no pick of the best in this part: it hands on
-        // the network as it is.
+        // the network and optimiser state as they are.
         let part = TrainConfig { validate: false, patience: 0, ..cfg.clone() };
-        let (net, fit) = halves_stretch(&[dev.clone()], &va, &vb, &gv, check.tilts, &part, None, 0..first, &mut progress)?;
+        let (state, fit) = halves_stretch(&[dev.clone()], &va, &vb, &gv, check.tilts, &part, None, 0..first, &mut progress)?;
         let mut results = vec![];
         for vol in [va, vb] {
             let mut r = apply_buf(&[dev.clone()], &fit.net, &vol, [0; 3], dims, &mut |_, _| {
@@ -1955,7 +2100,7 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
             results.push(r);
         }
         restore = (check.score)([&results[0][..], &results[1][..]], first)?;
-        begun = Some((net, first));
+        begun = Some((state, first));
     }
     match std::env::var("TMV_WEDGE_RESTORE_LOW").as_deref() {
         Ok("0") => restore = false,
@@ -2398,6 +2543,66 @@ mod tests {
         assert!(save(&m, 8, path.to_str().unwrap(), &|_, _| panic!("wrong model applied")).is_err());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn asymmetric_masks_are_hermitian_on_nyquist_planes() {
+        let n = 16;
+        let g = Geometry { beam: 2, tilt: 1, max_tilt: 39.0, min_tilt: Some(-58.0) };
+        let tilts: Vec<f32> = (-19..=13).map(|i| i as f32 * 3.0).collect();
+        for (name, mask) in [("envelope", g.mask(n)), ("tilts", tilt_mask(n, &g, &tilts)), ("sphere", sphere_mask(n, &g))] {
+            for iz in 0..n {
+                for iy in 0..n {
+                    for ix in 0..n {
+                        let i = (iz * n + iy) * n + ix;
+                        let j = (((n - iz) % n) * n + (n - iy) % n) * n + (n - ix) % n;
+                        assert_eq!(mask[i], mask[j], "{name} broke conjugate symmetry at ({ix},{iy},{iz}) vs conjugate");
+                    }
+                }
+            }
+        }
+        // Sphere mask zeroes corners outside |k| <= n/2.
+        let sp = sphere_mask(n, &g);
+        let corner = ((n / 2) * n + (n / 2)) * n + (n / 2);
+        assert_eq!(sp[corner], 0.0);
+    }
+
+    #[test]
+    fn asymmetric_rotations_include_wedge_reversing_flips() {
+        let sym = Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: Some(-60.0) };
+        assert_eq!(rotations(&sym).len(), 20);
+        let asym = Geometry { beam: 2, tilt: 1, max_tilt: 39.0, min_tilt: Some(-58.0) };
+        let rots = rotations(&asym);
+        assert_eq!(rots.len(), 22);
+        // The two extra 180° flips must actually move the asymmetric wedge mask.
+        let m = asym.mask(16);
+        for r in &rots {
+            let tm = turn_mask(&m, 16, r);
+            assert!(tm.iter().zip(&m).any(|(a, b)| a != b), "rotation {r:?} left asymmetric wedge fixed");
+        }
+    }
+
+    #[test]
+    fn net_with_group_norm_and_three_convs_trains_with_adamw() {
+        let dev = Device::flex().autodiff();
+        dev.seed(7);
+        let arch = NetArch { norm: true, n_conv: 3, slope: 0.01 };
+        let mut net = Net::new_with_arch(8, 2, arch, &dev);
+        let x = Tensor::<5>::random([2, 1, 8, 8, 8], burn::tensor::Distribution::Normal(0.0, 1.0), &dev);
+        let y = Tensor::<5>::random([2, 1, 8, 8, 8], burn::tensor::Distribution::Normal(0.0, 1.0), &dev);
+        let mut opt = crate::conv_grad::adamw(0.01);
+        let mut scaler = LossScaler::new();
+        let before = net.down[0].c1.weight.val().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        for _ in 0..2 {
+            let pred = net.forward(x.clone());
+            let diff = pred - y.clone();
+            let loss = (diff.clone() * diff).mean();
+            let grads = GradientsParams::from_grads(scaler.scale(loss).backward(), &net);
+            net = scaler.step(&mut opt, 1e-2, net, grads);
+        }
+        let after = net.down[0].c1.weight.val().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        assert!(after.iter().all(|v| v.is_finite()));
+        assert!(before.iter().zip(&after).any(|(a, b)| (a - b).abs() > 1e-5));
     }
 
     #[test]

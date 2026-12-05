@@ -1381,6 +1381,7 @@ mod cube {
         units: usize,
         first: u32,
         inv_scale: f32,
+        decay_mul: f32,
         beta1: f32,
         beta2: f32,
         lr: f32,
@@ -1407,7 +1408,7 @@ mod cube {
             m2.read(i) * b2 + gv * gv * b2c
         };
         let step_dir = (m1_new * Vector::new(combined_factor)) / (Vector::sqrt(m2_new) + Vector::new(eps_scaled));
-        let p_new = p.read(i) - step_dir * Vector::new(lr);
+        let p_new = p.read(i) * Vector::new(decay_mul) - step_dir * Vector::new(lr);
         m1.write(i, m1_new);
         m2.write(i, m2_new);
         p.write(i, p_new);
@@ -2759,12 +2760,14 @@ mod cube {
         scalar::<Cube>(Cube::float_sum(flags)) == 0.0
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn adam_step<const D: usize>(
         lr: f64,
         beta1: f32,
         beta2: f32,
         eps: f32,
         inv_scale: f32,
+        decay_mul: f32,
         tensor: super::Tensor<D>,
         grad: super::Tensor<D>,
         state: Option<AdamState<D>>,
@@ -2816,6 +2819,7 @@ mod cube {
                     units,
                     first,
                     inv_scale,
+                    decay_mul,
                     beta1,
                     beta2,
                     lr as f32,
@@ -3873,6 +3877,7 @@ struct FusedAdam {
     beta1: f32,
     beta2: f32,
     eps: f32,
+    weight_decay: f32,
 }
 
 impl Optimizer for FusedAdam {
@@ -3886,11 +3891,19 @@ impl Optimizer for FusedAdam {
         state: Option<Self::State<D>>,
     ) -> (Tensor<D>, Option<Self::State<D>>) {
         let inv_scale = current_inv_scale();
+        // Decoupled AdamW weight decay applies to multi-dimensional kernels (D > 1),
+        // leaving 1D biases and normalization affine parameters untouched.
+        let decay_mul = if D > 1 && self.weight_decay > 0.0 {
+            (1.0 - (lr as f32) * self.weight_decay).max(0.0)
+        } else {
+            1.0
+        };
         #[cfg(not(feature = "train-fusion"))]
         if !plain() && fused() && kernels_enabled() && tensor.dtype() == DType::F32 && tensor.device() != Device::flex() {
-            return cube::adam_step(lr, self.beta1, self.beta2, self.eps, inv_scale, tensor, grad, state);
+            return cube::adam_step(lr, self.beta1, self.beta2, self.eps, inv_scale, decay_mul, tensor, grad, state);
         }
         let grad = if inv_scale != 1.0 { grad * inv_scale } else { grad };
+        let tensor = if decay_mul != 1.0 { tensor * decay_mul } else { tensor };
         self.fallback.step(lr, tensor, grad, state)
     }
 
@@ -3902,12 +3915,18 @@ impl Optimizer for FusedAdam {
 /// Adam optimizer (`AdamConfig::new()`) using a single in-place CubeCL kernel
 /// per parameter when custom kernels and fusion are enabled.
 pub fn adam() -> ModuleOptimizer {
+    adamw(0.0)
+}
+
+/// Decoupled AdamW optimizer (`weight_decay = 0.0` matches [`adam`]).
+pub fn adamw(weight_decay: f32) -> ModuleOptimizer {
     let cfg = AdamConfig::new();
     ModuleOptimizer::from(FusedAdam {
         fallback: cfg.build(),
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-5,
+        weight_decay: weight_decay.max(0.0),
     })
 }
 
