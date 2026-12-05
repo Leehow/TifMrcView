@@ -40,7 +40,11 @@ pub mod unet;
 #[cfg(feature = "pro")]
 pub mod bigbuf;
 #[cfg(feature = "pro")]
+pub mod conv_grad;
+#[cfg(feature = "pro")]
 pub mod wedge;
+#[cfg(feature = "pro")]
+pub mod wedge_d1;
 #[cfg(feature = "pro")]
 pub mod membrane;
 #[cfg(feature = "pro")]

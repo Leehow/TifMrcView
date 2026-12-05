@@ -1000,7 +1000,9 @@ fn tomo(o: &Opts) -> Result<Value> {
     }
     // The app's note points at its own advanced settings; say it for here.
     if let Some(note) = &r.note {
-        if note.contains("missing-wedge") {
+        if note.contains("no usable GPU") {
+            v["note"] = json!("missing-wedge filling was not run: it needs a GPU (run tmv on a computer with one, or over SSH on a server)");
+        } else if note.contains("missing-wedge") {
             let hours = note.split("needs about ").nth(1).and_then(|t| t.trim().split(' ').next()).unwrap_or("?");
             v["note"] = json!(format!("missing-wedge filling skipped: this GPU would need about {hours} h for it (a faster GPU does it automatically)"));
         }

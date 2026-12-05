@@ -1,0 +1,276 @@
+//! Does every form `conv_grad` has give Burn's answer on this device? For
+//! each custom kernel on awkward shapes (non-multiples of 256, pitched CUDA
+//! row widths, `ci = 1`, NCHW and NDHWC), each layer of the missing-wedge
+//! network, and the network as a whole (including step 0 → step 1 from a
+//! zero-initialised head), compares outputs and gradients against Burn's own
+//! operations.
+//!
+//! cargo run --profile fast --no-default-features --features pro --example conv_check
+//!
+//! TMV_CHECK_CUBE 48, TMV_CHECK_BASE 16, TMV_CHECK_LEVELS 3, TMV_CHECK_BATCH 8,
+//! TMV_CHECK_SCALE 1 (spread of the inputs; large values show precision
+//! loss sooner). Prints one line per check: the largest error of each result
+//! relative to the largest value of Burn's, "BAD" above 1e-3 (below slope 1,
+//! the output only: see `check`).
+use anyhow::Result;
+use burn::nn::conv::{Conv3d, Conv3dConfig};
+use burn::nn::PaddingConfig3d;
+use burn::optim::GradientsParams;
+use burn::tensor::{Device, Distribution, Tensor};
+use tifmrcview_lib::conv_grad::{self, Op};
+use burn::module::Module;
+use tifmrcview_lib::wedge::Net;
+
+fn env<T: std::str::FromStr>(key: &str, default: T) -> T {
+    std::env::var(key).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+fn read(t: Tensor<5>) -> Vec<f32> {
+    t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()
+}
+
+fn read1(t: Tensor<1>) -> Vec<f32> {
+    t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()
+}
+
+/// Largest |a − b| over the largest |a|; infinite where b is not finite.
+fn rel(a: &[f32], b: &[f32]) -> f64 {
+    if b.iter().any(|v| !v.is_finite()) {
+        return f64::INFINITY;
+    }
+    let scale = a.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-12) as f64;
+    a.iter().zip(b).fold(0f64, |m, (p, q)| m.max((p - q).abs() as f64)) / scale
+}
+
+const FORMS: [(Op, &str, &[&str]); 3] = [
+    (Op::Forward, "fwd", &["direct", "gemm"]),
+    (Op::XGrad, "xgrad", &["flip", "flip-gemm", "gemm"]),
+    (Op::WeightGrad, "wgrad", &["grouped", "tiles", "gemm", "kernel"]),
+];
+
+fn main() -> Result<()> {
+    let (dev, backend) = tifmrcview_lib::classify::device();
+    let ad: Device = dev.clone().autodiff();
+    let (cube, base, levels, batch): (usize, usize, usize, usize) = (
+        env("TMV_CHECK_CUBE", 48),
+        env("TMV_CHECK_BASE", 16),
+        env("TMV_CHECK_LEVELS", 3),
+        env("TMV_CHECK_BATCH", 8),
+    );
+    let scale: f64 = env("TMV_CHECK_SCALE", 1.0);
+    println!("device {backend}; cube {cube}, base {base}, levels {levels}, batch {batch}, input spread {scale}");
+    let normal = Distribution::Normal(0.0, scale);
+    let mut bad = 0;
+
+    // 1. Direct GPU checks for each custom kernel (`double`/`halve`, `leaky`/`leaky_grad`,
+    //    `wgrad=kernel`, `wgrad=tiles`) on non-256 element counts, CUDA-pitched widths
+    //    (6, 12, 24, 48), ci=1, and non-multiples of 4, in both NCHW and NDHWC order.
+    for dims in [
+        [3, 1, 5, 7, 9],
+        [2, 4, 5, 7, 9],
+        [2, 3, 6, 12, 24],
+        [2, 16, 6, 6, 6],
+        [2, 16, 12, 12, 12],
+        [1, 16, 24, 24, 24],
+    ] {
+        let x = Tensor::<5>::random(dims, normal, &dev);
+        let [b, c, d, h, w] = dims;
+        let r = Tensor::<5>::random([b, c, 2 * d, 2 * h, 2 * w], Distribution::Normal(0.0, 1.0), &dev);
+        // NCHW double + halve
+        let run_double = |stock: bool| {
+            conv_grad::set_stock(stock);
+            let xa = x.clone().autodiff().require_grad();
+            let y = conv_grad::double(xa.clone());
+            let grads = (y.clone() * r.clone().autodiff()).sum().backward();
+            (read(y.inner()), read(xa.grad(&grads).unwrap()))
+        };
+        let want = run_double(true);
+        let got = run_double(false);
+        let (e0, e1) = (rel(&want.0, &got.0), rel(&want.1, &got.1));
+        if e0.max(e1) > 1e-3 {
+            bad += 1;
+        }
+        println!(
+            "double/halve nchw {dims:?}: out {e0:.1e} xgrad {e1:.1e}{}",
+            if e0.max(e1) > 1e-3 { "  BAD" } else { "" }
+        );
+
+        // Conv + leaky + double + halve (NDHWC flow) on non-power-of-two / ci=1 shapes
+        let cout = if c == 1 { 16 } else if c == 3 { 5 } else { c };
+        let conv: Conv3d = Conv3dConfig::new([c, cout], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(&ad);
+        let r2 = Tensor::<5>::random([b, 2 * cout, 2 * d, 2 * h, 2 * w], Distribution::Normal(0.0, 1.0), &dev);
+        for wform in ["kernel", "tiles"] {
+            let run_chain = |stock: bool| {
+                conv_grad::set_stock(stock);
+                conv_grad::force(Op::Forward, Some("direct"));
+                conv_grad::force(Op::XGrad, Some("flip"));
+                conv_grad::force(Op::WeightGrad, Some(wform));
+                let xa = x.clone().autodiff().require_grad();
+                let h = conv_grad::conv3d_act(&conv, xa.clone(), 0.1);
+                let y = conv_grad::cat_channels(conv_grad::double(h.clone()), conv_grad::double(h));
+                let grads = (y.clone() * r2.clone().autodiff()).sum().backward();
+                let bgrad = read1(conv.bias.as_ref().unwrap().val().grad(&grads).unwrap());
+                conv_grad::force(Op::Forward, None);
+                conv_grad::force(Op::XGrad, None);
+                conv_grad::force(Op::WeightGrad, None);
+                (
+                    read(y.inner()),
+                    read(xa.grad(&grads).unwrap()),
+                    read(conv.weight.val().grad(&grads).unwrap()),
+                    bgrad,
+                )
+            };
+            let want = run_chain(true);
+            let got = run_chain(false);
+            let errs = [
+                rel(&want.0, &got.0),
+                rel(&want.1, &got.1),
+                rel(&want.2, &got.2),
+                rel(&want.3, &got.3),
+            ];
+            // Direct conv is forced on both sides, so even with slope 0.1 the signs agree and all four must match.
+            let worst = errs.iter().cloned().fold(0f64, f64::max);
+            if worst > 1e-3 {
+                bad += 1;
+            }
+            println!(
+                "kernel-chain {wform:<6} {dims:?}->{cout}: out {:.1e} xgrad {:.1e} wgrad {:.1e} bgrad {:.1e}{}",
+                errs[0],
+                errs[1],
+                errs[2],
+                errs[3],
+                if worst > 1e-3 { "  BAD" } else { "" }
+            );
+        }
+    }
+
+    // 2. Every layer of the missing-wedge network.
+    let w = |l: usize| base << l;
+    let mut layers: Vec<(String, [usize; 2], usize, usize, usize)> = vec![];
+    for l in 0..levels {
+        let side = cube >> l;
+        layers.push((format!("down{l}.c1"), [if l == 0 { 1 } else { w(l - 1) }, w(l)], 3, 1, side));
+        layers.push((format!("down{l}.c2"), [w(l), w(l)], 3, 1, side));
+        layers.push((format!("pool{l}"), [w(l), w(l)], 2, 2, side));
+    }
+    layers.push(("bottom.c1".into(), [w(levels - 1), w(levels)], 3, 1, cube >> levels));
+    layers.push(("bottom.c2".into(), [w(levels), w(levels)], 3, 1, cube >> levels));
+    for l in (0..levels).rev() {
+        layers.push((format!("raise{l}"), [w(l + 1), w(l)], 3, 1, cube >> l));
+        layers.push((format!("up{l}.c1"), [2 * w(l), w(l)], 3, 1, cube >> l));
+    }
+    layers.push(("head".into(), [base, 1], 1, 1, cube));
+    for (what, ch, k, stride, side) in &layers {
+        let mut config = Conv3dConfig::new(*ch, [*k; 3]).with_stride([*stride; 3]);
+        if *stride == 1 {
+            config = config.with_padding(PaddingConfig3d::Same);
+        }
+        let conv: Conv3d = config.init(&ad);
+        let x = Tensor::<5>::random([batch, ch[0], *side, *side, *side], normal, &dev);
+        let out = side / stride;
+        let r = Tensor::<5>::random([batch, ch[1], out, out, out], Distribution::Normal(0.0, 1.0), &dev);
+        for slope in [1.0f32, 0.1] {
+            let run = || {
+                let x = x.clone().autodiff().require_grad();
+                let y = conv_grad::conv3d_act(&conv, x.clone(), slope);
+                let grads = (y.clone() * r.clone().autodiff()).sum().backward();
+                let bias = read1(conv.bias.as_ref().unwrap().val().grad(&grads).unwrap());
+                (read(y.inner()), read(x.grad(&grads).unwrap()), read(conv.weight.val().grad(&grads).unwrap()), bias)
+            };
+            conv_grad::set_stock(true);
+            let want = run();
+            conv_grad::set_stock(false);
+            let mut check = |label: String| {
+                let got = run();
+                let errs = [rel(&want.0, &got.0), rel(&want.1, &got.1), rel(&want.2, &got.2), rel(&want.3, &got.3)];
+                let worst = if slope == 1.0 { errs.iter().cloned().fold(0f64, f64::max) } else { errs[0] };
+                let ran = [Op::Forward, Op::XGrad, Op::WeightGrad].map(conv_grad::last).join("/");
+                if worst > 1e-3 {
+                    bad += 1;
+                }
+                let note = if worst > 1e-3 {
+                    "  BAD"
+                } else if slope != 1.0 && errs.iter().any(|e| *e > 1e-3) {
+                    "  (signs)"
+                } else {
+                    ""
+                };
+                println!(
+                    "{what:<10} slope {slope:<3} {label:<16} ran {ran:<24} out {:.1e} xgrad {:.1e} wgrad {:.1e} bgrad {:.1e}{note}",
+                    errs[0], errs[1], errs[2], errs[3]
+                );
+            };
+            conv_grad::forget();
+            check("auto".into());
+            for (op, name, forms) in FORMS {
+                for form in forms {
+                    conv_grad::force(op, Some(form));
+                    check(format!("{name}={form}"));
+                    conv_grad::force(op, None);
+                }
+            }
+        }
+    }
+
+    // 3. The whole network: step 0 starts with `head = 0` (testing probe tuning under
+    //    zero body gradients), takes one Adam step so `head` is non-zero, and then
+    //    compares subsequent rounds against Burn's own operations on the same weights.
+    let net0 = Net::new(base, levels, &ad);
+    let x = Tensor::<5>::random([batch, 1, cube, cube, cube], normal, &dev);
+    let r = Tensor::<5>::random([batch, 1, cube, cube, cube], Distribution::Normal(0.0, 1.0), &dev);
+
+    // Step 0 + Adam step under our auto path (from fresh `forget()`), so step 0 tuning runs with `head = 0`.
+    conv_grad::set_stock(false);
+    conv_grad::forget();
+    let mut opt = conv_grad::adam();
+    let loss0 = ((net0.forward(x.clone().autodiff()) - r.clone().autodiff()).powf_scalar(2.0)).mean();
+    let grads0 = GradientsParams::from_grads(loss0.backward(), &net0);
+    let stepped: Net = opt.step(1e-3, net0, grads0);
+
+    // Ensure `head` is non-trivial when evaluating the full network.
+    let run = |net: &Net| {
+        let x = x.clone().autodiff().require_grad();
+        let y = net.forward(x.clone());
+        let grads = (y.clone() * r.clone().autodiff()).sum().backward();
+        (read(y.inner()), read(x.grad(&grads).unwrap()))
+    };
+    conv_grad::set_stock(true);
+    let want = run(&stepped);
+    conv_grad::set_stock(false);
+    for round in 0..3 {
+        let got = run(&stepped);
+        let (e0, e1) = (rel(&want.0, &got.0), rel(&want.1, &got.1));
+        // The network uses slope 0.1 at every internal layer; output must match within 1e-3.
+        if e0 > 1e-3 {
+            bad += 1;
+        }
+        let note = if e0 > 1e-3 {
+            "  BAD"
+        } else if e1 > 1e-3 {
+            "  (signs)"
+        } else {
+            ""
+        };
+        println!("network round {round}: out {e0:.1e} xgrad {e1:.1e}{note}");
+    }
+    // Without gradients (the refill's guess, applying, the check by place):
+    // the network on the plain backend.
+    let valid = stepped.valid();
+    for round in 0..2 {
+        let e = rel(&want.0, &read(valid.forward(x.clone())));
+        if e > 1e-3 {
+            bad += 1;
+        }
+        println!("network, no gradients, round {round}: out {e:.1e}{}", if e > 1e-3 { "  BAD" } else { "" });
+    }
+    for (key, c) in conv_grad::choices() {
+        let off: Vec<String> = c.off.iter().map(|(n, d)| format!("{n} {d:.1e}")).collect();
+        println!(
+            "  picked {:<10} for {key}{}",
+            c.name,
+            if off.is_empty() { String::new() } else { format!("  (left out: {})", off.join(", ")) }
+        );
+    }
+    println!("{bad} results off by more than 1e-3");
+    Ok(())
+}
