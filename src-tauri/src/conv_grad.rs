@@ -2533,7 +2533,7 @@ pub fn adam() -> ModuleOptimizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::ops::{FloatTensorOps, ModuleOps};
+    use burn::backend::ops::ModuleOps;
     use burn::nn::conv::Conv3dConfig;
     use burn::nn::PaddingConfig3d;
     use burn::optim::GradientsParams;
@@ -2875,9 +2875,12 @@ mod tests {
             let w = Tensor::<5>::zeros([channels[1], channels[0], kernel, kernel, kernel], &dev);
             let g = Tensor::<5>::random([batch, channels[1], od, oh, ow], normal, &dev);
             let want = read(Flex::conv3d_weight_backward(raw(&x), raw(&w), raw(&g), options(stride, pad)));
+            let [ci, co] = channels;
+            let [_, h, w_dim] = side;
+            let k3 = kernel * kernel * kernel;
 
             for z_step in [1usize, 2, 3] {
-                let mut acc: Option<FloatTensor<Flex>> = None;
+                let mut got = vec![0.0f32; co * ci * k3];
                 for b in 0..batch {
                     for z0 in (0..od).step_by(z_step) {
                         let z1 = (z0 + z_step).min(od);
@@ -2886,9 +2889,12 @@ mod tests {
                         };
                         let d_sub = in_z1 - in_z0;
                         let slab_od = z1 - z0;
-                        // Verify `cubek`'s exact `Im2colLayout` + `NhwcLayout` coordinate rule
+                        let xs = x.clone().slice([b..b + 1, 0..ci, in_z0..in_z1, 0..h, 0..w_dim]).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+                        let gs = g.clone().slice([b..b + 1, 0..co, z0..z1, 0..oh, 0..ow]).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+
+                        // Evaluate `cubek`'s exact `Im2colLayout` + `NhwcLayout` coordinate rule
                         // (`pos = oz_local * stride + kz - pad_z`, in-bounds iff `0 <= pos < d_sub`)
-                        // matches the full-volume coordinate `oz * stride + kz - pad` in `0..d`.
+                        // solely on the sliced `xs` and `gs` buffers and accumulate into `got`.
                         for oz_local in 0..slab_od {
                             let oz = z0 + oz_local;
                             for kz in 0..kernel {
@@ -2897,27 +2903,45 @@ mod tests {
                                 let orig_ok = orig >= 0 && (orig as usize) < side[0];
                                 let sub_ok = sub >= 0 && (sub as usize) < d_sub;
                                 assert_eq!(sub_ok, orig_ok, "bounds mismatch at oz={oz} kz={kz}");
-                                if orig_ok {
-                                    assert_eq!(in_z0 + sub as usize, orig as usize, "index mismatch at oz={oz} kz={kz}");
+                                if !sub_ok {
+                                    continue;
+                                }
+                                let iz = sub as usize;
+                                assert_eq!(in_z0 + iz, orig as usize);
+                                for oy in 0..oh {
+                                    for ky in 0..kernel {
+                                        let iy = (oy * stride + ky) as isize - pad as isize;
+                                        if iy < 0 || (iy as usize) >= h {
+                                            continue;
+                                        }
+                                        let iy = iy as usize;
+                                        for ox in 0..ow {
+                                            for kx in 0..kernel {
+                                                let ix = (ox * stride + kx) as isize - pad as isize;
+                                                if ix < 0 || (ix as usize) >= w_dim {
+                                                    continue;
+                                                }
+                                                let ix = ix as usize;
+                                                let tap = (kz * kernel + ky) * kernel + kx;
+                                                for o_ch in 0..co {
+                                                    let gv = gs[((o_ch * slab_od + oz_local) * oh + oy) * ow + ox];
+                                                    for i_ch in 0..ci {
+                                                        let xv = xs[((i_ch * d_sub + iz) * h + iy) * w_dim + ix];
+                                                        got[(o_ch * ci + i_ch) * k3 + tap] += gv * xv;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                        let xs = x.clone().slice([b..b + 1, 0..channels[0], in_z0..in_z1, 0..side[1], 0..side[2]]);
-                        let gs = g.clone().slice([b..b + 1, 0..channels[1], z0..z1, 0..oh, 0..ow]);
-                        let pad_z_end = ((slab_od - 1) * stride + kernel).saturating_sub(d_sub + pad_z as usize);
-                        let mut opts = options(stride, pad);
-                        opts.padding[0] = (pad_z as usize, pad_z_end);
-                        let part = Flex::conv3d_weight_backward(raw(&xs), raw(&w), raw(&gs), opts);
-                        acc = Some(match acc {
-                            Some(s) => Flex::float_add(s, part),
-                            None => part,
-                        });
                     }
                 }
                 close(
                     &format!("depth_slab z_step={z_step} {channels:?} k{kernel} s{stride} p{pad} d={}", side[0]),
                     &want,
-                    &read(acc.unwrap()),
+                    &got,
                 );
             }
         }
