@@ -287,65 +287,80 @@ fn main() -> Result<()> {
         let x_c = Tensor::<5>::random(dims, normal, &dev);
         let conv_c: Conv3d = Conv3dConfig::new([16, 16], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(&ad);
         let r_c = Tensor::<5>::random([2, 32, 24, 24, 24], Distribution::Normal(0.0, 1.0), &dev);
-        conv_grad::set_stock(true);
-        let want_c = {
-            let xa = x_c.clone().autodiff().require_grad();
-            let h = conv_grad::conv3d_act(&conv_c, xa.clone(), 0.1);
-            let y = conv_grad::cat_channels(conv_grad::double(h.clone()), conv_grad::double(h));
-            let grads = (y.clone() * r_c.clone().autodiff()).sum().backward();
-            let bgrad = read1(conv_c.bias.as_ref().unwrap().val().grad(&grads).unwrap());
-            (read(y.inner()), read(xa.grad(&grads).unwrap()), read(conv_c.weight.val().grad(&grads).unwrap()), bgrad)
-        };
-        conv_grad::set_stock(false);
-        for wform in ["kernel", "tiles"] {
-            conv_grad::force(Op::WeightGrad, Some(wform));
-            let xa = x_c.clone().autodiff().require_grad();
-            let h = conv_grad::conv3d_act(&conv_c, conv_grad::to_amp(xa.clone()), 0.1);
-            let y = conv_grad::from_amp(conv_grad::cat_channels(conv_grad::double(h.clone()), conv_grad::double(h)));
-            let grads = (y.clone() * r_c.clone().autodiff()).sum().backward();
-            let bgrad = read1(conv_c.bias.as_ref().unwrap().val().grad(&grads).unwrap());
-            conv_grad::force(Op::WeightGrad, None);
-            let got_c = (read(y.inner()), read(xa.grad(&grads).unwrap()), read(conv_c.weight.val().grad(&grads).unwrap()), bgrad);
-            let errs = [rel(&want_c.0, &got_c.0), rel(&want_c.1, &got_c.1), rel(&want_c.2, &got_c.2), rel(&want_c.3, &got_c.3)];
-            let worst = errs[0].max(errs[2]).max(errs[3]);
-            let xgrad_ok = got_c.1.iter().all(|v| v.is_finite());
-            if worst > AMP_TOL || !xgrad_ok {
-                amp_bad += 1;
+        for slope in [1.0f32, 0.1] {
+            conv_grad::set_stock(true);
+            let want_c = {
+                let xa = x_c.clone().autodiff().require_grad();
+                let h = conv_grad::conv3d_act(&conv_c, xa.clone(), slope);
+                let y = conv_grad::cat_channels(conv_grad::double(h.clone()), conv_grad::double(h));
+                let grads = (y.clone() * r_c.clone().autodiff()).sum().backward();
+                let bgrad = read1(conv_c.bias.as_ref().unwrap().val().grad(&grads).unwrap());
+                (read(y.inner()), read(xa.grad(&grads).unwrap()), read(conv_c.weight.val().grad(&grads).unwrap()), bgrad)
+            };
+            conv_grad::set_stock(false);
+            conv_grad::forget();
+            for wform in ["kernel", "tiles"] {
+                conv_grad::force(Op::WeightGrad, Some(wform));
+                let xa = x_c.clone().autodiff().require_grad();
+                let h = conv_grad::conv3d_act(&conv_c, conv_grad::to_amp(xa.clone()), slope);
+                let y = conv_grad::from_amp(conv_grad::cat_channels(conv_grad::double(h.clone()), conv_grad::double(h)));
+                let grads = (y.clone() * r_c.clone().autodiff()).sum().backward();
+                let bgrad = read1(conv_c.bias.as_ref().unwrap().val().grad(&grads).unwrap());
+                conv_grad::force(Op::WeightGrad, None);
+                let got_c = (read(y.inner()), read(xa.grad(&grads).unwrap()), read(conv_c.weight.val().grad(&grads).unwrap()), bgrad);
+                let errs = [rel(&want_c.0, &got_c.0), rel(&want_c.1, &got_c.1), rel(&want_c.2, &got_c.2), rel(&want_c.3, &got_c.3)];
+                let worst = if slope == 1.0 { errs.iter().cloned().fold(0f64, f64::max) } else { errs[0] };
+                let grads_ok = got_c.1.iter().chain(&got_c.2).chain(&got_c.3).all(|v| v.is_finite());
+                if worst > AMP_TOL || !grads_ok {
+                    amp_bad += 1;
+                }
+                let note = if worst > AMP_TOL || !grads_ok {
+                    "  BAD"
+                } else if slope != 1.0 && errs.iter().any(|e| *e > AMP_TOL) {
+                    "  (signs)"
+                } else {
+                    ""
+                };
+                println!(
+                    "amp-chain slope {slope:<3} {wform:<6} {dims:?}->16: out {:.1e} xgrad {:.1e} wgrad {:.1e} bgrad {:.1e}{note}",
+                    errs[0], errs[1], errs[2], errs[3]
+                );
             }
-            println!(
-                "amp-chain {wform:<6} {dims:?}->16: out {:.1e} xgrad {:.1e} wgrad {:.1e} bgrad {:.1e}{}",
-                errs[0],
-                errs[1],
-                errs[2],
-                errs[3],
-                if worst > AMP_TOL || !xgrad_ok { "  BAD" } else { "" }
-            );
         }
 
-        // Full U-Net AMP forward + backward + no-gradients against Burn's f32 reference `want`.
+        // Full U-Net AMP forward + backward + no-gradients against Burn's f32 reference `want`
+        // (checking both full `y = x + head(body(x))` and the pure 18-layer f16 residual `y - x`).
+        let x_vec = read(x.clone());
+        let want_res: Vec<f32> = want.0.iter().zip(&x_vec).map(|(y, xi)| y - xi).collect();
         conv_grad::forget();
         for round in 0..2 {
             let got = run(&stepped);
-            let (e0, e1) = (rel(&want.0, &got.0), rel(&want.1, &got.1));
+            let got_res: Vec<f32> = got.0.iter().zip(&x_vec).map(|(y, xi)| y - xi).collect();
+            let (e0, eres, e1) = (rel(&want.0, &got.0), rel(&want_res, &got_res), rel(&want.1, &got.1));
             let xgrad_ok = got.1.iter().all(|v| v.is_finite());
-            if e0 > AMP_TOL || !xgrad_ok {
+            if e0 > AMP_TOL || eres > AMP_TOL || !xgrad_ok {
                 amp_bad += 1;
             }
-            let note = if e0 > AMP_TOL || !xgrad_ok {
+            let note = if e0 > AMP_TOL || eres > AMP_TOL || !xgrad_ok {
                 "  BAD"
             } else if e1 > AMP_TOL {
                 "  (signs)"
             } else {
                 ""
             };
-            println!("amp network round {round}: out {e0:.1e} xgrad {e1:.1e}{note}");
+            println!("amp network round {round}: out {e0:.1e} residual {eres:.1e} xgrad {e1:.1e}{note}");
         }
         let valid_amp = stepped.valid();
-        let e_valid = rel(&want.0, &read(valid_amp.forward(x.clone())));
-        if e_valid > AMP_TOL {
+        let valid_out = read(valid_amp.forward(x.clone()));
+        let valid_res: Vec<f32> = valid_out.iter().zip(&x_vec).map(|(y, xi)| y - xi).collect();
+        let (e_valid, e_valid_res) = (rel(&want.0, &valid_out), rel(&want_res, &valid_res));
+        if e_valid > AMP_TOL || e_valid_res > AMP_TOL {
             amp_bad += 1;
         }
-        println!("amp network, no gradients: out {e_valid:.1e}{}", if e_valid > AMP_TOL { "  BAD" } else { "" });
+        println!(
+            "amp network, no gradients: out {e_valid:.1e} residual {e_valid_res:.1e}{}",
+            if e_valid > AMP_TOL || e_valid_res > AMP_TOL { "  BAD" } else { "" }
+        );
 
         // LossScaler + FusedAdam training steps vs f32 reference + Inf skip check.
         let mut net_ref = stepped.clone();

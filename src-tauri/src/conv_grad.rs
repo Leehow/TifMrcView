@@ -1040,7 +1040,10 @@ mod cube {
                 let prod = if dtype == DType::F32 {
                     Cube::float_matmul(part, cols)
                 } else {
-                    matmul(part, cols, None, MatmulStrategy::default(), DType::F32).ok()?
+                    match matmul(part.clone(), cols.clone(), None, MatmulStrategy::default(), DType::F32) {
+                        Ok(p) => p,
+                        Err(_) => Cube::float_cast(Cube::float_matmul(part, cols), FloatDType::F32),
+                    }
                 };
                 let part = Cube::float_sum_dim(prod, 0);
                 sum = Some(match sum {
@@ -1719,6 +1722,19 @@ fn needs_tune(op: Op, tunes: bool, forms_len: usize, key: &str) -> bool {
 /// that was fastest for `key`, or, the first time on a GPU, each of them to
 /// find that out.
 fn pick<B: Backend>(op: Op, tunes: bool, tol: f64, key: impl FnOnce() -> String, bytes: &dyn Fn(&str) -> usize, device: &B::Device, forms: Vec<Form<'_, B>>) -> FloatTensor<B> {
+    pick_against::<B>(op, tunes, tol, None, key, bytes, device, forms)
+}
+
+fn pick_against<B: Backend>(
+    op: Op,
+    tunes: bool,
+    tol: f64,
+    want_ref: Option<FloatTensor<B>>,
+    key: impl FnOnce() -> String,
+    bytes: &dyn Fn(&str) -> usize,
+    device: &B::Device,
+    forms: Vec<Form<'_, B>>,
+) -> FloatTensor<B> {
     let ran = |name: &'static str, out: FloatTensor<B>| {
         LAST.lock().unwrap()[op as usize] = name;
         out
@@ -1736,10 +1752,13 @@ fn pick<B: Backend>(op: Op, tunes: bool, tol: f64, key: impl FnOnce() -> String,
     if let Some(name) = known {
         return named(name).unwrap_or_else(first);
     }
+    let had_ref = want_ref.is_some();
     let mut best: Option<(f64, &'static str, FloatTensor<B>)> = None;
     let (mut ms, mut off) = (vec![], vec![]);
-    // The first form's result: what the others must give too.
-    let mut want: Option<FloatTensor<B>> = None;
+    // Either an explicit f32 reference (when tuning f16 forms whose direct
+    // kernel accumulates in f16 while implicit-GEMM accumulates in f32) or
+    // the first form's result.
+    let mut want: Option<FloatTensor<B>> = want_ref;
     for (name, f) in &forms {
         // Once to compile the kernel, then twice on the clock.
         if f().is_none() || B::sync(device).is_err() {
@@ -1772,7 +1791,14 @@ fn pick<B: Backend>(op: Op, tunes: bool, tol: f64, key: impl FnOnce() -> String,
             CHOICES.lock().unwrap().insert(key, Choice { name, ms, bytes: bytes(name), off });
             ran(name, out)
         }
-        None => first(),
+        None => {
+            let out = first();
+            if had_ref {
+                let name = LAST.lock().unwrap()[op as usize];
+                CHOICES.lock().unwrap().insert(key, Choice { name, ms, bytes: bytes(name), off });
+            }
+            out
+        }
     }
 }
 
@@ -1971,11 +1997,19 @@ fn forward<B: Algo>(x: FloatTensor<B>, weight: FloatTensor<B>, bias: FloatTensor
             B::float_random(ws.clone(), dist, &device, dtype.into()),
             B::float_random(bs, dist, &device, dtype.into()),
         );
+        let ref_out = (dtype != DType::F32).then(|| {
+            B::conv3d(
+                B::float_cast(px.clone(), FloatDType::F32),
+                B::float_cast(pw.clone(), FloatDType::F32),
+                Some(B::float_cast(pb.clone(), FloatDType::F32)),
+                options(stride, pad),
+            )
+        });
         let probes: Vec<Form<'_, B>> = vec![
             ("direct", Box::new(|| Some(B::conv3d(px.clone(), pw.clone(), Some(pb.clone()), options(stride, pad))))),
             ("gemm", Box::new(|| B::gemm_forward(px.clone(), pw.clone(), Some(pb.clone()), options(stride, pad)))),
         ];
-        let _ = pick::<B>(Op::Forward, true, tol, || k.clone(), &|_| 0, &device, probes);
+        let _ = pick_against::<B>(Op::Forward, true, tol, ref_out, || k.clone(), &|_| 0, &device, probes);
     }
     let forms: Vec<Form<'_, B>> = vec![
         ("direct", Box::new(|| Some(B::conv3d(x.clone(), weight.clone(), Some(bias.clone()), options(stride, pad))))),
@@ -2011,6 +2045,13 @@ fn x_grad<B: Algo>(x: FloatTensor<B>, weight: FloatTensor<B>, grad: FloatTensor<
             B::float_random(ws.clone(), dist, &device, dtype.into()),
             B::float_random(gs, dist, &device, dtype.into()),
         );
+        let ref_out = (dtype != DType::F32).then(|| {
+            x_grad_flip::<B>(
+                B::float_cast(pw.clone(), FloatDType::F32),
+                B::float_cast(pg.clone(), FloatDType::F32),
+                pad,
+            )
+        });
         let probes: Vec<Form<'_, B>> = vec![
             ("flip", Box::new(|| Some(x_grad_flip::<B>(pw.clone(), pg.clone(), pad)))),
             (
@@ -2022,7 +2063,7 @@ fn x_grad<B: Algo>(x: FloatTensor<B>, weight: FloatTensor<B>, grad: FloatTensor<
             ),
             ("gemm", Box::new(|| B::gemm_x_grad(pg.clone(), pw.clone(), xs.clone(), options(stride, pad)))),
         ];
-        let _ = pick::<B>(Op::XGrad, true, tol, || k.clone(), &|_| 0, &device, probes);
+        let _ = pick_against::<B>(Op::XGrad, true, tol, ref_out, || k.clone(), &|_| 0, &device, probes);
     }
     let forms: Vec<Form<'_, B>> = if single {
         vec![("burn", Box::new(|| Some(B::conv3d_x_backward(x.clone(), weight.clone(), grad.clone(), options(stride, pad)))))]
@@ -2773,7 +2814,7 @@ mod tests {
             for budget in [usize::MAX, 1] {
                 let tiles = <Cube as Algo>::tiles_weight_grad(raw_f16_ndhwc(&x), shape.clone(), raw_f16_ndhwc(&g), stride, pad, budget).expect("f16 has slab im2col");
                 assert_eq!(tiles.dtype, DType::F32);
-                close(&format!("f16 tiles budget={budget} {channels:?}"), &burn_q, &back(tiles));
+                close_f16(&format!("f16 tiles budget={budget} {channels:?}"), &burn_q, &back(tiles));
             }
         }
 
