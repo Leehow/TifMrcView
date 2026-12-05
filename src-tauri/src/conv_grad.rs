@@ -2874,7 +2874,8 @@ mod tests {
             let _ = scaler.scale(dummy);
             let mut bad_grads = GradientsParams::new();
             let mut bad_w = before_w.clone();
-            bad_w[bad_w.len() / 2] = bad_val;
+            let mid = bad_w.len() / 2;
+            bad_w[mid] = bad_val;
             bad_grads.register(
                 m_amp.c1.weight.id,
                 Tensor::<5>::from_data(burn::tensor::TensorData::new(bad_w, m_amp.c1.weight.dims()), &cube),
