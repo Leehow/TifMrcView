@@ -2157,8 +2157,8 @@ impl ConvGrad for Cube {
     ) -> FloatTensor<Self> {
         let ca = a.shape().dims::<5>()[1];
         let [co, c_tot, kd, kh, kw] = weight.shape().dims();
-        let wa = Self::float_slice(weight.clone(), &[all(co), Slice::from(0..ca), all(kd), all(kh), all(kw)]);
-        let wb = Self::float_slice(weight, &[all(co), Slice::from(ca..c_tot), all(kd), all(kh), all(kw)]);
+        let wa = <Self as burn::backend::ops::FloatTensorOps<Self>>::float_slice(weight.clone(), &[all(co), Slice::from(0..ca), all(kd), all(kh), all(kw)]);
+        let wb = <Self as burn::backend::ops::FloatTensorOps<Self>>::float_slice(weight, &[all(co), Slice::from(ca..c_tot), all(kd), all(kh), all(kw)]);
         let ya = forward_opt::<Self>(a, wa, Some(bias), stride, pad);
         let yb = forward_opt::<Self>(b, wb, None, stride, pad);
         <Self as Algo>::add_leaky(ya, yb, slope)
@@ -2848,6 +2848,8 @@ pub fn adam() -> ModuleOptimizer {
 mod tests {
     use super::*;
     use burn::backend::ops::ModuleOps;
+    #[cfg(feature = "train-cpu")]
+    use burn::module::Module;
     use burn::nn::conv::Conv3dConfig;
     use burn::nn::PaddingConfig3d;
     use burn::optim::GradientsParams;
