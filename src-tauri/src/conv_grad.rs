@@ -2503,7 +2503,7 @@ mod cube {
                     out: out.clone().binding(),
                 },
                 args.clone(),
-                dtypes,
+                dtypes.clone(),
             );
             if res.is_ok() {
                 return Some(from_nhwc(out));
