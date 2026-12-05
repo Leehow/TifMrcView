@@ -1042,7 +1042,10 @@ mod cube {
                 } else {
                     match matmul(part.clone(), cols.clone(), None, MatmulStrategy::default(), DType::F32) {
                         Ok(p) => p,
-                        Err(_) => Cube::float_cast(Cube::float_matmul(part, cols), FloatDType::F32),
+                        Err(_) => Cube::float_matmul(
+                            Cube::float_cast(part, FloatDType::F32),
+                            Cube::float_cast(cols, FloatDType::F32),
+                        ),
                     }
                 };
                 let part = Cube::float_sum_dim(prod, 0);
@@ -2814,7 +2817,7 @@ mod tests {
             for budget in [usize::MAX, 1] {
                 let tiles = <Cube as Algo>::tiles_weight_grad(raw_f16_ndhwc(&x), shape.clone(), raw_f16_ndhwc(&g), stride, pad, budget).expect("f16 has slab im2col");
                 assert_eq!(tiles.dtype, DType::F32);
-                close_f16(&format!("f16 tiles budget={budget} {channels:?}"), &burn_q, &back(tiles));
+                close(&format!("f16 tiles budget={budget} {channels:?}"), &burn_q, &back(tiles));
             }
         }
 
