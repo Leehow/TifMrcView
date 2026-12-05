@@ -740,19 +740,28 @@ mod cube {
         }
     }
 
-    fn wgrad_split_k() -> usize {
-        static SPLIT: AtomicUsize = AtomicUsize::new(0);
-        match SPLIT.load(Ordering::Relaxed) {
+    fn wgrad_split_k(dtype: DType) -> usize {
+        static OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+        let custom = match OVERRIDE.load(Ordering::Relaxed) {
             0 => {
                 let v = std::env::var("TMV_CONV_WGRAD_SPLIT_K")
                     .ok()
                     .and_then(|s| s.trim().parse::<usize>().ok())
                     .filter(|&v| v > 0)
-                    .unwrap_or(65_536);
-                SPLIT.store(v, Ordering::Relaxed);
+                    .unwrap_or(usize::MAX);
+                OVERRIDE.store(v, Ordering::Relaxed);
                 v
             }
             v => v,
+        };
+        if custom != usize::MAX {
+            custom
+        } else if dtype == DType::F32 {
+            65_536
+        } else {
+            // Keep f16 MMA RTZ accumulation drift `< 5e-4` even on 96³–256³ cubes
+            // while avoiding depth-slicing on 48³/64³ (`64³ == 262_144`).
+            262_144
         }
     }
 
@@ -2600,8 +2609,8 @@ mod cube {
             let [_, _, kd, kh, kw] = weight.dims();
             let out_nhwc_shape = Shape::new([co, kd, kh, kw, ci]);
             let vol = od * oh * ow;
-            let max_k = wgrad_split_k();
-            let split = x_nhwc.dtype == DType::F32 && n * vol > max_k;
+            let max_k = wgrad_split_k(x_nhwc.dtype);
+            let split = n * vol > max_k;
 
             // Materialize contiguous NHWC once up front only if inputs arrived in NCDHW (`strides[4] != 1`)
             // and Split-K will slice them multiple times; when already NDHWC (or `ci == 1`), zero-copy.
