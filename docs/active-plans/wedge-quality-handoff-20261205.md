@@ -202,3 +202,35 @@ cargo run --profile fast --features pro --example conv_check
 
 Check the exact stack paths against `RESUME.md` and the earlier `run.txt`
 files before running. The commands above are as recorded, not re-verified.
+
+## 7. Progress update (2026-12-05, agy)
+
+### 7.1 Completed: §5.1 (Operators merged & verified) and §5.2 (`ctx96-b16` & `ctx96-b32`)
+
+- **Operators merged** (`agy/conv-speed-v2` Tracks A+B+C: `cubek 0.3.1` TC `wgrad` with `f16` Split-K `max_k=262144`, `2×2×2` polyphase `raise3d_act`, cross-backend `f16` AMP + `LossScaler` + fused `tmv_adam`) into `claude/wedge-quality-1796439082` (`d76237e` + `bc70419` test fix + `Cargo.lock` sync).
+- **Hard gates ALL PASS**:
+  - CPU unit tests (`train-cpu`): `conv_grad::tests` `7/7` PASS, `wedge::tests` `19/19` PASS (2 ignored).
+  - macOS Metal (`TMV_GPU=metal TMV_CHECK_BATCH=4`): `conv_check` `f32: 0`, `amp: 0` (`simdgroup_matrix<half>` active); `wedge_speed 48³ b2`: `281.9 -> 221.0 ms` (1.28× over A+B).
+  - Linux Vulkan (`train-vulkan`): compiles cleanly (`0 errors`).
+  - Linux CUDA RTX 5080 (driver updated **`621.40 -> 621.47`**, 12 GB VRAM cap lifted after 30 min clean run at `13,883 MiB` / 98% GPU):
+    - `conv_check 48` & `conv_check 96` (`b32 L4 b1`, default & `wgrad=gemm`): `f32: 0`, `amp: 0` (`0` `wgrad left out`).
+    - `phantom_shapes c00` (3 seeds, 1500 steps, cube 48, AMP ON): `held_frc = 0.9117` (baseline `0.9097`, `39.4 ms/step`, `59 s/seed`, `3.39 GB`).
+    - `TS_01 D1 c00` (2 seeds, 4200 steps, cube 64, AMP ON): `held_frc = 0.7154` (`0.7185 / 0.7123`, vs D1 baseline `0.705 ± 0.008`, `68 ms/step`, `4.8 min/seed`, `5.96 GB`).
+    - `TS_01` product holdout (`HOLDOUT_PRODUCT=1 TMV_WEDGE_RESTORE_LOW=0`): `0.720 ± 0.034` (baseline `0.725 ± 0.036`), **`322 s` (`5m22s`) vs `653 s` (2.03× faster)**, `5.84 GB`.
+- **§5.2 Decisive negative result on capacity/FOV alone** (RTX 5080, driver `621.47`, `/home/box/denoise-compare/wq-20261205/`):
+  - `ts01-ctx96-b16` (`96³, b16, L4, b4, count=120, FULL=1, 4200 steps, s1`): `807 s` (`0.183 s/step`), `7,701 MiB`, **`held_frc = 0.7040 ± 0.0315`** (`0.885 / 0.792 / 0.725 / 0.396`, closure `0.72`, `wedgeP = 0.587`; loss flat `0.597 -> 0.593` from step 1100–4200).
+  - `ts01-ctx96-b32` (`96³, b32, L4, b4, count=120, FULL=1, 4200 steps, s1`, exact IsoNet2 24M-param capacity): `1782 s` (`0.412 s/step`), `13,883 MiB`, **`held_frc = 0.7210 ± 0.0310`** (`0.906 / 0.794 / 0.745 / 0.427`; loss flat `0.594 -> 0.587` from step 650–4200).
+  - **Conclusion**: Matching IsoNet2's `96³` FOV + `base 32` + `4 levels` + `FULL=1` only added `+0.002` over `64³ full` (`0.721` vs `0.719`), leaving `+0.078` to IsoNet2 (`0.799`).
+
+### 7.2 Root-cause diagnosis vs IsoNet2 source (`train.py:227-316`, `unet.py:5-85`) & active work
+
+1. **In progress on `leehowpc` right now**: `ts01-py20f` (`PYRAMID=0.2, FULL=1, seeds 1,2`) writing to `/home/box/denoise-compare/wq-20261205/ts01-py20f/` (finishes ~05:27 EST). Note: `clos_run.py` needs a venv with both `mrcfile` and `matplotlib` (check `~/d1_env.sh`; `/opt/cryoet/membrain-venv` lacks `matplotlib`).
+2. **Next ablations & bugfixes being implemented (agy)**:
+   - Bugfixes: `Geometry::mask` Nyquist conjugate symmetry; `rotations()` keeping the 2 wedge-reversing 180° flips when asymmetric; preserving Adam `(opt, scaler)` across the `Check` boundary in `train_halves_and_apply_on`; `map_by_class` using `map.side`; `Rng` seed collision (`seed 2` vs `seed 3`); skipping `w_rot` allocation when `full == true`.
+   - 5 IsoNet2 mechanistic ablations (all opt-in via `TMV_D1_*`, default OFF):
+     1. `TMV_D1_STD_MATCH=1`: pre-cut `x` + post-cut per-cube mean/std rescaling back to pre-cut `x` (`train.py:234-272`; without it student input has ~0.81× std vs target).
+     2. `TMV_D1_TAPER=0`: disable Hann taper when `FULL=1` (`train.py:308-315`).
+     3. `TMV_D1_MASK=sphere`: spherical Nyquist ball angular wedge (`|k| <= N/2`), removing `tilt_mask`'s spoke-punching (`r*sin(near) > 1.0`) that kills measured `f > 0.20` bins at `cube=96`.
+     4. `TMV_D1_FRESH_NOISE=1`: fresh per-step Gaussian noise instead of cached `NoiseBank`.
+     5. `TMV_D1_NORM=1` (`GroupNorm`, `f32`-cast safe under AMP), `TMV_D1_CONVS=3`, `TMV_D1_SLOPE=0.01`, `TMV_D1_WD=0.01` (decoupled `AdamW` in `conv_grad::adamw`).
+

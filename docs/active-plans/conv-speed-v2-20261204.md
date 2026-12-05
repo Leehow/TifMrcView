@@ -263,4 +263,20 @@
 | `cube 128` network (`b16 L3 b1`) | — | — | **113.1 ms** | — | **`5,479 MiB`** | ~9 steps/s |
 | `cube 128` network (`b32 L4 b1`) | — | — | **246.9 ms** | — | **`9,427 MiB`** | 4 steps/s，完整 4 层 `base=32` |
 
+### 5.4 合并至 `claude/wedge-quality-1796439082`（`d76237e` / `bc70419`）全后端与端到端验收
+
+- **补丁 `bc70419`**：修复 `conv_grad::tests::polyphase_raise_and_skip_split_match_reference` 在 `f16` `slope < 1` 零点变号时的随机单测抖动（与 `conv_check` 一致增加 `same_signs` 保护）。
+- **macOS Metal 实卡验收**（Apple Silicon，`TMV_GPU=metal TMV_CHECK_BATCH=4`）：
+  - `conv_check`：`f32: 0`（`out 4.9e-8, xgrad 5.1e-8`）、`amp: 0`（`out 2.0e-7, residual 7.1e-4, xgrad 6.6e-6`，`simdgroup_matrix<half>` 命中）。
+  - `wedge_speed 48³ b2`：`f32 281.9 ms -> AMP 221.0 ms`（在 A+B 之上再提速 **1.28×**）。
+- **CPU 单元测试**（Mac `train-cpu`）：`conv_grad::tests` **`7/7` PASS**、`wedge::tests` **`19/19` PASS**（2 ignored）。
+- **端到端训练质量验收**（RTX 5080，驱动升级至 `621.47`，AMP 默认开启）：
+  - `phantom_shapes c00`（3 seeds, 1500 steps, cube 48）：`held_frc = 0.9117`（基线 `0.9097`，`39.4 ms/step`，`59 s/seed`，峰值 `3.39 GB`）。
+  - `TS_01 D1 c00`（2 seeds, 4200 steps, cube 64）：`held_frc = 0.7154`（`0.7185 / 0.7123`，高于 D1 基线 `0.705 ± 0.008`，`68 ms/step`，`4.8 min/seed`，峰值 `5.96 GB`）。
+  - `TS_01` 产品 holdout（`HOLDOUT_PRODUCT=1 TMV_WEDGE_RESTORE_LOW=0`）：`held_frc = 0.720 ± 0.034`（基线 `0.725 ± 0.036`），全流程 **`322 s` (`5m22s`) vs 基线 `653 s`（2.03× 端到端提速）**，峰值 `5.84 GB`。
+  - **大视野/大容量压力与质量检验（RTX 5080 驱动 `621.47` 零故障）**：
+    - `ts01-ctx96-b16`（`96³, b16, L4, b4, count=120, FULL=1, 4200 steps, s1`）：`807 s`（`0.183 s/step`），峰值 **`7,701 MiB`**，`held_frc = 0.7040 ± 0.0315`（`0.2–0.35` 频段跌至 `0.396`）。
+    - `ts01-ctx96-b32`（`96³, b32, L4, b4, count=120, FULL=1, 4200 steps, s1`，完整 IsoNet2 容量）：`1782 s`（`0.412 s/step`），峰值 **`13,883 MiB`**，连续 30 分钟 98% GPU 稳跑零崩溃；`held_frc = 0.7210 ± 0.0310`（仅比 `64³ full` 高 `+0.002`，说明与 IsoNet2 `0.799` 的 `+0.078` 差距根源并非容量/视野，而是训练管线、掩码与归一化结构差异）。
+
+
 
