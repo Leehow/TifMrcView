@@ -192,7 +192,7 @@ pub static PARAMS: &[Param] = &[
     Param { command: "sta", name: "align-shift-sigma", step: "sta", kind: Kind::Real, value: "Å", unit: "Å", default: "auto", min: Some(1.0), max: Some(500.0), audience: Agent, settings: true, effect: "Deviation of the prior of how far a pick is off its particle at the start (auto: a tenth of the diameter); measured again every round.", ..BASE },
     Param { command: "sta", name: "align-global-step", step: "sta", kind: Kind::Real, value: "°", unit: "°", default: "15", min: Some(3.0), max: Some(60.0), audience: Agent, settings: true, effect: "Step of the search over all orientations. Finer costs time as its cube.", ..BASE },
     Param { command: "sta", name: "align-local-steps", step: "sta", kind: Kind::Text, value: "3.75,1.875", unit: "°", default: "3.75,1.875", audience: Agent, settings: true, effect: "Steps of the search about the poses the particles have, once all orientations have been searched: each for as many rounds as the particles take to settle at it (4 at most). Empty: only the rounds over all orientations.", ..BASE },
-    Param { command: "sta", name: "align-global-rounds", step: "sta", kind: Kind::Int, value: "N", unit: "rounds", default: "6", min: Some(1.0), max: Some(40.0), audience: Agent, settings: true, effect: "At most N rounds search all orientations (the grid of --align-global-step, and a half and a quarter of that step about the best of it); fewer when the views held out are predicted no better for --align-patience rounds.", ..BASE },
+    Param { command: "sta", name: "align-global-rounds", step: "sta", kind: Kind::Int, value: "N", unit: "rounds", default: "6", min: Some(1.0), max: Some(40.0), audience: Agent, settings: true, effect: "At most N rounds search all orientations (the grid of --align-global-step, merged with local grids about carried poses from round 2); fewer when the views held out are predicted no better for --align-patience rounds.", ..BASE },
     Param { command: "sta", name: "align-start-res", step: "sta", kind: Kind::Real, value: "Å", unit: "Å", default: "60", min: Some(8.0), max: Some(200.0), audience: Agent, settings: true, effect: "A start map is trusted (low-passed) to this resolution.", ..BASE },
     Param { command: "sta", name: "align-model-res", step: "sta", kind: Kind::Text, value: "80,70,60", unit: "Å", default: "80,80,70,60,55,50", audience: Agent, settings: true, effect: "Without a start map: the resolution of each round of the first model.", ..BASE },
     Param { command: "sta", name: "align-extra-shells", step: "sta", kind: Kind::Real, value: "N", unit: "shells", default: "1", min: Some(0.0), max: Some(10.0), audience: Agent, settings: true, effect: "Shells compared beyond the one where the halves fall below FSC 0.143.", ..BASE },
@@ -202,6 +202,8 @@ pub static PARAMS: &[Param] = &[
     Param { command: "sta", name: "align-patience", step: "sta", kind: Kind::Int, value: "N", unit: "rounds", default: "2", min: Some(1.0), max: Some(40.0), audience: Agent, settings: true, effect: "A stage of the search (all orientations, or one local step) ends when this many rounds in a row have not predicted the views held out better than the best before them.", ..BASE },
     Param { command: "sta", name: "align-held-out", step: "sta", kind: Kind::Real, value: "0.125", unit: "", default: "0.125", min: Some(0.0), max: Some(0.5), audience: Agent, settings: true, effect: "Share of every particle's tilt views that its poses are not found from. How well the reference at the poses found predicts them is what the rounds are judged by and which round is kept (they still enter the averages). 0: none held out, the last round is kept.", ..BASE },
     Param { command: "sta", name: "align-seed", step: "sta", kind: Kind::Int, value: "N", unit: "", default: "1", min: Some(0.0), max: Some(1e9), audience: Agent, settings: true, effect: "Seed of what the alignment draws at random (how the grid of orientations is turned, which views are held out; without a start map, the first orientations). Two runs that differ only in this show what of a result is the search's own.", ..BASE },
+    Param { command: "sta", name: "align-max-tilt", step: "sta", kind: Kind::Real, value: "°", unit: "°", default: "auto", auto: "all unexcluded views of the tilt series", min: Some(5.0), max: Some(90.0), audience: Agent, settings: true, effect: "Use only tilt views with |tilt| at most this many degrees for tilt-image alignment and averaging.", ..BASE },
+    Param { command: "sta", name: "align-max-dose", step: "sta", kind: Kind::Real, value: "e/Å²", unit: "e/Å²", default: "auto", auto: "all unexcluded views of the tilt series", min: Some(5.0), max: Some(500.0), audience: Agent, settings: true, effect: "Use only tilt views with cumulative mid-exposure dose at most this many e/Å² (when dose is recorded) for tilt-image alignment and averaging.", ..BASE },
     Param { command: "spa", name: "kind", step: "spa", kind: Kind::Int, value: "N[,M]", audience: Everyone, effect: "The particle kind the user chose.", ..BASE },
     Param { command: "spa", name: "symmetry", step: "spa", kind: Kind::Text, value: "C1|D7|…", default: "C1", audience: Everyone, effect: "Point-group symmetry imposed on the reconstruction.", ..BASE },
     Param { command: "spa", name: "pixel", step: "spa", kind: Kind::Real, value: "Å", unit: "Å", audience: Everyone, effect: "Pixel size of the raw data.", ..BASE },
@@ -288,6 +290,13 @@ pub static METRICS: &[Metric] = &[
     m("export", "format", "", "export format"),
     m("export", "views", "count", "views exported"),
     m("export", "folder", "path", "where the export is"),
+    Metric { command: "sta", step: "sta", name: "heldOutGain", unit: "log-likelihood", meaning: "mean per-particle log-likelihood ratio on views held out of the alignment search" },
+    Metric { command: "sta", step: "sta", name: "scatter", unit: "ratio", meaning: "variance of wrong-orientation cross-terms relative to white noise of measured power" },
+    Metric { command: "sta", step: "sta", name: "lambdaMax", unit: "", meaning: "largest eigenvalue across tomogram X, Y, Z orientation tensors (1/3 uniform; rises toward 1 under orientation lock)" },
+    Metric { command: "sta", step: "sta", name: "orientationLambdaMax", unit: "[X,Y,Z]", meaning: "largest orientation-tensor eigenvalue per tomogram axis in the model frame" },
+    Metric { command: "sta", step: "sta", name: "lopsidedPx", unit: "px", meaning: "distance of the reference weight from the centre of its box" },
+    Metric { command: "sta", step: "sta", name: "viewsUsed", unit: "count", meaning: "tilt views used in alignment for the first tilt series" },
+    Metric { command: "sta", step: "sta", name: "warnings", unit: "list", meaning: "non-fatal internal-signal warnings raised on the round" },
 ];
 
 fn row_json(p: &Param) -> Value {
@@ -456,7 +465,7 @@ mod tests {
     fn the_alignment_settings_listed_are_the_ones_taken() {
         let mut set = crate::sta::tilt_align::Settings::default();
         let listed: Vec<&Param> = PARAMS.iter().filter(|p| p.command == "sta" && p.name.starts_with("align-")).collect();
-        assert_eq!(listed.len(), 14);
+        assert_eq!(listed.len(), 16);
         for p in listed {
             assert!(p.audience == Agent, "{}", p.name);
             if p.default != "auto" {

@@ -199,6 +199,9 @@ pub struct Report {
     /// halves agree better and was kept. None when it was not tried.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub views_refined: Option<bool>,
+    /// Views kept for tilt-image alignment (when aligned on the tilt images).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align_views: Option<AlignViews>,
     /// On a drawn surface: the pattern that was found repeating in its
     /// layers and aligned (`flat::lattice`). None where there was none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,6 +210,18 @@ pub struct Report {
     pub halves: Option<[String; 2]>,
     pub table: Option<String>,
     pub ms: u128,
+}
+
+/// View gating applied to tilt-image alignment and averaging.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlignViews {
+    pub used: usize,
+    pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tilt_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_dose_e_a2: Option<f64>,
 }
 
 /// A pattern repeating in the layers of a surface, as measured.
@@ -624,6 +639,7 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
         averaged_from: None,
         fsc_other: None,
         views_refined: None,
+        align_views: None,
         pattern: None,
         map: None,
         halves: None,
@@ -2000,6 +2016,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
         averaged_from: None,
         fsc_other: None,
         views_refined: None,
+        align_views: None,
         pattern,
         map: None,
         halves: None,
@@ -2016,7 +2033,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
         } else {
             sym.clone()
         };
-        if let Ok(tilted) = from_tilts(sources, &cuts, &out.poses, n, final_voxel, size_a, &tilt_sym, None, false, progress) {
+        if let Ok(tilted) = from_tilts(sources, &cuts, &out.poses, n, final_voxel, size_a, &tilt_sym, None, false, ViewGate::default(), progress) {
             let area = |f: &[f64]| f.iter().skip(1).map(|v| v.max(0.0)).sum::<f64>();
             let better = area(&tilted.fsc) >= area(&out.fsc);
             report.averaged_from = Some(if better { "tilt images" } else { "tomogram" }.into());
@@ -2025,7 +2042,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
                 out = tilted;
                 live(&out.map);
                 if super::refine::extent(&out.fsc) >= 0.8 * (n / 2) as f64 {
-                    if let Ok(finer_t) = from_tilts(sources, &cuts, &out.poses, 2 * n, final_voxel / 2.0, size_a, &tilt_sym, None, false, progress) {
+                    if let Ok(finer_t) = from_tilts(sources, &cuts, &out.poses, 2 * n, final_voxel / 2.0, size_a, &tilt_sym, None, false, ViewGate::default(), progress) {
                         if strength(&finer_t.fsc, final_voxel / 2.0) >= strength(&out.fsc, final_voxel) {
                             out = finer_t;
                             final_voxel /= 2.0;
@@ -2035,7 +2052,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
                 }
                 let n_cur = (out.map.len() as f64).cbrt().round() as usize;
                 let weight = shell_weight(&out.fsc);
-                if let Ok(ref_t) = from_tilts(sources, &cuts, &out.poses, n_cur, final_voxel, size_a, &tilt_sym, Some((&out.halves, &weight)), opts.refine_2d_poses, progress) {
+                if let Ok(ref_t) = from_tilts(sources, &cuts, &out.poses, n_cur, final_voxel, size_a, &tilt_sym, Some((&out.halves, &weight)), opts.refine_2d_poses, ViewGate::default(), progress) {
                     let better_r = strength(&ref_t.fsc, final_voxel) > strength(&out.fsc, final_voxel) * 1.01;
                     report.views_refined = Some(better_r);
                     if better_r {
@@ -2268,6 +2285,7 @@ pub fn keep_kinds(sources: &[Source], dir: &str, keep: &[usize], progress: Progr
         averaged_from: None,
         fsc_other: None,
         views_refined: None,
+        align_views: None,
         pattern: None,
         map: None,
         halves: None,
@@ -2277,7 +2295,7 @@ pub fn keep_kinds(sources: &[Source], dir: &str, keep: &[usize], progress: Progr
     let kept = Path::new(dir).join("kinds").join("kept");
     let sym = super::options::symmetry_group(&kept);
     if sources.iter().all(|s| s.series.is_some()) {
-        if let Ok(tilted) = from_tilts(sources, &cuts, &out.poses, n, voxel, saved.size_a, &sym, None, false, progress) {
+        if let Ok(tilted) = from_tilts(sources, &cuts, &out.poses, n, voxel, saved.size_a, &sym, None, false, ViewGate::default(), progress) {
             let area = |f: &[f64]| f.iter().skip(1).map(|v| v.max(0.0)).sum::<f64>();
             let better = area(&tilted.fsc) >= area(&out.fsc);
             report.averaged_from = Some(if better { "tilt images" } else { "tomogram" }.into());
@@ -3511,8 +3529,10 @@ pub fn run_places(
     // is left without the series, and what `TMV_STA_ALIGN=cc` asks for.
     let by_cubes = std::env::var("TMV_STA_ALIGN").is_ok_and(|v| v == "cc");
     let mut tilted: Option<super::refine::Aligned> = None;
+    let align_gate = ViewGate::from_settings(&opts.align);
+    let mut align_views_used: Option<AlignViews> = None;
     if fine && !by_cubes && sources.iter().all(|s| s.series.is_some()) {
-        let made = (|| -> Result<(super::refine::Aligned, f64)> {
+        let made = (|| -> Result<(super::refine::Aligned, f64, Option<AlignViews>)> {
             let (start, de_novo) = match (start_map(voxel)?, found.frames.is_empty()) {
                 (Some(cube), _) => (cube, false),
                 (None, true) => (template.to_vec(), false),
@@ -3531,12 +3551,14 @@ pub fn run_places(
             // The average at half the voxel of the cubes, as the fine pass below makes it.
             let px = pixel_of(&sources[cuts[0].source].path)?;
             let fine_voxel = px * ((0.5 * voxel / px).round() as usize).max(1) as f64;
-            Ok((from_tilts(sources, &cuts, &found, 2 * BOX, fine_voxel, diameter_a, &sym, None, false, progress)?, fine_voxel))
+            let views = views_of_source(&sources[cuts[0].source], align_gate).ok();
+            Ok((from_tilts(sources, &cuts, &found, 2 * BOX, fine_voxel, diameter_a, &sym, None, false, align_gate, progress)?, fine_voxel, views))
         })();
         match made {
-            Ok((out, fine_voxel)) => {
+            Ok((out, fine_voxel, views)) => {
                 tilted = Some(out);
                 voxel = fine_voxel;
+                align_views_used = views;
             }
             Err(e) => {
                 check_cancel()?;
@@ -3704,6 +3726,7 @@ pub fn run_places(
         averaged_from: None,
         fsc_other: None,
         views_refined: None,
+        align_views: None,
         pattern: None,
         map: None,
         halves: None,
@@ -3712,10 +3735,12 @@ pub fn run_places(
     };
     report.searched = Some(found.searched.clone());
     report.search_voxel_a = found.search_voxel_a;
+    report.align_views = align_views_used;
     // The same particles, where they now are, from the tilt images.
     let mut spare: Option<super::refine::Aligned> = None;
     let mut final_voxel = voxel;
     let mut tilted_kept = false;
+    let tilt_gate = if by_tilts { align_gate } else { ViewGate::default() };
     if fine {
         // Say it when the tilt images cannot be used: the average then rests on the tomogram alone.
         for s in sources.iter().filter(|s| s.series.is_none()) {
@@ -3725,7 +3750,7 @@ pub fn run_places(
     if fine && sources.iter().all(|s| s.series.is_some()) {
         let n = (out.map.len() as f64).cbrt().round() as usize;
         // Aligned on the tilt images, `out` is their average already.
-        match if by_tilts { Ok(None) } else { from_tilts(sources, &cuts, &out.poses, n, voxel, diameter_a, &sym, None, false, progress).map(Some) } {
+        match if by_tilts { Ok(None) } else { from_tilts(sources, &cuts, &out.poses, n, voxel, diameter_a, &sym, None, false, tilt_gate, progress).map(Some) } {
             Ok(made) => {
                 let better = match made {
                     Some(tilted) => {
@@ -3747,7 +3772,7 @@ pub fn run_places(
                 // same poses, voxels half the size. Kept when the halves then
                 // agree over more (the area under the curve, 1/Å).
                 if better && super::refine::extent(&out.fsc) >= 0.8 * (n / 2) as f64 {
-                    match from_tilts(sources, &cuts, &out.poses, 2 * n, voxel / 2.0, diameter_a, &sym, None, false, progress) {
+                    match from_tilts(sources, &cuts, &out.poses, 2 * n, voxel / 2.0, diameter_a, &sym, None, false, tilt_gate, progress) {
                         Ok(finer) => {
                             eprintln!("sta: at half the voxel size, FSC {}", finer.fsc.iter().map(|f| format!("{f:.3}")).collect::<Vec<_>>().join(" "));
                             if strength(&finer.fsc, voxel / 2.0) >= strength(&out.fsc, voxel) {
@@ -3769,7 +3794,7 @@ pub fn run_places(
     if tilted_kept {
         let n = (out.map.len() as f64).cbrt().round() as usize;
         let weight = shell_weight(&out.fsc);
-        match from_tilts(sources, &cuts, &out.poses, n, final_voxel, diameter_a, &sym, Some((&out.halves, &weight)), opts.refine_2d_poses, progress) {
+        match from_tilts(sources, &cuts, &out.poses, n, final_voxel, diameter_a, &sym, Some((&out.halves, &weight)), opts.refine_2d_poses, tilt_gate, progress) {
             Ok(refined) => {
                 // Kept only for a clear gain: the strengths of two builds
                 // from the same particles differ a little by chance.
@@ -3846,10 +3871,52 @@ fn shell_weight(fsc: &[f64]) -> Vec<f64> {
     fsc.iter().enumerate().map(|(s, f)| if s >= 2 && s as f64 <= cut { (2.0 * f.max(0.0) / (1.0 + f.max(0.0))).sqrt() } else { 0.0 }).collect()
 }
 
+/// Optional tilt-angle and cumulative-dose gating for tilt-image alignment
+/// and averaging (`--align-max-tilt`, `--align-max-dose`).
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct ViewGate {
+    pub(super) max_tilt_deg: Option<f64>,
+    pub(super) max_dose_e_a2: Option<f64>,
+}
+
+impl ViewGate {
+    pub(super) fn from_settings(s: &super::tilt_align::Settings) -> ViewGate {
+        ViewGate { max_tilt_deg: s.max_tilt_deg, max_dose_e_a2: s.max_dose_e_a2 }
+    }
+
+    fn apply(&self, d: &mut crate::tomo::dataset::Dataset) -> Result<(usize, usize)> {
+        let cum_doses = if self.max_dose_e_a2.is_some() { d.cumulative_doses() } else { vec![] };
+        let Some(a) = d.alignment.as_mut() else { return Ok((0, 0)) };
+        let total = a.views.iter().filter(|v| !v.excluded).count();
+        if let Some(most) = self.max_tilt_deg {
+            a.views.iter_mut().for_each(|v| v.excluded |= v.angle.abs() > most);
+        }
+        if let Some(most) = self.max_dose_e_a2 {
+            for v in &mut a.views {
+                if let Some(dose) = cum_doses.get(v.file_index).and_then(|x| *x) {
+                    v.excluded |= dose > most;
+                }
+            }
+        }
+        let kept = a.views.iter().filter(|v| !v.excluded).count();
+        if kept < 3 && total >= 3 {
+            bail!("view gating (max tilt {:?}°, max dose {:?} e⁻/Å²) left only {kept} of {total} views", self.max_tilt_deg, self.max_dose_e_a2);
+        }
+        Ok((kept, total))
+    }
+}
+
+fn views_of_source(s: &Source, gate: ViewGate) -> Result<AlignViews> {
+    let Some(file) = s.series.as_ref() else { bail!("{}: no tilt series beside it", s.path) };
+    let mut d: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(file).with_context(|| format!("cannot read {file}"))?)?;
+    let (used, total) = gate.apply(&mut d)?;
+    Ok(AlignViews { used, total, max_tilt_deg: gate.max_tilt_deg, max_dose_e_a2: gate.max_dose_e_a2 })
+}
+
 /// The aligned views of the tilt series of `s`, for patches of `n` pixels
 /// of `voxel` Å (a whole multiple of the views' pixel) about particles
 /// `diameter_a` across.
-fn series_of(s: &Source, voxel: f64, n: usize, diameter_a: f64, label: &str, progress: Progress) -> Result<super::tilt::Series> {
+fn series_of(s: &Source, voxel: f64, n: usize, diameter_a: f64, gate: ViewGate, label: &str, progress: Progress) -> Result<super::tilt::Series> {
     use super::tilt::Series;
     let Some(file) = s.series.as_ref() else { bail!("{}: no tilt series beside it", s.path) };
     let mut d: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(file).with_context(|| format!("cannot read {file}"))?)?;
@@ -3869,11 +3936,9 @@ fn series_of(s: &Source, voxel: f64, n: usize, diameter_a: f64, label: &str, pro
     if (bin as f64 * px / voxel - 1.0).abs() > 0.01 {
         bail!("the pixel size of the tilt images ({px:.3} Å) does not fit the voxel size of the average ({voxel:.3} Å)");
     }
-    // Diagnostics (`project_diag`): only the views within DIAG_MAX_TILT degrees.
-    #[cfg(test)]
-    if let (Some(most), Some(a)) = (std::env::var("DIAG_MAX_TILT").ok().and_then(|s| s.parse::<f64>().ok()), d.alignment.as_mut()) {
-        a.views.iter_mut().for_each(|v| v.excluded |= v.angle.abs() > most);
-        eprintln!("DIAG views within {most}°: {} of {}", a.views.iter().filter(|v| !v.excluded).count(), a.views.len());
+    let (kept, total) = gate.apply(&mut d)?;
+    if kept < total {
+        eprintln!("sta: using {kept} of {total} views (max tilt {:?}°, max dose {:?} e⁻/Å²)", gate.max_tilt_deg, gate.max_dose_e_a2);
     }
     // Views twice as fine as the average where they can be: see `Series::fold`.
     // (Not when the finer views do not fit in memory.)
@@ -3923,7 +3988,8 @@ pub(super) fn tilt_aligned(
     let Some(px) = d.optics.pixel_a else { bail!("the pixel size is not known") };
     let pixel = px * nearest_bin(px, TILT_WIDE * diameter_a / b as f64) as f64;
     let source_of: Vec<usize> = cuts.iter().map(|c| c.source).collect();
-    let open = |i: usize| series_of(&sources[i], pixel, b, diameter_a, "reading the tilt images", progress);
+    let gate = ViewGate::from_settings(settings);
+    let open = |i: usize| series_of(&sources[i], pixel, b, diameter_a, gate, "reading the tilt images", progress);
     let input = Input { b, sources: sources.len(), source_of: &source_of, open: &open };
     // The orientations the places came with (a template found them) are
     // where the search starts looking, beside all the others.
@@ -3949,6 +4015,7 @@ fn from_tilts(
     sym: &[Mat],
     refine: Option<(&[Vec<f32>; 2], &[f64])>,
     refine_2d_poses: bool,
+    gate: ViewGate,
     progress: Progress,
 ) -> Result<super::refine::Aligned> {
     use super::tilt::{Particle, Sums};
@@ -3970,7 +4037,7 @@ fn from_tilts(
             .collect();
         check_cancel()?;
         let label = format!("averaging from tilt images {}/{}", i + 1, sources.len());
-        let mut series = series_of(s, voxel, n, diameter_a, &label, progress)?;
+        let mut series = series_of(s, voxel, n, diameter_a, gate, &label, progress)?;
         if let Some((refs, weight)) = refine {
             // Within 3 voxels of where the views have them.
             const VIEW_REACH: f64 = 3.0;

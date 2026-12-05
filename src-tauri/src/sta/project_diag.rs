@@ -110,7 +110,11 @@ fn average_at_relion_poses() {
                 .map(|r| Cut { source: 0, at: position(r, org, voxel, dims), bin: 1, score: 0.0, strength: 0.0, darkest: 0.0, half: r.half, cube: vec![] })
                 .collect();
             let poses: Vec<Pose> = rows.iter().map(|r| Pose { r: rot(r), t: [0.0; 3], score: 0.0 }).collect();
-            let got = from_tilts(&sources, &cuts, &poses, n, voxel, 260.0, &[], None, false, &|_, _, _| {}).unwrap();
+            let gate = ViewGate {
+                max_tilt_deg: std::env::var("DIAG_MAX_TILT").ok().and_then(|s| s.parse().ok()),
+                max_dose_e_a2: std::env::var("DIAG_MAX_DOSE").ok().and_then(|s| s.parse().ok()),
+            };
+            let got = from_tilts(&sources, &cuts, &poses, n, voxel, 260.0, &[], None, false, gate, &|_, _, _| {}).unwrap();
             (got.map, got.halves, got.fsc)
         } else {
             if cached.is_none() {
@@ -416,6 +420,20 @@ fn tilt_align_from_picks() {
     let watch = |round: &Round| {
         let r: Vec<Mat> = round.particles.iter().map(|p| p.r).collect();
         let at: Vec<[f64; 3]> = round.particles.iter().map(|p| p.at).collect();
+        let m = round.metrics;
+        eprintln!(
+            "DIAG guard {}: lambda_max={:.3} (X={:.3}, Y={:.3}, Z={:.3}) scatter={:.2} lopsided={:.2} gain={:.2} views={} warnings={}",
+            m.round,
+            m.lambda_max,
+            m.orientation_lambda_max[0],
+            m.orientation_lambda_max[1],
+            m.orientation_lambda_max[2],
+            m.scatter,
+            m.lopsided_px,
+            m.held_out_gain,
+            m.views_used,
+            if m.warnings.is_empty() { "none".to_string() } else { m.warnings.join(" | ") }
+        );
         compare(&format!("{} [{:.0} s]", round.metrics.round, started.elapsed().as_secs_f64()), &r, &at);
     };
     let probe: Vec<crate::sta::tilt::Particle> = truth.iter().zip(&truth_at).map(|(r, at)| crate::sta::tilt::Particle { at: *at, r: *r, half: 0 }).collect();
@@ -424,12 +442,29 @@ fn tilt_align_from_picks() {
     if let Some(seed) = std::env::var("DIAG_SEED").ok().and_then(|s| s.parse().ok()) {
         settings.seed = seed;
     }
+    // DIAG_MAX_TILT / DIAG_MAX_DOSE: forward through the product Settings gating params.
+    if let Some(t) = std::env::var("DIAG_MAX_TILT").ok().and_then(|s| s.parse::<f64>().ok()) {
+        settings.max_tilt_deg = Some(t);
+    }
+    if let Some(d) = std::env::var("DIAG_MAX_DOSE").ok().and_then(|s| s.parse::<f64>().ok()) {
+        settings.max_dose_e_a2 = Some(d);
+    }
+    // DIAG_HELD: share of the views held out of the search (0 turns them off); default as `tmv sta`.
+    if let Some(h) = std::env::var("DIAG_HELD").ok().and_then(|s| s.parse::<f64>().ok()) {
+        settings.held_out = h;
+    }
     if let Some(rounds) = std::env::var("DIAG_ROUNDS").ok().and_then(|s| s.parse::<usize>().ok()) {
         // At most this many rounds over all orientations, and none after them.
         settings.global_rounds = rounds.max(1);
         settings.local_steps.clear();
     }
-    let plant = planted.as_ref().map(|(map, amp)| crate::sta::tilt_align::Plant { map: &map.v, n: map.n[0], voxel_a: map.voxel_a.unwrap(), amp: *amp, poses: &probe });
+    let ref_views = if std::env::var("DIAG_PLANT_RAW_AMP").is_ok_and(|v| v != "0" && !v.is_empty()) {
+        None
+    } else {
+        let ds: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(&sources[0].series.as_ref().unwrap()).unwrap()).unwrap();
+        ds.alignment.as_ref().map(|a| a.views.iter().filter(|v| !v.excluded).count())
+    };
+    let plant = planted.as_ref().map(|(map, amp)| crate::sta::tilt_align::Plant { map: &map.v, n: map.n[0], voxel_a: map.voxel_a.unwrap(), amp: *amp, poses: &probe, ref_views });
     let poses = tilt_aligned(&sources, &cuts, &start, start_n, start_voxel, de_novo, &settings, 260.0, &[IDENTITY], None, (std::env::var("DIAG_PROBE").is_ok() || plant.is_some()).then_some(&probe[..]), plant.as_ref(), Some(&watch), &|_, _, _| {}, &|_| {}).unwrap();
     eprintln!("DIAG aligned in {:.0} s", started.elapsed().as_secs_f64());
     if plant.is_some() {
@@ -439,7 +474,7 @@ fn tilt_align_from_picks() {
         compare("kept", &found, &at);
         return;
     }
-    let got = from_tilts(&sources, &cuts, &poses, 64, voxel, 260.0, &[], None, false, &|_, _, _| {}).unwrap();
+    let got = from_tilts(&sources, &cuts, &poses, 64, voxel, 260.0, &[], None, false, ViewGate::from_settings(&settings), &|_, _, _| {}).unwrap();
     let tag = if de_novo { "aligned_denovo" } else { "aligned_start" };
     say_fsc(tag, &got.fsc, 64, voxel);
     let file = |s: &str| Path::new(&out).join(format!("{tag}_{s}")).to_string_lossy().into_owned();
