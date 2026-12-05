@@ -2512,7 +2512,8 @@ fn weight_grad<B: Algo>(x: FloatTensor<B>, shape: Shape, grad: FloatTensor<B>, s
     let [_, _, kd, kh, kw] = shape.dims();
     let (device, dtype) = (x.device(), x.dtype());
     let (xs, gs, elem, budget) = (x.shape(), grad.shape(), dtype.size(), tile_bytes());
-    let grouped_ok = grouped_bytes(&xs, &gs, kd, elem) <= 4 * budget;
+    let [_, _, od, oh, ow] = gs.dims();
+    let grouped_ok = od >= kd && oh >= kh && ow >= kw && grouped_bytes(&xs, &gs, kd, elem) <= 4 * budget;
     let bytes = |name: &str| match name {
         "grouped" => grouped_bytes(&xs, &gs, kd, elem),
         "tiles" => tile_plan(&xs, &gs, kd * kh * kw, elem, budget).1,
@@ -2854,6 +2855,8 @@ mod tests {
     use burn::nn::PaddingConfig3d;
     use burn::optim::GradientsParams;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn close(what: &str, a: &[f32], b: &[f32]) {
         assert_eq!(a.len(), b.len(), "{what}");
         let scale = a.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
@@ -2910,6 +2913,7 @@ mod tests {
 
     #[test]
     fn gradients_match_burns() {
+        let _guard = TEST_LOCK.lock().unwrap();
         layer([3, 4], 3, 1, true, [6, 5, 4], 2);
         layer([1, 4], 3, 1, true, [4, 6, 6], 4);
         layer([4, 4], 2, 2, false, [6, 4, 8], 2);
@@ -2921,6 +2925,7 @@ mod tests {
 
     #[test]
     fn activation_and_doubling_match_the_tensor_operations() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let ad = Device::flex().autodiff();
         let conv = Conv3dConfig::new([3, 4], [3; 3]).with_padding(PaddingConfig3d::Same).init(&ad);
         let x = Tensor::<5>::random([2, 3, 4, 6, 2], Distribution::Normal(0.0, 1.0), &ad).require_grad();
@@ -2954,6 +2959,7 @@ mod tests {
 
     #[test]
     fn polyphase_raise_and_skip_split_match_reference() {
+        let _guard = TEST_LOCK.lock().unwrap();
         set_stock(false);
         set_fused(true);
         let dev = Device::flex();
@@ -3032,6 +3038,7 @@ mod tests {
     #[cfg(feature = "train-cpu")]
     #[test]
     fn kernels_match_on_cubecls_cpu() {
+        let _guard = TEST_LOCK.lock().unwrap();
         set_kernels(true);
         let (flex, cube) = (Device::flex(), Device::cpu());
         let normal = Distribution::Normal(0.0, 1.0);
@@ -3255,6 +3262,7 @@ mod tests {
 
     #[test]
     fn the_fastest_form_is_kept() {
+        let _guard = TEST_LOCK.lock().unwrap();
         let dev = Device::flex();
         let one = |v: f32| Tensor::<1>::from_floats([v], &dev).try_into_primitive::<Flex>().unwrap();
         let read = |t: FloatTensor<Flex>| Tensor::<1>::from_primitive::<Flex>(t).into_data().convert::<f32>().try_into_vec::<f32>().unwrap()[0];
