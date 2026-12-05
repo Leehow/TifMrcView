@@ -1759,6 +1759,108 @@ pub fn restore_low<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf:
     out
 }
 
+/// Fills the lowest frequencies of a tomogram's missing wedge (below about
+/// `half` cycles per voxel, a Gaussian roll-off) from `prior`, the
+/// corrected result of the same data at a coarser scale brought to this
+/// grid; the measured directions stay as they are. The next scale's
+/// network then starts from the shapes the coarse scale settled.
+pub fn fill_wedge_low<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf::Trim>(mut out: B, prior: &[f32], dims: [usize; 3], tilts: &[f32], half: f32) -> B {
+    let [w, h, d] = dims;
+    let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+    let (lo, hi) = (lo as f64 - 1e-6, hi as f64 + 1e-6);
+    let sk = half as f64 / (2.0 * std::f64::consts::LN_2).sqrt();
+    let sx = 1.0 / (2.0 * std::f64::consts::PI * sk);
+    let diff = |i: usize| {
+        let v = prior[i] - out[i];
+        if v.is_finite() { v } else { 0.0 }
+    };
+    // Along Y in real space.
+    let r = (3.0 * sx).ceil() as isize;
+    let kern: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f64 / (2.0 * sx * sx)).exp() as f32).collect();
+    // Volume-sized: in a scratch file when it would not fit in memory.
+    let along = crate::bigbuf::Buf::from_fn(out.len(), |i| {
+            let (x, y, z) = (i % w, (i / w) % h, i / (w * h));
+            let mut acc = 0f32;
+            let mut wsum = 0f32;
+            for (j, &k) in kern.iter().enumerate() {
+                let yy = y as isize + j as isize - r;
+                if yy >= 0 && (yy as usize) < h {
+                    acc += k * diff((z * h + yy as usize) * w + x);
+                    wsum += k;
+                }
+            }
+            if wsum > 0.0 { acc / wsum } else { 0.0 }
+        });
+    along.trim();
+    out.trim();
+    let pad = (3.0 * sx).ceil() as usize;
+    let (px, pz) = ((w + pad).next_power_of_two(), (d + pad).next_power_of_two());
+    let f = |i: usize, n: usize| (if i <= n / 2 { i as f64 } else { i as f64 - n as f64 }) / n as f64;
+    let filt: Vec<f32> = (0..px * pz)
+        .map(|i| {
+            let (mut a, mut b) = (f(i % px, px), f(i / px, pz));
+            if a < 0.0 || (a == 0.0 && b < 0.0) {
+                (a, b) = (-a, -b);
+            }
+            let g = (-(a * a + b * b) / (2.0 * sk * sk)).exp();
+            if a == 0.0 && b == 0.0 {
+                return 0.0;
+            }
+            if (lo..=hi).contains(&b.atan2(a).to_degrees()) { 0.0 } else { g as f32 }
+        })
+        .collect();
+    let (fx, fz) = (Fft::new(px), Fft::new(pz));
+    // XZ planes a band of Y at a time, so only the band is held besides `out`.
+    let band = (rayon::current_num_threads() * 4).max(1);
+    for y0 in (0..h).step_by(band) {
+    let planes: Vec<Vec<f32>> = (y0..(y0 + band).min(h))
+        .into_par_iter()
+        .map(|y| {
+            let mut re = vec![0f32; px * pz];
+            for z in 0..d {
+                for x in 0..w {
+                    re[z * px + x] = along[(z * h + y) * w + x];
+                }
+            }
+            let mut im = vec![0f32; px * pz];
+            let pass = |re: &mut Vec<f32>, im: &mut Vec<f32>| {
+                for z in 0..pz {
+                    fx.run(&mut re[z * px..(z + 1) * px], &mut im[z * px..(z + 1) * px]);
+                }
+                for x in 0..px {
+                    let (mut cr, mut ci): (Vec<f32>, Vec<f32>) = ((0..pz).map(|z| re[z * px + x]).collect(), (0..pz).map(|z| im[z * px + x]).collect());
+                    fz.run(&mut cr, &mut ci);
+                    for z in 0..pz {
+                        re[z * px + x] = cr[z];
+                        im[z * px + x] = ci[z];
+                    }
+                }
+            };
+            pass(&mut re, &mut im);
+            for (i, &m) in filt.iter().enumerate() {
+                re[i] *= m;
+                im[i] = -im[i] * m;
+            }
+            // Inverse as the conjugate of the forward transform.
+            pass(&mut re, &mut im);
+            let s = 1.0 / (px * pz) as f32;
+            (0..w * d).map(|i| re[(i / w) * px + i % w] * s).collect()
+        })
+        .collect();
+    out.par_chunks_mut(w * h).enumerate().for_each(|(z, slab)| {
+        for (k, plane) in planes.iter().enumerate() {
+            let y = y0 + k;
+            for x in 0..w {
+                slab[y * w + x] += plane[z * w + x];
+            }
+        }
+    });
+    out.trim();
+    along.trim();
+    }
+    out
+}
+
 /// For a reconstruction pipeline with even/odd half tomograms (same layout
 /// as `train_and_apply`; `tilts` = the tilt angles used, degrees): denoises
 /// and fills the wedge in one network, and returns the mean of its results

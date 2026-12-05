@@ -123,11 +123,15 @@ pub struct Config {
     /// Cut the half tomograms' own wedge out first (`wedge::cut_wedge`), so
     /// the network meets at work the wedge-free cubes it trained on.
     pub precut: bool,
+    /// Frequencies below this (cycles per voxel) count as measured in every
+    /// direction: a coarser scale has filled that part of the wedge
+    /// (`run_pyramid`), so the cubes are not cut there and the loss scores it.
+    pub known_low: f32,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { mode: Mode::Tomogram, refill: true, steps: 3000, cube: 48, count: 120, batch: 4, lr: 4e-4, base: 16, levels: 3, seed: 1, omega: 2.0, signal: true, ramp: true, probe: 0, full: false, free: 0.0, precut: false }
+        Config { mode: Mode::Tomogram, refill: true, steps: 3000, cube: 48, count: 120, batch: 4, lr: 4e-4, base: 16, levels: 3, seed: 1, omega: 2.0, signal: true, ramp: true, probe: 0, full: false, free: 0.0, precut: false, known_low: 0.0 }
     }
 }
 
@@ -286,7 +290,17 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
         bail!("子块边长须为 {} 的倍数，且至少三个倾转角", 1 << cfg.levels);
     }
     let n3 = n * n * n;
-    let keep = wedge::tilt_mask(n, g, tilts);
+    let mut keep = wedge::tilt_mask(n, g, tilts);
+    if cfg.known_low > 0.0 {
+        let f = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
+        for (i, k) in keep.iter_mut().enumerate() {
+            let r = (f(i % n).powi(2) + f((i / n) % n).powi(2) + f(i / (n * n)).powi(2)).sqrt();
+            if r < cfg.known_low {
+                *k = 1.0;
+            }
+        }
+    }
+    let keep = keep;
     let rots = wedge::rotations(g);
     let nr = rots.len();
     let free = if cfg.mode == Mode::Tomogram && cfg.free > 0.0 { wedge::free_turns(n, &keep, wedge::free_turn_count(n, 512 << 20), cfg.seed, dev) } else { vec![] };
@@ -499,6 +513,63 @@ pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f
     let halves = [apply(&a)?, apply(&b)?];
     let mean = halves[0].par_iter().zip(&halves[1]).map(|(x, y)| 0.5 * (x + y)).collect();
     Ok(Output { fit, halves, mean })
+}
+
+/// Two scales: the halves binned by 2 are corrected first (network cube
+/// `coarse_cube`), that result brought back to this grid fills the lowest
+/// frequencies of each half's missing wedge (`wedge::fill_wedge_low`, below
+/// `known` cycles per voxel here), and the halves so filled are corrected
+/// with those frequencies counted as measured (`Config::known_low`).
+/// Returns the coarse result on this grid too, to score it alone.
+pub fn run_pyramid(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &Config, coarse_cube: usize, known: f32, mut progress: impl FnMut(usize, usize, f32)) -> Result<([Vec<f32>; 2], Output)> {
+    let [w, h, d] = dims;
+    let small = [w / 2, h / 2, d / 2];
+    if small.iter().any(|&k| k < coarse_cube) {
+        bail!("binned volume {small:?} smaller than the coarse cube {coarse_cube}");
+    }
+    let bin = |v: &[f32]| -> Vec<f32> {
+        (0..small[0] * small[1] * small[2])
+            .into_par_iter()
+            .map(|i| {
+                let (x, y, z) = (2 * (i % small[0]), 2 * ((i / small[0]) % small[1]), 2 * (i / (small[0] * small[1])));
+                let mut s = 0f32;
+                for dz in 0..2 {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            s += v[((z + dz) * h + y + dy) * w + x + dx];
+                        }
+                    }
+                }
+                s / 8.0
+            })
+            .collect()
+    };
+    let coarse = run(dev, &bin(even), &bin(odd), small, tilts, &Config { cube: coarse_cube, known_low: 0.0, ..cfg.clone() }, |a, b, l| progress(a, 2 * b, l))?;
+    // Back to this grid, trilinear.
+    let up = |v: &[f32]| -> Vec<f32> {
+        let at = |x: usize, y: usize, z: usize| v[(z.min(small[2] - 1) * small[1] + y.min(small[1] - 1)) * small[0] + x.min(small[0] - 1)];
+        (0..w * h * d)
+            .into_par_iter()
+            .map(|i| {
+                let p = [i % w, (i / w) % h, i / (w * h)].map(|c| ((c as f32 + 0.5) / 2.0 - 0.5).max(0.0));
+                let f = p.map(|c| c.floor());
+                let t = [p[0] - f[0], p[1] - f[1], p[2] - f[2]];
+                let [x, y, z] = f.map(|c| c as usize);
+                let mut s = 0f32;
+                for corner in 0..8 {
+                    let (a, b, c) = (corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+                    let wgt = (if a == 1 { t[0] } else { 1.0 - t[0] }) * (if b == 1 { t[1] } else { 1.0 - t[1] }) * (if c == 1 { t[2] } else { 1.0 - t[2] });
+                    s += wgt * at(x + a, y + b, z + c);
+                }
+                s
+            })
+            .collect()
+    };
+    let prior = [up(&coarse.halves[0]), up(&coarse.halves[1])];
+    let filled: Vec<Vec<f32>> = [(even, &prior[0]), (odd, &prior[1])].into_iter().map(|(v, c)| wedge::fill_wedge_low(v.to_vec(), c, dims, tilts, known)).collect();
+    let steps = cfg.steps;
+    let fine = run(dev, &filled[0], &filled[1], dims, tilts, &Config { known_low: known, ..cfg.clone() }, |a, _, l| progress(steps + a, 2 * steps, l))?;
+    Ok((prior, fine))
 }
 
 /// The check by place (`wedge::trust_map`) of a trained network on the
@@ -1117,6 +1188,33 @@ mod tests {
         let held: Vec<usize> = (0..ph.angles.len()).filter(|&v| ph.angles[v] >= 40.0).collect();
         let halves = [0, 1].map(|h| wbp(&ph.views[h], 16, 16, &ph.angles, &kept, 16).unwrap());
         (ph, kept, held, halves)
+    }
+
+    #[test]
+    fn two_scales_train_and_fill_only_the_wedge() {
+        let dev = Device::flex();
+        let ph = phantom(32, 5, 0.3).unwrap();
+        let kept: Vec<usize> = (0..ph.angles.len()).filter(|&v| ph.angles[v] < 40.0).collect();
+        let halves = [0, 1].map(|h| wbp(&ph.views[h], 32, 32, &ph.angles, &kept, 32).unwrap());
+        let tilts: Vec<f32> = kept.iter().map(|&v| ph.angles[v] as f32).collect();
+        // A prior equal to the data changes nothing; one that differs only
+        // in a measured direction (along X) is not taken.
+        let same = wedge::fill_wedge_low(halves[0].clone(), &halves[0], [32; 3], &tilts, 0.2);
+        assert!(same.iter().zip(&halves[0]).all(|(a, b)| (a - b).abs() < 1e-4));
+        // A slow wave along X (measured) is mostly left out (the zero
+        // padding of the planes leaks some), one along Z (the beam, in the
+        // wedge) is taken.
+        let moved = |axis: usize| {
+            let wave: Vec<f32> = halves[0].iter().enumerate().map(|(i, v)| v + (2.0 * std::f32::consts::PI * [i % 32, i / 1024][axis] as f32 / 32.0).cos()).collect();
+            let got = wedge::fill_wedge_low(halves[0].clone(), &wave, [32; 3], &tilts, 0.2);
+            got.iter().zip(&halves[0]).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt()
+        };
+        let (x, z) = (moved(0), moved(1));
+        assert!(x < 0.4 * z, "{x} {z}");
+        let cfg = Config { steps: 4, cube: 16, count: 4, batch: 2, lr: 2e-3, base: 4, levels: 2, seed: 3, ..Default::default() };
+        let (prior, fine) = run_pyramid(&dev, &halves[0], &halves[1], [32; 3], &tilts, &cfg, 16, 0.2, |_, _, _| {}).unwrap();
+        assert!(prior.iter().all(|p| p.len() == 32 * 32 * 32 && p.iter().all(|v| v.is_finite())));
+        assert!(fine.mean.iter().all(|v| v.is_finite()) && fine.fit.loss.is_finite());
     }
 
     #[test]

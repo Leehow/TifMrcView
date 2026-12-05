@@ -23,6 +23,11 @@
 //!                    (IsoNet2 uses 0.2) instead of a right-angle turn
 //!   TMV_D1_PRECUT 0  cut the half tomograms' wedge out before training and
 //!                    applying, so the network sees at work what it trained on
+//!   TMV_D1_PYRAMID 0 above 0: two scales (`wedge_d1::run_pyramid`): the
+//!                    halves binned by 2 first (cube TMV_D1_COARSE_CUBE 48),
+//!                    that result fills the wedge below this many cycles per
+//!                    voxel (e.g. 0.2), then this scale; also scores the
+//!                    coarse scale alone (mode "coarse")
 //!   TMV_D1_PROBE 100 every so many steps, the share of the loss's gradient
 //!                    that lies in the wedge of the network's input (0: off)
 //!   TMV_D1_OUT       directory for volumes, XZ sections and d1.jsonl
@@ -328,11 +333,22 @@ fn main() -> Result<()> {
         for &mode in &modes {
             let cfg = Config { mode, seed, ..base.clone() };
             let t0 = Instant::now();
-            let r = wedge_d1::run(&dev, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &cfg, |step, steps, loss| {
+            let report = |step: usize, steps: usize, loss: f32| {
                 if step % 500 == 0 || step == steps {
                     println!("  {} seed {seed}: step {step}/{steps} loss {loss:.5} at {:.0} s", mode.name(), t0.elapsed().as_secs_f64());
                 }
-            })?;
+            };
+            let pyramid: f32 = env("TMV_D1_PYRAMID", 0.0);
+            let r = if pyramid > 0.0 {
+                let (coarse, fine) = wedge_d1::run_pyramid(&dev, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &cfg, env("TMV_D1_COARSE_CUBE", 48), pyramid, report)?;
+                // The coarse scale alone, brought back, as a reference.
+                let (mc, _) = measures(&d, [&coarse[0], &coarse[1]], input_score.as_ref())?;
+                println!("  coarse scale alone: {}", show(&mc));
+                record(serde_json::json!({"data": d.name, "mode": "coarse", "seed": seed, "measures": mc.iter().cloned().collect::<std::collections::BTreeMap<_, _>>()}))?;
+                fine
+            } else {
+                wedge_d1::run(&dev, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &cfg, report)?
+            };
             let (mut m, score) = measures(&d, [&r.halves[0], &r.halves[1]], input_score.as_ref())?;
             m.extend([("train_s".to_string(), r.fit.seconds), ("step_s".to_string(), r.fit.step_s), ("loss".to_string(), r.fit.loss as f64)]);
             if !r.fit.wedge_share.is_empty() {
