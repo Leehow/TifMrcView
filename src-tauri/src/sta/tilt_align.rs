@@ -2746,7 +2746,7 @@ mod tests {
     /// same accuracy criteria as CPU and reports a non-CPU GPU backend).
     #[test]
     fn particles_are_found_on_their_tilt_images_from_a_reference_gpu() {
-        if super::tilt_align_gpu::GpuCtx::select(AlignDevice::Auto, 64 << 20).unwrap().is_none() {
+        if crate::sta::tilt_align_gpu::GpuCtx::select(AlignDevice::Auto, 64 << 20).unwrap().is_none() {
             assert!(std::env::var_os("TMV_REQUIRE_GPU").is_none(), "GPU required by TMV_REQUIRE_GPU");
             return;
         }
@@ -2763,7 +2763,7 @@ mod tests {
     /// and GPU fold-out accumulation), passing the exact same criteria as CPU.
     #[test]
     fn the_rounds_bring_every_particle_closer_gpu() {
-        if super::tilt_align_gpu::GpuCtx::select(AlignDevice::Auto, 64 << 20).unwrap().is_none() {
+        if crate::sta::tilt_align_gpu::GpuCtx::select(AlignDevice::Auto, 64 << 20).unwrap().is_none() {
             assert!(std::env::var_os("TMV_REQUIRE_GPU").is_none(), "GPU required by TMV_REQUIRE_GPU");
             return;
         }

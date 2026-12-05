@@ -149,6 +149,31 @@ fn unwrap_contiguous_f32(t: BurnTensor<2>) -> Result<Handle> {
 }
 
 fn effective_vram_budget() -> u64 {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let devices = crate::resources::discover();
+        let mask = std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_default();
+        let selected = devices
+            .iter()
+            .find(|g| {
+                mask.split(',').next() == Some(g.uuid.as_str())
+                    || mask.split(',').next() == Some(g.index.to_string().as_str())
+            })
+            .or_else(|| devices.first());
+        if let Some(g) = selected {
+            let total = g.total_mb.saturating_mul(1024 * 1024);
+            let free = g.free_mb.saturating_mul(1024 * 1024);
+            let used = total.saturating_sub(free);
+            let soft = free.saturating_mul(85) / 100;
+            // On <= 16 GiB consumer cards (e.g. RTX 5080), keep total VRAM (existing + ours) <= 12 GiB.
+            let cap = if total > 0 && total <= 18 * 1024 * 1024 * 1024 {
+                MAX_GPU_BYTES.saturating_sub(used)
+            } else {
+                MAX_GPU_BYTES
+            };
+            return cap.min(soft);
+        }
+    }
     let avail = crate::resources::gpu_available_bytes();
     let soft = if avail > 0 { avail.saturating_mul(85) / 100 } else { MAX_GPU_BYTES };
     MAX_GPU_BYTES.min(soft)
@@ -413,6 +438,7 @@ struct BandGpu {
     reach_band: i32,
     deep: usize,
     n_rows: usize,
+    max_rows_per_kz: usize,
     k_xyz: Handle,      // [m * 3] i32
     kx: Handle,         // [m] i32
     weight: Handle,     // [m] f32
@@ -460,10 +486,17 @@ impl BandGpu {
             kz_start[z] = n_rows as u32;
             kz_end[z] = n_rows as u32;
         }
+        let max_rows_per_kz = kz_start
+            .iter()
+            .zip(&kz_end)
+            .map(|(a, b)| b.saturating_sub(*a) as usize)
+            .max()
+            .unwrap_or(0);
         BandGpu {
             reach_band,
             deep,
             n_rows: n_rows.max(1),
+            max_rows_per_kz,
             k_xyz: upload_i32(client, &k_xyz),
             kx: upload_i32(client, &kx),
             weight: upload_f32(client, &band.weight),
@@ -533,6 +566,7 @@ impl GpuCtx {
             return Ok(vec![vec![]; p_total]);
         }
         let s = reach.min(engine.n / 2 - 1);
+        anyhow::ensure!(engine.n.is_power_of_two(), "GPU global_search requires power-of-2 box (got {})", engine.n);
         anyhow::ensure!(s <= 2, "GPU global_search supports reach <= 2 (got {s})");
         let side = 2 * s + 1;
         let big = 2 * engine.n;
@@ -1112,6 +1146,13 @@ impl GpuCtx {
         let ref_re = upload_f32(&self.client, &ref_re_host);
         let ref_im = upload_f32(&self.client, &ref_im_host);
         let band_gpu = BandGpu::upload(&self.client, engine);
+        anyhow::ensure!(engine.n.is_power_of_two(), "GPU place_search requires power-of-2 box (got {})", engine.n);
+        anyhow::ensure!(
+            band_gpu.max_rows_per_kz * side <= 1024,
+            "GPU place_search shared table overflow: rows={} * side={} > 1024",
+            band_gpu.max_rows_per_kz,
+            side
+        );
         let (wc_host, ws_host) = build_wave_tables(engine.band.reach, s as i32, engine.n);
         let wave_c = upload_f32(&self.client, &wc_host);
         let wave_s = upload_f32(&self.client, &ws_host);
@@ -1268,6 +1309,7 @@ impl GpuCtx {
             return Ok(vec![]);
         }
         let s = reach.min(engine.n / 2 - 1);
+        anyhow::ensure!(engine.n.is_power_of_two(), "GPU local_search requires power-of-2 box (got {})", engine.n);
         anyhow::ensure!(s <= 2, "GPU local_search supports reach <= 2 (got {s})");
         let side = 2 * s + 1;
         let big = 2 * engine.n;
@@ -1281,6 +1323,12 @@ impl GpuCtx {
         let ref_re = upload_f32(&self.client, &ref_re_host);
         let ref_im = upload_f32(&self.client, &ref_im_host);
         let band_gpu = BandGpu::upload(&self.client, engine);
+        anyhow::ensure!(
+            band_gpu.max_rows_per_kz * side <= 320,
+            "GPU local_search shared table overflow: rows={} * side={} > 320",
+            band_gpu.max_rows_per_kz,
+            side
+        );
         let (wc_host, ws_host) = build_wave_tables(engine.band.reach, s as i32, engine.n);
         let wave_c = upload_f32(&self.client, &wc_host);
         let wave_s = upload_f32(&self.client, &ws_host);
@@ -2906,6 +2954,7 @@ mod kernels {
 
             let mut s_red = Shared::<[f32]>::new_slice(256usize);
             let mut s_red2 = Shared::<[f32]>::new_slice(256usize);
+            let mut s_arg = Shared::<[u32]>::new_slice(256usize);
             let mut s_scalars = Shared::<[f32]>::new_slice(8usize);
 
             // 1) Scatter from `middle` across `n_rots` + global max LLR `top`.
@@ -3015,17 +3064,17 @@ mod kernels {
                 j2 += 256usize;
             }
             s_red[tid] = my_best;
-            s_red2[tid] = f32::from_bits(my_bidx);
+            s_arg[tid] = my_bidx;
             sync_cube();
             let mut step4 = 128usize;
             while step4 > 0usize {
                 if tid < step4 {
                     let ov = s_red[tid + step4];
-                    let oi = s_red2[tid + step4].to_bits();
-                    let ci = s_red2[tid].to_bits();
+                    let oi = s_arg[tid + step4];
+                    let ci = s_arg[tid];
                     if ov > s_red[tid] || (ov == s_red[tid] && oi < ci) {
                         s_red[tid] = ov;
-                        s_red2[tid] = f32::from_bits(oi);
+                        s_arg[tid] = oi;
                     }
                 }
                 sync_cube();
@@ -3034,7 +3083,7 @@ mod kernels {
 
             if tid == 0usize {
                 let best_v = s_red[0usize];
-                let bidx = usize::cast_from(s_red2[0usize].to_bits());
+                let bidx = usize::cast_from(s_arg[0usize]);
                 let bz = bidx / s2;
                 let rem = bidx % s2;
                 let by = rem / sd;
