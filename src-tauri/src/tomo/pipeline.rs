@@ -578,23 +578,44 @@ impl std::fmt::Display for NoGpu {
 impl std::error::Error for NoGpu {}
 
 /// Even/odd halves: trained across the halves with each input's wedge
-/// refilled (`TrainConfig::refill`), on cubes where the specimen shows.
-/// No settings for the user: the size follows the card's memory (MB;
-/// None: unknown), for at most about 45 minutes a tomogram on a 16 GB
-/// desktop card (RTX 5080). The sum: a network step of cube 48 takes about
-/// 0.15 s there, the refill's extra pass (no gradients) a third more,
-/// 0.2 s; cube 64 has 2.4 times the voxels, 0.47 s; 4200 steps make 33
-/// minutes, the two extra reconstructions, the check and the two passes
-/// over the tomogram the rest. Not measured yet with this training
-/// (docs/active-plans/wedge-d1-howto-20261203.md, §7). A Mac's GPU takes
-/// several times as long per step and keeps the smaller training. Slower
-/// cards run the same steps, longer.
+/// refilled (`TrainConfig::refill`), using our proven multi-dataset Grand-Slam
+/// configuration: fused NDHWC `BatchNorm` + AdamW (`wd=0.01`), 3-conv U-Net
+/// (`base=16, levels=3`, 2.4M params), 40 zero-interpolation octahedral
+/// symmetries `O_h` (`free_turns=0.0` avoids trilinear high-frequency blur and
+/// saves 512 MiB VRAM), EMA teacher (`0.995`) with inference-distribution BN
+/// recalibration, empirical colored refill noise from `even - odd`,
+/// `cut_refill`, pure Wiener half-map `FSC(r)` corner-noise damping
+/// (`freq_weight=-1.0`), physics-based `SkipKind::Auto` (`FSC(0.20) >= 0.55`),
+/// adaptive large-volume coarse 3D specimen mask + continuous best-of-6
+/// cropping (`V > 40 * cube³`), and exact 4-fold Friedel-invariant TTA.
 pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
-    let base = crate::wedge::TrainConfig { refill: true, signal: true, iterations: 3, ..Default::default() };
+    let base = crate::wedge::TrainConfig {
+        refill: true,
+        signal: true,
+        iterations: 3,
+        batch: 4,
+        lr: 3e-4,
+        lr_min_ratio: 1.0,
+        omega: 2.0,
+        free_turns: 0.0,
+        norm: crate::wedge::NormKind::Batch,
+        n_conv: 3,
+        slope: 0.01,
+        weight_decay: 0.01,
+        oct: true,
+        tta: 4,
+        ema: 0.995,
+        color_noise: true,
+        cut_refill: true,
+        freq_weight: -1.0,
+        skip: crate::wedge::SkipKind::Auto,
+        specimen_mask: true,
+        auto_cont_crop: true,
+        ..Default::default()
+    };
     match card_mb {
-        _ if cfg!(target_os = "macos") => crate::wedge::TrainConfig { cube: 48, steps: 1000, ..base },
-        Some(mb) if mb >= 20_000 => crate::wedge::TrainConfig { cube: 64, steps: 1400, batch: 6, count: 240, ..base },
-        Some(mb) if mb >= 11_000 => crate::wedge::TrainConfig { cube: 64, steps: 1400, count: 240, ..base },
+        _ if cfg!(target_os = "macos") => crate::wedge::TrainConfig { cube: 48, steps: 1400, count: 240, ..base },
+        Some(mb) if mb >= 8_000 => crate::wedge::TrainConfig { cube: 64, steps: 2000, count: 240, ..base },
         _ => crate::wedge::TrainConfig { cube: 48, steps: 2000, count: 240, ..base },
     }
 }
