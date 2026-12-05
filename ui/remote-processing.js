@@ -197,6 +197,8 @@ window.TmvEta ||= () => { let key = null, at = 0, d0 = 0;
       if(!current()&&window.TmvLocal){TmvLocal.render(bar,id==='spa-workspace'?'spa':'tomo');continue;}
       const expanded=new Map([...bar.querySelectorAll('details')].map(d=>[d.className,d.open]));
       bar.replaceChildren();const text=document.createElement('span');text.textContent=message||label();bar.append(text);
+      // Why the server can't run the engine (e.g. its system is too old) and how to fix it.
+      const failed=current();if(!message&&failed?.resourceError&&!failed.resources){const warn=document.createElement('p');warn.className='remote-error';warn.setAttribute('role','alert');warn.textContent=failed.resourceError.replace(/^Error:\s*/,'');bar.append(warn);}
       const task=[...active.values()].find(j=>j.ctx.identity===current()?.identity);
       // 停止, at the right of the 运行位置 line: the steps done stay on the server, and the series' cards offer 继续.
       if(task){const stop=document.createElement('button');stop.className='small remote-stop';stop.textContent=task.stopping?'正在停止…':'停止';stop.disabled=!!task.stopping;stop.title='停下这个任务；做完的步骤保留在服务器上，以后可以接着做';stop.onclick=()=>{task.stopping=true;stop.disabled=true;stop.textContent='正在停止…';request(task.ctx,{action:'cancel',job:task.record.job},true).catch(e=>{task.stopping=false;if(typeof toast==='function')toast(`无法停止：${e}`);updateBar();});};bar.append(stop);}
