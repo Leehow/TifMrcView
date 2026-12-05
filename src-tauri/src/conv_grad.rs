@@ -1492,7 +1492,17 @@ mod cube {
             if !has(&x) {
                 return None;
             }
-            conv_forward::<3>(x, weight, bias, options, ConvStrategy::ImplicitGemm).ok()
+            if let Ok(out) = conv_forward::<3>(x.clone(), weight.clone(), bias.clone(), options.clone(), ConvStrategy::ImplicitGemm) {
+                return Some(out);
+            }
+            // In f16 with C_out >= 64, cubek-convolution stages `bias` in an f32
+            // accumulator tile that exceeds 48 KB shared memory; running `ImplicitGemm`
+            // without `bias` (`AccumulatorOperand::Absent`) avoids that stage and adds
+            // `bias` in-place in NDHWC order.
+            let bias = bias?;
+            let co = bias.meta.shape().num_elements();
+            let out = conv_forward::<3>(x, weight, None, options, ConvStrategy::ImplicitGemm).ok()?;
+            Some(Cube::float_add(out, Cube::float_reshape(bias, Shape::new([1, co, 1, 1, 1]))))
         }
         fn gemm_x_grad(grad: CubeTensor, weight: CubeTensor, x: Shape, options: ConvOptions<3>) -> Option<CubeTensor> {
             if !has(&grad) {
