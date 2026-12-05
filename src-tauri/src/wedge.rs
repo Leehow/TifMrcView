@@ -40,7 +40,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::conv_grad::{adam, cat_channels, conv3d, conv3d_act, double, from_amp, to_amp, LossScaler};
+use crate::conv_grad::{adam, conv3d, conv3d_act, conv3d_cat_act, from_amp, raise3d_act, to_amp, LossScaler};
 use crate::fft::Fft;
 use crate::image::OpenImage;
 
@@ -658,6 +658,10 @@ impl Block {
     fn forward(&self, x: Tensor<5>) -> Tensor<5> {
         conv3d_act(&self.c2, conv3d_act(&self.c1, x, 0.1), 0.1)
     }
+
+    fn forward_cat(&self, a: Tensor<5>, b: Tensor<5>) -> Tensor<5> {
+        conv3d_act(&self.c2, conv3d_cat_act(&self.c1, a, b, 0.1), 0.1)
+    }
 }
 
 /// 3D U-Net: strided convolutions down, transposed ones up, widths
@@ -704,8 +708,8 @@ impl Net {
         }
         x = self.bottom.forward(x);
         for (r, b) in self.raise.iter().zip(&self.up) {
-            x = conv3d_act(r, double(x), 0.1);
-            x = b.forward(cat_channels(x, skips.pop().unwrap()));
+            x = raise3d_act(r, x, 0.1);
+            x = b.forward_cat(x, skips.pop().unwrap());
         }
         input + from_amp(conv3d(&self.head, x))
     }

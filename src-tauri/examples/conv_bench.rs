@@ -171,6 +171,9 @@ fn main() -> Result<()> {
                 continue;
             }
             unforce();
+            if row == "auto" {
+                conv_grad::forget();
+            }
             conv_grad::set_stock(row == "burn gradients");
             conv_grad::set_fused(row == "auto");
             if row == "direct/flip/grouped" {

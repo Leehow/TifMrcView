@@ -1,0 +1,217 @@
+# 3D U-Net (`wedge::Net`) 深度底层优化：发现、设想、验证与实验全记录（2026-12-04）
+
+- **工作分支**：`agy/conv-speed-v2`（基于 `origin/claude/project-thread-uio9iy` @ `3e40d33`，已含第一阶段合并 `a495cbc`）
+- **目标**：针对缺失楔 3D U-Net（`src-tauri/src/wedge.rs` 的 `Net`）做卷积算子级、U-Net 代数结构级与混合精度级底层优化，同时支持 **CUDA、Metal、Vulkan** 三大后端（纯 Rust + CubeCL / Burn，零外部 C++/Python 依赖），在不牺牲数值正确性与训练收敛质量的前提下追平乃至超越 PyTorch（含 `f16 AMP`）。
+- **硬性验收底线（每一阶段均须全过）**：
+  1. `cargo test --no-default-features --features train-cpu --lib conv_grad` 全绿。
+  2. GPU `conv_check`（默认 `cube 48, base 16, levels 3, batch 8` 与大网 `cube 96, base 32, levels 4, batch 2`）最后一行严格为 `0 results off by more than 1e-3`。
+  3. `wedge_d1` `phantom_shapes` seed 2（模式 a，1500 步）：`loss ≈ 0.89`、`held_frc ≈ 0.91`（无发散、无 NaN、各类别保真度不退化）。
+  4. 迭代调优统一通过 `colab-mcp` 在 Colab GPU 上完成；全部调通后再上 `leehowpc` RTX 5080 做最终独占验收。
+
+---
+
+## 1. 实验 0（基线诊断）：同台 RTX 5080 逐层与整网对照（`a495cbc` vs PyTorch `2.7.1+cu128`）
+
+- **测试时间与环境**：2026-12-04，`leehowpc`（WSL2，NVIDIA GeForce RTX 5080 16 GB，GPU 空闲独占），Rust `--release` vs `/home/box/rge-gen3d/venv/bin/python`（`torch 2.7.1+cu128`，`cudnn.benchmark = True`）。
+
+### 1.1 整网单步耗时对照（batch = 4，单位：ms）
+
+| 配置 | 我们当前 (`a495cbc`, `f32`) | PyTorch `f32` (`NCDHW`) | PyTorch `f32` (`channels_last`) | PyTorch `f16 AMP + channels_last` | 当前 / Torch `f32` | 当前 / Torch `AMP` |
+|---|---:|---:|---:|---:|---:|---:|
+| **cube 48**，base 16，3 层 | **30.6** (fwd 9.4, fb 29.3) | **19.2** (fwd 3.3, fb 19.0) | **19.5** (fwd 3.4, fb 20.5) | **9.3** (fwd 1.9, fb 8.1) | **1.59×** | **3.29×** |
+| **cube 64**，base 16，3 层 | **70.4** (fwd 17.3, fb 67.9) | **46.4** (fwd 8.9, fb 46.3) | — | **16.2** (fwd 4.0, fb 14.8) | **1.52×** | **4.35×** |
+| **cube 96**，base 32，4 层 | **611.7** (显存峰值 13,892 MiB) | **333.7** (fwd 88.9, 13,000 MiB) | **333.7** (fwd 82.9, 13,031 MiB) | **122.9** (fwd 41.7, 13,031 MiB) | **1.83×** | **4.98×** |
+
+### 1.2 逐层关键对照（RTX 5080，`cube 48, b4` 与 `cube 64, b4`，单位：ms）
+
+| 层形状 | 我们 `fwd` | Torch `f32 fwd` | Torch `AMP fwd` | 我们 `xgrad` | Torch `f32 xgrad` | Torch `AMP xgrad` | 我们 `wgrad` | Torch `f32 wgrad` | Torch `AMP wgrad` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `1>16 @48 b4` | 0.22 | 0.12 | 0.13 | 0.26 | 0.10 | 0.21 | **1.92** | 0.28 | 0.38 |
+| `16>16 @48 b4` | 0.68 | 0.27 | 0.14 | **0.59** | 1.71 | 0.13 | **2.64** | 0.62 | 0.48 |
+| `32>16 @48 b4` | 1.40 | 0.52 | 0.28 | **0.67** | 2.26 | 0.33 | **3.63** | 0.83 | 0.41 |
+| `16>32 @24 b4` | 0.18 | 0.13 | 0.17 | 0.24 | 0.06 | 0.03 | **0.70** | 0.29 | 0.49 |
+| `32>32 @24 b4` | 0.27 | 0.12 | 0.18 | 0.26 | 0.23 | — | **1.12** | 0.29 | 0.52 |
+| `64>32 @24 b4` | 0.44 | 0.21 | 0.12 | **0.01–0.44** | 0.31 | 0.03 | **1.10** | 0.40 | 0.36 |
+| `1>16 @64 b4` | 0.39 | 0.30 | 0.13 | 0.57 | 0.34 | 0.60 | **7.84** | 0.72 | 0.50 |
+| `16>16 @64 b4` | 1.47 | 0.82 | 0.34 | **1.49** | 4.50 | 0.60 | **10.78** | 1.76 | 0.79 |
+| `32>16 @64 b4` | 3.15 | 1.43 | 0.66 | **1.64** | 4.69 | 0.77 | **11.81** | 2.31 | 1.19 |
+| `32>32 @96 b2` | 5.76 | — | — | 5.13 | — | — | **38.67** | — | — |
+| `64>32 @96 b2` | 11.37 | — | — | 8.48 | — | — | **46.32** | — | — |
+
+### 1.3 实验 0 核心发现
+
+1. **逐元素与优化器开销已被压干**：`cube 48` 全网 18 次卷积的前向单层之和为 `9.19 ms`，整网 `forward` 为 `9.4 ms`（激活+上采样+拼接合计仅 `0.21 ms`）；`FusedAdam` 仅 `1.3 ms`。
+2. **`xgrad` 我们已大幅反超 PyTorch `f32`**：在最重的浅层（`16>16`、`32>16`），我们的 `NDHWC` 隐式 GEMM / `flip-gemm` 比 PyTorch `f32` 快 **2.9×–3.4×**。
+3. **纯 `f32` 下的全部落后几乎集中于 `wgrad`（占整步 60%–70%）与单一保守的前向策略**：
+   - `cube 48` 仅 4 个高分辨率卷积层的 `wgrad` 就比 PyTorch `f32` 慢 `+8.5 ms`（全网 `wgrad` 慢 `+12.5 ms`）；`cube 64` 全网 `wgrad` 慢 `+42.2 ms`；`cube 96` 单层 `64>32 @96` 的 `wgrad` 高达 `46.32 ms`（是同层 `xgrad` `8.48 ms` 的 **5.5 倍**）。
+   - 原因是 `tmv_wgrad_4` 仅用标量 FP32 FMA（无 Tensor Core、无共享内存分块，算术强度仅 `0.5 FLOP/byte`），而 `tiles` 需要向全局显存物化 27 倍膨胀的 `im2col` 矩阵；上游 `cubek-convolution` 的隐式 GEMM `wgrad` 则因 `Transpose` 边界 bug 被禁用。
+   - 同时 `burn-cubecl` 在不开启全局 autotune 时，前向/输入梯度只调用 `SimpleSyncCyclic + Cmma`，未尝试 `Mma`（`mma.sync`）或 `SimpleAsyncCyclic / Strided`（`cp.async` 异步流水线），且每次卷积都重新对权重做 `NCDHW -> NHWC` 排列与对齐拷贝。
+4. **半精度 `f16` 硬件矩阵单元在三后端上的战略价值**：
+   - 在 CUDA / Vulkan 上，`f16` 特征图令带宽减半、Tensor Core 吞吐翻倍（内部仍为 `f32` 累加器）；
+   - 在 **Apple Silicon Metal** 上，排查 `conv_grad.rs:306` 确认 M1 Max 的 `simdgroup_matrix` **硬件仅支持 `f16`、不支持 `f32`**，当前 `f32` 在 Metal 上被迫退化为标量 `direct` 卷积。引入 `f16` 混合精度将同时在 Metal 上解锁硬件矩阵乘。
+
+---
+
+## 2. 三阶段优化路线图
+
+| 阶段 | 核心设想 | 目标收益 | 跨后端覆盖 |
+|---|---|---|---|
+| **阶段 1** | 复用 `Cargo.lock` 已有 `cubek = 0.3.1`，通过 `Strategy::Forced` 强制三轴边界检查 + Split-K 修复并启用 Tensor Core 隐式 GEMM `wgrad`；同时放开 `fwd / xgrad / wgrad` 的 `Sync/Async × Cmma/Mma` 候选集由 `pick()` 自动择优 | 纯 `f32` 下大幅压缩 `wgrad` 与 `fwd`，逼近甚至追平 PyTorch `f32` | CUDA, Metal, Vulkan |
+| **阶段 2** | **3D U-Net 专属代数结构优化**：(a) `double(x) + raise(3×3×3)` 精确多相分解为低分辨率 `(D,H,W)` 上的 8 相位 `2×2×2`（8 抽头）计算 + `depth_to_space`（FLOPs 降 70.4%，消去 `double/halve` 高分显存读写，且 `8·C_out` 填满矩阵块）；(b) 跳跃连接 `up.c1(cat(a, b))` 线性分解消去 `@48³/@96³` 的 `cat/split` 全图拷贝 | 突破通用算子库上限（连 PyTorch 也无法自动做此变换） | CUDA, Metal, Vulkan |
+| **阶段 3** | **跨后端 `f16` 混合精度（AMP）**：`Net` 主权重/偏置、`head` 输出、残差、loss 与 `FusedAdam` 保持 `f32`；U-Net 主干激活与卷积走 `f16`（矩阵核 `f32` 累加）；单核 `tmv_adam` 内置动态 `LossScaler` 反缩放与 `Inf/NaN` 保护 | 激活带宽减半、Tensor Core 算力翻倍、Metal 解锁 `simdgroup_matrix`、`96³` 显存减半 | CUDA, Metal, Vulkan |
+
+---
+
+## 3. 阶段 1：解锁 Tensor Core 隐式 GEMM `wgrad` 与多策略调优
+
+### 3.1 设计思路与数学/源码依据
+
+1. **零外部修改修复 `cubek-convolution 0.3.1` `BackwardWeight` 越界 bug**：
+   - 源码定位（`cubek-convolution-0.3.1/src/kernels/backward_weight/args.rs:139-201`）：`OutLayout` 与 `WeightLayout` 外包了 `Transpose`，但 `blueprint.lhs_global_layout_config()` 和 `out_global_layout_config()` 未交换 `check_row_bounds` / `check_col_bounds`，导致当 `C_out` 整除 `stage_m`（`check_m_bounds == false`）而 `N = 27 * padded_channels` 不整除 `stage_n` 时越界覆写相邻通道；此外 `select_kernel.rs` 在 `adjust_problem` 之前调用 `expand_blueprint`，使 `ci = 1` 时 `problem.n` 未对齐。
+   - **修复构造**：在 `conv_grad.rs` 中直接引用 `Cargo.lock` 已有的 `cubek = 0.3.1`：
+     1. 先按 `io_width / elem_bits` 计算 `padded_channels` 与 `shape_n = taps * padded_channels`；
+     2. 调用对应 Routine 的 `expand_blueprint` 得到 `BatchMatmulBlueprint`；
+     3. 强制设置 `blueprint.check_m_bounds = true; blueprint.check_n_bounds = true; blueprint.check_k_bounds = true;`（对称全开后，无论 `Transpose` 如何交换行列，边界检查恒生效）；
+     4. 输出权重梯度用 `empty_device_contiguous_dtype` 紧凑分配，再经 `Strategy::Forced { algorithm, blueprint: ConvBlueprint::BackwardWeight(blueprint) }` 启动 `launch_ref::<3>`。
+2. **零拷贝 Split-K 消除大体积 TF32 累加漂移**：
+   - 当 $K = N \cdot D' H' W' > K_{\max}$（如 `131,072`）且元素为 `f32` 时，单 CTA 顺序累加 ~88 万项的 TF32 舍入误差可达 `3.5e-3`（超 `1e-3` 阈值）。
+   - 在紧凑 `NDHWC`（`[N, D, H, W, C]`）布局下：
+     - 若 $N > 1$，沿 batch 维切片 `[b0..b1, ..]` 是**纯指针偏移的零拷贝视图**；
+     - 若 $N = 1$（或单样本仍超 $K_{\max}$），沿深度维 $D'$ 切成带 `pad` halo 的子段 `[0..1, in_z0..in_z1, ..]` 同样是 **`NDHWC` 下的零拷贝连续切片**！各段分别跑 Tensor Core `BackwardWeight` 得到微小的 `[C_out, 3, 3, 3, C_in]`（仅数千至数十万 float），最后在 `f32` 下相加，既压平 TF32 漂移又增加并行度。
+3. **扩展 `fwd` / `xgrad` / `wgrad` 的 `cubek` 候选算法**：
+   - `fwd`：`direct`、`gemm`（`SimpleSyncCyclic Cmma`）、`gemm-mma`（`SimpleSyncStrided Mma`）、`gemm-async`（`SimpleAsyncCyclic Cmma`）、`gemm-async-mma`（`SimpleAsyncStrided Mma`）。
+   - `xgrad`：`flip`、`flip-gemm`（复用最快前向策略或异步 GEMM）、`gemm`（`Sync Cmma`）、`gemm-mma`、`gemm-async`、`gemm-async-mma`。
+   - `wgrad`：`grouped`、`tiles`、`kernel`、`gemm`（修复后的安全 Split-K `Sync Cmma`）、`gemm-mma`、`gemm-async`、`gemm-async-mma`。
+   - 所有候选均经过 `pick()` 在非零随机探针上测速并与参考实现比对 `deviation <= 1e-3`，不满足硬件约束返回 `Err` 时自动静默跳过。
+
+### 3.2 验证方案
+
+1. **单测**：`cargo test --no-default-features --features train-cpu --lib conv_grad`
+2. **GPU 数值逐层+整网验证**：`conv_check`（默认 `48³ b8` + 大网 `96³ b2`，再加强制 `TMV_CONV_WGRAD=gemm` 专项验证所有曾出错层 `8x16x24³>32`、`8x1x48³>16`、`8x16x48³>16` 误差均 `< 1e-3`）。
+3. **GPU 速度验证**：同台 Colab GPU 上对比 `3e40d33` 基线 vs 阶段 1 的 `conv_bench`（48/64/96）与 `wedge_speed`（48/64/96）及同机 PyTorch 对照。
+4. **训练收敛验证**：`wedge_d1` `phantom_shapes` seed 2（1500 步）`loss ≈ 0.89`、`held_frc ≈ 0.91`。
+
+### 3.3 实验记录：Track A（分支 `exp/s1-cubek-wgrad` @ `7c0118b`，Colab Slot 0：NVIDIA L4 24 GB SM 8.9）
+
+- **测试环境**：NVIDIA L4（`23034 MiB`，Ada Lovelace SM 8.9，Driver `580.82.07`，CUDA `13.0`），12 vCPU Xeon @ 2.20GHz，`rustc 1.100.1`，PyTorch `2.14.1+cu130`（`cudnn.benchmark = True`），`flock` 独占 GPU 测速。
+- **关键工程发现**：
+  1. **修复 `cubek-matmul 0.3.1` 隐蔽陷阱（`BlueprintStrategy::Forced` 跳过 `adjust_dtypes`）**：`SimpleAlgorithm::expand_blueprint` 在 `Forced` 分支不执行 `f32 -> tf32` 阶段类型转换，若直接通过 `cubek::convolution::launch_ref(Strategy::Forced)` 启动会在所有 SM80+ GPU 上触发 `CmmaInstructionUnavailable`。正确做法是在预对齐 `problem.n = taps * padded_channels` 并修正 `lhs_strides / rhs_strides` 后，以 `BlueprintStrategy::Inferred` 调 `expand_blueprint` 生成正确的 `tf32 / f32 / f16` `dtypes`，再将 `expand_info.blueprint.check_{m,n,k}_bounds` 全部置 `true` 后传入 `prepare` + `launch_kernel`。
+  2. **`gemm-mma`（PTX `mma.sync` + 128B Swizzled Shared Memory）全面击败默认 `gemm`（`Cmma`）**：在 Ada SM 8.9 上，`SimpleSyncStrided + Mma` 开启共享内存 swizzle，在 `fwd`、`flip-gemm-mma`（`xgrad`）与深层 `wgrad` 上较原 `SimpleSyncCyclic + Cmma` 提速 **1.35×–1.69×**。
+  3. **`SPLIT_K = 65,536` 兼顾精度与速度最优**：将曾出错层（`8x16x24³>32` 原偏 `0.94`、`8x1x48³>16` 原偏 `0.71`、`8x16x48³>16` 原偏 `5.3e-3`）的最大相对误差压到 **`2.3e-4–4.0e-4`**（较 `131,072` 的 `6.5e-4–7.7e-4` 紧 2.5 倍，稳过 `1e-3` 底线），且整步耗时略优于 `131,072`（`48.1 ms` vs `48.5 ms`）。
+  4. **`wgrad` 的通道数分界规律**：当 `C >= 64`（`M >= 64, N >= 1728`，覆盖 `cube 96` 19 层中的 12 层及 `48/64` 深层）时，`gemm-mma` 跑满 SM Tensor Core，较标量 `kernel` 快 **1.72×–2.75×** 且节省 `20–54 MB` 临时显存（多处反超 PyTorch cuDNN）；而当 `C <= 32`（如 `16>16 @48`：`M=16, N=432`）时，单次 GEMM 仅产生 4–7 个 CTA（SM 占用率 ~10%），沿深度维并行的 `kernel` 仍占优。
+  5. **`c == 1` 零拷贝 `to_nhwc / from_nhwc` 与 `tiles` K 维分组**：消除首尾单通道层隐藏的整块 pitched 拷贝（`4x1x64³>16` 的 `wgrad` 从 `2.15 ms / 108 MB` 降至 `1.45 ms / 0 MB`，反超 PyTorch `1.55 ms`），深层 `tiles` 提速 **2.5×–3.2×**。
+
+- **数值验证结果（全部通过）**：
+  - `cargo test --no-default-features --features train-cpu --lib conv_grad`：`6 passed; 0 failed`（新增 `depth_slabs_match_full_weight_backward`）。
+  - `conv_check`（默认 `48³ b8`、强制 `TMV_CONV_WGRAD=gemm`、大网 `96³ b2`）：三项最后一行均为 **`0 results off by more than 1e-3`**。
+
+- **Track A 单变量速度收益表（NVIDIA L4，纯 `f32`）**：
+
+| 指标 | `3e40d33` 基线 | Track A (`7c0118b`) | Track A 独立提速 | 同卡 PyTorch `f32` | 同卡 PyTorch `AMP` |
+|---|---:|---:|---:|---:|---:|
+| `wedge_speed` **cube 48** (`network`, ms/步) | 52.5 | **48.1** | **1.091×** (`-8.4%`) | — | — |
+| `wedge_speed` **cube 64** (`network`, ms/步) | 128.5 | **115.6** | **1.112×** (`-10.0%`) | — | — |
+| `wedge_speed` **cube 96** (`base 32, L4, b4`, ms/步) | 1451.4 | **1215.6** | **1.194×** (`-16.2%`, **省 235.8 ms/步**) | — | — |
+| `conv_bench` **cube 48** `forward / step` (ms) | 14.1 / 54.8 | **10.6 / 48.6** | **前向 1.33× / 整步 1.13×** | 9.0 / 34.4 | 4.1 / 15.6 |
+| `conv_bench` **cube 64** `forward / step` (ms) | 35.7 / 134.0 | **27.3 / 115.7** | **前向 1.31× / 整步 1.16×**（前向仅差 Torch `f32` 4%！） | 26.2 / 91.3 | 11.6 / 37.5 |
+
+### 3.4 Track A（`7c0118b`）三大后端编译与 RTX 5080 老规矩全量验收记录（2026-12-05）
+
+- **三大后端编译检查（全部 0 错误）**：
+  - **macOS Metal (`pro`)**：`cargo check --no-default-features --features pro --example conv_check --example wedge_speed --example wedge_d1` 通过（0 errors）。
+  - **Linux Vulkan (`train-vulkan`)**：`leehowpc` 上 `cargo check --no-default-features --features train-vulkan --example conv_check` 通过（0 errors）。
+  - **Linux CUDA + Vulkan (`pro`, `--release`)**：5 个 example 全编译通过（注：WSL2 31 GB RAM 下并发 ThinLTO 链接 5 个大二进制会触发 OOM，采用 `CARGO_PROFILE_RELEASE_LTO=false` + `-j 4` 顺序编译稳定完成）。
+- **RTX 5080（Blackwell SM 12.0）`conv_check` 数值检验（三项全 `0` 错）**：
+  - `cube 48, base 16, L3, b8` 默认：`network out = 1.0e-7, xgrad = 7.1e-6`，`no-grad out = 1.0e-7` → **`0 results off by more than 1e-3`**。
+  - `cube 48` 强制 `TMV_CONV_WGRAD=gemm`：`network out = 9.5e-8, xgrad = 8.3e-6` → **`0 results off by more than 1e-3`**。
+  - `cube 96, base 32, L4, b2` 大网：`network out = 9.7e-8, xgrad = 9.2e-6` → **`0 results off by more than 1e-3`**。
+- **RTX 5080 空闲独占背靠背速度对照（Track A `7c0118b` vs 基线 `3e40d33`，纯 `f32`，`P0 2610–2782 MHz`）**：
+
+| 测速项（`batch = 4`） | 基线 (`3e40d33`, ms/步) | Track A (`7c0118b`, ms/步) | RTX 5080 实测提速 | 备注 |
+|---|---:|---:|---:|---|
+| `wedge_speed` **cube 48** `network` | 31.9 | **27.5** | **1.16×** (`-13.8%`) | `conv_bench` 前向 `9.4 -> 6.0 ms` (**1.57×**)，整步 `30.6 -> 27.4 ms` |
+| `wedge_speed` **cube 64** `network` | 71.6 | **61.6** | **1.16×** (`-14.0%`) | `conv_bench` 前向 `17.3 -> 11.5 ms` (**1.50×**)，整步 `70.4 -> 61.9 ms` |
+| `wedge_speed` **cube 96** (`b32, L4, b4`) | 632.5 | **535.9** | **1.18×** (**省 96.6 ms/步**) | 12/19 层走 `gemm-mma wgrad` |
+| `wedge_speed` **cube 48** `refill`（完整训练步） | 48.8 | **42.4** | **1.15×** (`-13.1%`) | 含 GPU `turn/cut/noise/refill` |
+| `wedge_speed` **cube 64** `refill`（完整训练步） | 99.4 | **85.0** | **1.17×** (`-14.5%`) | 含 GPU `turn/cut/noise/refill` |
+
+  - *工程发现（待合流顺手修）*：在 `conv_bench 64` 探针中，`wgrad 4x16x64³>1 k1 s1 p0` 的 `gemm-mma` 耗时 `971 ms`（`M = 1` 仅 1 CTA，随后被 `pick()` 正确淘汰选回 `kernel 0.65 ms`）。合并阶段可在 `gemm_weight_grad_kind` 入口直接过滤 `co < 16 || (kd == 1 && kh == 1 && kw == 1)`，消去首次冷启动 ~1 s 探针开销。
+- **模体 `phantom_shapes`（1500 步，seed 2，mode a）与真实电镜 `TS_01`（4200 步，`HOLDOUT_PRODUCT=1`）端到端验收**：
+  - **`phantom_shapes` seed 2**：`loss = 0.8884`（基线 `0.8886`），`held_frc = 0.9094 ± 0.0032`（`shapes2` 3 种子基线均值 `0.9097`；`r5` `0.9135`；`r6` `0.9148`），`overall_corr = 0.9411`，`rods_fidelity = 0.7658`（`shapes2` 3 种子均值 `0.8040 ± 0.0771`），`blobs_fidelity = 0.6881`，无 NaN、无退化。
+  - **`TS_01` holdout（4200 步）**：
+    - `WBP`：`(0.05, 0.25) FRC = 0.362 ± 0.038`
+    - `r5` 基线 `product (refill)`：`(0.05, 0.25) FRC = 0.729 ± 0.032`（4 频段 `0.922 / 0.790 / 0.747 / 0.463`；7 视角 `[0.831, 0.797, 0.764, 0.755, 0.697, 0.687, 0.575]`）
+    - **Track A (`7c0118b`) `product (refill)`**：**`(0.05, 0.25) FRC = 0.732 ± 0.032`**（**高于基线 `+0.003`**；4 频段 `0.912 / 0.768 / 0.760 / 0.472`；7 视角 `[0.834, 0.801, 0.767, 0.752, 0.697, 0.695, 0.577]`，7 视角中 5 胜 1 平 1 微差 `0.003`；`clos_run.py`: `closure 0.91, pole 0.74, wedgeP 0.696` vs `r5` `0.94 / 0.84 / 0.76`）。
+
+---
+
+## 3.5 阶段 2（Track B 并行消融）：3D U-Net 专属代数优化（精确 8 抽头 `2×2×2` 多相 `raise3d_act` + 跳跃连接消 `cat/split`）
+
+### 3.5.1 实验记录：Track B（分支 `exp/s2-polyphase-skip` @ `eced664`，Colab Slot 0：NVIDIA L4 24 GB SM 8.9）
+
+- **测试环境**：NVIDIA L4（`23034 MiB`，SM 8.9，12 vCPU，`flock` 互斥、无 `rustc` 争用），PyTorch `2.14.1+cu130`。`Net` 参数结构与模型存档 **100% 零改动**。
+- **数学构造与工程突破（`B1` 直接落地最优的 8 抽头 `2×2×2` 形式）**：
+  - 沿每个空间轴，相位 $p_a \in \{0,1\}$ 与局部 2 抽头 $d_a \in \{0,1\}$ 将原 $3$-抽头 $[w_0,w_1,w_2]$ 线性映射为 $A = [[1,0,0],[0,1,1],[1,1,0],[0,0,1]]$。直接用折叠权重 $\hat W [8 C_{\text{out}}, C_{\text{in}}, 2, 2, 2]$（`tmv_poly_w_fold`）对低分辨率输入 `x` $[B, C_{\text{in}}, D, H, W]$ 做 **单次统一 `2×2×2`（`stride=1, pad=1`）卷积** 得 $U [B, 8 C_{\text{out}}, D+1, H+1, W+1]$，各相位 $(p_z, p_y, p_x)$ 精确对应子块 $[p_z..p_z+D, p_y..p_y+H, p_x..p_x+W]$！
+  - **收益机理**：`raise` 的 MAC 计算量严格缩减 **3.375×**（`64` vs `216`），`im2col` 列矩阵缩小 **25.4×**，彻底消去高分辨率 `double(x)` 分配与反向 `halve`，且 $N = 8 C_{\text{out}}$（`128 / 256`）与 $K = 8 C_{\text{in}}$ 全是 2 的幂，正好打满 Tensor Core tile；并融合了 `tmv_phase_to_space`（重排+加偏置+LeakyReLU）与反向 `tmv_space_to_phase_grad`（Leaky 梯度+打包）及伴随折叠 `tmv_poly_dw_fold`（同时加速训练与 `refill / apply` 推理）。
+  - 同时顺带修掉 `weight_grad_grouped` 在输出尺寸小于核尺寸时的潜在边界 bug。
+
+- **数值验证结果（全部通过，接近浮点极限）**：
+  - `cargo test --no-default-features --features train-cpu --lib conv_grad`：**`6 passed; 0 failed`**（新增 `polyphase_raise_and_skip_split_match_reference`）。
+  - `conv_check`（`cube 48, batch 8` 与 `cube 96, batch 2`）：整网输出相对误差 **`9.4e-8` / `9.7e-8`**，输入梯度 **`7.5e-6` / `8.2e-6`**，最后一行均为 **`0 results off by more than 1e-3`**。
+
+- **Track B 四组独立消融对比表（NVIDIA L4，纯 `f32`，ms/步）**：
+
+| 配置 | `POLYPHASE (B1)` | `SKIP_SPLIT (B2)` | Cube `48³` `wedge_speed` (ms) | Cube `48³` `fwd / step` (ms) | Cube `64³` `wedge_speed` (ms) | Cube `64³` `fwd / step` (ms) | Cube `96³` (`b32, L4`) `wedge_speed` (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Baseline (`3e40d33`)** | — | — | 52.5 | 14.1 / 54.8 | 128.5 | 35.7 / 134.0 | 1451.4 |
+| **A0（双关对照）** | 0 | 0 | 55.2 | 14.3 / 55.5 | 135.6 | 36.0 / 133.6 | 1452.5 |
+| **`B1` 独开（默认）** | **1** | **0** | **45.5** | **10.6 / 46.4** | **113.3** | **27.3 / 111.2** | **1192.6** (**省 259 ms，1.22×！**) |
+| **`B2` 独开** | 0 | 1 | 55.8 | 13.8 / 56.4 | 136.2 | 35.1 / 134.9 | 1446.7 |
+| **`B1 + B2`** | 1 | 1 | 47.0 | **10.5** / 47.0 | 113.5 | **26.1** / 112.5 | **1189.4** |
+| **同卡 PyTorch `f32`** | — | — | — | 9.0 / 34.4 | — | 26.2 / 91.2 | 759.7 (`fwd 223.4`) |
+| **同卡 PyTorch `AMP`** | — | — | — | 4.1 / 15.6 | — | 11.6 / 37.1 | 340.8 (`fwd 112.4`) |
+
+- **逐层高亮 & 消融结论**：
+  - `raise0`（`32->16 @48³`）总计从 `~11.8 ms` 暴降至 **`2.6 ms`（4.2× 提速！）**；
+  - **`B1` 压倒性胜出**（全尺寸整步提速 `1.15×–1.22×`、前向提速 `1.32×–1.33×`，且消掉了高分 `double(x)` 显存），默认开启；
+  - **`B2`（拆 `up.c1` 为两次卷积）实测结论**：前向微快 `0.5–1.2 ms` 且 `96³` 省 `905 MB` 显存，但因 `wgrad` 把 `grad` 从显存读了两遍（`48³/64³` 反向反慢 `0.6–1.3 ms`），故默认关闭、保留为 `TMV_CONV_SKIP_SPLIT=1` 省显存开关（未来更优解是把 `skip` 直接融进 `B1` 的 `tmv_phase_to_space` 输出核里，零拆卷积且零 `cat/split`！）。
+
+---
+
+## 4. 阶段 3（Track C 并行消融）：跨后端 `f16` 混合精度（AMP）+ 动态 `LossScaler` + 单核 `FusedAdam` 反缩放
+
+### 4.1 实验记录：Track C（分支 `exp/s3-f16-amp` @ `408bb60`，Colab Slot 2：NVIDIA L4 24 GB SM 8.9）
+
+- **测试环境**：独立 NVIDIA L4（`23034 MiB`，Ada Lovelace SM 8.9，12 vCPU，`855b7cfde673`），PyTorch `2.14.1+cu130`。
+- **核心设计实现**：
+  1. **三后端硬件 `f16` 矩阵单元检测**：`has_f16_mma` 检查 `cmma / mma / cube_mma` 对 `F16 × F16` 的支持，并同步更新 `wgpu` 的 `has(t)`，使 Apple Silicon Metal 的 `simdgroup_matrix<half>` 也能走硬件矩阵乘。`TMV_CONV_AMP=0` 可一键关闭。
+  2. **100% `f32` 主权重与外部接口**：`Conv3d` 权重/偏置、`Net` 输入/输出、残差 `input + from_amp(head)`、MSE/频域损失、`AdamState (p, m1, m2)` 全留 `f32`；仅 U-Net 主干激活走 `f16`（所有自定义 CubeCL 内核泛型化为 `F: Float`，空间/通道归约在寄存器中以 `f32` 累加，权重梯度与偏置梯度直接输出 `f32`）。
+  3. **三条关键 `f16` 底层发现与修复**：
+     - `deviation()` 内强制先转 `f32` 再求和，解决 `>65M` 元素 `f16` 张量 `float_sum` 溢出 `65504 -> Inf` 的假报错；
+     - `pick()` 中 `f16` 前向与 `xgrad` 改用未计时的 `f32` 探针作真值参考（`tol = 5e-3`），避免 `direct/flip` 在 `f16` 寄存器累加（`C_in = 128..512` 漂移 `1.5e-2–4.2e-2`）反把 `f32` 累加的精确 `ImplicitGemm` 踢出；
+     - **发现 `cubek-convolution` 在 `f16` 且 `C_out >= 64` 时带 `Some(bias)` 触发 `64 KB > 48 KB` 共享内存超限回退 `direct`**：在 `gemm_forward` 中遇到该错误自动改调 `bias = None` 的 `ImplicitGemm` + 原地 8 路向量化 `NDHWC` 加偏置，解锁全部深层 `f16` Tensor Core，使 `cube 96` 整步从 `1645.5 ms` 骤降至 **`1026.1 ms`**。
+  4. **动态 `LossScaler`（`init = 4096, max = 65536`）+ 单核 `tmv_adam` 零开销反缩放**：通过 `tmv_grad_bad` 单标量检测 `NaN/Inf`（遇溢出跳过更新并 `scale *= 0.5`），正常步直接把 `inv_scale` 传入 `tmv_adam` 寄存器相乘（零额外内核发射）。
+
+- **数值与端到端训练收敛验证（全部通过）**：
+  - `cargo test --no-default-features --features train-cpu --lib conv_grad`：**`5 passed; 0 failed`**。
+  - `conv_check`（`cube 48, batch 8` 与 `cube 96, batch 2`）：
+    - 严格 `f32` 检验：**`0 results off by more than 1e-3`**；
+    - 专项 `f16 AMP` 检验：**`amp: 0 results off by more than 1.5e-2`**（全网残差误差 `8.8e-4–3.3e-3`，`scaler inf-skip: unchanged true, scale 2048, skipped 1`）。
+  - **1500 步 `wedge_d1` `phantom_shapes` seed 2（模式 a，开启 `AMP=1`，全程 0 NaN、0 跳步）**：
+    - **`loss = 0.88917`**（基线 `0.8886`）
+    - **`held_frc = 0.9175 ± 0.0033`**（甚至高于 `f32` 基线 `0.9148`！`held_gain = +0.4347`）
+    - `overall_corr = 0.9426`，`rods_fidelity = 0.9129`，`blobs_fidelity = 0.6969`，端到端含数据 `step_s = 0.0530 s`（L4 全程仅 `89.9 s`）。
+
+- **Track C 单变量速度与显存收益表（NVIDIA L4，不含 Track A/B）**：
+
+| 配置 (`batch = 4`) | `3e40d33` (`f32`) | `AMP=0` (`f32`) | **`AMP=1` (`f16`)** | 相对基线提速 | 峰值显存（`f32` → `AMP=1`） | PyTorch `f32` | PyTorch `AMP` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **cube 48** `wedge_speed` (ms) | 51.9 | 54.2 | **41.4** (`fwd 7.2`) | **1.25×**（前向 **1.90×**，反超 Torch `f32` `9.0 ms`） | `1978` → **`1800 MiB`** (`-9.0%`) | 34.3 (`fwd 9.0`) | 15.1 (`fwd 4.1`) |
+| **cube 64** `wedge_speed` (ms) | 127.4 | 134.5 | **93.3** (`fwd 14.7`) | **1.37×**（前向 **2.43×**，反超 Torch `f32` `26.4 ms` **1.8×**！） | `4260` → **`3566 MiB`** (`-16.3%`) | 91.7 (`fwd 26.4`) | 36.5 (`fwd 11.7`) |
+| **cube 96** `wedge_speed` (ms) | 1422.7 | 1453.5 | **1026.1** | **1.39×** | **`13424` → `9118 MiB` (`-32.1%`, `-4.3 GB`！比 PyTorch AMP `14198 MiB` 还省 5 GB！)** | 741.2 (`20750 MiB`) | 337.8 (`14198 MiB`) |
+
+- **最振奋的逐层发现（Cube 64, batch 4）**：
+  - `16>16 @64`：前向 **`1.07 ms`**（紧贴 PyTorch AMP `1.00 ms`），`xgrad` **`0.94 ms` 反超 PyTorch AMP cuDNN（`1.44 ms`）1.53×**！
+  - `32>16 @64`：前向 **`2.21 ms`**（紧贴 PyTorch AMP `2.11 ms`），`xgrad` **`1.25 ms` 反超 PyTorch AMP cuDNN（`1.96 ms`）1.57×**！
+  - **剩余唯一瓶颈彻底暴露**：在 `AMP=1` 整步 `93.5 ms` 中，前向仅 `14.7 ms`、`xgrad` 仅 `~12 ms`，而标量 `tmv_wgrad_4` 一项独吞 **`~64 ms`（占整步 68%！）**。一旦叠加 Track A 的 Tensor Core `wgrad` + Track B 的多相分解 + 面向 `C=16..32` 的并行 Split-K `f16` Tensor-Core `wgrad`，整步耗时将直接冲进 PyTorch AMP 同档甚至反超！
+
