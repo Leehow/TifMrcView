@@ -2533,7 +2533,7 @@ pub fn adam() -> ModuleOptimizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::ops::ModuleOps;
+    use burn::backend::ops::{FloatTensorOps, ModuleOps};
     use burn::nn::conv::Conv3dConfig;
     use burn::nn::PaddingConfig3d;
     use burn::optim::GradientsParams;
