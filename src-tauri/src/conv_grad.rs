@@ -2884,10 +2884,29 @@ mod tests {
                         let Some((in_z0, in_z1, pad_z)) = wgrad_depth_slab(z0, z1, side[0], kernel, stride, pad, 1) else {
                             continue;
                         };
+                        let d_sub = in_z1 - in_z0;
+                        let slab_od = z1 - z0;
+                        // Verify `cubek`'s exact `Im2colLayout` + `NhwcLayout` coordinate rule
+                        // (`pos = oz_local * stride + kz - pad_z`, in-bounds iff `0 <= pos < d_sub`)
+                        // matches the full-volume coordinate `oz * stride + kz - pad` in `0..d`.
+                        for oz_local in 0..slab_od {
+                            let oz = z0 + oz_local;
+                            for kz in 0..kernel {
+                                let orig = (oz * stride + kz) as isize - pad as isize;
+                                let sub = (oz_local * stride + kz) as isize - pad_z as isize;
+                                let orig_ok = orig >= 0 && (orig as usize) < side[0];
+                                let sub_ok = sub >= 0 && (sub as usize) < d_sub;
+                                assert_eq!(sub_ok, orig_ok, "bounds mismatch at oz={oz} kz={kz}");
+                                if orig_ok {
+                                    assert_eq!(in_z0 + sub as usize, orig as usize, "index mismatch at oz={oz} kz={kz}");
+                                }
+                            }
+                        }
                         let xs = x.clone().slice([b..b + 1, 0..channels[0], in_z0..in_z1, 0..side[1], 0..side[2]]);
                         let gs = g.clone().slice([b..b + 1, 0..channels[1], z0..z1, 0..oh, 0..ow]);
+                        let pad_z_end = ((slab_od - 1) * stride + kernel).saturating_sub(d_sub + pad_z as usize);
                         let mut opts = options(stride, pad);
-                        opts.padding[0] = (pad_z as usize, 0);
+                        opts.padding[0] = (pad_z as usize, pad_z_end);
                         let part = Flex::conv3d_weight_backward(raw(&xs), raw(&w), raw(&gs), opts);
                         acc = Some(match acc {
                             Some(s) => Flex::float_add(s, part),
