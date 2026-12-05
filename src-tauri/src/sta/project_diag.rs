@@ -422,7 +422,7 @@ fn tilt_align_from_picks() {
         let at: Vec<[f64; 3]> = round.particles.iter().map(|p| p.at).collect();
         let m = round.metrics;
         eprintln!(
-            "DIAG guard {}: lambda_max={:.3} (X={:.3}, Y={:.3}, Z={:.3}) scatter={:.2} lopsided={:.2} gain={:.2} views={} warnings={}",
+            "DIAG guard {}: lambda_max={:.3} (X={:.3}, Y={:.3}, Z={:.3}) scatter={:.2} lopsided={:.2} low_res={:.1} gain={:.2} views={} warnings={}",
             m.round,
             m.lambda_max,
             m.orientation_lambda_max[0],
@@ -430,6 +430,7 @@ fn tilt_align_from_picks() {
             m.orientation_lambda_max[2],
             m.scatter,
             m.lopsided_px,
+            m.low_res_a,
             m.held_out_gain,
             m.views_used,
             if m.warnings.is_empty() { "none".to_string() } else { m.warnings.join(" | ") }
@@ -448,6 +449,9 @@ fn tilt_align_from_picks() {
     }
     if let Some(d) = std::env::var("DIAG_MAX_DOSE").ok().and_then(|s| s.parse::<f64>().ok()) {
         settings.max_dose_e_a2 = Some(d);
+    }
+    if let Some(r) = std::env::var("DIAG_LOW_RES").ok().and_then(|s| s.parse::<f64>().ok()) {
+        settings.low_res_a = Some(r);
     }
     // DIAG_HELD: share of the views held out of the search (0 turns them off); default as `tmv sta`.
     if let Some(h) = std::env::var("DIAG_HELD").ok().and_then(|s| s.parse::<f64>().ok()) {

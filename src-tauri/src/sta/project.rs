@@ -202,6 +202,9 @@ pub struct Report {
     /// Views kept for tilt-image alignment (when aligned on the tilt images).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub align_views: Option<AlignViews>,
+    /// Low-frequency floor of the tilt-image alignment band, Å (when aligned on the tilt images).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align_low_res_a: Option<f64>,
     /// On a drawn surface: the pattern that was found repeating in its
     /// layers and aligned (`flat::lattice`). None where there was none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -640,6 +643,7 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
         fsc_other: None,
         views_refined: None,
         align_views: None,
+        align_low_res_a: None,
         pattern: None,
         map: None,
         halves: None,
@@ -2017,6 +2021,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
         fsc_other: None,
         views_refined: None,
         align_views: None,
+        align_low_res_a: None,
         pattern,
         map: None,
         halves: None,
@@ -2286,6 +2291,7 @@ pub fn keep_kinds(sources: &[Source], dir: &str, keep: &[usize], progress: Progr
         fsc_other: None,
         views_refined: None,
         align_views: None,
+        align_low_res_a: None,
         pattern: None,
         map: None,
         halves: None,
@@ -3531,8 +3537,9 @@ pub fn run_places(
     let mut tilted: Option<super::refine::Aligned> = None;
     let align_gate = ViewGate::from_settings(&opts.align);
     let mut align_views_used: Option<AlignViews> = None;
+    let mut align_low_res_used: Option<f64> = None;
     if fine && !by_cubes && sources.iter().all(|s| s.series.is_some()) {
-        let made = (|| -> Result<(super::refine::Aligned, f64, Option<AlignViews>)> {
+        let made = (|| -> Result<(super::refine::Aligned, f64, Option<AlignViews>, Option<f64>)> {
             let (start, de_novo) = match (start_map(voxel)?, found.frames.is_empty()) {
                 (Some(cube), _) => (cube, false),
                 (None, true) => (template.to_vec(), false),
@@ -3548,17 +3555,19 @@ pub fn run_places(
                 let _ = std::fs::write(Path::new(out_dir).join("align_rounds.json"), serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "rounds": *all })).unwrap_or_default());
             };
             let found = tilt_aligned(sources, &cuts, &start, BOX, voxel, de_novo, &opts.align, diameter_a, &sym, (!found.frames.is_empty()).then_some(&poses[..]), None, None, Some(&watch), progress, live)?;
+            let low_res_a = rounds.lock().unwrap().last().map(|r| r.low_res_a);
             // The average at half the voxel of the cubes, as the fine pass below makes it.
             let px = pixel_of(&sources[cuts[0].source].path)?;
             let fine_voxel = px * ((0.5 * voxel / px).round() as usize).max(1) as f64;
             let views = views_of_source(&sources[cuts[0].source], align_gate).ok();
-            Ok((from_tilts(sources, &cuts, &found, 2 * BOX, fine_voxel, diameter_a, &sym, None, false, align_gate, progress)?, fine_voxel, views))
+            Ok((from_tilts(sources, &cuts, &found, 2 * BOX, fine_voxel, diameter_a, &sym, None, false, align_gate, progress)?, fine_voxel, views, low_res_a))
         })();
         match made {
-            Ok((out, fine_voxel, views)) => {
+            Ok((out, fine_voxel, views, low_res_a)) => {
                 tilted = Some(out);
                 voxel = fine_voxel;
                 align_views_used = views;
+                align_low_res_used = low_res_a;
             }
             Err(e) => {
                 check_cancel()?;
@@ -3727,6 +3736,7 @@ pub fn run_places(
         fsc_other: None,
         views_refined: None,
         align_views: None,
+        align_low_res_a: None,
         pattern: None,
         map: None,
         halves: None,
@@ -3736,6 +3746,7 @@ pub fn run_places(
     report.searched = Some(found.searched.clone());
     report.search_voxel_a = found.search_voxel_a;
     report.align_views = align_views_used;
+    report.align_low_res_a = align_low_res_used;
     // The same particles, where they now are, from the tilt images.
     let mut spare: Option<super::refine::Aligned> = None;
     let mut final_voxel = voxel;

@@ -153,6 +153,9 @@ pub struct Settings {
     /// Only use tilt views with cumulative mid-exposure dose <= this many
     /// e⁻/Å² when dose is recorded (absent: all views).
     pub max_dose_e_a2: Option<f64>,
+    /// Lowest resolution (largest spatial period) kept in the alignment band, Å
+    /// (absent: keep all non-DC shells, i.e. floor of 1 Fourier pixel).
+    pub low_res_a: Option<f64>,
 }
 
 impl Default for Settings {
@@ -174,6 +177,7 @@ impl Default for Settings {
             seed: 1,
             max_tilt_deg: None,
             max_dose_e_a2: None,
+            low_res_a: None,
         }
     }
 }
@@ -217,6 +221,9 @@ impl Settings {
         if let Some(d) = self.max_dose_e_a2 {
             range("maxDoseEA2", d, 5.0, 500.0)?;
         }
+        if let Some(r) = self.low_res_a {
+            range("lowResA", r, 20.0, 5000.0)?;
+        }
         Ok(self.clone())
     }
 
@@ -244,6 +251,7 @@ impl Settings {
             "seed" => self.seed = whole()? as u64,
             "max-tilt" => self.max_tilt_deg = if matches!(value, "auto" | "all" | "none") { None } else { Some(real()?) },
             "max-dose" => self.max_dose_e_a2 = if matches!(value, "auto" | "all" | "none") { None } else { Some(real()?) },
+            "low-res" => self.low_res_a = if matches!(value, "auto" | "all" | "none") { None } else { Some(real()?) },
             _ => return Ok(false),
         }
         Ok(true)
@@ -412,6 +420,8 @@ pub struct Metrics {
     pub lopsided_px: f64,
     /// Views of the first tilt series used in this alignment.
     pub views_used: usize,
+    /// Low-frequency floor of the alignment band, Å (box width at default 1 px).
+    pub low_res_a: f64,
     /// What the rounds are judged by: how much likelier than noise the
     /// views held out of the search are under the reference at the poses
     /// found, log likelihood per particle; and the cross term over the
@@ -706,7 +716,7 @@ impl Lattice {
 /// A particle's patches on the engine's band, the particle moved by `t`
 /// pixels: B = Σ_v C·X/σ² and W = Σ_v C²/σ², each coefficient shared among
 /// the eight grid points about its place on its view's plane.
-fn on_grid(engine: &Engine, lat: &Lattice, st: &Stack, gr: &Group, half: &Half, t: [f64; 3], skip: &[bool]) -> (Prepared, Vec<f32>) {
+fn on_grid(engine: &Engine, lat: &Lattice, st: &Stack, gr: &Group, half: &Half, high_pass: f64, t: [f64; 3], skip: &[bool]) -> (Prepared, Vec<f32>) {
     let m = engine.band.k.len();
     let k = half.len();
     let b = half.b as f64;
@@ -720,7 +730,8 @@ fn on_grid(engine: &Engine, lat: &Lattice, st: &Stack, gr: &Group, half: &Half, 
         let u = cs * t[0] + sn * t[2];
         for j in 0..k {
             let [kx, ky] = half.k[j];
-            if kx * kx + ky * ky > far {
+            let k2 = kx * kx + ky * ky;
+            if k2 > far || (k2 as f64).sqrt() < high_pass {
                 continue;
             }
             let a = 2.0 * std::f64::consts::PI * (kx as f64 * u + ky as f64 * t[1]) / b;
@@ -771,11 +782,11 @@ struct Sub {
 }
 
 impl Sub {
-    fn new(whole: &Half, low_pass: f64) -> Sub {
+    fn new(whole: &Half, low_pass: f64, high_pass: f64) -> Sub {
         let mut sub = Sub { half: Half { b: whole.b, idx: vec![], k: vec![], shell: vec![] }, from: vec![], weight: vec![] };
         for j in 0..whole.len() {
             let [kx, ky] = whole.k[j];
-            let w = cc::band_weight(((kx * kx + ky * ky) as f64).sqrt(), low_pass, 1.0);
+            let w = cc::band_weight(((kx * kx + ky * ky) as f64).sqrt(), low_pass, high_pass);
             if w > 0.0 {
                 sub.half.idx.push(whole.idx[j]);
                 sub.half.k.push(whole.k[j]);
@@ -1105,6 +1116,8 @@ struct Job<'a> {
     /// (Fourier pixels): the one at which neighbours of the grid differ by
     /// a resolution element at the particle's edge.
     coarse: f64,
+    /// Low-frequency floor of the alignment band (Fourier pixels; 1.0 = keep all non-DC shells).
+    high_pass: f64,
     seed: u64,
     sym: &'a [Mat],
     set: &'a Settings,
@@ -1243,10 +1256,10 @@ impl Job<'_> {
     /// The patches and the references ready on the band to `low` (Fourier
     /// pixels), every particle moved to `about`.
     fn level(&self, refs: &[Vec<f32>], low: f64, about: &[[f64; 3]], reach: usize, fall_near: f64, free: bool) -> Level<'_> {
-        let engine = Engine::new(self.b, low, 1.0, self.radius);
+        let engine = Engine::new(self.b, low, self.high_pass, self.radius);
         let lat = Lattice::new(&engine);
         let on_band = refs.iter().map(|r| engine.reference(&self.sharpened(r))).collect();
-        let prepared = (0..about.len()).into_par_iter().map(|i| on_grid(&engine, &lat, &self.stacks[i], &self.groups[self.source_of[i]], &self.whole, about[i], &self.skip[i])).collect();
+        let prepared = (0..about.len()).into_par_iter().map(|i| on_grid(&engine, &lat, &self.stacks[i], &self.groups[self.source_of[i]], &self.whole, self.high_pass, about[i], &self.skip[i])).collect();
         let fall = std::array::from_fn(|_| (-(reach as i32)..=reach as i32).map(|d| ((d as f64).powi(2) * fall_near) as f32).collect());
         Level { engine, on_band, prepared, set_of: &self.set_of, reach, fall, free }
     }
@@ -1266,7 +1279,7 @@ impl Job<'_> {
         let ball = cc::ball(b, self.radius, 3.0);
         let masked = |v: &[f32]| -> Vec<f32> { v.iter().zip(&ball).map(|(a, m)| a * m).collect() };
         let projectors: Vec<Projector> = refs.iter().map(|r| Projector::new(&masked(r), b, pad_for(b))).collect();
-        let sub = Sub::new(&self.whole, low_pass);
+        let sub = Sub::new(&self.whole, low_pass, self.high_pass);
         let stopped = || super::CANCEL.load(std::sync::atomic::Ordering::Relaxed);
         let coarse = if stage.global { low_pass.min(self.coarse) } else { low_pass };
         // Each particle about its best shift so far.
@@ -1277,7 +1290,7 @@ impl Job<'_> {
             // every orientation shows of a particle is there at one place,
             // while the best of thousands of orientations each at its own
             // best shift is, for a faint particle, a place the noise chose.
-            let engine = Engine::new(b, coarse, 1.0, self.radius);
+            let engine = Engine::new(b, coarse.max(self.high_pass), self.high_pass, self.radius);
             let lat = Lattice::new(&engine);
             let on_band: Vec<cc::Reference> = refs.iter().map(|r| engine.reference(&self.sharpened(r))).collect();
             let reach = stage.reach.min(b / 2 - 1);
@@ -1292,7 +1305,7 @@ impl Job<'_> {
                         return None;
                     }
                     let gr = &self.groups[self.source_of[i]];
-                    let (x, w) = on_grid(&engine, &lat, &self.stacks[i], gr, &self.whole, about[i], &self.skip[i]);
+                    let (x, w) = on_grid(&engine, &lat, &self.stacks[i], gr, &self.whole, self.high_pass, about[i], &self.skip[i]);
                     // Noise of power σ² makes the cross term scatter by half the
                     // model's power; what it scatters by over the orientations
                     // (nearly all of them wrong) says whether the noise is what
@@ -1776,13 +1789,15 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
     let shell_of = |res_a: f64| (b as f64 * pixel / res_a).clamp(2.0, top);
     let turn = random_rotation(&mut rng);
     let coarse = shell_of(set.global_step.to_radians() * params.diameter_a);
-    let mut job = Job { b, whole, stacks, groups, source_of: input.source_of, set_of, skip: vec![], radius, prior_fall: 0.5 / (sigma * sigma), turn, coarse, seed: params.seed, sym, set };
+    let floor = shell_of(set.start_res_a);
+    let high_pass = set.low_res_a.map_or(1.0, |r| (b as f64 * pixel / r).max(1.0)).min((floor - 1.0).max(1.0));
+    let mut job = Job { b, whole, stacks, groups, source_of: input.source_of, set_of, skip: vec![], radius, prior_fall: 0.5 / (sigma * sigma), turn, coarse, high_pass, seed: params.seed, sym, set };
     job.hold();
     let known = |p: &Particle| if params.oriented { vec![Hyp { r: p.r, t: [0.0; 3], llr: 0.0, w: 1.0 }] } else { vec![] };
     let mut state: Vec<State> = particles.iter().map(|p| State { at: p.at, pick: p.at, hyps: known(p), scatter: 1.0 }).collect();
-    let floor = shell_of(set.start_res_a);
     let far = ((SHIFT_REACH * params.diameter_a / pixel).ceil() as usize).clamp(2, b / 4);
     // Dark on light or light on dark: a reference from elsewhere may be either.
+    // Kept at high_pass = 1.0 so rotational averaging reads the isotropic l=0 blob.
     let mut refs = vec![start.to_vec(); 2 * FOLDS];
     if !params.de_novo {
         let engine = Engine::new(b, floor, 1.0, radius);
@@ -1792,7 +1807,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         let sum: f64 = (0..m)
             .into_par_iter()
             .map(|i| {
-                let (x, _) = on_grid(&engine, &lat, &job.stacks[i], &job.groups[job.source_of[i]], &job.whole, [0.0; 3], &job.skip[i]);
+                let (x, _) = on_grid(&engine, &lat, &job.stacks[i], &job.groups[job.source_of[i]], &job.whole, 1.0, [0.0; 3], &job.skip[i]);
                 turns.iter().map(|t| engine.shifts(&x, t, 0)[0] as f64).sum::<f64>()
             })
             .sum();
@@ -1892,6 +1907,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             lambda_max,
             lopsided_px: found.lopsided,
             views_used,
+            low_res_a: b as f64 * pixel / job.high_pass,
             held_out_gain,
             held_out_fit: if found.held.1 > 0.0 { found.held.0 / found.held.1 } else { f64::NAN },
             view_scale,
@@ -1916,7 +1932,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             m.effective_poses
         );
         eprintln!(
-            "sta: {}; scatter over the noise's {:.2}, orient λ_max {:.3} ({:.3}/{:.3}/{:.3}), lopsided {:.2} px, places {:.1} Å about their picks; seconds: places {:.0}, all orientations {:.0}, finer and local {:.0}, exact {:.0}, averages {:.0}; FSC {}; views count by {}",
+            "sta: {}; scatter over the noise's {:.2}, orient λ_max {:.3} ({:.3}/{:.3}/{:.3}), lopsided {:.2} px, low_res {:.1} Å, places {:.1} Å about their picks; seconds: places {:.0}, all orientations {:.0}, finer and local {:.0}, exact {:.0}, averages {:.0}; FSC {}; views count by {}",
             m.summary,
             m.scatter,
             m.lambda_max,
@@ -1924,6 +1940,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             m.orientation_lambda_max[1],
             m.orientation_lambda_max[2],
             m.lopsided_px,
+            m.low_res_a,
             m.shift_sigma_a,
             seconds.place,
             seconds.global,
@@ -2180,7 +2197,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             if let Some(k) = kept.as_mut() {
                 let ball = cc::ball(b, job.radius, 3.0);
                 let projectors: Vec<Projector> = refs.iter().map(|r| { let m: Vec<f32> = r.iter().zip(&ball).map(|(a, w)| a * w).collect(); Projector::new(&m, b, pad_for(b)) }).collect();
-                let sub = Sub::new(&job.whole, low_pass);
+                let sub = Sub::new(&job.whole, low_pass, job.high_pass);
                 let (c, n): (f64, f64) = (0..m)
                     .into_par_iter()
                     .map(|i| match state[i].hyps.first() {
@@ -2333,18 +2350,18 @@ mod tests {
         let low_pass = 8.0;
         let engine = Engine::new(N, low_pass, 1.0, 11.0);
         let lat = Lattice::new(&engine);
-        let job = Job { b: N, whole: whole.clone(), stacks, groups, source_of: &source_of, set_of: vec![0; 4], skip: vec![vec![]; 4], radius: 11.0, prior_fall: 0.0, turn: IDENTITY, coarse: 8.0, seed: 1, sym: &[IDENTITY], set: &Settings::default() };
+        let job = Job { b: N, whole: whole.clone(), stacks, groups, source_of: &source_of, set_of: vec![0; 4], skip: vec![vec![]; 4], radius: 11.0, prior_fall: 0.0, turn: IDENTITY, coarse: 8.0, high_pass: 1.0, seed: 1, sym: &[IDENTITY], set: &Settings::default() };
         let model = phantom();
         let on_band = engine.reference(&job.sharpened(&model));
         let ball = cc::ball(N, 11.0, 3.0);
         let masked: Vec<f32> = model.iter().zip(&ball).map(|(a, m)| a * m).collect();
         let proj = Projector::new(&masked, N, pad_for(N));
-        let sub = Sub::new(&whole, low_pass);
+        let sub = Sub::new(&whole, low_pass, 1.0);
         let prior = Prior { centre: [0.0; 3], fall: 0.0 };
         let mut rng = Rng(9);
         let (mut on_grid_scores, mut exact_scores) = (vec![], vec![]);
         for i in 0..4 {
-            let (x, w) = on_grid(&engine, &lat, &job.stacks[i], &job.groups[0], &whole, [0.0; 3], &[]);
+            let (x, w) = on_grid(&engine, &lat, &job.stacks[i], &job.groups[0], &whole, 1.0, [0.0; 3], &[]);
             for turn in [0.0, 10.0, 25.0, 60.0, 120.0] {
                 let r = mul(&axis_angle([rng.gauss(), rng.gauss(), rng.gauss()], turn), &truth[i].r);
                 let turned = engine.turn(&on_band, &r);
@@ -2456,7 +2473,7 @@ mod tests {
         let radius = 11.0;
         let low_pass = 6.0;
         let set_of: Vec<usize> = (0..truth.len()).map(|i| i % FOLDS).collect();
-        let job = Job { b: N, whole, stacks, groups, source_of: &source_of, set_of, skip: vec![vec![]; truth.len()], radius, prior_fall: 0.0, turn: IDENTITY, coarse: low_pass, seed: 1, sym: &[IDENTITY], set: &Settings::default() };
+        let job = Job { b: N, whole, stacks, groups, source_of: &source_of, set_of, skip: vec![vec![]; truth.len()], radius, prior_fall: 0.0, turn: IDENTITY, coarse: low_pass, high_pass: 1.0, seed: 1, sym: &[IDENTITY], set: &Settings::default() };
         let anchor = phantom();
         let drift_r = axis_angle([0.4, -0.7, 0.5], 5.0);
         let drift_t = [0.6, -0.4, 0.5];
@@ -2522,5 +2539,57 @@ mod tests {
         assert_eq!(s.max_dose_e_a2, None);
         assert!(s.set("max-tilt", "2").unwrap());
         assert!(s.checked().is_err());
+    }
+
+    /// `--align-low-res` zeroes band weights below the converted Fourier-pixel
+    /// floor and leaves every weight at or above the floor unchanged.
+    #[test]
+    fn low_res_floor_zeroes_below_and_preserves_above() {
+        let mut s = Settings::default();
+        assert_eq!(s.low_res_a, None);
+        assert!(s.set("low-res", "200").unwrap());
+        assert_eq!(s.low_res_a, Some(200.0));
+        assert!(s.checked().is_ok());
+        assert!(s.set("low-res", "auto").unwrap());
+        assert_eq!(s.low_res_a, None);
+        assert!(s.set("low-res", "5").unwrap());
+        assert!(s.checked().is_err());
+
+        let b = 32usize;
+        let pixel = 13.4808f64;
+        let whole = Half::new(b, b as f64 / 2.0 - 2.0);
+        let low_pass = 7.5;
+        let base_sub = Sub::new(&whole, low_pass, 1.0);
+        for res_a in [400.0, 200.0, 100.0] {
+            let hp = (b as f64 * pixel / res_a).max(1.0);
+            let cut_sub = Sub::new(&whole, low_pass, hp);
+            let mut dropped = 0usize;
+            for (idx, &j) in base_sub.from.iter().enumerate() {
+                let [kx, ky] = base_sub.half.k[idx];
+                let k = ((kx * kx + ky * ky) as f64).sqrt();
+                let w_cut = cc::band_weight(k, low_pass, hp);
+                let found = cut_sub.from.iter().position(|&f| f == j);
+                if k < hp {
+                    assert_eq!(w_cut, 0.0, "res={res_a} k={k} should be zero");
+                    assert!(found.is_none(), "res={res_a} k={k} should be excluded from Sub");
+                    dropped += 1;
+                } else {
+                    assert_eq!(w_cut, base_sub.weight[idx], "res={res_a} k={k} weight changed above floor");
+                    let pos = found.expect("point above floor missing from Sub");
+                    assert_eq!(cut_sub.weight[pos], base_sub.weight[idx]);
+                }
+            }
+            assert!(dropped > 0, "floor {res_a} Å must drop at least one shell");
+            // Same invariant on the 3D Engine band.
+            let eng_base = Engine::new(b, low_pass, 1.0, 11.0);
+            let eng_cut = Engine::new(b, low_pass, hp, 11.0);
+            assert!(eng_cut.band.k.len() < eng_base.band.k.len());
+            for (k3, &w) in eng_cut.band.k.iter().zip(&eng_cut.band.weight) {
+                let r = ((k3[0] as f64).powi(2) + (k3[1] as f64).powi(2) + (k3[2] as f64).powi(2)).sqrt();
+                assert!(r >= hp, "3D band point below floor: r={r} < {hp}");
+                let pos = eng_base.band.k.iter().position(|x| x == k3).expect("missing in base");
+                assert_eq!(w, eng_base.band.weight[pos]);
+            }
+        }
     }
 }

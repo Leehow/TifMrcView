@@ -204,6 +204,7 @@ pub static PARAMS: &[Param] = &[
     Param { command: "sta", name: "align-seed", step: "sta", kind: Kind::Int, value: "N", unit: "", default: "1", min: Some(0.0), max: Some(1e9), audience: Agent, settings: true, effect: "Seed of what the alignment draws at random (how the grid of orientations is turned, which views are held out; without a start map, the first orientations). Two runs that differ only in this show what of a result is the search's own.", ..BASE },
     Param { command: "sta", name: "align-max-tilt", step: "sta", kind: Kind::Real, value: "°", unit: "°", default: "auto", auto: "all unexcluded views of the tilt series", min: Some(5.0), max: Some(90.0), audience: Agent, settings: true, effect: "Use only tilt views with |tilt| at most this many degrees for tilt-image alignment and averaging.", ..BASE },
     Param { command: "sta", name: "align-max-dose", step: "sta", kind: Kind::Real, value: "e/Å²", unit: "e/Å²", default: "auto", auto: "all unexcluded views of the tilt series", min: Some(5.0), max: Some(500.0), audience: Agent, settings: true, effect: "Use only tilt views with cumulative mid-exposure dose at most this many e/Å² (when dose is recorded) for tilt-image alignment and averaging.", ..BASE },
+    Param { command: "sta", name: "align-low-res", step: "sta", kind: Kind::Real, value: "Å", unit: "Å", default: "auto", auto: "full box (1 Fourier pixel, all non-DC shells)", min: Some(20.0), max: Some(5000.0), audience: Agent, settings: true, effect: "Lowest resolution (largest spatial period) kept in the tilt-image alignment band; coarser shells below this floor are excluded from scoring.", ..BASE },
     Param { command: "spa", name: "kind", step: "spa", kind: Kind::Int, value: "N[,M]", audience: Everyone, effect: "The particle kind the user chose.", ..BASE },
     Param { command: "spa", name: "symmetry", step: "spa", kind: Kind::Text, value: "C1|D7|…", default: "C1", audience: Everyone, effect: "Point-group symmetry imposed on the reconstruction.", ..BASE },
     Param { command: "spa", name: "pixel", step: "spa", kind: Kind::Real, value: "Å", unit: "Å", audience: Everyone, effect: "Pixel size of the raw data.", ..BASE },
@@ -296,6 +297,7 @@ pub static METRICS: &[Metric] = &[
     Metric { command: "sta", step: "sta", name: "orientationLambdaMax", unit: "[X,Y,Z]", meaning: "largest orientation-tensor eigenvalue per tomogram axis in the model frame" },
     Metric { command: "sta", step: "sta", name: "lopsidedPx", unit: "px", meaning: "distance of the reference weight from the centre of its box" },
     Metric { command: "sta", step: "sta", name: "viewsUsed", unit: "count", meaning: "tilt views used in alignment for the first tilt series" },
+    Metric { command: "sta", step: "sta", name: "lowResA", unit: "Å", meaning: "low-frequency floor of the alignment band (box width at the default 1 Fourier pixel floor)" },
     Metric { command: "sta", step: "sta", name: "warnings", unit: "list", meaning: "non-fatal internal-signal warnings raised on the round" },
 ];
 
@@ -465,7 +467,7 @@ mod tests {
     fn the_alignment_settings_listed_are_the_ones_taken() {
         let mut set = crate::sta::tilt_align::Settings::default();
         let listed: Vec<&Param> = PARAMS.iter().filter(|p| p.command == "sta" && p.name.starts_with("align-")).collect();
-        assert_eq!(listed.len(), 16);
+        assert_eq!(listed.len(), 17);
         for p in listed {
             assert!(p.audience == Agent, "{}", p.name);
             if p.default != "auto" {
