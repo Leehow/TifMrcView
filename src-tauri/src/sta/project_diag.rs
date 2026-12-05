@@ -24,6 +24,133 @@ use crate::sta::cc::Engine;
 use crate::sta::IDENTITY;
 use crate::sta::refine::Set;
 
+#[derive(Clone, Debug, serde::Deserialize)]
+struct DiagSourceSpec {
+    name: String,
+    tomo: String,
+    series: String,
+    #[serde(default)]
+    picks: Option<String>,
+    #[serde(default)]
+    star: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+struct PickRow {
+    source: usize,
+    src_idx: usize,
+    at: [f64; 3],
+    truth_at: [f64; 3],
+    truth_r: Mat,
+    has_truth: bool,
+    half: u8,
+}
+
+fn read_picks_csv(path: &str, source: usize, limit: Option<usize>) -> Vec<PickRow> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let header: Vec<String> = lines.next().expect("empty picks csv").split(',').map(|s| s.trim().to_string()).collect();
+    let col = |name: &str| header.iter().position(|c| c == name);
+    let ix = col("x_voxel").or_else(|| col("x")).expect("x_voxel/x column");
+    let iy = col("y_voxel").or_else(|| col("y")).expect("y_voxel/y column");
+    let iz = col("z_voxel").or_else(|| col("z")).expect("z_voxel/z column");
+    let isrc = col("src_idx");
+    let ihalf = col("half");
+    let irot = col("rot");
+    let itilt = col("tilt");
+    let ipsi = col("psi");
+    let mut out = vec![];
+    for (idx, line) in lines.enumerate() {
+        if limit.is_some_and(|lim| out.len() >= lim) {
+            break;
+        }
+        let cols: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        let at = [cols[ix].parse::<f64>().unwrap(), cols[iy].parse::<f64>().unwrap(), cols[iz].parse::<f64>().unwrap()];
+        let src_idx = isrc.and_then(|c| cols.get(c).and_then(|v| v.parse::<usize>().ok())).unwrap_or(idx);
+        let (truth_r, has_truth) = match (irot.and_then(|c| cols.get(c)), itilt.and_then(|c| cols.get(c)), ipsi.and_then(|c| cols.get(c))) {
+            (Some(a), Some(b), Some(g)) if !a.is_empty() && !b.is_empty() && !g.is_empty() => (euler(a.parse().unwrap(), b.parse().unwrap(), g.parse().unwrap()), true),
+            _ => (IDENTITY, false),
+        };
+        let half = ihalf
+            .and_then(|c| cols.get(c).and_then(|v| v.parse::<u8>().ok()))
+            .map(|h| h & 1)
+            .unwrap_or((out.len() % 2) as u8);
+        out.push(PickRow { source, src_idx, at, truth_at: at, truth_r, has_truth, half });
+    }
+    out
+}
+
+fn load_diag_sources(voxel: f64, centred: f64, global_limit: usize) -> (Vec<String>, Vec<Source>, Vec<PickRow>) {
+    if let Ok(manifest_path) = std::env::var("DIAG_SOURCES") {
+        let specs: Vec<DiagSourceSpec> = serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        assert!(!specs.is_empty(), "DIAG_SOURCES manifest is empty");
+        let mut names = vec![];
+        let mut sources = vec![];
+        let mut all_rows = vec![];
+        for (s_idx, sp) in specs.iter().enumerate() {
+            names.push(sp.name.clone());
+            sources.push(Source { path: sp.tomo.clone(), tilts: [-50.0, 50.0], look: None, series: Some(sp.series.clone()) });
+            let lim = sp.limit.map(|l| l.min(global_limit)).or_else(|| (global_limit != usize::MAX).then_some(global_limit));
+            if let Some(picks) = &sp.picks {
+                all_rows.extend(read_picks_csv(picks, s_idx, lim));
+            } else if let Some(star) = &sp.star {
+                let info = pipeline::open(&sp.tomo).unwrap();
+                let dims = [info.info().width, info.info().height, info.info().size_z];
+                let rows = read_star(star);
+                for (idx, r) in rows.iter().take(lim.unwrap_or(usize::MAX)).enumerate() {
+                    all_rows.push(PickRow {
+                        source: s_idx,
+                        src_idx: idx,
+                        at: position(r, centred, voxel, dims),
+                        truth_at: position(r, 1.0, voxel, dims),
+                        truth_r: euler(r.ang[0], r.ang[1], r.ang[2]),
+                        has_truth: true,
+                        half: r.half,
+                    });
+                }
+            } else {
+                panic!("DIAG_SOURCES entry {} must set either `picks` or `star`", sp.name);
+            }
+        }
+        return (names, sources, all_rows);
+    }
+    // Single-source (or comma-separated multi-source) env-var path.
+    let stars: Vec<String> = env("DIAG_STAR").split(',').map(|s| s.trim().to_string()).collect();
+    let tomos: Vec<String> = env("DIAG_TOMO").split(',').map(|s| s.trim().to_string()).collect();
+    let seriess: Vec<String> = env("DIAG_SERIES").split(',').map(|s| s.trim().to_string()).collect();
+    assert_eq!(stars.len(), tomos.len(), "DIAG_STAR and DIAG_TOMO length mismatch");
+    assert_eq!(stars.len(), seriess.len(), "DIAG_STAR and DIAG_SERIES length mismatch");
+    let mut names = vec![];
+    let mut sources = vec![];
+    let mut all_rows = vec![];
+    for s_idx in 0..stars.len() {
+        let name = Path::new(&tomos[s_idx]).file_stem().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| format!("src{s_idx}"));
+        names.push(name);
+        sources.push(Source { path: tomos[s_idx].clone(), tilts: [-50.0, 50.0], look: None, series: Some(seriess[s_idx].clone()) });
+        if stars[s_idx].ends_with(".csv") {
+            let lim = (global_limit != usize::MAX).then_some(global_limit);
+            all_rows.extend(read_picks_csv(&stars[s_idx], s_idx, lim));
+        } else {
+            let info = pipeline::open(&tomos[s_idx]).unwrap();
+            let dims = [info.info().width, info.info().height, info.info().size_z];
+            let rows = read_star(&stars[s_idx]);
+            for (idx, r) in rows.iter().take(global_limit).enumerate() {
+                all_rows.push(PickRow {
+                    source: s_idx,
+                    src_idx: idx,
+                    at: position(r, centred, voxel, dims),
+                    truth_at: position(r, 1.0, voxel, dims),
+                    truth_r: euler(r.ang[0], r.ang[1], r.ang[2]),
+                    has_truth: true,
+                    half: r.half,
+                });
+            }
+        }
+    }
+    (names, sources, all_rows)
+}
+
 struct Row {
     cen: [f64; 3],
     org: [f64; 3],
@@ -311,54 +438,104 @@ fn score_landscape_at_relion_poses() {
 fn tilt_align_from_picks() {
     use crate::sta::tilt_align::Round;
     let started = std::time::Instant::now();
-    let rows = read_star(&env("DIAG_STAR"));
     let out = env("DIAG_OUT");
     std::fs::create_dir_all(&out).unwrap();
     let limit: usize = std::env::var("DIAG_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
-    let rows: Vec<&Row> = rows.iter().take(limit).collect();
-    let (tomo, series) = (env("DIAG_TOMO"), env("DIAG_SERIES"));
-    let info = pipeline::open(&tomo).unwrap();
-    let dims = [info.info().width, info.info().height, info.info().size_z];
-    let voxel = 6.7404;
-    let sources = vec![Source { path: tomo.clone(), tilts: [-50.0, 50.0], look: None, series: Some(series) }];
+    let voxel: f64 = std::env::var("DIAG_VOXEL").ok().and_then(|s| s.parse().ok()).unwrap_or(6.7404);
     // DIAG_CENTRED: start at RELION's centres (to tell the search of orientations from that of places).
     let centred = if std::env::var("DIAG_CENTRED").is_ok() { 1.0 } else { 0.0 };
-    let mut cuts: Vec<Cut> = rows.iter().map(|r| Cut { source: 0, at: position(r, centred, voxel, dims), bin: 1, score: 0.0, strength: 0.0, darkest: 0.0, half: r.half, cube: vec![] }).collect();
-    // RELION's answer, for comparing only.
-    let mut truth: Vec<Mat> = rows.iter().map(|r| euler(r.ang[0], r.ang[1], r.ang[2])).collect();
-    let mut truth_at: Vec<[f64; 3]> = rows.iter().map(|r| position(r, 1.0, voxel, dims)).collect();
+    let (source_names, sources, pick_rows) = load_diag_sources(voxel, centred, limit);
+    let has_truth = !pick_rows.is_empty() && pick_rows.iter().all(|r| r.has_truth);
+    let mut cuts: Vec<Cut> = pick_rows
+        .iter()
+        .map(|r| Cut { source: r.source, at: r.at, bin: 1, score: 0.0, strength: 0.0, darkest: 0.0, half: r.half, cube: vec![] })
+        .collect();
+    // Balance halves independently inside each tomogram whenever using CSV picks,
+    // multiple sources without rlnRandomSubset, or DIAG_HALVES=parity.
+    if !has_truth || std::env::var("DIAG_HALVES").is_ok_and(|v| v == "parity") {
+        assign_halves(&mut cuts);
+    }
+    for s in 0..sources.len() {
+        let h0 = cuts.iter().filter(|c| c.source == s && c.half == 0).count();
+        let h1 = cuts.iter().filter(|c| c.source == s && c.half == 1).count();
+        eprintln!("DIAG source {s} ({}): {} particles (h0={h0}, h1={h1})", source_names[s], h0 + h1);
+    }
+    // RELION's answer (or planted truth), for comparing only.
+    let mut truth: Vec<Mat> = pick_rows.iter().map(|r| r.truth_r).collect();
+    let mut truth_at: Vec<[f64; 3]> = pick_rows.iter().map(|r| r.truth_at).collect();
     // DIAG_PLANT: a map (cubic, its own voxel) put into patches cut where there is no particle,
-    // at orientations drawn uniformly, DIAG_PLANT_AMP times the map's own values; the picks
-    // are off the planted centres as real picks are (deviation 10 Å in x and y, 35 Å in z).
+    // per tomogram, at orientations drawn uniformly; the picks are off the planted centres as
+    // real picks are (deviation 10 Å in x and y, 35 Å in z).
     // "RELION" in what is printed is then the planted truth.
     let planted = std::env::var("DIAG_PLANT").ok().map(|path| {
         let map = crate::sta::own_map::read(&path).unwrap();
         let amp: f64 = std::env::var("DIAG_PLANT_AMP").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0);
+        let amp_per_source: Option<Vec<f64>> = std::env::var("DIAG_PLANT_AMP_PER_SOURCE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.split(',').map(|v| v.trim().parse::<f64>().unwrap()).collect());
+        let min_real_a: f64 = std::env::var("DIAG_PLANT_MIN_REAL_A").ok().and_then(|s| s.parse().ok()).unwrap_or(300.0);
+        let min_self_a: f64 = std::env::var("DIAG_PLANT_MIN_SELF_A").ok().and_then(|s| s.parse().ok()).unwrap_or(260.0);
         let mut rng = crate::spa::Rng(std::env::var("DIAG_PLANT_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(7));
-        let real = truth_at.clone();
-        let (lo, hi): ([f64; 3], [f64; 3]) = (std::array::from_fn(|k| real.iter().map(|p| p[k]).fold(f64::MAX, f64::min)), std::array::from_fn(|k| real.iter().map(|p| p[k]).fold(f64::MIN, f64::max)));
-        let far = |p: &[f64; 3], q: &[f64; 3], d: f64| (0..3).map(|k| (p[k] - q[k]).powi(2)).sum::<f64>() > d * d;
-        let mut places: Vec<[f64; 3]> = vec![];
-        let mut tries = 0;
-        while places.len() < real.len() && tries < 2_000_000 {
-            tries += 1;
-            let p: [f64; 3] = std::array::from_fn(|k| lo[k] + (hi[k] - lo[k]) * rng.unit());
-            // 300 Å from every real particle, 260 Å from the other planted ones.
-            if real.iter().all(|q| far(&p, q, 300.0 / voxel)) && places.iter().all(|q| far(&p, q, 260.0 / voxel)) {
-                places.push(p);
+        let min_real_vx = min_real_a / voxel;
+        let min_self_vx = min_self_a / voxel;
+        let cell = min_real_vx.max(min_self_vx).max(1.0);
+        let key_of = |p: [f64; 3]| [(p[0] / cell).floor() as i64, (p[1] / cell).floor() as i64, (p[2] / cell).floor() as i64];
+        let mut total_planted = 0usize;
+        for s in 0..sources.len() {
+            let idxs: Vec<usize> = (0..cuts.len()).filter(|&i| cuts[i].source == s).collect();
+            if idxs.is_empty() {
+                continue;
             }
-        }
-        assert_eq!(places.len(), real.len(), "no room for the planted particles");
-        for (i, p) in places.iter().enumerate() {
-            truth[i] = crate::spa::refine::random_rotation(&mut rng);
-            truth_at[i] = *p;
-            cuts[i].at = [p[0] + 10.0 / voxel * rng.gauss(), p[1] + 10.0 / voxel * rng.gauss(), p[2] + 35.0 / voxel * rng.gauss()];
-            if centred == 1.0 {
-                cuts[i].at = *p;
+            let real: Vec<[f64; 3]> = idxs.iter().map(|&i| truth_at[i]).collect();
+            let lo: [f64; 3] = std::array::from_fn(|k| real.iter().map(|p| p[k]).fold(f64::MAX, f64::min));
+            let hi: [f64; 3] = std::array::from_fn(|k| real.iter().map(|p| p[k]).fold(f64::MIN, f64::max));
+            let mut real_grid: std::collections::HashMap<[i64; 3], Vec<[f64; 3]>> = Default::default();
+            for &p in &real {
+                real_grid.entry(key_of(p)).or_default().push(p);
             }
+            let mut self_grid: std::collections::HashMap<[i64; 3], Vec<[f64; 3]>> = Default::default();
+            let far_grid = |grid: &std::collections::HashMap<[i64; 3], Vec<[f64; 3]>>, p: [f64; 3], d: f64| -> bool {
+                let k = key_of(p);
+                let d2 = d * d;
+                for dz in -1..=1 {
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            if let Some(list) = grid.get(&[k[0] + dx, k[1] + dy, k[2] + dz]) {
+                                if list.iter().any(|q| (0..3).map(|a| (p[a] - q[a]).powi(2)).sum::<f64>() <= d2) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                true
+            };
+            let mut places: Vec<[f64; 3]> = vec![];
+            let mut tries = 0usize;
+            let max_tries = (idxs.len() * 4000).max(2_000_000);
+            while places.len() < idxs.len() && tries < max_tries {
+                tries += 1;
+                let p: [f64; 3] = std::array::from_fn(|k| lo[k] + (hi[k] - lo[k]) * rng.unit());
+                if far_grid(&real_grid, p, min_real_vx) && far_grid(&self_grid, p, min_self_vx) {
+                    self_grid.entry(key_of(p)).or_default().push(p);
+                    places.push(p);
+                }
+            }
+            assert_eq!(places.len(), idxs.len(), "source {s} ({}): only found room for {}/{} planted particles after {tries} draws (min_real={min_real_a} Å, min_self={min_self_a} Å)", source_names[s], places.len(), idxs.len());
+            for (&i, p) in idxs.iter().zip(&places) {
+                truth[i] = crate::spa::refine::random_rotation(&mut rng);
+                truth_at[i] = *p;
+                cuts[i].at = [p[0] + 10.0 / voxel * rng.gauss(), p[1] + 10.0 / voxel * rng.gauss(), p[2] + 35.0 / voxel * rng.gauss()];
+                if centred == 1.0 {
+                    cuts[i].at = *p;
+                }
+            }
+            total_planted += places.len();
+            eprintln!("DIAG planted {} particles in source {s} ({}) of {path} × {amp} ({tries} draws)", places.len(), source_names[s]);
         }
-        eprintln!("DIAG planted {} particles of {path} × {amp} where there are none ({tries} draws)", places.len());
-        (map, amp)
+        eprintln!("DIAG planted total {total_planted} particles across {} source(s)", sources.len());
+        (map, amp, amp_per_source)
     });
     let start_res: f64 = std::env::var("DIAG_START_RES").ok().and_then(|s| s.parse().ok()).unwrap_or(60.0);
     let mut start_n = BOX;
@@ -377,10 +554,10 @@ fn tilt_align_from_picks() {
             (fitted.cube, fitted.voxel_a, false)
         }
         Err(_) => {
-            let (vol, d, coarse, bin) = binned(&tomo, 3.0 * voxel).unwrap();
+            let (vol, d, coarse, bin) = binned(&sources[0].path, 3.0 * voxel).unwrap();
             let wedge = cc::wedge(BOX, -50.0, 50.0);
             let mut sum = crate::sta::average::Sum::new(BOX);
-            for c in &cuts {
+            for c in cuts.iter().filter(|c| c.source == 0) {
                 let q = c.at.map(|x| ((x - (bin as f64 - 1.0) / 2.0) / bin as f64).round().max(0.0) as usize);
                 if let Some(cube) = cube(&vol, d, q) {
                     sum.add(&cube, &wedge, &Pose { r: IDENTITY, t: [0.0; 3], score: 0.0 });
@@ -390,12 +567,16 @@ fn tilt_align_from_picks() {
             (sum.finish(), coarse, true)
         }
     };
-    let compare = |tag: &str, r: &[Mat], at: &[[f64; 3]]| {
-        let direct: Vec<f64> = r.iter().zip(&truth).map(|(a, b)| crate::spa::geom::distance(a, b)).collect();
+    let compare_slice = |tag: &str, idxs: &[usize], r: &[Mat], at: &[[f64; 3]], full_report: bool| {
+        if idxs.is_empty() {
+            return;
+        }
+        let direct: Vec<f64> = idxs.iter().map(|&i| crate::spa::geom::distance(&r[i], &truth[i])).collect();
         hist(&format!("{tag}: as they are"), &direct);
-        // R_relion = R_tmv·G for one G when the two references differ by a turn: the G
-        // (one of the particles' own) that most of the others agree with.
-        let rel: Vec<Mat> = r.iter().zip(&truth).map(|(a, b)| mul(&transpose(a), b)).collect();
+        if !full_report {
+            return;
+        }
+        let rel: Vec<Mat> = idxs.iter().map(|&i| mul(&transpose(&r[i]), &truth[i])).collect();
         let spread = |g: &Mat| -> Vec<f64> { rel.iter().map(|q| crate::spa::geom::distance(q, g)).collect() };
         let median = |mut v: Vec<f64>| {
             v.sort_by(f64::total_cmp);
@@ -403,47 +584,36 @@ fn tilt_align_from_picks() {
         };
         let best = rel.iter().step_by((rel.len() / 80).max(1)).min_by(|a, b| median(spread(a)).total_cmp(&median(spread(b)))).unwrap();
         hist(&format!("{tag}: up to one common turn"), &spread(best));
-        // The two references may have their centres apart by g (in the reference's frame):
-        // then the centres differ by R·g. g as the mean, and what is left.
-        let m = at.len() as f64;
-        let g: [f64; 3] = std::array::from_fn(|k| at.iter().zip(&truth_at).zip(&truth).map(|((a, b), r)| (0..3).map(|j| r[j][k] * (a[j] - b[j])).sum::<f64>()).sum::<f64>() / m);
-        let off: Vec<f64> = at.iter().zip(&truth_at).zip(&truth).map(|((a, b), r)| (0..3).map(|j| (a[j] - b[j] - (0..3).map(|k| r[j][k] * g[k]).sum::<f64>()).powi(2)).sum::<f64>().sqrt() * voxel).collect();
-        let raw: Vec<f64> = at.iter().zip(&truth_at).map(|(a, b)| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt() * voxel).collect();
+        let m = idxs.len() as f64;
+        let g: [f64; 3] = std::array::from_fn(|k| idxs.iter().map(|&i| (0..3).map(|j| truth[i][j][k] * (at[i][j] - truth_at[i][j])).sum::<f64>()).sum::<f64>() / m);
+        let off: Vec<f64> = idxs.iter().map(|&i| (0..3).map(|j| (at[i][j] - truth_at[i][j] - (0..3).map(|k| truth[i][j][k] * g[k]).sum::<f64>()).powi(2)).sum::<f64>().sqrt() * voxel).collect();
+        let raw: Vec<f64> = idxs.iter().map(|&i| (0..3).map(|k| (at[i][k] - truth_at[i][k]).powi(2)).sum::<f64>().sqrt() * voxel).collect();
         let axis = |k: usize| -> (f64, f64) {
-            let d: Vec<f64> = at.iter().zip(&truth_at).map(|(a, b)| (a[k] - b[k]) * voxel).collect();
+            let d: Vec<f64> = idxs.iter().map(|&i| (at[i][k] - truth_at[i][k]) * voxel).collect();
             (d.iter().sum::<f64>() / m, median(d.iter().map(|v| v.abs()).collect()))
         };
         let (x, y, z) = (axis(0), axis(1), axis(2));
         eprintln!("DIAG {tag}: centres less RELION's, Å, per axis mean (median of the size): x {:.1} ({:.1}), y {:.1} ({:.1}), z {:.1} ({:.1})", x.0, x.1, y.0, y.1, z.0, z.1);
-        eprintln!("DIAG {tag}: centres {:.1} Å from RELION's (median; {:.1} Å after taking off a common offset of the references of {:.1} Å; the picks: {:.1} Å)", median(raw), median(off), g.iter().map(|x| x * x).sum::<f64>().sqrt() * voxel, median(cuts.iter().zip(&truth_at).map(|(c, b)| (0..3).map(|k| (c.at[k] - b[k]).powi(2)).sum::<f64>().sqrt() * voxel).collect()));
+        eprintln!("DIAG {tag}: centres {:.1} Å from RELION's (median; {:.1} Å after taking off a common offset of the references of {:.1} Å; the picks: {:.1} Å)", median(raw), median(off), g.iter().map(|x| x * x).sum::<f64>().sqrt() * voxel, median(idxs.iter().map(|&i| (0..3).map(|k| (cuts[i].at[k] - truth_at[i][k]).powi(2)).sum::<f64>().sqrt() * voxel).collect()));
     };
-    let watch = |round: &Round| {
-        let r: Vec<Mat> = round.particles.iter().map(|p| p.r).collect();
-        let at: Vec<[f64; 3]> = round.particles.iter().map(|p| p.at).collect();
-        let m = round.metrics;
-        eprintln!(
-            "DIAG guard {}: lambda_max={:.3} (X={:.3}, Y={:.3}, Z={:.3}) scatter={:.2} lopsided={:.2} low_res={:.1} gain={:.2} views={} warnings={}",
-            m.round,
-            m.lambda_max,
-            m.orientation_lambda_max[0],
-            m.orientation_lambda_max[1],
-            m.orientation_lambda_max[2],
-            m.scatter,
-            m.lopsided_px,
-            m.low_res_a,
-            m.held_out_gain,
-            m.views_used,
-            if m.warnings.is_empty() { "none".to_string() } else { m.warnings.join(" | ") }
-        );
-        compare(&format!("{} [{:.0} s]", round.metrics.round, started.elapsed().as_secs_f64()), &r, &at);
+    let compare = |tag: &str, r: &[Mat], at: &[[f64; 3]]| {
+        let all_idx: Vec<usize> = (0..cuts.len()).collect();
+        compare_slice(tag, &all_idx, r, at, true);
+        if sources.len() > 1 {
+            for s in 0..sources.len() {
+                let s_idx: Vec<usize> = (0..cuts.len()).filter(|&i| cuts[i].source == s).collect();
+                compare_slice(&format!("{tag} [src{s} {} n={}]", source_names[s], s_idx.len()), &s_idx, r, at, false);
+            }
+        }
     };
-    let probe: Vec<crate::sta::tilt::Particle> = truth.iter().zip(&truth_at).map(|(r, at)| crate::sta::tilt::Particle { at: *at, r: *r, half: 0 }).collect();
+    let should_compare = has_truth || planted.is_some();
+    let rounds_log = std::sync::Mutex::new(Vec::<crate::sta::tilt_align::Metrics>::new());
     let mut settings = crate::sta::tilt_align::Settings { start_res_a: start_res, ..Default::default() };
     // DIAG_SEED: as `tmv sta --align-seed`; DIAG_ROUNDS: only so many rounds.
     if let Some(seed) = std::env::var("DIAG_SEED").ok().and_then(|s| s.parse().ok()) {
         settings.seed = seed;
     }
-    // DIAG_MAX_TILT / DIAG_MAX_DOSE: forward through the product Settings gating params.
+    // DIAG_MAX_TILT / DIAG_MAX_DOSE / DIAG_LOW_RES: forward through the product Settings gating params.
     if let Some(t) = std::env::var("DIAG_MAX_TILT").ok().and_then(|s| s.parse::<f64>().ok()) {
         settings.max_tilt_deg = Some(t);
     }
@@ -462,15 +632,65 @@ fn tilt_align_from_picks() {
         settings.global_rounds = rounds.max(1);
         settings.local_steps.clear();
     }
-    let ref_views = if std::env::var("DIAG_PLANT_RAW_AMP").is_ok_and(|v| v != "0" && !v.is_empty()) {
+    let watch = |round: &Round| {
+        let r: Vec<Mat> = round.particles.iter().map(|p| p.r).collect();
+        let at: Vec<[f64; 3]> = round.particles.iter().map(|p| p.at).collect();
+        let m = round.metrics;
+        eprintln!(
+            "DIAG guard {}: lambda_max={:.3} (X={:.3}, Y={:.3}, Z={:.3}) scatter={:.2} lopsided={:.2} low_res={:.1} gain={:.2} views={} warnings={}",
+            m.round,
+            m.lambda_max,
+            m.orientation_lambda_max[0],
+            m.orientation_lambda_max[1],
+            m.orientation_lambda_max[2],
+            m.scatter,
+            m.lopsided_px,
+            m.low_res_a,
+            m.held_out_gain,
+            m.views_used,
+            if m.warnings.is_empty() { "none".to_string() } else { m.warnings.join(" | ") }
+        );
+        {
+            let mut all = rounds_log.lock().unwrap();
+            all.push(m.clone());
+            let _ = std::fs::write(
+                Path::new(&out).join("align_rounds.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({ "settings": settings, "sourceNames": source_names, "rounds": *all })).unwrap_or_default(),
+            );
+        }
+        if should_compare {
+            compare(&format!("{} [{:.0} s]", round.metrics.round, started.elapsed().as_secs_f64()), &r, &at);
+        }
+    };
+    let probe: Vec<crate::sta::tilt::Particle> = truth.iter().zip(&truth_at).map(|(r, at)| crate::sta::tilt::Particle { at: *at, r: *r, half: 0 }).collect();
+    let ref_views_vec: Option<Vec<usize>> = if std::env::var("DIAG_PLANT_RAW_AMP").is_ok_and(|v| v != "0" && !v.is_empty()) {
         None
     } else {
-        let ds: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(&sources[0].series.as_ref().unwrap()).unwrap()).unwrap();
-        ds.alignment.as_ref().map(|a| a.views.iter().filter(|v| !v.excluded).count())
+        Some(
+            sources
+                .iter()
+                .map(|src| {
+                    let ds: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(src.series.as_ref().unwrap()).unwrap()).unwrap();
+                    ds.alignment.as_ref().map_or(0, |a| a.views.iter().filter(|v| !v.excluded).count())
+                })
+                .collect(),
+        )
     };
-    let plant = planted.as_ref().map(|(map, amp)| crate::sta::tilt_align::Plant { map: &map.v, n: map.n[0], voxel_a: map.voxel_a.unwrap(), amp: *amp, poses: &probe, ref_views });
-    let poses = tilt_aligned(&sources, &cuts, &start, start_n, start_voxel, de_novo, &settings, 260.0, &[IDENTITY], None, (std::env::var("DIAG_PROBE").is_ok() || plant.is_some()).then_some(&probe[..]), plant.as_ref(), Some(&watch), &|_, _, _| {}, &|_| {}).unwrap();
-    eprintln!("DIAG aligned in {:.0} s", started.elapsed().as_secs_f64());
+    let plant = planted.as_ref().map(|(map, amp, amp_per)| crate::sta::tilt_align::Plant {
+        map: &map.v,
+        n: map.n[0],
+        voxel_a: map.voxel_a.unwrap(),
+        amp: *amp,
+        poses: &probe,
+        ref_views: ref_views_vec.as_deref(),
+        amp_per_source: amp_per.as_deref(),
+    });
+    let (poses, outcome) = tilt_aligned(&sources, &cuts, &start, start_n, start_voxel, de_novo, &settings, 260.0, &[IDENTITY], None, ((std::env::var("DIAG_PROBE").is_ok() && has_truth) || plant.is_some()).then_some(&probe[..]), plant.as_ref(), Some(&watch), &|_, _, _| {}, &|_| {}).unwrap();
+    let _ = std::fs::write(
+        Path::new(&out).join("align_rounds.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({ "settings": settings, "sourceNames": source_names, "kept": outcome.kept, "rounds": outcome.rounds })).unwrap_or_default(),
+    );
+    eprintln!("DIAG aligned in {:.0} s (kept round {})", started.elapsed().as_secs_f64(), outcome.kept + 1);
     if plant.is_some() {
         // The planted particles are not in the views: there is no average to make of them.
         let found: Vec<Mat> = poses.iter().map(|p| p.r).collect();
@@ -478,18 +698,139 @@ fn tilt_align_from_picks() {
         compare("kept", &found, &at);
         return;
     }
-    let got = from_tilts(&sources, &cuts, &poses, 64, voxel, 260.0, &[], None, false, ViewGate::from_settings(&settings), &|_, _, _| {}).unwrap();
     let tag = if de_novo { "aligned_denovo" } else { "aligned_start" };
-    say_fsc(tag, &got.fsc, 64, voxel);
     let file = |s: &str| Path::new(&out).join(format!("{tag}_{s}")).to_string_lossy().into_owned();
+    let mut csv = String::from("x,y,z,rot,tilt,psi,score\n");
+    let mut pcsv = String::from("source,name,src_idx,x,y,z,rot,tilt,psi,score,half\n");
+    for ((c, p), row) in cuts.iter().zip(&poses).zip(&pick_rows) {
+        let a = crate::spa::geom::angles(&p.r);
+        let (x, y, z) = (c.at[0] + p.t[0], c.at[1] + p.t[1], c.at[2] + p.t[2]);
+        csv += &format!("{x:.2},{y:.2},{z:.2},{:.2},{:.2},{:.2},{:.2}\n", a[0], a[1], a[2], p.score);
+        pcsv += &format!("{},{},{},{x:.2},{y:.2},{z:.2},{:.2},{:.2},{:.2},{:.2},{}\n", c.source, source_names[c.source], row.src_idx, a[0], a[1], a[2], p.score, c.half & 1);
+    }
+    std::fs::write(file("poses.csv"), csv).unwrap();
+    std::fs::write(file("particles.csv"), pcsv).unwrap();
+    if std::env::var("DIAG_SKIP_AVG").is_ok_and(|v| v != "0" && !v.is_empty()) {
+        eprintln!("DIAG skipping final 64^3 average (DIAG_SKIP_AVG set); total {:.0} s", started.elapsed().as_secs_f64());
+        return;
+    }
+    let got = from_tilts(&sources, &cuts, &poses, 64, voxel, 260.0, &[], None, false, ViewGate::from_settings(&settings), &|_, _, _| {}).unwrap();
+    say_fsc(tag, &got.fsc, 64, voxel);
     output::write_mrc(&file("avg.mrc"), &got.map, [64, 64, 64], voxel, false).unwrap();
     output::write_mrc(&file("h1.mrc"), &got.halves[0], [64, 64, 64], voxel, false).unwrap();
     output::write_mrc(&file("h2.mrc"), &got.halves[1], [64, 64, 64], voxel, false).unwrap();
-    let mut csv = String::from("x,y,z,rot,tilt,psi,score\n");
-    for (c, p) in cuts.iter().zip(&poses) {
-        let a = crate::spa::geom::angles(&p.r);
-        csv += &format!("{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}\n", c.at[0] + p.t[0], c.at[1] + p.t[1], c.at[2] + p.t[2], a[0], a[1], a[2], p.score);
-    }
-    std::fs::write(file("poses.csv"), csv).unwrap();
     eprintln!("DIAG total {:.0} s", started.elapsed().as_secs_f64());
+}
+
+/// Multi-source subset averaging diagnostic: reads `DIAG_SOURCES` + `DIAG_PARTICLES`
+/// (`source,name,src_idx,x,y,z,rot,tilt,psi,score,half`) + `DIAG_BATCH`
+/// (`tag: ALL` | `tag: SOURCE=k` | `tag: i0,i1,...`), runs `from_tilts` at box `DIAG_N`
+/// (default 64) and writes `summary.json` + optional MRC maps.
+#[test]
+#[ignore]
+fn average_poses_subset() {
+    let started = std::time::Instant::now();
+    let out = env("DIAG_OUT");
+    std::fs::create_dir_all(&out).unwrap();
+    let n: usize = std::env::var("DIAG_N").ok().and_then(|s| s.parse().ok()).unwrap_or(64);
+    let voxel: f64 = std::env::var("DIAG_VOXEL").ok().and_then(|s| s.parse().ok()).unwrap_or(6.7404);
+    let write_mrc = std::env::var("DIAG_WRITE_MRC").is_ok_and(|v| v != "0" && !v.is_empty());
+    let gate = ViewGate {
+        max_tilt_deg: std::env::var("DIAG_MAX_TILT").ok().and_then(|s| s.parse().ok()),
+        max_dose_e_a2: std::env::var("DIAG_MAX_DOSE").ok().and_then(|s| s.parse().ok()),
+    };
+    let specs: Vec<DiagSourceSpec> = serde_json::from_str(&std::fs::read_to_string(&env("DIAG_SOURCES")).unwrap()).unwrap();
+    let sources: Vec<Source> = specs.iter().map(|sp| Source { path: sp.tomo.clone(), tilts: [-50.0, 50.0], look: None, series: Some(sp.series.clone()) }).collect();
+    let ptext = std::fs::read_to_string(&env("DIAG_PARTICLES")).unwrap();
+    let mut all_cuts = vec![];
+    let mut all_poses = vec![];
+    for line in ptext.lines().skip(1).filter(|l| !l.trim().is_empty()) {
+        let cols: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        assert!(cols.len() >= 11, "expected 11 cols in DIAG_PARTICLES, got {}", cols.len());
+        let source: usize = cols[0].parse().unwrap();
+        let x: f64 = cols[3].parse().unwrap();
+        let y: f64 = cols[4].parse().unwrap();
+        let z: f64 = cols[5].parse().unwrap();
+        let rot: f64 = cols[6].parse().unwrap();
+        let tilt: f64 = cols[7].parse().unwrap();
+        let psi: f64 = cols[8].parse().unwrap();
+        let score: f32 = cols[9].parse().unwrap();
+        let half: u8 = cols[10].parse().unwrap();
+        all_cuts.push(Cut { source, at: [x, y, z], bin: 1, score: 0.0, strength: 0.0, darkest: 0.0, half, cube: vec![] });
+        all_poses.push(Pose { r: euler(rot, tilt, psi), t: [0.0; 3], score });
+    }
+    let batches: Vec<(String, Vec<usize>)> = std::fs::read_to_string(&env("DIAG_BATCH"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .map(|l| {
+            let (tag, spec) = l.split_once(':').unwrap();
+            let spec = spec.trim();
+            let idx = if spec == "ALL" {
+                (0..all_cuts.len()).collect()
+            } else if let Some(rest) = spec.strip_prefix("SOURCE=") {
+                let s: usize = rest.trim().parse().unwrap();
+                (0..all_cuts.len()).filter(|&i| all_cuts[i].source == s).collect()
+            } else {
+                spec.split(',').filter(|s| !s.trim().is_empty()).map(|s| s.trim().parse::<usize>().unwrap()).collect()
+            };
+            (tag.trim().to_string(), idx)
+        })
+        .collect();
+    let mut summary = vec![];
+    for (tag, indices) in &batches {
+        let sub_cuts: Vec<Cut> = indices.iter().map(|&i| Cut { source: all_cuts[i].source, at: all_cuts[i].at, bin: 1, score: 0.0, strength: 0.0, darkest: 0.0, half: all_cuts[i].half, cube: vec![] }).collect();
+        let sub_poses: Vec<Pose> = indices.iter().map(|&i| all_poses[i]).collect();
+        let h0 = sub_cuts.iter().filter(|c| (c.half & 1) == 0).count();
+        let h1 = sub_cuts.len() - h0;
+        let got = from_tilts(&sources, &sub_cuts, &sub_poses, n, voxel, 260.0, &[], None, false, gate, &|_, _, _| {}).unwrap();
+        let s = resolution(&got.fsc);
+        let res_a = if s.limit > 0.0 { n as f64 * voxel / s.limit } else { 0.0 };
+        eprintln!("DIAG subset {tag}: n={} (h0={h0}, h1={h1})", indices.len());
+        say_fsc(tag, &got.fsc, n, voxel);
+        if write_mrc {
+            let shape = [n, n, n];
+            let f = |suf: &str| Path::new(&out).join(format!("{tag}_{suf}.mrc")).to_string_lossy().into_owned();
+            output::write_mrc(&f("avg"), &got.map, shape, voxel, false).unwrap();
+            output::write_mrc(&f("h1"), &got.halves[0], shape, voxel, false).unwrap();
+            output::write_mrc(&f("h2"), &got.halves[1], shape, voxel, false).unwrap();
+        }
+        summary.push(serde_json::json!({
+            "tag": tag,
+            "n": indices.len(),
+            "h0": h0,
+            "h1": h1,
+            "resolutionA": res_a,
+            "limitShell": s.limit,
+            "dip": s.dip,
+            "fsc": got.fsc,
+        }));
+    }
+    std::fs::write(Path::new(&out).join("summary.json"), serde_json::to_string_pretty(&summary).unwrap()).unwrap();
+    eprintln!("DIAG average_poses_subset total {:.0} s", started.elapsed().as_secs_f64());
+}
+
+#[test]
+fn multi_source_manifest_loads_and_balances_halves() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv0 = dir.path().join("s0.csv");
+    let csv1 = dir.path().join("s1.csv");
+    std::fs::write(&csv0, "x_voxel,y_voxel,z_voxel,src_idx\n10.0,20.0,30.0,0\n11.0,21.0,31.0,1\n12.0,22.0,32.0,2\n").unwrap();
+    std::fs::write(&csv1, "x_voxel,y_voxel,z_voxel,src_idx\n50.0,60.0,70.0,0\n51.0,61.0,71.0,1\n52.0,62.0,72.0,2\n53.0,63.0,73.0,3\n54.0,64.0,74.0,4\n").unwrap();
+    let r0 = read_picks_csv(&csv0.to_string_lossy(), 0, None);
+    let r1 = read_picks_csv(&csv1.to_string_lossy(), 1, Some(4));
+    assert_eq!(r0.len(), 3);
+    assert_eq!(r1.len(), 4);
+    assert_eq!(r0[0].at, [10.0, 20.0, 30.0]);
+    assert!(!r0[0].has_truth);
+    let mut cuts: Vec<Cut> = r0
+        .iter()
+        .chain(&r1)
+        .map(|r| Cut { source: r.source, at: r.at, bin: 1, score: 0.0, strength: 0.0, darkest: 0.0, half: 0, cube: vec![] })
+        .collect();
+    assign_halves(&mut cuts);
+    assert_eq!(cuts.iter().filter(|c| c.source == 0 && c.half == 0).count(), 2);
+    assert_eq!(cuts.iter().filter(|c| c.source == 0 && c.half == 1).count(), 1);
+    assert_eq!(cuts.iter().filter(|c| c.source == 1 && c.half == 0).count(), 2);
+    assert_eq!(cuts.iter().filter(|c| c.source == 1 && c.half == 1).count(), 2);
 }

@@ -34,7 +34,7 @@ use anyhow::{bail, Context, Result};
 
 use super::check_cancel;
 use super::project::{binned, chance, cube, cube_fits, nearest_bin, pixel_of, rescale_cube, Found, FEWEST_CIRCLED, Place, Source, BOX, ELONGATION, MOST};
-use super::search::{allowed_but, beyond_chance, cutoff, peaks, Peak};
+use super::search::{allowed_but, beyond_chance, cutoff, peaks, peaks_with_total, Peak};
 use super::refine::Progress;
 use crate::spa::geom::{distance, grid, transpose, Mat};
 
@@ -434,6 +434,7 @@ struct Pass {
     /// The examples as places, and everything found, the examples first.
     own: Vec<Seen>,
     all: Vec<Seen>,
+    truncations: Vec<super::project::Truncation>,
 }
 
 impl Pass {
@@ -489,6 +490,7 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
     let mut searched: Vec<f64> = vec![];
     // Per place seen, the turn at which each example's picture fits there.
     let mut fits: Vec<Vec<u32>> = vec![];
+    let mut truncations: Vec<super::project::Truncation> = vec![];
     for (i, s) in sources.iter().enumerate() {
         for (z, size) in sizes_a.iter().enumerate() {
             check_cancel()?;
@@ -560,7 +562,9 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
             for (e, found) in founds.iter().enumerate() {
                 // Things stand as close to each other as their circles allow,
                 // however wide the picture searched for is.
-                for p in peaks(found, 1.8 * radius / by, MOST) {
+                let (got_peaks, total_peaks) = peaks_with_total(found, 1.8 * radius / by, MOST);
+                super::project::record_truncation(&mut truncations, total_peaks, got_peaks.len(), format!("circled:source_{i}:example_{e}:MOST"));
+                for p in got_peaks {
                     seen.push(Seen { source: i, at: g.to_raw(p.pos.map(|x| x as f64)), radius: radius * to_raw / by, score: p.score, turn: p.turn, like: e, size: z, key: fits.len() });
                     fits.push(founds.iter().map(|f| stands(f, p.pos)).collect());
                 }
@@ -599,7 +603,7 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
         .map(|(e, x)| Seen { source: x.source, at: x.at, radius: x.radius / by, score: f32::MAX, turn: cross[first][e].map_or(upright, |c| c.1), like: e, size: size_of[e], key: usize::MAX })
         .collect();
     let all = apart(own.clone(), seen);
-    Ok(Pass { pictures, diameters, sizes_a, cross, first, by_others, alike, by_chance, searched, own, all })
+    Ok(Pass { pictures, diameters, sizes_a, cross, first, by_others, alike, by_chance, searched, own, all, truncations })
 }
 
 /// Everything in `sources` that looks like one of `examples`.
@@ -666,7 +670,7 @@ fn find_at(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example],
             }
         }
     }
-    let Pass { pictures, diameters, sizes_a: sizes_searched, cross, first, by_others, alike, mut by_chance, searched, own, mut all } = pass;
+    let Pass { pictures, diameters, sizes_a: sizes_searched, cross, first, by_others, alike, mut by_chance, searched, own, mut all, truncations } = pass;
     let frames: Vec<Mat> = vec![super::IDENTITY; k];
     // What the examples have that the best of the rest have not, when they
     // have it (`contrast`): searched for once more, in place of the above.
@@ -702,6 +706,7 @@ fn find_at(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example],
         alike,
         wide,
         drawn_a,
+        truncations,
     };
     Ok(Circled { found, template, diameter_a, mine, first, by_others, told, wide })
 }
@@ -771,7 +776,7 @@ pub fn given(sources: &[Source], examples: &[Example]) -> Result<Circled> {
     if places.len() < FEWEST_CIRCLED {
         bail!("only {} of the circled things are far enough from the edge of the tomogram, too few (at least {FEWEST_CIRCLED} needed)", places.len());
     }
-    let found = Found { places, limit: Some(1.0), noise: None, voxel_a, searched: "raw".to_string(), search_voxel_a: None, frames: vec![super::IDENTITY], sizes_a, alike: None, wide: 1.0, drawn_a: vec![] };
+    let found = Found { places, limit: Some(1.0), noise: None, voxel_a, searched: "raw".to_string(), search_voxel_a: None, frames: vec![super::IDENTITY], sizes_a, alike: None, wide: 1.0, drawn_a: vec![], truncations: vec![] };
     Ok(Circled { found, template, diameter_a, mine, first: 0, by_others: vec![None; k], told: None, wide: 1.0 })
 }
 
@@ -837,7 +842,7 @@ fn tightened(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example
         // Measured in their average once they are aligned: as they lie, the
         // average is as wide as the thing at its widest, and blurred.
         let count = places.len();
-        let probe = Found { places, limit: None, noise: None, voxel_a, searched: "raw".to_string(), search_voxel_a: None, frames: vec![super::IDENTITY], sizes_a: vec![*size], alike: None, wide: 1.0, drawn_a: vec![] };
+        let probe = Found { places, limit: None, noise: None, voxel_a, searched: "raw".to_string(), search_voxel_a: None, frames: vec![super::IDENTITY], sizes_a: vec![*size], alike: None, wide: 1.0, drawn_a: vec![], truncations: vec![] };
         let Some((across, blobs, elongation)) = super::project::probed(dev, sources, &probe, *size, &|_, a, b| progress(&stage, a, b))? else { continue };
         let measured = across * voxel_a;
         eprintln!("sta: circled at {size:.0} Å; the body in the aligned average of the best {count} is {measured:.0} Å across (pieces {blobs}, elongation {elongation:.2})");
@@ -879,6 +884,9 @@ fn told(
     progress: Progress,
 ) -> Result<Option<(Vec<Seen>, Vec<(f32, f64)>, Vec<(f64, f64)>)>> {
     use super::cc::rotate;
+    if rest.len() > ALIKE_MOST {
+        eprintln!("sta: warning: truncated look-alike candidates from {} to {} at circled:told:ALIKE_MOST", rest.len(), ALIKE_MOST);
+    }
     let rest = &rest[..rest.len().min(ALIKE_MOST)];
     if k < 2 || rest.len() < super::contrast::FEWEST {
         return Ok(None);
@@ -931,7 +939,11 @@ fn told(
             let stage = format!("searching again by what is unique to the examples {}/{}", done + 1, total);
             let found = super::search_gpu::search(dev, &g.v, g.dims, &template, N, radius, s.tilts, turns, Some(&g.mask), &|a, b| progress(&stage, a, b))?;
             done += 1;
-            for p in peaks(&found, 1.8 * radius, MOST) {
+            let (got_peaks, total_peaks) = peaks_with_total(&found, 1.8 * radius, MOST);
+            if total_peaks > got_peaks.len() {
+                eprintln!("sta: warning: truncated particles from {total_peaks} to {} at circled:told:source_{i}:MOST", got_peaks.len());
+            }
+            for p in got_peaks {
                 seen.push(Seen { source: i, at: g.to_raw(p.pos.map(|x| x as f64)), radius: radius * to_raw, score: p.score, turn: p.turn, like: first, size: z, key: usize::MAX });
             }
             drop(found);

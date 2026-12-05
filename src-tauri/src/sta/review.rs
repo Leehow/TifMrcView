@@ -231,14 +231,20 @@ impl State {
         self.found.places.len()
     }
 
+    /// What the program would keep, capped at `limit`.
+    pub fn suggest_up_to(&self, limit: usize) -> usize {
+        let cap = limit.max(1);
+        let n = match self.found.limit {
+            Some(_) => self.found.sure_up_to(cap),
+            None => UNSURE_KEEP,
+        };
+        n.clamp(1, cap).min(self.total())
+    }
+
     /// What the program would keep: the places above the limit; when there is
     /// none (the scores do not part), the best `UNSURE_KEEP`.
     pub fn suggest(&self) -> usize {
-        let n = match self.found.limit {
-            Some(_) => self.found.sure(),
-            None => UNSURE_KEEP,
-        };
-        n.clamp(1, MOST_KEPT).min(self.total())
+        self.suggest_up_to(MOST_KEPT)
     }
 
     /// What a place is. `taught`: the lists of "find again" count; `filtered`:
@@ -294,10 +300,22 @@ impl State {
     }
 
     pub fn kept_up_to(&self, limit: usize) -> Vec<usize> {
+        self.kept_up_to_tracked(limit).0
+    }
+
+    pub fn kept_up_to_tracked(&self, limit: usize) -> (Vec<usize>, Option<sp::Truncation>) {
         let l = self.lists();
         let mut out: Vec<usize> = (0..self.total()).filter(|i| Self::counts(self.state_with(&l, *i, true, self.edits.on_shapes))).collect();
-        out.truncate(limit.max(1));
-        out
+        let cap = limit.max(1);
+        let before = out.len();
+        let mut trunc = None;
+        if before > cap {
+            out.truncate(cap);
+            let mut log = vec![];
+            sp::record_truncation(&mut log, before, out.len(), "review:max_particles");
+            trunc = log.into_iter().next();
+        }
+        (out, trunc)
     }
 
     /// (removed, added) that count: those the slider has not made meaningless.
@@ -572,7 +590,11 @@ fn scores_of(found: &Found) -> Vec<f32> {
 /// in the open file's voxels.
 pub fn review_value(s: &State, dir: &Path, open: &str) -> Value {
     let limit = super::options::load(dir).max_particles;
-    let kept = s.kept_up_to(limit);
+    let (kept, trunc) = s.kept_up_to_tracked(limit);
+    let mut truncations = s.found.truncations.clone();
+    if let Some(t) = trunc {
+        truncations.push(t);
+    }
     let per: Vec<Value> = s
         .inputs
         .iter()
@@ -615,8 +637,8 @@ pub fn review_value(s: &State, dir: &Path, open: &str) -> Value {
         // was written: `found.json` is rewritten by every edit.
         circled_v["sig"] = json!(millis(&dir.join("card.mrc")));
     }
-    json!({
-        "total": s.total(), "keep": s.edits.keep, "kept": kept.len(), "sure": s.suggest(), "unsure": s.unsure,
+    let mut out_v = json!({
+        "total": s.total(), "keep": s.edits.keep, "kept": kept.len(), "sure": s.suggest_up_to(limit), "unsure": s.unsure,
         "limit": s.found.limit, "removed": removed, "added": added, "perTomogram": per,
         "scores": scores_of(&s.found), "etaSeconds": State::eta(kept.len()).round(),
         "places": places, "radius": radius, "open": opened, "route": s.route, "card": card_json(&s.card),
@@ -625,7 +647,11 @@ pub fn review_value(s: &State, dir: &Path, open: &str) -> Value {
         "onShapes": on_shapes_value(s),
         "again": { "out": again_out, "in": again_in, "ran": s.edits.again },
         "circled": circled_v, "fewest": s.found.fewest(),
-    })
+    });
+    if !truncations.is_empty() {
+        out_v["truncations"] = json!(truncations);
+    }
+    out_v
 }
 
 /// `circled` of the review, for the route of circled examples (null on the
@@ -1018,13 +1044,24 @@ pub fn tile(dir: &Path, i: usize) -> Result<Vec<u8>> {
 pub fn average_found(dir: &Path, device: Device, emit: Emit, b64: &(dyn Fn(&[u8]) -> String + Sync)) -> Result<Value> {
     let s = load(dir).context("no found result here yet")?;
     let limit = super::options::load(dir).max_particles;
-    let places = kept_places_up_to(&s, limit)?;
+    let (kept_idx, review_trunc) = s.kept_up_to_tracked(limit);
+    if let Some(why) = s.stale() {
+        bail!(why);
+    }
+    if kept_idx.len() < s.found.fewest() {
+        bail!("only {} kept, at least {} needed", kept_idx.len(), s.found.fewest());
+    }
+    let places: Vec<Place> = kept_idx.into_iter().map(|i| s.found.places[i]).collect();
     let (removed, added) = s.changes();
     events(emit, b64, |progress, live, note| {
         let sources: Vec<sp::Source> = s.inputs.iter().map(|i| resolve_tomogram(i, note).source()).collect();
         let (dev, _) = device()?;
         let (cube, _) = sp::read_card(&s.template)?;
-        let report = crate::ctf_gpu::guarded(|| sp::run_places(dev, &sources, &cube, s.diameter_a, &s.found, &places, sp::Pass::Fine, &dir.to_string_lossy(), progress, live))??;
+        let mut found_for_run = s.found.clone();
+        if let Some(t) = review_trunc.clone() {
+            found_for_run.truncations.push(t);
+        }
+        let report = crate::ctf_gpu::guarded(|| sp::run_places(dev, &sources, &cube, s.diameter_a, &found_for_run, &places, sp::Pass::Fine, &dir.to_string_lossy(), progress, live))??;
         let (again_out, again_in) = s.again_counts();
         let counts = json!({ "found": s.total(), "kept": places.len(), "removed": removed, "added": added, "onShapes": s.filter.is_some() && s.edits.on_shapes, "againOut": again_out, "againIn": again_in });
         let mut used = match s.route.kind.as_str() {
@@ -1913,5 +1950,22 @@ mod tests {
         let b64 = |b: &[u8]| format!("{}", b.len());
         assert!(result_pick(&root, None, &b64).unwrap().is_none());
         assert!(own_saved(&root.to_string_lossy(), &b64).is_none());
+    }
+
+    #[test]
+    fn review_reports_truncation_when_kept_exceeds_max_particles() {
+        let dir = std::env::temp_dir().join(format!("tmv_review_trunc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = state(Some(0.705));
+        s.edits.keep = 40;
+        super::super::options::save(&dir, &super::super::options::Options { max_particles: 25, ..Default::default() }).unwrap();
+        let v = review_value(&s, &dir, "/t/b.mrc");
+        assert_eq!(v["kept"].as_u64(), Some(25));
+        let tr = v["truncations"].as_array().expect("truncations recorded");
+        assert_eq!(tr.len(), 1);
+        assert_eq!(tr[0]["before"].as_u64(), Some(40));
+        assert_eq!(tr[0]["after"].as_u64(), Some(25));
+        assert_eq!(tr[0]["where"].as_str(), Some("review:max_particles"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

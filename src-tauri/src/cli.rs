@@ -1374,6 +1374,14 @@ fn sta(o: &Opts) -> Result<Value> {
         opts.start_map = Some(path.to_string_lossy().into_owned());
         crate::sta::options::save(&out, &opts)?;
     }
+    // `--max-particles N`: maximum particles kept for alignment/averaging
+    // (CLI/MCP-only agent setting; default 3000, range 20..50000).
+    if let Some(mp) = o.get("max-particles") {
+        let n: usize = mp.parse().with_context(|| format!("--max-particles: `{mp}` is not a whole number"))?;
+        let mut opts = crate::sta::options::load(&out);
+        opts.max_particles = n;
+        crate::sta::options::save(&out, &opts)?;
+    }
     // `--align-<name> V`: the settings of the alignment on the tilt images
     // (`tmv params sta`; for agents), kept the same way.
     const ALIGN: [&str; 17] = ["align-mask", "align-shift-sigma", "align-global-step", "align-local-steps", "align-global-rounds", "align-start-res", "align-model-res", "align-extra-shells", "align-top", "align-mass", "align-keep", "align-patience", "align-held-out", "align-seed", "align-max-tilt", "align-max-dose", "align-low-res"];
@@ -2107,6 +2115,8 @@ mod tests {
             views_refined: None,
             align_views: None,
             align_low_res_a: None,
+            align_per_tomogram: None,
+            truncations: vec![],
             pattern: None,
             map: Some("o/average.mrc".into()),
             halves: None,

@@ -334,10 +334,13 @@ pub struct Plant<'a> {
     pub voxel_a: f64,
     pub amp: f64,
     pub poses: &'a [Particle],
-    /// Total unexcluded views in the tilt series that `amp` was calibrated on;
-    /// when fewer views are kept (e.g. via tilt/dose gating), `amp` is scaled
-    /// by √(ref_views / kept_views) so total planted signal energy is matched.
-    pub ref_views: Option<usize>,
+    /// Total unexcluded views per source in the tilt series that `amp` was
+    /// calibrated on; when fewer views are kept (e.g. via tilt/dose gating),
+    /// source `s`'s amplitude is scaled by √(ref_views[s] / kept_views[s]) so
+    /// total planted signal energy is matched per tomogram.
+    pub ref_views: Option<&'a [usize]>,
+    /// Optional per-source amplitude override (falls back to `amp` when None).
+    pub amp_per_source: Option<&'a [f64]>,
 }
 
 /// Adds the planted particles to the patches cut at `at`.
@@ -348,22 +351,28 @@ fn plant(stacks: &mut [Stack], groups: &[Group], source_of: &[usize], whole: &Ha
     let ball = cc::ball(b, radius, 3.0);
     let masked: Vec<f32> = map.iter().zip(&ball).map(|(a, m)| a * m).collect();
     let proj = Projector::new(&masked, b, pad_for(b));
+    let base_amp_of: Vec<f64> = (0..groups.len())
+        .map(|s| p.amp_per_source.and_then(|a| a.get(s).copied()).unwrap_or(p.amp))
+        .collect();
     let scale_of: Vec<f64> = groups
         .iter()
-        .map(|gr| match p.ref_views {
+        .enumerate()
+        .map(|(s, gr)| match p.ref_views.and_then(|rv| rv.get(s).copied().or_else(|| rv.first().copied())) {
             Some(total) if total > gr.frames.len() && !gr.frames.is_empty() => (total as f64 / gr.frames.len() as f64).sqrt(),
             _ => 1.0,
         })
         .collect();
     for (s, &sc) in scale_of.iter().enumerate() {
-        if sc > 1.0001 {
-            eprintln!("DIAG plant: source {s} has {}/{} views; scaling amp {:.2} × {:.3} = {:.2} to match total signal", groups[s].frames.len(), p.ref_views.unwrap(), p.amp, sc, p.amp * sc);
+        let base_a = base_amp_of[s];
+        let rv = p.ref_views.and_then(|v| v.get(s).copied().or_else(|| v.first().copied()));
+        if sc > 1.0001 || (base_a - p.amp).abs() > 1e-6 {
+            eprintln!("DIAG plant: source {s} has {}/{} views; amp {:.3} × {:.3} = {:.3} (per-tomo matched signal)", groups[s].frames.len(), rv.unwrap_or(groups[s].frames.len()), base_a, sc, base_a * sc);
         }
     }
     stacks.par_iter_mut().enumerate().for_each(|(i, st)| {
         let s = source_of[i];
         let gr = &groups[s];
-        let amp = (p.amp * scale_of[s]) as f32;
+        let amp = (base_amp_of[s] * scale_of[s]) as f32;
         let pose = &p.poses[i];
         let t: [f64; 3] = std::array::from_fn(|a| (pose.at[a] - at[i][a]) * gr.g);
         let mut slice = vec![0f32; 2 * k];
@@ -383,6 +392,32 @@ fn plant(stacks: &mut [Stack], groups: &[Group], source_of: &[usize], whole: &Ha
             }
         }
     });
+}
+
+/// Per-tomogram telemetry recorded on every round of `align`.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceMetrics {
+    pub source: usize,
+    pub count: usize,
+    pub views_used: usize,
+    pub held_out_gain: f64,
+    pub held_out_fit: f64,
+    pub scatter: f64,
+    pub orientation_lambda_max: [f64; 3],
+    pub lambda_max: f64,
+    pub view_scale: Vec<f64>,
+}
+
+/// Balances half-set labels (`0` / `1`) independently inside each tomogram so
+/// every source splits evenly across halves even when counts are odd or sorted.
+pub fn balance_halves_per_source(source_of: &[usize], particles: &mut [Particle]) {
+    let mut seen: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (&src, p) in source_of.iter().zip(particles.iter_mut()) {
+        let k = seen.entry(src).or_insert(0);
+        p.half = *k % 2;
+        *k += 1;
+    }
 }
 
 /// What a round found, for whoever follows the run (`tmv jobs`, an agent).
@@ -438,6 +473,10 @@ pub struct Metrics {
     pub noise: Vec<f64>,
     pub particles: usize,
     pub seconds: Seconds,
+    /// Per-tomogram telemetry (count, views, per-view scale, held-out gain/fit,
+    /// scatter, orientation tensor lambda_max).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_tomogram: Vec<SourceMetrics>,
     /// Non-fatal internal-signal warnings raised on this round.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -1782,8 +1821,32 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
     }
     let sigma = (set.shift_sigma_a.unwrap_or(SHIFT_SIGMA * params.diameter_a) / pixel).max(SIGMA_LEAST);
     let sym: &[Mat] = if sym.is_empty() { &[IDENTITY] } else { sym };
-    let mut seen = [0usize; 2];
-    let set_of: Vec<usize> = particles.iter().map(|p| { seen[p.half] += 1; p.half * FOLDS + (seen[p.half] - 1) % FOLDS }).collect();
+    // Check per-source half-set balance and assign the `FOLDS` folds within
+    // each half balanced per source so every tomogram contributes evenly to
+    // every fold-out reference.
+    let mut per_src_halves = vec![[0usize; 2]; input.sources.max(1)];
+    for (i, p) in particles.iter().enumerate() {
+        per_src_halves[input.source_of[i]][p.half & 1] += 1;
+    }
+    for (s, [h0, h1]) in per_src_halves.iter().enumerate() {
+        let tot = h0 + h1;
+        if tot >= 4 && h0.abs_diff(*h1) > 1 {
+            eprintln!("sta: warning: source {s} has imbalanced half-sets ({h0} vs {h1})");
+        }
+    }
+    let mut seen = vec![[0usize; 2]; input.sources.max(1)];
+    let set_of: Vec<usize> = particles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let s = input.source_of[i];
+            let h = p.half & 1;
+            let k = &mut seen[s][h];
+            let fold = *k % FOLDS;
+            *k += 1;
+            h * FOLDS + fold
+        })
+        .collect();
     let mut rng = Rng(params.seed);
     let top = b as f64 / 2.0 - 3.0;
     let shell_of = |res_a: f64| (b as f64 * pixel / res_a).clamp(2.0, top);
@@ -1891,6 +1954,39 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         }
         let view_scale = job.groups.iter().find(|g| !g.scale.is_empty()).map_or(vec![], |g| g.scale.clone());
         let views_used = view_scale.len();
+        let per_tomogram: Vec<SourceMetrics> = job
+            .groups
+            .iter()
+            .enumerate()
+            .map(|(s, gr)| {
+                let idxs: Vec<usize> = (0..m).filter(|&i| job.source_of[i] == s).collect();
+                let count_s = idxs.len();
+                let (cs, ns) = found.views.get(s).map_or((0.0, 0.0), |vs| vs.iter().fold((0.0, 0.0), |a, &(cv, nv)| (a.0 + cv, a.1 + nv)));
+                let gain_s = if ns <= 0.0 || count_s == 0 {
+                    f64::NAN
+                } else if free {
+                    cs * cs.abs() / ns / count_s as f64
+                } else {
+                    (2.0 * cs - ns) / count_s as f64
+                };
+                let fit_s = if ns > 0.0 { cs / ns } else { f64::NAN };
+                let scatter_s = median(idxs.iter().map(|&i| state[i].scatter).collect());
+                let now_s: Vec<Option<(Mat, [f64; 3])>> = idxs.iter().map(|&i| now[i]).collect();
+                let ol_s = self::orientation_lambda_max(&now_s);
+                let lmax_s = ol_s.iter().copied().fold(0.0, f64::max);
+                SourceMetrics {
+                    source: s,
+                    count: count_s,
+                    views_used: gr.scale.len(),
+                    held_out_gain: gain_s,
+                    held_out_fit: fit_s,
+                    scatter: scatter_s,
+                    orientation_lambda_max: ol_s,
+                    lambda_max: lmax_s,
+                    view_scale: gr.scale.clone(),
+                }
+            })
+            .collect();
         let mut m = Metrics {
             round: label.to_string(),
             fsc: fsc.to_vec(),
@@ -1915,6 +2011,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             noise: job.groups.iter().find(|g| !g.noise.is_empty()).map_or(vec![], |g| g.noise.clone()),
             particles: particles_n,
             seconds,
+            per_tomogram,
             warnings,
             summary: String::new(),
         };
@@ -1950,6 +2047,17 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             fsc.iter().map(|f| format!("{f:.3}")).collect::<Vec<_>>().join(" "),
             m.view_scale.iter().map(|f| format!("{f:.2}")).collect::<Vec<_>>().join(" ")
         );
+        if !m.per_tomogram.is_empty() {
+            let parts: Vec<String> = m
+                .per_tomogram
+                .iter()
+                .map(|t| {
+                    let s_mean = if t.view_scale.is_empty() { 0.0 } else { t.view_scale.iter().sum::<f64>() / t.view_scale.len() as f64 };
+                    format!("src{}(n={},v={}): gain={:.2} c/n={:.2} scat={:.2} λ={:.3} scale={:.2}", t.source, t.count, t.views_used, t.held_out_gain, t.held_out_fit, t.scatter, t.lambda_max, s_mean)
+                })
+                .collect();
+            eprintln!("sta: per-tomogram {}: {}", m.round, parts.join(" | "));
+        }
         for w in &m.warnings {
             eprintln!("sta: warning: {w}");
         }
@@ -2591,5 +2699,60 @@ mod tests {
                 assert_eq!(w, eng_base.band.weight[pos]);
             }
         }
+    }
+
+    /// Multi-tomogram `align` records per-tomogram `SourceMetrics` on every
+    /// round, balances halves independently within each source, and its
+    /// fixed-scale per-source `held_out_gain` aggregates identically to the
+    /// pooled `held_out_gain`.
+    #[test]
+    fn multi_source_per_tomogram_metrics_and_balanced_halves() {
+        let truth_a = particles(8);
+        let truth_b = particles(7);
+        let thetas: Vec<f64> = (-30..=30).step_by(10).map(|t| t as f64).collect();
+        let ref_vol = phantom();
+        let mut parts: Vec<Particle> = truth_a
+            .iter()
+            .chain(&truth_b)
+            .map(|p| Particle { at: p.at, r: IDENTITY, half: 0 })
+            .collect();
+        let source_of: Vec<usize> = std::iter::repeat_n(0usize, truth_a.len()).chain(std::iter::repeat_n(1usize, truth_b.len())).collect();
+        balance_halves_per_source(&source_of, &mut parts);
+        let h0_a = parts[..8].iter().filter(|p| p.half == 0).count();
+        let h1_a = parts[..8].iter().filter(|p| p.half == 1).count();
+        let h0_b = parts[8..].iter().filter(|p| p.half == 0).count();
+        let h1_b = parts[8..].iter().filter(|p| p.half == 1).count();
+        assert_eq!((h0_a, h1_a), (4, 4));
+        assert_eq!((h0_b, h1_b), (4, 3));
+
+        let open = |s: usize| -> Result<Series> {
+            if s == 0 {
+                Ok(series(&truth_a, &thetas, None))
+            } else {
+                Ok(series(&truth_b, &thetas, None))
+            }
+        };
+        let input = Input { b: N, sources: 2, source_of: &source_of, open: &open };
+        let set = Settings { global_rounds: 2, local_steps: vec![], global_step: 30.0, start_res_a: 40.0, patience: 2, ..Default::default() };
+        let out = align(&input, &mut parts, &ref_vol, &[IDENTITY], &Params { diameter_a: 18.0, settings: &set, de_novo: false, oriented: false, seed: 3, probe: None, watch: None, plant: None }, &|_, _, _| {}, &|_| {}).unwrap();
+        assert_eq!(out.rounds.len(), 2);
+        for (ri, r) in out.rounds.iter().enumerate() {
+            assert_eq!(r.per_tomogram.len(), 2, "round {ri} missing per_tomogram entries");
+            assert_eq!(r.per_tomogram[0].source, 0);
+            assert_eq!(r.per_tomogram[0].count, 8);
+            assert_eq!(r.per_tomogram[1].source, 1);
+            assert_eq!(r.per_tomogram[1].count, 7);
+            for t in &r.per_tomogram {
+                assert_eq!(t.views_used, thetas.len());
+                assert_eq!(t.view_scale.len(), thetas.len());
+                assert!(t.held_out_gain.is_finite(), "src {} gain NaN", t.source);
+                assert!(t.scatter > 0.0 && t.scatter.is_finite());
+                assert!(t.lambda_max >= 0.33 && t.lambda_max <= 1.0 + 1e-6);
+            }
+        }
+        // Round 2 (fixed scale, !free): weighted mean of per-source held_out_gain == pooled held_out_gain.
+        let r2 = &out.rounds[1];
+        let weighted = (r2.per_tomogram[0].count as f64 * r2.per_tomogram[0].held_out_gain + r2.per_tomogram[1].count as f64 * r2.per_tomogram[1].held_out_gain) / 15.0;
+        assert!((weighted - r2.held_out_gain).abs() < 1e-9, "weighted {weighted} != pooled {}", r2.held_out_gain);
     }
 }

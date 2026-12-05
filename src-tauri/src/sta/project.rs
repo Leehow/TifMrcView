@@ -205,6 +205,12 @@ pub struct Report {
     /// Low-frequency floor of the tilt-image alignment band, Å (when aligned on the tilt images).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub align_low_res_a: Option<f64>,
+    /// Per-tomogram alignment telemetry of the kept round (when aligned on the tilt images).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub align_per_tomogram: Option<Vec<super::tilt_align::SourceMetrics>>,
+    /// Any particle caps that truncated candidates or kept particles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncations: Vec<Truncation>,
     /// On a drawn surface: the pattern that was found repeating in its
     /// layers and aligned (`flat::lattice`). None where there was none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,6 +219,23 @@ pub struct Report {
     pub halves: Option<[String; 2]>,
     pub table: Option<String>,
     pub ms: u128,
+}
+
+/// Record of a particle cap that truncated candidates or kept particles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Truncation {
+    pub before: usize,
+    pub after: usize,
+    pub r#where: String,
+}
+
+pub(super) fn record_truncation(log: &mut Vec<Truncation>, before: usize, after: usize, where_: impl Into<String>) {
+    if before > after {
+        let place = where_.into();
+        eprintln!("sta: warning: truncated particles from {before} to {after} at {place}");
+        log.push(Truncation { before, after, r#where: place });
+    }
 }
 
 /// View gating applied to tilt-image alignment and averaging.
@@ -467,8 +490,11 @@ pub(super) struct Cut {
 }
 
 fn assign_halves(cuts: &mut [Cut]) {
-    for (i, c) in cuts.iter_mut().enumerate() {
-        c.half = (i % 2) as u8;
+    let mut seen: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for c in cuts.iter_mut() {
+        let k = seen.entry(c.source).or_insert(0);
+        c.half = (*k % 2) as u8;
+        *k += 1;
     }
 }
 
@@ -644,6 +670,8 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
         views_refined: None,
         align_views: None,
         align_low_res_a: None,
+        align_per_tomogram: None,
+        truncations: vec![],
         pattern: None,
         map: None,
         halves: None,
@@ -686,7 +714,9 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
     let opts = super::options::load(Path::new(out_dir));
     let sym = super::options::symmetry_group(Path::new(out_dir));
     cuts.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let before_cuts = cuts.len();
     cuts.truncate(opts.max_particles);
+    record_truncation(&mut report.truncations, before_cuts, cuts.len(), "run:max_particles");
     assign_halves(&mut cuts);
     let wedges: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(BOX, s.tilts[0], s.tilts[1])).collect();
     // Sizes from the scale space are rough and tend to be small: masks
@@ -2022,6 +2052,8 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
         views_refined: None,
         align_views: None,
         align_low_res_a: None,
+        align_per_tomogram: None,
+        truncations: vec![],
         pattern,
         map: None,
         halves: None,
@@ -2292,6 +2324,8 @@ pub fn keep_kinds(sources: &[Source], dir: &str, keep: &[usize], progress: Progr
         views_refined: None,
         align_views: None,
         align_low_res_a: None,
+        align_per_tomogram: None,
+        truncations: vec![],
         pattern: None,
         map: None,
         halves: None,
@@ -3053,6 +3087,9 @@ pub struct Found {
     /// empty when the sizes are as drawn.
     #[serde(default)]
     pub drawn_a: Vec<f64>,
+    /// Any candidate-peak caps that truncated results during the search.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncations: Vec<Truncation>,
 }
 
 fn one() -> f64 {
@@ -3062,7 +3099,7 @@ fn one() -> f64 {
 impl Found {
     /// The search of one template: nothing of what `circled` adds.
     pub fn plain(places: Vec<Place>, limit: Option<f32>, noise: Option<f32>, voxel_a: f64, searched: &str, search_voxel_a: Option<f64>) -> Found {
-        Found { places, limit, noise, voxel_a, searched: searched.to_string(), search_voxel_a, frames: vec![], sizes_a: vec![], alike: None, wide: 1.0, drawn_a: vec![] }
+        Found { places, limit, noise, voxel_a, searched: searched.to_string(), search_voxel_a, frames: vec![], sizes_a: vec![], alike: None, wide: 1.0, drawn_a: vec![], truncations: vec![] }
     }
 
     /// The orientation of the thing at `p` in the frame of the template
@@ -3083,12 +3120,17 @@ impl Found {
         if self.sizes_a.is_empty() { FEWEST } else { FEWEST_CIRCLED }
     }
 
-    /// How many places the program would keep by itself.
-    pub fn sure(&self) -> usize {
+    /// How many places the program would keep by itself, capped at `limit`.
+    pub fn sure_up_to(&self, cap: usize) -> usize {
         match self.limit {
-            Some(l) => self.places.iter().filter(|p| p.score >= l).count().min(MOST),
+            Some(l) => self.places.iter().filter(|p| p.score >= l).count().min(cap),
             None => 0,
         }
+    }
+
+    /// How many places the program would keep by itself.
+    pub fn sure(&self) -> usize {
+        self.sure_up_to(MOST)
     }
 }
 
@@ -3106,7 +3148,7 @@ pub(super) fn cube_fits(dims: [usize; 3], c: [usize; 3], n: usize) -> bool {
 /// looks like `template` (a `BOX`³ cube at `voxel_a`; `diameter_a` the
 /// particle's size), best first. A trial searches more coarsely.
 pub fn find_template(dev: &burn::tensor::Device, sources: &[Source], template: &[f32], voxel_a: f64, diameter_a: f64, trial: bool, progress: Progress) -> Result<Found> {
-    use super::search::{beyond_chance, cutoff, peaks};
+    use super::search::{beyond_chance, cutoff, peaks_with_total};
     if sources.is_empty() {
         bail!("no tomogram");
     }
@@ -3114,6 +3156,7 @@ pub fn find_template(dev: &burn::tensor::Device, sources: &[Source], template: &
     let turns = grid(30.0);
     let mut voxel = voxel_a;
     let mut places: Vec<Place> = vec![];
+    let mut truncations: Vec<Truncation> = vec![];
     // (look searched, search voxel Å) per source.
     let mut searched: Vec<(bool, f64)> = vec![];
     for (i, s) in sources.iter().enumerate() {
@@ -3124,7 +3167,9 @@ pub fn find_template(dev: &burn::tensor::Device, sources: &[Source], template: &
         let stage = format!("search {}/{}", i + 1, sources.len());
         let found = super::search_gpu::search(dev, &g.coarse, g.cdims, &g.small, g.small_n, g.radius, s.tilts, &turns, Some(&g.mask), &|a, b| progress(&stage, a, b))?;
         // Particles do not overlap, but may touch.
-        for p in peaks(&found, 1.8 * g.radius, MOST) {
+        let (got_peaks, total_peaks) = peaks_with_total(&found, 1.8 * g.radius, MOST);
+        record_truncation(&mut truncations, total_peaks, got_peaks.len(), format!("find_template:source_{i}:MOST"));
+        for p in got_peaks {
             // Coarse voxel p holds fine voxels 2p and 2p + 1.
             let c = match &g.look {
                 None => p.pos.map(|x| 2 * x),
@@ -3167,7 +3212,9 @@ pub fn find_template(dev: &burn::tensor::Device, sources: &[Source], template: &
     } else {
         "mixed"
     };
-    Ok(Found::plain(places, limit, noise, voxel, kind, searched.first().map(|s| s.1)))
+    let mut out = Found::plain(places, limit, noise, voxel, kind, searched.first().map(|s| s.1));
+    out.truncations = truncations;
+    Ok(out)
 }
 
 /// What one tomogram is searched as: the grid, where a particle may lie on
@@ -3267,7 +3314,7 @@ pub(super) fn chance(
     turns: &[crate::spa::geom::Mat],
     tick: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<Vec<(f32, f64)>> {
-    use super::search::{peaks, scrambled};
+    use super::search::{peaks_with_total, scrambled};
     let t = super::search_gpu::TILE;
     let [nx, ny, nz] = dims;
     let tiles = [nx.div_ceil(t), ny.div_ceil(t), nz.div_ceil(t)];
@@ -3293,7 +3340,11 @@ pub(super) fn chance(
     let here: usize = order[..take].iter().map(|k| held[*k]).sum();
     let each = all as f64 / here as f64;
     let found = super::search_gpu::search(dev, &scrambled(v, dims, t), dims, template, n, radius, tilts, turns, Some(&part), tick)?;
-    Ok(peaks(&found, 1.8 * radius, MOST).into_iter().map(|p| (p.score, each)).collect())
+    let (got_peaks, total_peaks) = peaks_with_total(&found, 1.8 * radius, MOST);
+    if total_peaks > got_peaks.len() {
+        eprintln!("sta: warning: truncated chance peaks from {total_peaks} to {} at chance:MOST", got_peaks.len());
+    }
+    Ok(got_peaks.into_iter().map(|p| (p.score, each)).collect())
 }
 
 /// The cubes at `places` (and the poses the search found them at), one
@@ -3333,7 +3384,7 @@ pub fn run_template(
     progress: Progress,
     live: Live,
 ) -> Result<Report> {
-    let found = find_template(dev, sources, template, voxel_a, diameter_a, pass == Pass::Trial, progress)?;
+    let mut found = find_template(dev, sources, template, voxel_a, diameter_a, pass == Pass::Trial, progress)?;
     let Some(limit) = found.limit else {
         let best = found.places.first().map_or(0.0, |p| p.score);
         match found.noise {
@@ -3341,7 +3392,11 @@ pub fn run_template(
             None => bail!("no particle clearly like the template was found ({} candidates: the scores do not fall into two groups)", found.places.len()),
         }
     };
-    let keep: Vec<Place> = found.places.iter().filter(|p| p.score >= limit).take(MOST).copied().collect();
+    let opts = super::options::load(Path::new(out_dir));
+    let above: Vec<Place> = found.places.iter().filter(|p| p.score >= limit).copied().collect();
+    let before = above.len();
+    let keep: Vec<Place> = above.into_iter().take(opts.max_particles).collect();
+    record_truncation(&mut found.truncations, before, keep.len(), "run_template:max_particles");
     run_places(dev, sources, template, diameter_a, &found, &keep, pass, out_dir, progress, live)
 }
 
@@ -3507,7 +3562,10 @@ pub fn run_places(
     let mut voxel = found.voxel_a;
     let opts = super::options::load(Path::new(out_dir));
     let sym = super::options::symmetry_group(Path::new(out_dir));
+    let mut truncations = found.truncations.clone();
+    let before_places = places.len();
     let places = if places.len() > opts.max_particles { &places[..opts.max_particles] } else { places };
+    record_truncation(&mut truncations, before_places, places.len(), "run_places:max_particles");
     let (mut cuts, poses) = cut_places(sources, found, places)?;
     if cuts.len() < found.fewest() {
         bail!("only {} found, too few (at least {} needed)", cuts.len(), found.fewest());
@@ -3538,8 +3596,9 @@ pub fn run_places(
     let align_gate = ViewGate::from_settings(&opts.align);
     let mut align_views_used: Option<AlignViews> = None;
     let mut align_low_res_used: Option<f64> = None;
+    let mut align_per_tomo_used: Option<Vec<super::tilt_align::SourceMetrics>> = None;
     if fine && !by_cubes && sources.iter().all(|s| s.series.is_some()) {
-        let made = (|| -> Result<(super::refine::Aligned, f64, Option<AlignViews>, Option<f64>)> {
+        let made = (|| -> Result<(super::refine::Aligned, f64, Option<AlignViews>, Option<f64>, Option<Vec<super::tilt_align::SourceMetrics>>)> {
             let (start, de_novo) = match (start_map(voxel)?, found.frames.is_empty()) {
                 (Some(cube), _) => (cube, false),
                 (None, true) => (template.to_vec(), false),
@@ -3554,20 +3613,27 @@ pub fn run_places(
                 crate::jobs::note_here(&format!("align{}", all.len()), &round.metrics.summary, &serde_json::to_value(round.metrics).unwrap_or_default());
                 let _ = std::fs::write(Path::new(out_dir).join("align_rounds.json"), serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "rounds": *all })).unwrap_or_default());
             };
-            let found = tilt_aligned(sources, &cuts, &start, BOX, voxel, de_novo, &opts.align, diameter_a, &sym, (!found.frames.is_empty()).then_some(&poses[..]), None, None, Some(&watch), progress, live)?;
-            let low_res_a = rounds.lock().unwrap().last().map(|r| r.low_res_a);
+            let (found, outcome) = tilt_aligned(sources, &cuts, &start, BOX, voxel, de_novo, &opts.align, diameter_a, &sym, (!found.frames.is_empty()).then_some(&poses[..]), None, None, Some(&watch), progress, live)?;
+            let _ = std::fs::write(
+                Path::new(out_dir).join("align_rounds.json"),
+                serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "kept": outcome.kept, "rounds": outcome.rounds })).unwrap_or_default(),
+            );
+            let kept_round = outcome.rounds.get(outcome.kept).or_else(|| outcome.rounds.last());
+            let low_res_a = kept_round.map(|r| r.low_res_a);
+            let per_tomo = kept_round.map(|r| r.per_tomogram.clone());
             // The average at half the voxel of the cubes, as the fine pass below makes it.
             let px = pixel_of(&sources[cuts[0].source].path)?;
             let fine_voxel = px * ((0.5 * voxel / px).round() as usize).max(1) as f64;
             let views = views_of_source(&sources[cuts[0].source], align_gate).ok();
-            Ok((from_tilts(sources, &cuts, &found, 2 * BOX, fine_voxel, diameter_a, &sym, None, false, align_gate, progress)?, fine_voxel, views, low_res_a))
+            Ok((from_tilts(sources, &cuts, &found, 2 * BOX, fine_voxel, diameter_a, &sym, None, false, align_gate, progress)?, fine_voxel, views, low_res_a, per_tomo))
         })();
         match made {
-            Ok((out, fine_voxel, views, low_res_a)) => {
+            Ok((out, fine_voxel, views, low_res_a, per_tomo)) => {
                 tilted = Some(out);
                 voxel = fine_voxel;
                 align_views_used = views;
                 align_low_res_used = low_res_a;
+                align_per_tomo_used = per_tomo;
             }
             Err(e) => {
                 check_cancel()?;
@@ -3737,6 +3803,8 @@ pub fn run_places(
         views_refined: None,
         align_views: None,
         align_low_res_a: None,
+        align_per_tomogram: None,
+        truncations: vec![],
         pattern: None,
         map: None,
         halves: None,
@@ -3747,6 +3815,8 @@ pub fn run_places(
     report.search_voxel_a = found.search_voxel_a;
     report.align_views = align_views_used;
     report.align_low_res_a = align_low_res_used;
+    report.align_per_tomogram = align_per_tomo_used;
+    report.truncations = truncations;
     // The same particles, where they now are, from the tilt images.
     let mut spare: Option<super::refine::Aligned> = None;
     let mut final_voxel = voxel;
@@ -3990,7 +4060,7 @@ pub(super) fn tilt_aligned(
     watch: Option<&(dyn Fn(&super::tilt_align::Round) + Sync)>,
     progress: Progress,
     live: Live,
-) -> Result<Vec<Pose>> {
+) -> Result<(Vec<Pose>, super::tilt_align::Outcome)> {
     use super::tilt::Particle;
     use super::tilt_align::{align, Input, Params};
     let b = TILT_BOX;
@@ -4007,7 +4077,8 @@ pub(super) fn tilt_aligned(
     let mut particles: Vec<Particle> = cuts.iter().enumerate().map(|(i, c)| Particle { at: c.at, r: oriented.map_or(super::IDENTITY, |p| p[i].r), half: (c.half & 1) as usize }).collect();
     let seed = rescale_cube(start, start_n, start_voxel, b, pixel);
     let out = align(&input, &mut particles, &seed, sym, &Params { diameter_a, settings, de_novo, oriented: oriented.is_some() && !de_novo, seed: settings.seed, probe, watch, plant }, progress, live)?;
-    Ok(particles.iter().zip(cuts).zip(&out.scores).map(|((p, c), s)| Pose { r: p.r, t: std::array::from_fn(|k| (p.at[k] - c.at[k]) / c.bin as f64), score: *s }).collect())
+    let poses = particles.iter().zip(cuts).zip(&out.scores).map(|((p, c), s)| Pose { r: p.r, t: std::array::from_fn(|k| (p.at[k] - c.at[k]) / c.bin as f64), score: *s }).collect();
+    Ok((poses, out))
 }
 
 /// The average of the aligned particles made from the tilt images (`tilt`),
@@ -4411,6 +4482,52 @@ mod read_tests {
         assert!(read_card(&flat).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn assign_halves_balanced_within_each_tomogram() {
+        // Interleaved sources with odd counts (3, 5, 1) — global parity would
+        // put all 5 of source 1 into one half if placed at even indices.
+        let src_seq = [1, 0, 1, 0, 1, 2, 1, 0, 1];
+        let mut cuts: Vec<Cut> = src_seq
+            .iter()
+            .map(|&source| Cut { source, at: [0.0; 3], bin: 1, score: 1.0, strength: 0.0, darkest: 0.0, half: 0, cube: vec![] })
+            .collect();
+        assign_halves(&mut cuts);
+        for s in 0..3 {
+            let h0 = cuts.iter().filter(|c| c.source == s && c.half == 0).count();
+            let h1 = cuts.iter().filter(|c| c.source == s && c.half == 1).count();
+            assert!(h0.abs_diff(h1) <= 1, "source {s} imbalanced: {h0} vs {h1}");
+        }
+        assert_eq!(cuts.iter().filter(|c| c.source == 1 && c.half == 0).count(), 3);
+        assert_eq!(cuts.iter().filter(|c| c.source == 1 && c.half == 1).count(), 2);
+    }
+
+    #[test]
+    fn truncation_records_before_after_where_and_peaks_total() {
+        let mut log = vec![];
+        record_truncation(&mut log, 100, 100, "noop");
+        assert!(log.is_empty());
+        record_truncation(&mut log, 10_164, 3_000, "run_places:max_particles");
+        assert_eq!(log.len(), 1);
+        let v = serde_json::to_value(&log[0]).unwrap();
+        assert_eq!(v["before"], 10_164);
+        assert_eq!(v["after"], 3_000);
+        assert_eq!(v["where"], "run_places:max_particles");
+
+        // peaks_with_total reports the uncapped non-overlapping count.
+        let dims = [16, 16, 4];
+        let mut score = vec![-1.0f32; 16 * 16 * 4];
+        let mut turn = vec![0u32; 16 * 16 * 4];
+        for (idx, (x, y)) in [(2, 2), (2, 12), (12, 2), (12, 12), (7, 7)].into_iter().enumerate() {
+            let i = (2 * 16 + y) * 16 + x;
+            score[i] = 1.0 - 0.1 * idx as f32;
+            turn[i] = idx as u32;
+        }
+        let found = super::super::search::Found { score, turn, dims };
+        let (kept, total) = super::super::search::peaks_with_total(&found, 3.0, 2);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(total, 5);
+    }
 }
 
 #[cfg(test)]
@@ -4765,5 +4882,51 @@ mod around_tests {
         let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
         assert!(mean(&after) < 0.7 * mean(&before), "{after:.1?} against {before:.1?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assign_halves_balanced_within_each_tomogram() {
+        // Interleaved sources with odd counts (3, 5, 1) — global parity would
+        // put all 5 of source 1 into one half if placed at even indices.
+        let src_seq = [1, 0, 1, 0, 1, 2, 1, 0, 1];
+        let mut cuts: Vec<Cut> = src_seq
+            .iter()
+            .map(|&source| Cut { source, at: [0.0; 3], bin: 1, score: 1.0, strength: 0.0, darkest: 0.0, half: 0, cube: vec![] })
+            .collect();
+        assign_halves(&mut cuts);
+        for s in 0..3 {
+            let h0 = cuts.iter().filter(|c| c.source == s && c.half == 0).count();
+            let h1 = cuts.iter().filter(|c| c.source == s && c.half == 1).count();
+            assert!(h0.abs_diff(h1) <= 1, "source {s} imbalanced: {h0} vs {h1}");
+        }
+        assert_eq!(cuts.iter().filter(|c| c.source == 1 && c.half == 0).count(), 3);
+        assert_eq!(cuts.iter().filter(|c| c.source == 1 && c.half == 1).count(), 2);
+    }
+
+    #[test]
+    fn truncation_records_before_after_where_and_peaks_total() {
+        let mut log = vec![];
+        record_truncation(&mut log, 100, 100, "noop");
+        assert!(log.is_empty());
+        record_truncation(&mut log, 10_164, 3_000, "run_places:max_particles");
+        assert_eq!(log.len(), 1);
+        let v = serde_json::to_value(&log[0]).unwrap();
+        assert_eq!(v["before"], 10_164);
+        assert_eq!(v["after"], 3_000);
+        assert_eq!(v["where"], "run_places:max_particles");
+
+        // peaks_with_total reports the uncapped non-overlapping count.
+        let dims = [16, 16, 4];
+        let mut score = vec![-1.0f32; 16 * 16 * 4];
+        let mut turn = vec![0u32; 16 * 16 * 4];
+        for (idx, (x, y)) in [(2, 2), (2, 12), (12, 2), (12, 12), (7, 7)].into_iter().enumerate() {
+            let i = (2 * 16 + y) * 16 + x;
+            score[i] = 1.0 - 0.1 * idx as f32;
+            turn[i] = idx as u32;
+        }
+        let found = super::super::search::Found { score, turn, dims };
+        let (kept, total) = super::super::search::peaks_with_total(&found, 3.0, 2);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(total, 5);
     }
 }

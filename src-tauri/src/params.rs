@@ -205,6 +205,7 @@ pub static PARAMS: &[Param] = &[
     Param { command: "sta", name: "align-max-tilt", step: "sta", kind: Kind::Real, value: "°", unit: "°", default: "auto", auto: "all unexcluded views of the tilt series", min: Some(5.0), max: Some(90.0), audience: Agent, settings: true, effect: "Use only tilt views with |tilt| at most this many degrees for tilt-image alignment and averaging.", ..BASE },
     Param { command: "sta", name: "align-max-dose", step: "sta", kind: Kind::Real, value: "e/Å²", unit: "e/Å²", default: "auto", auto: "all unexcluded views of the tilt series", min: Some(5.0), max: Some(500.0), audience: Agent, settings: true, effect: "Use only tilt views with cumulative mid-exposure dose at most this many e/Å² (when dose is recorded) for tilt-image alignment and averaging.", ..BASE },
     Param { command: "sta", name: "align-low-res", step: "sta", kind: Kind::Real, value: "Å", unit: "Å", default: "auto", auto: "full box (1 Fourier pixel, all non-DC shells)", min: Some(20.0), max: Some(5000.0), audience: Agent, settings: true, effect: "Lowest resolution (largest spatial period) kept in the tilt-image alignment band; coarser shells below this floor are excluded from scoring.", ..BASE },
+    Param { command: "sta", name: "max-particles", step: "sta", kind: Kind::Int, value: "N", unit: "particles", default: "3000", min: Some(20.0), max: Some(50000.0), audience: Agent, settings: true, effect: "Maximum number of particles kept for alignment and averaging (default 3000; any truncation emits a warning and is recorded in the result).", ..BASE },
     Param { command: "spa", name: "kind", step: "spa", kind: Kind::Int, value: "N[,M]", audience: Everyone, effect: "The particle kind the user chose.", ..BASE },
     Param { command: "spa", name: "symmetry", step: "spa", kind: Kind::Text, value: "C1|D7|…", default: "C1", audience: Everyone, effect: "Point-group symmetry imposed on the reconstruction.", ..BASE },
     Param { command: "spa", name: "pixel", step: "spa", kind: Kind::Real, value: "Å", unit: "Å", audience: Everyone, effect: "Pixel size of the raw data.", ..BASE },
@@ -298,6 +299,8 @@ pub static METRICS: &[Metric] = &[
     Metric { command: "sta", step: "sta", name: "lopsidedPx", unit: "px", meaning: "distance of the reference weight from the centre of its box" },
     Metric { command: "sta", step: "sta", name: "viewsUsed", unit: "count", meaning: "tilt views used in alignment for the first tilt series" },
     Metric { command: "sta", step: "sta", name: "lowResA", unit: "Å", meaning: "low-frequency floor of the alignment band (box width at the default 1 Fourier pixel floor)" },
+    Metric { command: "sta", step: "sta", name: "perTomogram", unit: "{source,count,viewsUsed,heldOutGain,heldOutFit,scatter,lambdaMax,viewScale}", meaning: "per-tomogram alignment telemetry recorded on every round and for the kept round" },
+    Metric { command: "sta", step: "sta", name: "truncations", unit: "{before,after,where}", meaning: "particle cap truncations applied during candidate search, review, or alignment" },
     Metric { command: "sta", step: "sta", name: "warnings", unit: "list", meaning: "non-fatal internal-signal warnings raised on the round" },
 ];
 

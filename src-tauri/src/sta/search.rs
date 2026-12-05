@@ -267,6 +267,12 @@ pub fn search(
 /// Local maxima of the score at least `apart` voxels from any better one,
 /// best first, at most `most`.
 pub fn peaks(found: &Found, apart: f64, most: usize) -> Vec<Peak> {
+    peaks_with_total(found, apart, most).0
+}
+
+/// Like `peaks`, also returning the total number of non-overlapping local
+/// maxima before capping at `most` (so callers can warn when `total > most`).
+pub fn peaks_with_total(found: &Found, apart: f64, most: usize) -> (Vec<Peak>, usize) {
     let [nx, ny, nz] = found.dims;
     let s = &found.score;
     let mut all: Vec<usize> = (0..s.len())
@@ -298,10 +304,8 @@ pub fn peaks(found: &Found, apart: f64, most: usize) -> Vec<Peak> {
     let key = |p: [usize; 3]| [(p[0] as f64 / cell) as i64, (p[1] as f64 / cell) as i64, (p[2] as f64 / cell) as i64];
     let mut grid: std::collections::HashMap<[i64; 3], Vec<[usize; 3]>> = Default::default();
     let mut out = vec![];
+    let mut total = 0usize;
     for i in all {
-        if out.len() >= most {
-            break;
-        }
         let p = [i % nx, i / nx % ny, i / nx / ny];
         let k = key(p);
         let mut clash = false;
@@ -319,10 +323,13 @@ pub fn peaks(found: &Found, apart: f64, most: usize) -> Vec<Peak> {
         }
         if !clash {
             grid.entry(k).or_default().push(p);
-            out.push(Peak { pos: p, score: s[i], turn: found.turn[i] as usize });
+            total += 1;
+            if out.len() < most {
+                out.push(Peak { pos: p, score: s[i], turn: found.turn[i] as usize });
+            }
         }
     }
-    out
+    (out, total)
 }
 
 /// The score above which a peak is a particle. The peaks of a search fall
