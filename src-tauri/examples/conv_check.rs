@@ -142,6 +142,97 @@ fn main() -> Result<()> {
                 if worst > 1e-3 { "  BAD" } else { "" }
             );
         }
+
+        // Polyphase `raise3d_act` and split-input `conv3d_cat_act` on awkward GPU shapes.
+        let r_raise = Tensor::<5>::random([b, cout, 2 * d, 2 * h, 2 * w], Distribution::Normal(0.0, 1.0), &dev);
+        let run_raise = |stock: bool| {
+            conv_grad::set_stock(stock);
+            conv_grad::set_fused(!stock);
+            conv_grad::force(Op::Forward, Some("direct"));
+            conv_grad::force(Op::XGrad, Some("flip"));
+            let xa = x.clone().autodiff().require_grad();
+            let y = if stock {
+                conv_grad::conv3d_act(&conv, conv_grad::double(xa.clone()), 0.1)
+            } else {
+                conv_grad::raise3d_act(&conv, xa.clone(), 0.1)
+            };
+            let grads = (y.clone() * r_raise.clone().autodiff()).sum().backward();
+            let bgrad = read1(conv.bias.as_ref().unwrap().val().grad(&grads).unwrap());
+            conv_grad::force(Op::Forward, None);
+            conv_grad::force(Op::XGrad, None);
+            (
+                read(y.inner()),
+                read(xa.grad(&grads).unwrap()),
+                read(conv.weight.val().grad(&grads).unwrap()),
+                bgrad,
+            )
+        };
+        let (want_r, got_r) = (run_raise(true), run_raise(false));
+        let errs_r = [
+            rel(&want_r.0, &got_r.0),
+            rel(&want_r.1, &got_r.1),
+            rel(&want_r.2, &got_r.2),
+            rel(&want_r.3, &got_r.3),
+        ];
+        let worst_r = errs_r.iter().cloned().fold(0f64, f64::max);
+        if worst_r > 1e-3 {
+            bad += 1;
+        }
+        println!(
+            "poly-raise  {dims:?}->{cout}: out {:.1e} xgrad {:.1e} wgrad {:.1e} bgrad {:.1e}{}",
+            errs_r[0],
+            errs_r[1],
+            errs_r[2],
+            errs_r[3],
+            if worst_r > 1e-3 { "  BAD" } else { "" }
+        );
+
+        let c_cat: Conv3d = Conv3dConfig::new([c + cout, cout], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(&ad);
+        let b_other = Tensor::<5>::random([b, cout, d, h, w], normal, &dev);
+        let r_cat = Tensor::<5>::random([b, cout, d, h, w], Distribution::Normal(0.0, 1.0), &dev);
+        let run_cat = |stock: bool| {
+            conv_grad::set_stock(stock);
+            conv_grad::set_fused(!stock);
+            conv_grad::force(Op::Forward, Some("direct"));
+            conv_grad::force(Op::XGrad, Some("flip"));
+            let aa = x.clone().autodiff().require_grad();
+            let ba = b_other.clone().autodiff().require_grad();
+            let y = if stock {
+                conv_grad::conv3d_act(&c_cat, conv_grad::cat_channels(aa.clone(), ba.clone()), 0.1)
+            } else {
+                conv_grad::conv3d_cat_act(&c_cat, aa.clone(), ba.clone(), 0.1)
+            };
+            let grads = (y.clone() * r_cat.clone().autodiff()).sum().backward();
+            let bgrad = read1(c_cat.bias.as_ref().unwrap().val().grad(&grads).unwrap());
+            conv_grad::force(Op::Forward, None);
+            conv_grad::force(Op::XGrad, None);
+            (
+                read(y.inner()),
+                read(aa.grad(&grads).unwrap()),
+                read(ba.grad(&grads).unwrap()),
+                read(c_cat.weight.val().grad(&grads).unwrap()),
+                bgrad,
+            )
+        };
+        let (want_c, got_c) = (run_cat(true), run_cat(false));
+        let errs_c = [
+            rel(&want_c.0, &got_c.0),
+            rel(&want_c.1, &got_c.1).max(rel(&want_c.2, &got_c.2)),
+            rel(&want_c.3, &got_c.3),
+            rel(&want_c.4, &got_c.4),
+        ];
+        let worst_c = errs_c.iter().cloned().fold(0f64, f64::max);
+        if worst_c > 1e-3 {
+            bad += 1;
+        }
+        println!(
+            "skip-split  {dims:?}+{cout}->{cout}: out {:.1e} xgrad {:.1e} wgrad {:.1e} bgrad {:.1e}{}",
+            errs_c[0],
+            errs_c[1],
+            errs_c[2],
+            errs_c[3],
+            if worst_c > 1e-3 { "  BAD" } else { "" }
+        );
     }
 
     // 2. Every layer of the missing-wedge network.
