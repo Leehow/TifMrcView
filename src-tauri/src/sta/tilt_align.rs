@@ -103,6 +103,16 @@ use crate::spa::volume::{pad_for, Accum, Projector, Pt};
 use crate::spa::refine::random_rotation;
 use crate::spa::{post, Rng};
 
+/// Compute device preference for tilt-image alignment (`--align-device`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlignDevice {
+    #[default]
+    Auto,
+    Cpu,
+    Gpu,
+}
+
 /// What of the alignment can be set from outside (`tmv sta --align-…`,
 /// `options.json` `align`; listed by `tmv params sta`): for an agent that
 /// tunes a run, not for the window. Everything else here is the method.
@@ -156,6 +166,8 @@ pub struct Settings {
     /// Lowest resolution (largest spatial period) kept in the alignment band, Å
     /// (absent: keep all non-DC shells, i.e. floor of 1 Fourier pixel).
     pub low_res_a: Option<f64>,
+    /// Compute device preference (`auto`, `cpu`, or `gpu`).
+    pub device: AlignDevice,
 }
 
 impl Default for Settings {
@@ -178,6 +190,7 @@ impl Default for Settings {
             max_tilt_deg: None,
             max_dose_e_a2: None,
             low_res_a: None,
+            device: AlignDevice::Auto,
         }
     }
 }
@@ -252,6 +265,14 @@ impl Settings {
             "max-tilt" => self.max_tilt_deg = if matches!(value, "auto" | "all" | "none") { None } else { Some(real()?) },
             "max-dose" => self.max_dose_e_a2 = if matches!(value, "auto" | "all" | "none") { None } else { Some(real()?) },
             "low-res" => self.low_res_a = if matches!(value, "auto" | "all" | "none") { None } else { Some(real()?) },
+            "device" => {
+                self.device = match value.trim().to_ascii_lowercase().as_str() {
+                    "auto" => AlignDevice::Auto,
+                    "cpu" => AlignDevice::Cpu,
+                    "gpu" => AlignDevice::Gpu,
+                    _ => bail!("--align-device: `{value}` must be auto, cpu or gpu"),
+                };
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -515,52 +536,54 @@ pub struct Outcome {
     /// Every round, in order, and which of them the poses are from.
     pub rounds: Vec<Metrics>,
     pub kept: usize,
+    /// Actual compute backend executed (e.g. "Metal", "CUDA", "Vulkan", "CPU").
+    pub device: String,
 }
 
 /// One particle's patches: for each view it is in, C·X/σ² on the half plane
 /// (re, im) and C²/σ².
-struct Stack {
-    views: Vec<u16>,
-    y: Vec<f32>,
-    w: Vec<f32>,
+pub(super) struct Stack {
+    pub(super) views: Vec<u16>,
+    pub(super) y: Vec<f32>,
+    pub(super) w: Vec<f32>,
 }
 
 /// What the particles of one source share.
-struct Group {
+pub(super) struct Group {
     /// E_θ per view, and (cos θ, sin θ).
-    frames: Vec<Mat>,
-    cs: Vec<(f64, f64)>,
+    pub(super) frames: Vec<Mat>,
+    pub(super) cs: Vec<(f64, f64)>,
     /// Patch pixels per tomogram voxel.
-    g: f64,
+    pub(super) g: f64,
     /// Mean power of the patches per shell, before whitening.
-    noise: Vec<f64>,
+    pub(super) noise: Vec<f64>,
     /// Inverse noise power `1 / σ²_v(k)` per view and shell, preserved across
     /// the global→local re-cut so `held_out_gain` stays on one scale.
-    inv_noise: Vec<f32>,
+    pub(super) inv_noise: Vec<f32>,
     /// What each view's patches were found to hold of what the model says
     /// they do (`Job::scaled`); 1 as cut.
-    scale: Vec<f64>,
+    pub(super) scale: Vec<f64>,
 }
 
 /// A pose with its weight; `t` in patch pixels from where the patches were cut.
 #[derive(Clone, Copy)]
-struct Hyp {
-    r: Mat,
-    t: [f64; 3],
-    llr: f64,
-    w: f64,
+pub(super) struct Hyp {
+    pub(super) r: Mat,
+    pub(super) t: [f64; 3],
+    pub(super) llr: f64,
+    pub(super) w: f64,
 }
 
-struct State {
+pub(super) struct State {
     /// Where the patches were cut, and where the particle was picked
     /// (tomogram voxels).
-    at: [f64; 3],
-    pick: [f64; 3],
-    hyps: Vec<Hyp>,
+    pub(super) at: [f64; 3],
+    pub(super) pick: [f64; 3],
+    pub(super) hyps: Vec<Hyp>,
     /// How much more the score scatters over wrong orientations than
     /// Gaussian noise of the measured power would make it (1 when the
     /// noise is what `cut` measured), as last measured.
-    scatter: f64,
+    pub(super) scatter: f64,
 }
 
 /// The patches of all particles at `at`, each only the disc about its
@@ -576,7 +599,14 @@ struct State {
 /// nothing of orientations, and without a reference it is what a model
 /// would otherwise grow from (the column of the specimen each patch looks
 /// through, in the tomogram's frame, not the particle's).
+fn diag_timing_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DIAG_TIMING").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
 fn cut(input: &Input, at: &[[f64; 3]], half: &Half, diameter_a: f64, mask_a: Option<f64>, common: bool, saved_inv: Option<&[Vec<f32>]>, progress: Progress) -> Result<(Vec<Stack>, Vec<Group>, f64)> {
+    let t_cut_all = std::time::Instant::now();
+    let (mut t_open, mut t_noise, mut t_patches, mut t_whiten) = (0.0, 0.0, 0.0, 0.0);
     let b = half.b;
     let k = half.len();
     let shells = b / 2 + 2;
@@ -591,7 +621,9 @@ fn cut(input: &Input, at: &[[f64; 3]], half: &Half, diameter_a: f64, mask_a: Opt
             continue;
         }
         progress("cutting patches from the tilt images", s, input.sources);
+        let t0 = std::time::Instant::now();
         let mut series = (input.open)(s)?;
+        t_open += t0.elapsed().as_secs_f64();
         let fold = series.fold.max(1);
         let p = series.pixel_a * fold as f64;
         let window = fold as f64 * mask_a.map_or(radius_of(diameter_a, p, b) + WINDOW_BEYOND, |d| 0.5 * d / p).clamp(2.0, b as f64 / 2.0 - 2.0);
@@ -602,6 +634,7 @@ fn cut(input: &Input, at: &[[f64; 3]], half: &Half, diameter_a: f64, mask_a: Opt
         }
         let fft = Fft::new(fold * b);
         let nv = series.views.len();
+        let t0 = std::time::Instant::now();
         let reuse = saved_inv.and_then(|all| all.get(s)).filter(|v| v.len() == nv * shells);
         let (inv, noise): (Vec<f32>, Vec<f64>) = if let Some(prev) = reuse {
             let noise = (0..shells)
@@ -647,6 +680,8 @@ fn cut(input: &Input, at: &[[f64; 3]], half: &Half, diameter_a: f64, mask_a: Opt
             let noise: Vec<f64> = (0..shells).map(|s| { let (p, c) = (0..nv).fold((0.0, 0.0), |a, v| (a.0 + power[v * shells + s].0, a.1 + power[v * shells + s].1)); if c > 0.0 { p / c } else { 0.0 } }).collect();
             (inv, noise)
         };
+        t_noise += t0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
         series.window = window;
         let mut cut: Vec<Stack> = ids
             .par_iter()
@@ -670,6 +705,8 @@ fn cut(input: &Input, at: &[[f64; 3]], half: &Half, diameter_a: f64, mask_a: Opt
                 st
             })
             .collect();
+        t_patches += t0.elapsed().as_secs_f64();
+        let t0 = std::time::Instant::now();
         if common {
             let mut mean = vec![0f64; nv * k * 2];
             let mut count = vec![0f64; nv];
@@ -700,6 +737,7 @@ fn cut(input: &Input, at: &[[f64; 3]], half: &Half, diameter_a: f64, mask_a: Opt
                 }
             }
         });
+        t_whiten += t0.elapsed().as_secs_f64();
         for (i, st) in ids.into_iter().zip(cut) {
             stacks[i] = st;
         }
@@ -714,6 +752,19 @@ fn cut(input: &Input, at: &[[f64; 3]], half: &Half, diameter_a: f64, mask_a: Opt
     }
     if pixel == 0.0 {
         bail!("no particles");
+    }
+    if diag_timing_enabled() {
+        eprintln!(
+            "DIAG_TIMING cut (n={}, k={}, reuse={}): total={:.3}s open={:.3}s noise={:.3}s patches={:.3}s whiten={:.3}s",
+            at.len(),
+            k,
+            saved_inv.is_some(),
+            t_cut_all.elapsed().as_secs_f64(),
+            t_open,
+            t_noise,
+            t_patches,
+            t_whiten
+        );
     }
     Ok((stacks, groups, pixel))
 }
@@ -813,15 +864,15 @@ fn on_grid(engine: &Engine, lat: &Lattice, st: &Stack, gr: &Group, half: &Half, 
 
 /// The points of the half plane a round compares at, with the engine's band
 /// weight, so the exact score is the sum the grid approximates.
-struct Sub {
-    half: Half,
+pub(super) struct Sub {
+    pub(super) half: Half,
     /// Index of each point in the whole half plane.
-    from: Vec<u32>,
-    weight: Vec<f32>,
+    pub(super) from: Vec<u32>,
+    pub(super) weight: Vec<f32>,
 }
 
 impl Sub {
-    fn new(whole: &Half, low_pass: f64, high_pass: f64) -> Sub {
+    pub(super) fn new(whole: &Half, low_pass: f64, high_pass: f64) -> Sub {
         let mut sub = Sub { half: Half { b: whole.b, idx: vec![], k: vec![], shell: vec![] }, from: vec![], weight: vec![] };
         for j in 0..whole.len() {
             let [kx, ky] = whole.k[j];
@@ -841,7 +892,7 @@ impl Sub {
 /// The score a cross term `c` and a model power `n` make: the log likelihood
 /// ratio, or, while the reference's scale is not that of the data
 /// (`free`), that ratio at the scale that fits best, c·|c|/n.
-fn llr(c: f64, n: f64, free: bool) -> f64 {
+pub(super) fn llr(c: f64, n: f64, free: bool) -> f64 {
     if free {
         if n > 0.0 { c * c.abs() / n } else { 0.0 }
     } else {
@@ -851,13 +902,13 @@ fn llr(c: f64, n: f64, free: bool) -> f64 {
 
 /// Where a shift is expected: −|t − centre|²·fall, the log of its prior.
 #[derive(Clone, Copy)]
-struct Prior {
-    centre: [f64; 3],
-    fall: f64,
+pub(super) struct Prior {
+    pub(super) centre: [f64; 3],
+    pub(super) fall: f64,
 }
 
 impl Prior {
-    fn of(&self, t: [f64; 3]) -> f64 {
+    pub(super) fn of(&self, t: [f64; 3]) -> f64 {
         -(0..3).map(|a| (t[a] - self.centre[a]).powi(2)).sum::<f64>() * self.fall
     }
 }
@@ -868,7 +919,7 @@ impl Prior {
 /// Views that `skip` marks are left out. Returns the score, the shift, and
 /// the cross term and the model's power there.
 #[allow(clippy::too_many_arguments)]
-fn exact(st: &Stack, gr: &Group, proj: &Projector, whole: &Half, sub: &Sub, r: &Mat, t0: [f64; 3], prior: &Prior, free: bool, skip: &[bool]) -> (f64, [f64; 3], f64, f64) {
+pub(super) fn exact(st: &Stack, gr: &Group, proj: &Projector, whole: &Half, sub: &Sub, r: &Mat, t0: [f64; 3], prior: &Prior, free: bool, skip: &[bool]) -> (f64, [f64; 3], f64, f64) {
     let k = whole.len();
     let ks = sub.half.len();
     let b = whole.b as f64;
@@ -955,7 +1006,7 @@ fn exact(st: &Stack, gr: &Group, proj: &Projector, whole: &Half, sub: &Sub, r: &
 
 /// The cross term and the model's power of each view of a particle at
 /// orientation `r` and shift `t`: what `exact` sums, view by view.
-fn per_view(st: &Stack, gr: &Group, proj: &Projector, whole: &Half, sub: &Sub, r: &Mat, t: [f64; 3]) -> Vec<(f64, f64)> {
+pub(super) fn per_view(st: &Stack, gr: &Group, proj: &Projector, whole: &Half, sub: &Sub, r: &Mat, t: [f64; 3]) -> Vec<(f64, f64)> {
     let k = whole.len();
     let b = whole.b as f64;
     let mut slice = vec![0f32; 2 * sub.half.len()];
@@ -995,10 +1046,10 @@ fn held_out(seed: u64, i: usize, v: u16, share: f64) -> bool {
 
 /// The best candidates of one particle (`Settings::top` of them), best first.
 #[derive(Clone, Default)]
-struct Best(Vec<(f32, Mat, [f64; 3])>);
+pub(super) struct Best(pub(super) Vec<(f32, Mat, [f64; 3])>);
 
 impl Best {
-    fn add(&mut self, top: usize, min_sep: f64, score: f32, r: &Mat, t: [f64; 3]) {
+    pub(super) fn add(&mut self, top: usize, min_sep: f64, score: f32, r: &Mat, t: [f64; 3]) {
         if self.0.len() == top && score <= self.0[top - 1].0 {
             return;
         }
@@ -1164,21 +1215,21 @@ struct Job<'a> {
 
 /// The patches of every particle and the references on the band of one
 /// resolution limit: what scores an orientation on the grid.
-struct Level<'a> {
-    engine: Engine,
-    on_band: Vec<cc::Reference>,
-    prepared: Vec<(Prepared, Vec<f32>)>,
-    set_of: &'a [usize],
-    reach: usize,
+pub(super) struct Level<'a> {
+    pub(super) engine: Engine,
+    pub(super) on_band: Vec<cc::Reference>,
+    pub(super) prepared: Vec<(Prepared, Vec<f32>)>,
+    pub(super) set_of: &'a [usize],
+    pub(super) reach: usize,
     /// The prior of every shift within reach, per axis (the same for every particle).
-    fall: [Vec<f32>; 3],
-    free: bool,
+    pub(super) fall: [Vec<f32>; 3],
+    pub(super) free: bool,
 }
 
 impl Level<'_> {
     /// The best shift of particle `i` against its reference as `turned`:
     /// the score, and the shift from where its patches were put on the grid.
-    fn at(&self, i: usize, turned: &cc::Turned) -> (f32, [f64; 3]) {
+    pub(super) fn at(&self, i: usize, turned: &cc::Turned) -> (f32, [f64; 3]) {
         let (x, w) = &self.prepared[i];
         let (s, side) = (self.reach as i32, 2 * self.reach + 1);
         let power = self.engine.power(turned, w);
@@ -1261,15 +1312,35 @@ impl Job<'_> {
         }
     }
 
+    fn handle_gpu_err(&self, gpu: &mut Option<super::tilt_align_gpu::GpuCtx>, what: &str, err: anyhow::Error) -> Result<()> {
+        if self.set.device == AlignDevice::Gpu {
+            return Err(err.context(format!("STA GPU {what} failed")));
+        }
+        eprintln!("sta: GPU tilt alignment failed during {what} ({err:#}); falling back to CPU");
+        crate::compute::report("STA tilt alignment", "CPU", Some(format!("GPU {what} failed")));
+        *gpu = None;
+        Ok(())
+    }
+
+    fn sync_gpu_stacks(&self, gpu: &mut Option<super::tilt_align_gpu::GpuCtx>) -> Result<()> {
+        if let Some(g) = gpu.as_mut() {
+            match crate::ctf_gpu::guarded(|| g.upload_stacks(&self.stacks, &self.groups, self.source_of, &self.skip, self.whole.len())) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) | Err(e) => self.handle_gpu_err(gpu, "stack upload", e)?,
+            }
+        }
+        Ok(())
+    }
+
     /// The views' scales from how the reference predicted the patches held
     /// out: a view whose patches hold less of the model than the others'
     /// (thicker ice at high tilt, more damage than the dose says) counts
     /// by that much less, in the scores and in the averages. Only one view
     /// against another: all of them together are the reference's scale.
-    fn scaled(&mut self, found: &Found) {
+    fn scaled(&mut self, found: &Found, gpu: &mut Option<super::tilt_align_gpu::GpuCtx>) -> Result<()> {
         let (c, n) = found.held;
         if c <= 0.0 || n <= 0.0 {
-            return;
+            return Ok(());
         }
         let factors: Vec<Vec<f64>> = found
             .views
@@ -1290,6 +1361,13 @@ impl Job<'_> {
             })
             .collect();
         self.scale(&factors);
+        if let Some(g) = gpu.as_ref() {
+            match crate::ctf_gpu::guarded(|| g.scale_stacks(&factors)) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) | Err(e) => self.handle_gpu_err(gpu, "stack scaling", e)?,
+            }
+        }
+        Ok(())
     }
 
     /// The patches and the references ready on the band to `low` (Fourier
@@ -1305,7 +1383,7 @@ impl Job<'_> {
 
     /// One search: new poses for every particle against the reference of
     /// its set, `low_pass` the limit in Fourier pixels.
-    fn search(&self, state: &mut [State], refs: &[Vec<f32>], low_pass: f64, stage: Stage, probe: Option<&[Particle]>, tick: &(dyn Fn(usize, usize) + Sync)) -> Result<Found> {
+    fn search(&self, gpu: &mut Option<super::tilt_align_gpu::GpuCtx>, state: &mut [State], refs: &[Vec<f32>], low_pass: f64, stage: Stage, probe: Option<&[Particle]>, tick: &(dyn Fn(usize, usize) + Sync)) -> Result<Found> {
         #[cfg(test)]
         let old_hier = old_hier_enabled();
         #[cfg(not(test))]
@@ -1317,13 +1395,20 @@ impl Job<'_> {
         let m = state.len();
         let ball = cc::ball(b, self.radius, 3.0);
         let masked = |v: &[f32]| -> Vec<f32> { v.iter().zip(&ball).map(|(a, m)| a * m).collect() };
+        let t_proj0 = std::time::Instant::now();
         let projectors: Vec<Projector> = refs.iter().map(|r| Projector::new(&masked(r), b, pad_for(b))).collect();
         let sub = Sub::new(&self.whole, low_pass, self.high_pass);
+        let t_proj = t_proj0.elapsed().as_secs_f64();
         let stopped = || super::CANCEL.load(std::sync::atomic::Ordering::Relaxed);
         let coarse = if stage.global { low_pass.min(self.coarse) } else { low_pass };
         // Each particle about its best shift so far.
         let mut about: Vec<[f64; 3]> = state.iter().map(|p| p.hyps.first().map_or([0.0; 3], |h| h.t)).collect();
+        let (mut t_place_setup, mut t_place_run) = (0.0, 0.0);
+        let mut place_rots = 0usize;
+        let mut place_band = 0usize;
+        let has_views: Vec<bool> = self.stacks.iter().map(|s| !s.views.is_empty()).collect();
         if stage.global {
+            let t0 = std::time::Instant::now();
             // Where each particle is, before how it lies: the sum over a
             // coarse set of orientations of what each shift is worth. What
             // every orientation shows of a particle is there at one place,
@@ -1335,58 +1420,92 @@ impl Job<'_> {
             let reach = stage.reach.min(b / 2 - 1);
             let s = reach as i32;
             let side = 2 * reach + 1;
-            let turned: Vec<Vec<cc::Turned>> = grid(PLACE_STEP).par_iter().map(|r| { let r = mul(r, &self.turn); on_band.iter().map(|o| engine.turn(o, &r)).collect() }).collect();
-            let count = turned.len() as f64;
-            let found: Vec<Option<([f64; 3], f64)>> = (0..m)
-                .into_par_iter()
-                .map(|i| {
-                    if self.stacks[i].views.is_empty() || stopped() {
-                        return None;
-                    }
-                    let gr = &self.groups[self.source_of[i]];
-                    let (x, w) = on_grid(&engine, &lat, &self.stacks[i], gr, &self.whole, self.high_pass, about[i], &self.skip[i]);
-                    // Noise of power σ² makes the cross term scatter by half the
-                    // model's power; what it scatters by over the orientations
-                    // (nearly all of them wrong) says whether the noise is what
-                    // `cut` measured (1), or what else there is: the particle
-                    // itself, and neighbours the model does not know.
-                    let powers: Vec<f64> = turned.iter().map(|t| engine.power(&t[self.set_of[i]], &w)).collect();
-                    let cubes: Vec<Vec<f32>> = turned.iter().map(|t| engine.shifts(&x, &t[self.set_of[i]], reach)).collect();
-                    let middle = |c: &Vec<f32>| c[c.len() / 2] as f64;
-                    let mean = cubes.iter().map(middle).sum::<f64>() / count;
-                    let var = cubes.iter().map(|c| (middle(c) - mean).powi(2)).sum::<f64>() / count;
-                    let expected = 0.5 * powers.iter().sum::<f64>() / count;
-                    let scatter = if expected > 0.0 { var / expected } else { 1.0 };
-                    // ln Σ exp(score) per shift, from the largest score up.
-                    let top = cubes.iter().zip(&powers).flat_map(|(c, n)| c.iter().map(|v| llr(*v as f64, *n, stage.free))).fold(f64::MIN, f64::max);
-                    let mut sum = vec![0f64; side * side * side];
-                    for (c, n) in cubes.iter().zip(&powers) {
-                        for (o, v) in sum.iter_mut().zip(c) {
-                            *o += (llr(*v as f64, *n, stage.free) - top).exp();
-                        }
-                    }
-                    let centre: [f64; 3] = std::array::from_fn(|a| (state[i].pick[a] - state[i].at[a]) * gr.g);
-                    let mut cube = vec![0f32; side * side * side];
-                    for z in 0..side {
-                        for y in 0..side {
-                            for x in 0..side {
-                                let j = (z * side + y) * side + x;
-                                let d = [x, y, z];
-                                let prior: f64 = (0..3).map(|a| (about[i][a] + d[a] as f64 - s as f64 - centre[a]).powi(2)).sum::<f64>() * self.prior_fall;
-                                cube[j] = (sum[j].max(1e-300).ln() - prior) as f32;
+            let place_rotations: Vec<Mat> = grid(PLACE_STEP).iter().map(|r| mul(r, &self.turn)).collect();
+            place_rots = place_rotations.len();
+            place_band = engine.band.k.len();
+            let mut place_gpu_done = false;
+            if let Some(g) = gpu.as_mut() {
+                let prepared: Vec<(Prepared, Vec<f32>)> = (0..m)
+                    .into_par_iter()
+                    .map(|i| on_grid(&engine, &lat, &self.stacks[i], &self.groups[self.source_of[i]], &self.whole, self.high_pass, about[i], &self.skip[i]))
+                    .collect();
+                let pick_centre: Vec<[f64; 3]> = (0..m)
+                    .map(|i| std::array::from_fn(|a| (state[i].pick[a] - state[i].at[a]) * self.groups[self.source_of[i]].g))
+                    .collect();
+                t_place_setup = t0.elapsed().as_secs_f64();
+                let t0_run = std::time::Instant::now();
+                match crate::ctf_gpu::guarded(|| g.place_search(&engine, &on_band, &prepared, &self.set_of, &has_views, &place_rotations, &about, &pick_centre, reach, self.prior_fall, stage.free)) {
+                    Ok(Ok(found)) => {
+                        check_cancel()?;
+                        for (i, f) in found.into_iter().enumerate() {
+                            if let Some((t, scatter)) = f {
+                                about[i] = std::array::from_fn(|a| about[i][a] + t[a]);
+                                state[i].scatter = scatter;
                             }
                         }
+                        t_place_run = t0_run.elapsed().as_secs_f64();
+                        place_gpu_done = true;
                     }
-                    let (_, t) = cc::peak(&cube, s);
-                    Some((t, scatter))
-                })
-                .collect();
-            check_cancel()?;
-            for (i, f) in found.into_iter().enumerate() {
-                if let Some((t, scatter)) = f {
-                    about[i] = std::array::from_fn(|a| about[i][a] + t[a]);
-                    state[i].scatter = scatter;
+                    Ok(Err(e)) | Err(e) => self.handle_gpu_err(gpu, "place search", e)?,
                 }
+            }
+            if !place_gpu_done {
+                let turned: Vec<Vec<cc::Turned>> = place_rotations.par_iter().map(|r| on_band.iter().map(|o| engine.turn(o, r)).collect()).collect();
+                t_place_setup = t0.elapsed().as_secs_f64();
+                let t0 = std::time::Instant::now();
+                let count = turned.len() as f64;
+                let found: Vec<Option<([f64; 3], f64)>> = (0..m)
+                    .into_par_iter()
+                    .map(|i| {
+                        if self.stacks[i].views.is_empty() || stopped() {
+                            return None;
+                        }
+                        let gr = &self.groups[self.source_of[i]];
+                        let (x, w) = on_grid(&engine, &lat, &self.stacks[i], gr, &self.whole, self.high_pass, about[i], &self.skip[i]);
+                        // Noise of power σ² makes the cross term scatter by half the
+                        // model's power; what it scatters by over the orientations
+                        // (nearly all of them wrong) says whether the noise is what
+                        // `cut` measured (1), or what else there is: the particle
+                        // itself, and neighbours the model does not know.
+                        let powers: Vec<f64> = turned.iter().map(|t| engine.power(&t[self.set_of[i]], &w)).collect();
+                        let cubes: Vec<Vec<f32>> = turned.iter().map(|t| engine.shifts(&x, &t[self.set_of[i]], reach)).collect();
+                        let middle = |c: &Vec<f32>| c[c.len() / 2] as f64;
+                        let mean = cubes.iter().map(middle).sum::<f64>() / count;
+                        let var = cubes.iter().map(|c| (middle(c) - mean).powi(2)).sum::<f64>() / count;
+                        let expected = 0.5 * powers.iter().sum::<f64>() / count;
+                        let scatter = if expected > 0.0 { var / expected } else { 1.0 };
+                        // ln Σ exp(score) per shift, from the largest score up.
+                        let top = cubes.iter().zip(&powers).flat_map(|(c, n)| c.iter().map(|v| llr(*v as f64, *n, stage.free))).fold(f64::MIN, f64::max);
+                        let mut sum = vec![0f64; side * side * side];
+                        for (c, n) in cubes.iter().zip(&powers) {
+                            for (o, v) in sum.iter_mut().zip(c) {
+                                *o += (llr(*v as f64, *n, stage.free) - top).exp();
+                            }
+                        }
+                        let centre: [f64; 3] = std::array::from_fn(|a| (state[i].pick[a] - state[i].at[a]) * gr.g);
+                        let mut cube = vec![0f32; side * side * side];
+                        for z in 0..side {
+                            for y in 0..side {
+                                for x in 0..side {
+                                    let j = (z * side + y) * side + x;
+                                    let d = [x, y, z];
+                                    let prior: f64 = (0..3).map(|a| (about[i][a] + d[a] as f64 - s as f64 - centre[a]).powi(2)).sum::<f64>() * self.prior_fall;
+                                    cube[j] = (sum[j].max(1e-300).ln() - prior) as f32;
+                                }
+                            }
+                        }
+                        let (_, t) = cc::peak(&cube, s);
+                        Some((t, scatter))
+                    })
+                    .collect();
+                check_cancel()?;
+                for (i, f) in found.into_iter().enumerate() {
+                    if let Some((t, scatter)) = f {
+                        about[i] = std::array::from_fn(|a| about[i][a] + t[a]);
+                        state[i].scatter = scatter;
+                    }
+                }
+                t_place_run = t0.elapsed().as_secs_f64();
             }
         }
         spent.place = lap();
@@ -1414,7 +1533,10 @@ impl Job<'_> {
                 })
                 .collect()
         };
+        let t_lvl0 = std::time::Instant::now();
         let fine = self.level(refs, low_pass, &about, reach, fall_near, stage.free);
+        let t_lvl = t_lvl0.elapsed().as_secs_f64();
+        let mut global_rots = 0usize;
         let top = self.set.top;
         // Minimum angular separation between distinct candidate basins in `Best`
         // (half the stage's primary grid step): prevents local stencils from
@@ -1429,81 +1551,108 @@ impl Job<'_> {
         let mut best: Vec<Best> = vec![Best::default(); m];
         if stage.global {
             // The grid over all orientations, scored directly at the round's limit.
-            let first = (old_hier && coarse < low_pass - 0.25).then(|| self.level(refs, coarse, &about, reach, fall_near, stage.free));
-            let wide = first.as_ref().unwrap_or(&fine);
             let rotations: Vec<Mat> = grid(self.set.global_step).iter().map(|r| mul(r, &self.turn)).collect();
-            let done = std::sync::atomic::AtomicUsize::new(0);
-            let empty = || -> Vec<Best> { vec![Best::default(); m] };
-            #[allow(unused_mut)]
-            let mut lists = rotations
-                .par_chunks(16)
-                .map(|chunk| {
-                    let mut part = empty();
-                    if stopped() {
-                        return part;
-                    }
-                    for r in chunk {
-                        let turned: Vec<cc::Turned> = wide.on_band.iter().map(|o| wide.engine.turn(o, r)).collect();
-                        for i in 0..m {
-                            if self.stacks[i].views.is_empty() {
-                                continue;
+            global_rots = rotations.len();
+            let mut global_gpu_done = false;
+            if !old_hier && reach <= 2 {
+                if let Some(g) = gpu.as_mut() {
+                    let algo = match std::env::var("TMV_GLOBAL_ALGO").ok().as_deref() {
+                        Some("gemm") => super::tilt_align_gpu::GlobalAlgo::Gemm,
+                        Some("sep") => super::tilt_align_gpu::GlobalAlgo::Separable,
+                        _ => super::tilt_align_gpu::GlobalAlgo::Separable,
+                    };
+                    match crate::ctf_gpu::guarded(|| g.global_search(&fine.engine, &fine.on_band, &fine.prepared, &self.set_of, &has_views, &rotations, reach, &fine.fall[0], stage.free, algo)) {
+                        Ok(Ok(lists)) => {
+                            check_cancel()?;
+                            for (i, cand) in lists.into_iter().enumerate() {
+                                for (score, r_idx, t) in cand {
+                                    best[i].add(top, min_sep, score, &rotations[r_idx], t);
+                                }
                             }
-                            let (score, t) = wide.at(i, &turned[self.set_of[i]]);
-                            part[i].add(top, min_sep, score, r, t);
+                            tick(rotations.len(), rotations.len());
+                            spent.global = lap();
+                            global_gpu_done = true;
                         }
+                        Ok(Err(e)) | Err(e) => self.handle_gpu_err(gpu, "global search", e)?,
                     }
-                    tick(done.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed) + chunk.len(), rotations.len());
-                    part
-                })
-                .reduce(empty, |mut a, c| {
-                    for i in 0..m {
-                        a[i].merge(top, min_sep, &c[i]);
-                    }
-                    a
-                });
-            check_cancel()?;
-            spent.global = lap();
-            // Test-only (`DIAG_OLD_HIER=1`): re-enables the old in-global
-            // 7.5° -> 3.75° hierarchical loop to verify runtime collapse guards.
-            #[cfg(test)]
-            if old_hier {
-                let mut step = self.set.global_step;
-                for least in KEPT_LEAST {
-                    step *= 0.5;
-                    let children = local(1.75 * step, 2);
-                    lists = (0..m)
-                        .into_par_iter()
-                        .map(|i| {
-                            let list = &lists[i].0;
-                            let mut mine = Best::default();
-                            let Some(first) = list.first().map(|c| c.0) else { return mine };
-                            if stopped() {
-                                return mine;
-                            }
-                            let weight = |c: &(f32, Mat, [f64; 3])| ((c.0 - first) as f64).exp();
-                            let all: f64 = list.iter().map(weight).sum();
-                            let (mut held, mut count) = (0.0, 0);
-                            for c in list {
-                                if count >= least && held >= self.set.mass * all {
-                                    break;
-                                }
-                                held += weight(c);
-                                count += 1;
-                            }
-                            for (_, at, _) in &list[..count] {
-                                for d in &children {
-                                    let r = mul(d, at);
-                                    let (score, t) = fine.one(i, &r);
-                                    mine.add(top, min_sep, score, &r, t);
-                                }
-                            }
-                            mine
-                        })
-                        .collect();
-                    check_cancel()?;
                 }
             }
-            best = lists;
+            if !global_gpu_done {
+                let first = (old_hier && coarse < low_pass - 0.25).then(|| self.level(refs, coarse, &about, reach, fall_near, stage.free));
+                let wide = first.as_ref().unwrap_or(&fine);
+                let done = std::sync::atomic::AtomicUsize::new(0);
+                let empty = || -> Vec<Best> { vec![Best::default(); m] };
+                #[allow(unused_mut)]
+                let mut lists = rotations
+                    .par_chunks(16)
+                    .map(|chunk| {
+                        let mut part = empty();
+                        if stopped() {
+                            return part;
+                        }
+                        for r in chunk {
+                            let turned: Vec<cc::Turned> = wide.on_band.iter().map(|o| wide.engine.turn(o, r)).collect();
+                            for i in 0..m {
+                                if self.stacks[i].views.is_empty() {
+                                    continue;
+                                }
+                                let (score, t) = wide.at(i, &turned[self.set_of[i]]);
+                                part[i].add(top, min_sep, score, r, t);
+                            }
+                        }
+                        tick(done.fetch_add(chunk.len(), std::sync::atomic::Ordering::Relaxed) + chunk.len(), rotations.len());
+                        part
+                    })
+                    .reduce(empty, |mut a, c| {
+                        for i in 0..m {
+                            a[i].merge(top, min_sep, &c[i]);
+                        }
+                        a
+                    });
+                check_cancel()?;
+                spent.global = lap();
+                // Test-only (`DIAG_OLD_HIER=1`): re-enables the old in-global
+                // 7.5° -> 3.75° hierarchical loop to verify runtime collapse guards.
+                #[cfg(test)]
+                if old_hier {
+                    let mut step = self.set.global_step;
+                    for least in KEPT_LEAST {
+                        step *= 0.5;
+                        let children = local(1.75 * step, 2);
+                        lists = (0..m)
+                            .into_par_iter()
+                            .map(|i| {
+                                let list = &lists[i].0;
+                                let mut mine = Best::default();
+                                let Some(first) = list.first().map(|c| c.0) else { return mine };
+                                if stopped() {
+                                    return mine;
+                                }
+                                let weight = |c: &(f32, Mat, [f64; 3])| ((c.0 - first) as f64).exp();
+                                let all: f64 = list.iter().map(weight).sum();
+                                let (mut held, mut count) = (0.0, 0);
+                                for c in list {
+                                    if count >= least && held >= self.set.mass * all {
+                                        break;
+                                    }
+                                    held += weight(c);
+                                    count += 1;
+                                }
+                                for (_, at, _) in &list[..count] {
+                                    for d in &children {
+                                        let r = mul(d, at);
+                                        let (score, t) = fine.one(i, &r);
+                                        mine.add(top, min_sep, score, &r, t);
+                                    }
+                                }
+                                mine
+                            })
+                            .collect();
+                        check_cancel()?;
+                    }
+                }
+                best = lists;
+            }
         }
         // Where only the surroundings of a particle's orientation are
         // searched, how far from it a candidate lies counts as well.
@@ -1515,85 +1664,198 @@ impl Job<'_> {
         };
         if let Some(step) = stage.local {
             let steps = local(2.0 * step, 2);
-            let found: Vec<Best> = (0..m)
-                .into_par_iter()
-                .map(|i| {
-                    let mut mine = Best::default();
-                    if self.stacks[i].views.is_empty() || stopped() {
-                        return mine;
-                    }
-                    // About the poses the particle has.
-                    let mut seen: Vec<Mat> = vec![];
-                    for h in &state[i].hyps {
-                        if seen.len() == ABOUT {
-                            break;
+            let mut local_gpu_done = false;
+            if reach <= 2 {
+                if let Some(g) = gpu.as_mut() {
+                    let mut items: Vec<(usize, Mat)> = Vec::new();
+                    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(m);
+                    for i in 0..m {
+                        let start = items.len();
+                        if !self.stacks[i].views.is_empty() {
+                            let mut seen: Vec<Mat> = vec![];
+                            for h in &state[i].hyps {
+                                if seen.len() == ABOUT {
+                                    break;
+                                }
+                                if !seen.iter().any(|r| distance(r, &h.r) < step) {
+                                    seen.push(h.r);
+                                }
+                            }
+                            for at in &seen {
+                                for d in &steps {
+                                    items.push((i, mul(d, at)));
+                                }
+                            }
                         }
-                        if !seen.iter().any(|r| distance(r, &h.r) < step) {
-                            seen.push(h.r);
-                        }
+                        ranges.push((start, items.len()));
                     }
-                    for at in &seen {
-                        for d in &steps {
-                            let r = mul(d, at);
-                            let (score, t) = fine.one(i, &r);
-                            mine.add(top, min_sep, score + angular(i, &r) as f32, &r, t);
+                    match crate::ctf_gpu::guarded(|| g.local_search(&fine.engine, &fine.on_band, &fine.prepared, &self.set_of, &items, reach, &fine.fall[0], stage.free)) {
+                        Ok(Ok(scores)) => {
+                            check_cancel()?;
+                            for (i, &(start, end)) in ranges.iter().enumerate() {
+                                if start == end {
+                                    continue;
+                                }
+                                let mut mine = Best::default();
+                                for idx in start..end {
+                                    let (_, ref r) = items[idx];
+                                    let (score, t) = scores[idx];
+                                    mine.add(top, min_sep, score + angular(i, r) as f32, r, t);
+                                }
+                                best[i].merge(top, min_sep, &mine);
+                            }
+                            local_gpu_done = true;
                         }
+                        Ok(Err(e)) | Err(e) => self.handle_gpu_err(gpu, "local search", e)?,
                     }
-                    mine
-                })
-                .collect();
-            check_cancel()?;
-            for (a, c) in best.iter_mut().zip(&found) {
-                a.merge(top, min_sep, c);
+                }
+            }
+            if !local_gpu_done {
+                let found: Vec<Best> = (0..m)
+                    .into_par_iter()
+                    .map(|i| {
+                        let mut mine = Best::default();
+                        if self.stacks[i].views.is_empty() || stopped() {
+                            return mine;
+                        }
+                        // About the poses the particle has.
+                        let mut seen: Vec<Mat> = vec![];
+                        for h in &state[i].hyps {
+                            if seen.len() == ABOUT {
+                                break;
+                            }
+                            if !seen.iter().any(|r| distance(r, &h.r) < step) {
+                                seen.push(h.r);
+                            }
+                        }
+                        for at in &seen {
+                            for d in &steps {
+                                let r = mul(d, at);
+                                let (score, t) = fine.one(i, &r);
+                                mine.add(top, min_sep, score + angular(i, &r) as f32, &r, t);
+                            }
+                        }
+                        mine
+                    })
+                    .collect();
+                check_cancel()?;
+                for (a, c) in best.iter_mut().zip(&found) {
+                    a.merge(top, min_sep, c);
+                }
             }
         }
         spent.local = lap();
         // The best of them exactly, and their weights.
-        let hyps: Vec<Vec<Hyp>> = (0..m)
-            .into_par_iter()
-            .map(|i| {
-                let st = &self.stacks[i];
-                let gr = &self.groups[self.source_of[i]];
-                let mut out: Vec<Hyp> = best[i]
-                    .0
-                    .iter()
-                    .map(|(_, r, t)| {
-                        let t0: [f64; 3] = std::array::from_fn(|a| about[i][a] + t[a]);
-                        let (score, t, _, _) = exact(st, gr, &projectors[self.set_of[i]], &self.whole, &sub, r, t0, &priors[i], stage.free, &self.skip[i]);
-                        Hyp { r: *r, t, llr: score + angular(i, r), w: 0.0 }
-                    })
-                    .collect();
-                out.sort_by(|a, c| c.llr.total_cmp(&a.llr));
-                let Some(top) = out.first().map(|h| h.llr) else { return out };
-                for h in &mut out {
-                    h.w = (h.llr - top).exp();
+        let t_exact0 = std::time::Instant::now();
+        let finalize_hyps = |mut out: Vec<Hyp>| -> Vec<Hyp> {
+            out.sort_by(|a, c| c.llr.total_cmp(&a.llr));
+            let Some(top_llr) = out.first().map(|h| h.llr) else { return out };
+            for h in &mut out {
+                h.w = (h.llr - top_llr).exp();
+            }
+            let all: f64 = out.iter().map(|h| h.w).sum();
+            let (mut held, mut count) = (0.0, 0);
+            for h in &out {
+                if held >= self.set.mass * all || count == self.set.keep {
+                    break;
                 }
-                // The fewest poses that hold `mass` of the weight.
-                let all: f64 = out.iter().map(|h| h.w).sum();
-                let (mut held, mut count) = (0.0, 0);
-                for h in &out {
-                    if held >= self.set.mass * all || count == self.set.keep {
-                        break;
+                held += h.w;
+                count += 1;
+            }
+            out.truncate(count.max(1));
+            out.iter_mut().for_each(|h| h.w /= held);
+            out
+        };
+        let mut hyps_gpu: Option<Vec<Vec<Hyp>>> = None;
+        if let Some(g) = gpu.as_mut() {
+            let mut ex_items: Vec<(usize, usize, Mat, [f64; 3], Prior)> = Vec::new();
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(m);
+            for i in 0..m {
+                let start = ex_items.len();
+                for (_, r, t) in &best[i].0 {
+                    let t0: [f64; 3] = std::array::from_fn(|a| about[i][a] + t[a]);
+                    ex_items.push((i, self.set_of[i], *r, t0, priors[i]));
+                }
+                ranges.push((start, ex_items.len()));
+            }
+            match crate::ctf_gpu::guarded(|| g.exact_rescore_batch(&projectors, &self.whole, &sub, &ex_items, stage.free)) {
+                Ok(Ok(scores)) => {
+                    check_cancel()?;
+                    let mut out_all = Vec::with_capacity(m);
+                    for (i, &(start, end)) in ranges.iter().enumerate() {
+                        let out: Vec<Hyp> = (start..end)
+                            .map(|idx| {
+                                let (_, _, r, _, _) = ex_items[idx];
+                                let (score, t, _, _) = scores[idx];
+                                Hyp { r, t, llr: score + angular(i, &r), w: 0.0 }
+                            })
+                            .collect();
+                        out_all.push(finalize_hyps(out));
                     }
-                    held += h.w;
-                    count += 1;
+                    hyps_gpu = Some(out_all);
                 }
-                out.truncate(count.max(1));
-                out.iter_mut().for_each(|h| h.w /= held);
-                out
-            })
-            .collect();
+                Ok(Err(e)) | Err(e) => self.handle_gpu_err(gpu, "exact rescore", e)?,
+            }
+        }
+        let hyps: Vec<Vec<Hyp>> = match hyps_gpu {
+            Some(v) => v,
+            None => (0..m)
+                .into_par_iter()
+                .map(|i| {
+                    let st = &self.stacks[i];
+                    let gr = &self.groups[self.source_of[i]];
+                    let out: Vec<Hyp> = best[i]
+                        .0
+                        .iter()
+                        .map(|(_, r, t)| {
+                            let t0: [f64; 3] = std::array::from_fn(|a| about[i][a] + t[a]);
+                            let (score, t, _, _) = exact(st, gr, &projectors[self.set_of[i]], &self.whole, &sub, r, t0, &priors[i], stage.free, &self.skip[i]);
+                            Hyp { r: *r, t, llr: score + angular(i, r), w: 0.0 }
+                        })
+                        .collect();
+                    finalize_hyps(out)
+                })
+                .collect(),
+        };
         check_cancel()?;
+        let t_exact_only = t_exact0.elapsed().as_secs_f64();
+        let t_held0 = std::time::Instant::now();
         // What the reference at the poses found says of the views they
         // were not found from.
         let mut found = Found { spent, held: (0.0, 0.0), views: self.groups.iter().map(|g| vec![(0.0, 0.0); g.frames.len()]).collect(), lopsided };
-        let seen: Vec<Vec<(f64, f64)>> = (0..m)
-            .into_par_iter()
-            .map(|i| match hyps[i].first() {
-                Some(h) if self.skip[i].iter().any(|s| *s) => per_view(&self.stacks[i], &self.groups[self.source_of[i]], &projectors[self.set_of[i]], &self.whole, &sub, &h.r, h.t),
-                _ => vec![],
-            })
-            .collect();
+        let mut seen_gpu: Option<Vec<Vec<(f64, f64)>>> = None;
+        if let Some(g) = gpu.as_mut() {
+            let mut pv_pids: Vec<usize> = Vec::new();
+            let mut pv_items: Vec<(usize, usize, Mat, [f64; 3])> = Vec::new();
+            for i in 0..m {
+                if let Some(h) = hyps[i].first() {
+                    if self.skip[i].iter().any(|s| *s) {
+                        pv_pids.push(i);
+                        pv_items.push((i, self.set_of[i], h.r, h.t));
+                    }
+                }
+            }
+            match crate::ctf_gpu::guarded(|| g.per_view_batch(&projectors, &self.whole, &sub, &pv_items)) {
+                Ok(Ok(pv_res)) => {
+                    let mut all = vec![vec![]; m];
+                    for (pi, vals) in pv_pids.into_iter().zip(pv_res) {
+                        all[pi] = vals;
+                    }
+                    seen_gpu = Some(all);
+                }
+                Ok(Err(e)) | Err(e) => self.handle_gpu_err(gpu, "per_view", e)?,
+            }
+        }
+        let seen: Vec<Vec<(f64, f64)>> = match seen_gpu {
+            Some(v) => v,
+            None => (0..m)
+                .into_par_iter()
+                .map(|i| match hyps[i].first() {
+                    Some(h) if self.skip[i].iter().any(|s| *s) => per_view(&self.stacks[i], &self.groups[self.source_of[i]], &projectors[self.set_of[i]], &self.whole, &sub, &h.r, h.t),
+                    _ => vec![],
+                })
+                .collect(),
+        };
         for (i, views) in seen.iter().enumerate() {
             for (n, (c, p)) in views.iter().enumerate() {
                 if self.skip[i][n] {
@@ -1604,6 +1866,8 @@ impl Job<'_> {
             }
         }
         found.spent.exact = lap();
+        let t_held = t_held0.elapsed().as_secs_f64();
+        let t_probe0 = std::time::Instant::now();
         if let Some(probe) = probe {
             // Diagnosis: the poses given beside what the search found. z is
             // the cross term over the root of the model's power: how far the
@@ -1673,6 +1937,31 @@ impl Job<'_> {
                 (0..9).map(|d| format!("{:.2}", col(17 + d, 0.5))).collect::<Vec<_>>().join(" ")
             );
         }
+        let t_probe = if probe.is_some() { t_probe0.elapsed().as_secs_f64() } else { 0.0 };
+        if diag_timing_enabled() {
+            eprintln!(
+                "DIAG_TIMING search (m={}, global={}, local={:?}, low_pass={:.2}, reach={}, band_m={}, sub_k={}, place_rots={}, place_m={}, glob_rots={}): proj={:.3}s place_setup={:.3}s place_run={:.3}s fine_level={:.3}s global={:.3}s local={:.3}s exact_rescore={:.3}s held_out={:.3}s probe={:.3}s",
+                m,
+                stage.global,
+                stage.local,
+                low_pass,
+                reach,
+                fine.engine.band.k.len(),
+                sub.half.len(),
+                place_rots,
+                place_band,
+                global_rots,
+                t_proj,
+                t_place_setup,
+                t_place_run,
+                t_lvl,
+                found.spent.global,
+                found.spent.local,
+                t_exact_only,
+                t_held,
+                t_probe,
+            );
+        }
         for (p, h) in state.iter_mut().zip(hyps) {
             if !h.is_empty() {
                 p.hyps = h;
@@ -1685,7 +1974,16 @@ impl Job<'_> {
     }
 
     /// The sums of every set (`Job::set_of`) from its particles' weighted poses.
-    fn sums(&self, state: &[State]) -> Result<Vec<Accum>> {
+    fn sums(&self, gpu: &mut Option<super::tilt_align_gpu::GpuCtx>, state: &[State]) -> Result<Vec<Accum>> {
+        if let Some(g) = gpu.as_mut() {
+            match crate::ctf_gpu::guarded(|| g.sums(self.b, pad_for(self.b), 2 * FOLDS, &self.whole, state, &self.set_of, self.sym)) {
+                Ok(Ok(acc)) => {
+                    check_cancel()?;
+                    return Ok(acc);
+                }
+                Ok(Err(e)) | Err(e) => self.handle_gpu_err(gpu, "sums", e)?,
+            }
+        }
         let b = self.b;
         let k = self.whole.len();
         let mut halves: Vec<Accum> = (0..2 * FOLDS).map(|_| Accum::new(b, pad_for(b))).collect();
@@ -1856,6 +2154,10 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
     let high_pass = set.low_res_a.map_or(1.0, |r| (b as f64 * pixel / r).max(1.0)).min((floor - 1.0).max(1.0));
     let mut job = Job { b, whole, stacks, groups, source_of: input.source_of, set_of, skip: vec![], radius, prior_fall: 0.5 / (sigma * sigma), turn, coarse, high_pass, seed: params.seed, sym, set };
     job.hold();
+    let v_max = job.stacks.iter().map(|s| s.views.len()).max().unwrap_or(1);
+    let est_gpu = super::tilt_align_gpu::estimate_gpu_bytes(m, v_max, job.whole.len(), b, pad_for(b));
+    let mut gpu = super::tilt_align_gpu::GpuCtx::select(set.device, est_gpu)?;
+    job.sync_gpu_stacks(&mut gpu)?;
     let known = |p: &Particle| if params.oriented { vec![Hyp { r: p.r, t: [0.0; 3], llr: 0.0, w: 1.0 }] } else { vec![] };
     let mut state: Vec<State> = particles.iter().map(|p| State { at: p.at, pick: p.at, hyps: known(p), scatter: 1.0 }).collect();
     let far = ((SHIFT_REACH * params.diameter_a / pixel).ceil() as usize).clamp(2, b / 4);
@@ -2076,7 +2378,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         for s in state.iter_mut() {
             s.hyps = vec![Hyp { r: random_rotation(&mut rng), t: [0.0; 3], llr: 0.0, w: 1.0 }];
         }
-        let parts = job.sums(&state)?;
+        let parts = job.sums(&mut gpu, &state)?;
         refs = (0..2 * FOLDS).map(|k| own(&parts, k, None)).collect();
         let model_res = &set.model_res_a;
         let mut weights: Vec<Vec<f64>> = vec![vec![]; 2];
@@ -2085,11 +2387,11 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             let label = format!("model round {}/{}", round + 1, model_res.len());
             let stage = Stage { global: true, local: None, near: None, reach: reach_of(&job), free: round == 0 };
             let before = poses_of(&state, &job);
-            let found = job.search(&mut state, &refs, shell_of(*res), stage, params.probe, &|a, c| progress(&label, a, c))?;
+            let found = job.search(&mut gpu, &mut state, &refs, shell_of(*res), stage, params.probe, &|a, c| progress(&label, a, c))?;
             let mut spent = found.spent;
             let clock = std::time::Instant::now();
             let s = spread(&state, &job);
-            let parts = job.sums(&state)?;
+            let parts = job.sums(&mut gpu, &state)?;
             // Within a half its two parts are not independent (one model
             // aligned both): their curve weights that half's model and is
             // no measure of the result.
@@ -2113,7 +2415,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
                 watch(&Round { metrics: rounds.last().unwrap(), particles });
             }
         }
-        let parts = job.sums(&state)?;
+        let parts = job.sums(&mut gpu, &state)?;
         let model = |parts: &[Accum], h: usize| without(parts, &|j| j / FOLDS != h).reconstruct(Some(&weights[h]));
         let apart = post::fsc(&model(&parts, 0), &model(&parts, 1), b, radius + 2.0);
         let (turn, shift, score) = joined(&model(&parts, 0), &model(&parts, 1), b, shell_of(*model_res.last().unwrap_or(&set.start_res_a)), radius, far)?;
@@ -2126,7 +2428,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
                 }
             }
         }
-        let parts = job.sums(&state)?;
+        let parts = job.sums(&mut gpu, &state)?;
         let together = post::fsc(&model(&parts, 0), &model(&parts, 1), b, radius + 2.0);
         let line = |f: &[f64]| f.iter().map(|f| format!("{f:.3}")).collect::<Vec<_>>().join(" ");
         eprintln!(
@@ -2178,12 +2480,17 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             Some(_) => Stage { global: false, local: Some(step), near: Some(2.0 * step), reach: PLACE_REACH, free: false },
         };
         let before = poses_of(&state, &job);
-        let found = job.search(&mut state, &refs, low_pass, stage, params.probe, &|a, c| progress(&label, a, c))?;
+        let found = job.search(&mut gpu, &mut state, &refs, low_pass, stage, params.probe, &|a, c| progress(&label, a, c))?;
         let mut spent = found.spent;
         let clock = std::time::Instant::now();
-        job.scaled(&found);
+        let t_sc0 = std::time::Instant::now();
+        job.scaled(&found, &mut gpu)?;
+        let t_scale = t_sc0.elapsed().as_secs_f64();
         let s = spread(&state, &job);
-        let mut parts = job.sums(&state)?;
+        let t_s1 = std::time::Instant::now();
+        let mut parts = job.sums(&mut gpu, &state)?;
+        let t_sums1 = t_s1.elapsed().as_secs_f64();
+        let t_set0 = std::time::Instant::now();
         // Each half's average is brought back into the frame of the
         // start, as one rigid body and by what the start map holds alone
         // (to its own limit; the halves share nothing beyond it). Nothing
@@ -2209,9 +2516,13 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
                 }
             }
         }
+        let t_settled = t_set0.elapsed().as_secs_f64();
+        let t_s2 = std::time::Instant::now();
         if drifted {
-            parts = job.sums(&state)?;
+            parts = job.sums(&mut gpu, &state)?;
         }
+        let t_sums2 = t_s2.elapsed().as_secs_f64();
+        let t_rec0 = std::time::Instant::now();
         let half = |h: usize| without(&parts, &|j| j / FOLDS != h);
         let halves = [half(0).reconstruct(None), half(1).reconstruct(None)];
         let fsc = post::fsc(&halves[0], &halves[1], b, radius + 2.0);
@@ -2222,7 +2533,15 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         let both: Vec<f32> = half(0).reconstruct(Some(&weight)).iter().zip(&half(1).reconstruct(Some(&weight))).map(|(a, c)| 0.5 * (a + c)).collect();
         live(&both);
         best_of(&state, particles, &job);
+        let t_rec = t_rec0.elapsed().as_secs_f64();
         spent.average = clock.elapsed().as_secs_f64();
+        if diag_timing_enabled() {
+            let total_hyps: usize = state.iter().map(|s| s.hyps.len()).sum();
+            eprintln!(
+                "DIAG_TIMING average ({label}, total_hyps={total_hyps}, drifted={drifted}): total={:.3}s scale={:.3}s sums1={:.3}s settled={:.3}s sums2={:.3}s recon_fsc={:.3}s",
+                spent.average, t_scale, t_sums1, t_settled, t_sums2, t_rec
+            );
+        }
         let metrics = said(&label, "the halves", &fsc, low_pass, &state, &job, &before, s, spent, &found, stage.free, guard_base);
         if guard_base.is_none() {
             guard_base = Some((metrics.lambda_max, metrics.scatter));
@@ -2295,6 +2614,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             job.groups = groups;
             job.scale(&scales);
             job.hold();
+            job.sync_gpu_stacks(&mut gpu)?;
             for (s, at) in state.iter_mut().zip(&places) {
                 let moved: [f64; 3] = s.hyps.first().map_or([0.0; 3], |h| h.t);
                 s.at = *at;
@@ -2330,8 +2650,16 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
     }
     let (_, _, round, poses, scores, halves, fsc, kept, ..) = kept.unwrap();
     particles.clone_from_slice(&poses);
+    let device = gpu.as_ref().map_or("CPU", |g| g.backend_name).to_string();
+    if let Some(g) = gpu.as_ref() {
+        eprintln!(
+            "sta: tilt-image alignment ran on {} (peak estimated GPU memory {:.1} MiB)",
+            g.backend_name,
+            g.peak_estimated_bytes as f64 / (1024.0 * 1024.0)
+        );
+    }
     eprintln!("sta: tilt-image alignment: the poses of round {} of {} are kept (the views held out of the search are predicted best there)", round + 1, rounds.len() - if params.de_novo { set.model_res_a.len() } else { 0 });
-    Ok(Outcome { pixel_a: pixel, halves, fsc, scores, rounds, kept })
+    Ok(Outcome { pixel_a: pixel, halves, fsc, scores, rounds, kept, device })
 }
 
 #[cfg(test)]
@@ -2354,7 +2682,7 @@ mod tests {
     /// resolution of the first rounds the two fit alike, and about a third
     /// of the particles are left at the twin: the aligner does not tell them
     /// apart, and a particle there counts as found.
-    fn from_the_phantom(all: bool) -> (Vec<(f64, f64, bool)>, [f64; 2], Vec<f64>) {
+    fn from_the_phantom_on(all: bool, device: AlignDevice) -> (Vec<(f64, f64, bool)>, [f64; 2], Vec<f64>, String) {
         let truth = particles(16);
         let thetas: Vec<f64> = (0..21).map(|i| -60.0 + 6.0 * i as f64).collect();
         let defocus: Vec<f64> = (0..21).map(|i| 20000.0 + 500.0 * i as f64).collect();
@@ -2363,7 +2691,7 @@ mod tests {
         let input = Input { b: N, sources: 1, source_of: &source_of, open: &open };
         let mut rng = Rng(5);
         let mut found: Vec<Particle> = truth.iter().map(|p| Particle { at: std::array::from_fn(|a| p.at[a] + 1.2 * rng.gauss().clamp(-1.5, 1.5)), r: IDENTITY, half: p.half }).collect();
-        let mut settings = Settings { start_res_a: 40.0, ..Settings::default() };
+        let mut settings = Settings { start_res_a: 40.0, device, ..Settings::default() };
         if !all {
             settings.global_rounds = 1;
             settings.local_steps.clear();
@@ -2383,7 +2711,7 @@ mod tests {
         let params = Params { diameter_a: 14.0 * 8.0, settings: &settings, de_novo: false, oriented: false, seed: 3, probe: None, watch: Some(&watch), plant: None };
         let out = align(&input, &mut found, &phantom(), &[IDENTITY], &params, &|_, _, _| {}, &|_| {}).unwrap();
         assert_eq!(out.pixel_a, 8.0);
-        (found.iter().zip(&truth).map(|(f, t)| off(f, t)).collect(), [corr(&out.halves[0], &phantom()), corr(&out.halves[1], &phantom())], worst.into_inner().unwrap())
+        (found.iter().zip(&truth).map(|(f, t)| off(f, t)).collect(), [corr(&out.halves[0], &phantom()), corr(&out.halves[1], &phantom())], worst.into_inner().unwrap(), out.device)
     }
 
     /// One round of the 15° search over all orientations (no in-global
@@ -2392,7 +2720,8 @@ mod tests {
     /// registration on 8 particles) and puts it back where it is.
     #[test]
     fn particles_are_found_on_their_tilt_images_from_a_reference() {
-        let (found, like, _) = from_the_phantom(false);
+        let (found, like, _, dev) = from_the_phantom_on(false, AlignDevice::Cpu);
+        assert_eq!(dev, "CPU");
         for (degrees, voxels, at_twin) in &found {
             assert!(*degrees < 20.0, "{found:?}");
             assert!(*voxels < if *at_twin { 3.2 } else { 0.8 }, "{found:?}");
@@ -2405,11 +2734,57 @@ mod tests {
     /// patches are cut again, and the round kept is not a worse one.
     #[test]
     fn the_rounds_bring_every_particle_closer() {
-        let (found, _, worst) = from_the_phantom(true);
+        let (found, _, worst, dev) = from_the_phantom_on(true, AlignDevice::Cpu);
+        assert_eq!(dev, "CPU");
         assert!(worst.len() > 3, "{worst:?}");
         // The round kept, and the last one: neither has a particle astray.
         assert!(found.iter().all(|(degrees, _, _)| *degrees < 6.0), "{found:?}");
         assert!(*worst.last().unwrap() < 8.0, "{worst:?}");
+    }
+
+    /// Same synthetic 16-particle single-round test on GPU (passes the exact
+    /// same accuracy criteria as CPU and reports a non-CPU GPU backend).
+    #[test]
+    fn particles_are_found_on_their_tilt_images_from_a_reference_gpu() {
+        if super::tilt_align_gpu::GpuCtx::select(AlignDevice::Auto, 64 << 20).unwrap().is_none() {
+            assert!(std::env::var_os("TMV_REQUIRE_GPU").is_none(), "GPU required by TMV_REQUIRE_GPU");
+            return;
+        }
+        let (found, like, _, dev) = from_the_phantom_on(false, AlignDevice::Gpu);
+        assert_ne!(dev, "CPU", "expected GPU backend, got {dev}");
+        for (degrees, voxels, at_twin) in &found {
+            assert!(*degrees < 20.0, "GPU ({dev}): {found:?}");
+            assert!(*voxels < if *at_twin { 3.2 } else { 0.8 }, "GPU ({dev}): {found:?}");
+        }
+        assert!(like[0] > 0.7 && like[1] > 0.7, "GPU ({dev}): {like:?}");
+    }
+
+    /// Same synthetic 16-particle multi-round test on GPU (including re-cut
+    /// and GPU fold-out accumulation), passing the exact same criteria as CPU.
+    #[test]
+    fn the_rounds_bring_every_particle_closer_gpu() {
+        if super::tilt_align_gpu::GpuCtx::select(AlignDevice::Auto, 64 << 20).unwrap().is_none() {
+            assert!(std::env::var_os("TMV_REQUIRE_GPU").is_none(), "GPU required by TMV_REQUIRE_GPU");
+            return;
+        }
+        let (found, _, worst, dev) = from_the_phantom_on(true, AlignDevice::Gpu);
+        assert_ne!(dev, "CPU", "expected GPU backend, got {dev}");
+        assert!(worst.len() > 3, "GPU ({dev}): {worst:?}");
+        assert!(found.iter().all(|(degrees, _, _)| *degrees < 6.0), "GPU ({dev}): {found:?}");
+        assert!(*worst.last().unwrap() < 8.0, "GPU ({dev}): {worst:?}");
+    }
+
+    #[test]
+    fn align_device_setting_parses_and_checks() {
+        let mut s = Settings::default();
+        assert_eq!(s.device, AlignDevice::Auto);
+        assert!(s.set("device", "cpu").unwrap());
+        assert_eq!(s.device, AlignDevice::Cpu);
+        assert!(s.set("device", "gpu").unwrap());
+        assert_eq!(s.device, AlignDevice::Gpu);
+        assert!(s.set("device", "auto").unwrap());
+        assert_eq!(s.device, AlignDevice::Auto);
+        assert!(s.set("device", "tpu").is_err());
     }
 
     /// The random orientations are uniform: each axis of the frame lies along
@@ -2595,7 +2970,7 @@ mod tests {
                 scatter: 1.0,
             })
             .collect();
-        let parts = job.sums(&state).unwrap();
+        let parts = job.sums(&mut None, &state).unwrap();
         let map_before = without(&parts, &|j| j >= FOLDS).reconstruct(None);
         let (turn, shift) = settled(&anchor, &map_before, N, low_pass, radius);
         let (by_before, far_before) = (distance(&turn, &IDENTITY), shift.iter().map(|v| v * v).sum::<f64>().sqrt());
@@ -2609,7 +2984,7 @@ mod tests {
                 hyp.r = mul(&hyp.r, &turn);
             }
         }
-        let parts_after = job.sums(&state).unwrap();
+        let parts_after = job.sums(&mut None, &state).unwrap();
         let map_after = without(&parts_after, &|j| j >= FOLDS).reconstruct(None);
         let (turn2, shift2) = settled(&anchor, &map_after, N, low_pass, radius);
         let (by_after, far_after) = (distance(&turn2, &IDENTITY), shift2.iter().map(|v| v * v).sum::<f64>().sqrt());
@@ -2622,7 +2997,7 @@ mod tests {
                 hyp.r = mul(&hyp.r, &turn_t);
             }
         }
-        let parts_alt = job.sums(&state_alt).unwrap();
+        let parts_alt = job.sums(&mut None, &state_alt).unwrap();
         let map_alt = without(&parts_alt, &|j| j >= FOLDS).reconstruct(None);
         let (turn3, shift3) = settled(&anchor, &map_alt, N, low_pass, radius);
         let (by_alt, far_alt) = (distance(&turn3, &IDENTITY), shift3.iter().map(|v| v * v).sum::<f64>().sqrt());

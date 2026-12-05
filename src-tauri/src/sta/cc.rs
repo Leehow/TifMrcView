@@ -127,7 +127,7 @@ pub(super) struct Band {
     /// Band weight, halved at the origin.
     pub(super) weight: Vec<f32>,
     /// (ky, kz, first point, one past the last).
-    rows: Vec<(i16, i16, u32, u32)>,
+    pub(super) rows: Vec<(i16, i16, u32, u32)>,
     /// Largest |k| per axis.
     pub(super) reach: i32,
 }

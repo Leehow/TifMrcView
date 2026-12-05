@@ -205,6 +205,7 @@ pub static PARAMS: &[Param] = &[
     Param { command: "sta", name: "align-max-tilt", step: "sta", kind: Kind::Real, value: "°", unit: "°", default: "auto", auto: "all unexcluded views of the tilt series", min: Some(5.0), max: Some(90.0), audience: Agent, settings: true, effect: "Use only tilt views with |tilt| at most this many degrees for tilt-image alignment and averaging.", ..BASE },
     Param { command: "sta", name: "align-max-dose", step: "sta", kind: Kind::Real, value: "e/Å²", unit: "e/Å²", default: "auto", auto: "all unexcluded views of the tilt series", min: Some(5.0), max: Some(500.0), audience: Agent, settings: true, effect: "Use only tilt views with cumulative mid-exposure dose at most this many e/Å² (when dose is recorded) for tilt-image alignment and averaging.", ..BASE },
     Param { command: "sta", name: "align-low-res", step: "sta", kind: Kind::Real, value: "Å", unit: "Å", default: "auto", auto: "full box (1 Fourier pixel, all non-DC shells)", min: Some(20.0), max: Some(5000.0), audience: Agent, settings: true, effect: "Lowest resolution (largest spatial period) kept in the tilt-image alignment band; coarser shells below this floor are excluded from scoring.", ..BASE },
+    Param { command: "sta", name: "align-device", step: "sta", kind: Kind::Choice, value: "auto|cpu|gpu", default: "auto", auto: "use the GPU when available and within the memory budget, else fall back to CPU", choices: &["auto", "cpu", "gpu"], audience: Agent, settings: true, effect: "Compute device for tilt-image alignment: auto uses the GPU when available, cpu forces the CPU reference, gpu requires a GPU.", ..BASE },
     Param { command: "sta", name: "max-particles", step: "sta", kind: Kind::Int, value: "N", unit: "particles", default: "3000", min: Some(20.0), max: Some(50000.0), audience: Agent, settings: true, effect: "Maximum number of particles kept for alignment and averaging (default 3000; any truncation emits a warning and is recorded in the result).", ..BASE },
     Param { command: "spa", name: "kind", step: "spa", kind: Kind::Int, value: "N[,M]", audience: Everyone, effect: "The particle kind the user chose.", ..BASE },
     Param { command: "spa", name: "symmetry", step: "spa", kind: Kind::Text, value: "C1|D7|…", default: "C1", audience: Everyone, effect: "Point-group symmetry imposed on the reconstruction.", ..BASE },
@@ -470,7 +471,7 @@ mod tests {
     fn the_alignment_settings_listed_are_the_ones_taken() {
         let mut set = crate::sta::tilt_align::Settings::default();
         let listed: Vec<&Param> = PARAMS.iter().filter(|p| p.command == "sta" && p.name.starts_with("align-")).collect();
-        assert_eq!(listed.len(), 17);
+        assert_eq!(listed.len(), 18);
         for p in listed {
             assert!(p.audience == Agent, "{}", p.name);
             if p.default != "auto" {

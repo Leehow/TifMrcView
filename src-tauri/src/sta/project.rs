@@ -205,6 +205,9 @@ pub struct Report {
     /// Low-frequency floor of the tilt-image alignment band, Å (when aligned on the tilt images).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub align_low_res_a: Option<f64>,
+    /// Compute backend used for tilt-image alignment (e.g. "Metal", "CUDA", "Vulkan", "CPU").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align_device: Option<String>,
     /// Per-tomogram alignment telemetry of the kept round (when aligned on the tilt images).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align_per_tomogram: Option<Vec<super::tilt_align::SourceMetrics>>,
@@ -670,6 +673,7 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
         views_refined: None,
         align_views: None,
         align_low_res_a: None,
+        align_device: None,
         align_per_tomogram: None,
         truncations: vec![],
         pattern: None,
@@ -2052,6 +2056,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
         views_refined: None,
         align_views: None,
         align_low_res_a: None,
+        align_device: None,
         align_per_tomogram: None,
         truncations: vec![],
         pattern,
@@ -2324,6 +2329,7 @@ pub fn keep_kinds(sources: &[Source], dir: &str, keep: &[usize], progress: Progr
         views_refined: None,
         align_views: None,
         align_low_res_a: None,
+        align_device: None,
         align_per_tomogram: None,
         truncations: vec![],
         pattern: None,
@@ -3596,9 +3602,10 @@ pub fn run_places(
     let align_gate = ViewGate::from_settings(&opts.align);
     let mut align_views_used: Option<AlignViews> = None;
     let mut align_low_res_used: Option<f64> = None;
+    let mut align_device_used: Option<String> = None;
     let mut align_per_tomo_used: Option<Vec<super::tilt_align::SourceMetrics>> = None;
     if fine && !by_cubes && sources.iter().all(|s| s.series.is_some()) {
-        let made = (|| -> Result<(super::refine::Aligned, f64, Option<AlignViews>, Option<f64>, Option<Vec<super::tilt_align::SourceMetrics>>)> {
+        let made = (|| -> Result<(super::refine::Aligned, f64, Option<AlignViews>, Option<f64>, Option<String>, Option<Vec<super::tilt_align::SourceMetrics>>)> {
             let (start, de_novo) = match (start_map(voxel)?, found.frames.is_empty()) {
                 (Some(cube), _) => (cube, false),
                 (None, true) => (template.to_vec(), false),
@@ -3616,23 +3623,25 @@ pub fn run_places(
             let (found, outcome) = tilt_aligned(sources, &cuts, &start, BOX, voxel, de_novo, &opts.align, diameter_a, &sym, (!found.frames.is_empty()).then_some(&poses[..]), None, None, Some(&watch), progress, live)?;
             let _ = std::fs::write(
                 Path::new(out_dir).join("align_rounds.json"),
-                serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "kept": outcome.kept, "rounds": outcome.rounds })).unwrap_or_default(),
+                serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "device": outcome.device, "kept": outcome.kept, "rounds": outcome.rounds })).unwrap_or_default(),
             );
             let kept_round = outcome.rounds.get(outcome.kept).or_else(|| outcome.rounds.last());
             let low_res_a = kept_round.map(|r| r.low_res_a);
+            let device_name = Some(outcome.device.clone());
             let per_tomo = kept_round.map(|r| r.per_tomogram.clone());
             // The average at half the voxel of the cubes, as the fine pass below makes it.
             let px = pixel_of(&sources[cuts[0].source].path)?;
             let fine_voxel = px * ((0.5 * voxel / px).round() as usize).max(1) as f64;
             let views = views_of_source(&sources[cuts[0].source], align_gate).ok();
-            Ok((from_tilts(sources, &cuts, &found, 2 * BOX, fine_voxel, diameter_a, &sym, None, false, align_gate, progress)?, fine_voxel, views, low_res_a, per_tomo))
+            Ok((from_tilts(sources, &cuts, &found, 2 * BOX, fine_voxel, diameter_a, &sym, None, false, align_gate, progress)?, fine_voxel, views, low_res_a, device_name, per_tomo))
         })();
         match made {
-            Ok((out, fine_voxel, views, low_res_a, per_tomo)) => {
+            Ok((out, fine_voxel, views, low_res_a, device_name, per_tomo)) => {
                 tilted = Some(out);
                 voxel = fine_voxel;
                 align_views_used = views;
                 align_low_res_used = low_res_a;
+                align_device_used = device_name;
                 align_per_tomo_used = per_tomo;
             }
             Err(e) => {
@@ -3803,6 +3812,7 @@ pub fn run_places(
         views_refined: None,
         align_views: None,
         align_low_res_a: None,
+        align_device: None,
         align_per_tomogram: None,
         truncations: vec![],
         pattern: None,
@@ -3815,6 +3825,7 @@ pub fn run_places(
     report.search_voxel_a = found.search_voxel_a;
     report.align_views = align_views_used;
     report.align_low_res_a = align_low_res_used;
+    report.align_device = align_device_used;
     report.align_per_tomogram = align_per_tomo_used;
     report.truncations = truncations;
     // The same particles, where they now are, from the tilt images.

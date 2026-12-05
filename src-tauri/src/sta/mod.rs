@@ -56,6 +56,7 @@ pub mod sheet;
 pub mod taught;
 pub mod tilt;
 pub mod tilt_align;
+pub mod tilt_align_gpu;
 #[cfg(test)]
 mod real;
 #[cfg(test)]

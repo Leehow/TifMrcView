@@ -632,6 +632,24 @@ fn tilt_align_from_picks() {
         settings.global_rounds = rounds.max(1);
         settings.local_steps.clear();
     }
+    if let Some(gr) = std::env::var("DIAG_GLOBAL_ROUNDS").ok().and_then(|s| s.parse::<usize>().ok()) {
+        settings.global_rounds = gr.max(1);
+    }
+    if let Ok(ls) = std::env::var("DIAG_LOCAL_STEPS") {
+        if ls.is_empty() || ls == "none" {
+            settings.local_steps.clear();
+        } else {
+            settings.local_steps = ls.split(',').map(|v| v.trim().parse::<f64>().unwrap()).collect();
+        }
+    }
+    if let Some(pat) = std::env::var("DIAG_PATIENCE").ok().and_then(|s| s.parse::<usize>().ok()) {
+        settings.patience = pat.max(1);
+    }
+    if let Ok(dev) = std::env::var("DIAG_ALIGN_DEVICE") {
+        if !dev.trim().is_empty() {
+            settings.set("device", dev.trim()).unwrap();
+        }
+    }
     let watch = |round: &Round| {
         let r: Vec<Mat> = round.particles.iter().map(|p| p.r).collect();
         let at: Vec<[f64; 3]> = round.particles.iter().map(|p| p.at).collect();
@@ -688,9 +706,9 @@ fn tilt_align_from_picks() {
     let (poses, outcome) = tilt_aligned(&sources, &cuts, &start, start_n, start_voxel, de_novo, &settings, 260.0, &[IDENTITY], None, ((std::env::var("DIAG_PROBE").is_ok() && has_truth) || plant.is_some()).then_some(&probe[..]), plant.as_ref(), Some(&watch), &|_, _, _| {}, &|_| {}).unwrap();
     let _ = std::fs::write(
         Path::new(&out).join("align_rounds.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({ "settings": settings, "sourceNames": source_names, "kept": outcome.kept, "rounds": outcome.rounds })).unwrap_or_default(),
+        serde_json::to_vec_pretty(&serde_json::json!({ "settings": settings, "device": outcome.device, "sourceNames": source_names, "kept": outcome.kept, "rounds": outcome.rounds })).unwrap_or_default(),
     );
-    eprintln!("DIAG aligned in {:.0} s (kept round {})", started.elapsed().as_secs_f64(), outcome.kept + 1);
+    eprintln!("DIAG aligned in {:.0} s (kept round {}, device {})", started.elapsed().as_secs_f64(), outcome.kept + 1, outcome.device);
     if plant.is_some() {
         // The planted particles are not in the views: there is no average to make of them.
         let found: Vec<Mat> = poses.iter().map(|p| p.r).collect();
