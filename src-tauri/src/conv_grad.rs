@@ -58,9 +58,10 @@ use burn::backend::autodiff::checkpoint::strategy::CheckpointStrategy;
 use burn::backend::autodiff::grads::Gradients;
 use burn::backend::autodiff::ops::{Backward, Ops, OpsKind};
 use burn::backend::tensor::FloatTensor;
-use burn::backend::{backend_extension, Autodiff, Backend, Cube, Dispatch, Flex, TensorMetadata};
+use burn::backend::{backend_extension, Autodiff, AutodiffBackend, Backend, Cube, Dispatch, Flex, TensorMetadata};
 use burn::module::{Module, ModuleVisitor, Param};
 use burn::nn::conv::Conv3d;
+use burn::nn::BatchNorm;
 use burn::optim::{Adam, AdamConfig, AdamState, GradientsParams, LearningRate, ModuleOptimizer, Optimizer};
 use burn::tensor::ops::ConvOptions;
 use burn::tensor::{DType, Device, Distribution, FloatDType, Shape, Slice, Tensor};
@@ -429,6 +430,43 @@ pub trait Algo: Backend {
     fn poly_space_to_phase_grad(out: Option<FloatTensor<Self>>, grad: FloatTensor<Self>, slope: f32) -> FloatTensor<Self> {
         poly_space_to_phase_grad_plain::<Self>(out, grad, slope)
     }
+    /// Per-channel training statistics `(mean, inv_std, new_rm, new_rv)` in `f32`
+    /// for a 5D activation `[N, C, D, H, W]`, preserving NDHWC without transposes.
+    fn bn_train_stats(
+        x: FloatTensor<Self>,
+        old_rm: FloatTensor<Self>,
+        old_rv: FloatTensor<Self>,
+        eps: f32,
+        momentum: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        bn_train_stats_plain::<Self>(x, old_rm, old_rv, eps, momentum)
+    }
+    /// Fused `leaky_relu((x - mean) * inv_std * gamma + beta, slope)` directly on `x`'s dtype.
+    fn bn_fwd_act(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        inv_std: FloatTensor<Self>,
+        slope: f32,
+    ) -> FloatTensor<Self> {
+        bn_fwd_act_plain::<Self>(x, gamma, beta, mean, inv_std, slope)
+    }
+    /// Fused backward of `bn_fwd_act`: returns `(dx, dgamma, dbeta)` with `dgamma`/`dbeta` in `f32`.
+    #[allow(clippy::too_many_arguments)]
+    fn bn_bwd_act(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        inv_std: FloatTensor<Self>,
+        grad: FloatTensor<Self>,
+        slope: f32,
+        is_train: bool,
+        need_x: bool,
+    ) -> (Option<FloatTensor<Self>>, FloatTensor<Self>, FloatTensor<Self>) {
+        bn_bwd_act_plain::<Self>(x, gamma, beta, mean, inv_std, grad, slope, is_train, need_x)
+    }
 }
 
 /// 1 where the output is not negative (as Burn's `leaky_relu` has it at 0),
@@ -613,6 +651,105 @@ fn poly_space_to_phase_grad_plain<B: Backend>(out: Option<FloatTensor<B>>, grad:
         }
     }
     gu
+}
+
+fn bn_train_stats_plain<B: Backend>(
+    x: FloatTensor<B>,
+    old_rm: FloatTensor<B>,
+    old_rv: FloatTensor<B>,
+    eps: f32,
+    momentum: f32,
+) -> (FloatTensor<B>, FloatTensor<B>, FloatTensor<B>, FloatTensor<B>) {
+    let [n, c, d, h, w] = x.shape().dims();
+    let m = n * d * h * w;
+    let to_f32 = |t: FloatTensor<B>| if t.dtype() != DType::F32 { B::float_cast(t, FloatDType::F32) } else { t };
+    let x = to_f32(x);
+    let old_rm = to_f32(old_rm);
+    let old_rv = to_f32(old_rv);
+    let flat = Shape::new([c, m]);
+    let x_flat = B::float_reshape(B::float_swap_dims(x.clone(), 0, 1), flat.clone());
+    let mean = B::float_reshape(B::float_mean_dim(x_flat, 1), Shape::new([c]));
+    let centered = B::float_sub(x, B::float_reshape(mean.clone(), Shape::new([1, c, 1, 1, 1])));
+    let var_flat = B::float_reshape(B::float_swap_dims(B::float_mul(centered.clone(), centered), 0, 1), flat);
+    let var = B::float_reshape(B::float_mean_dim(var_flat, 1), Shape::new([c]));
+    let inv_std = B::float_recip(B::float_sqrt(B::float_add_scalar(var.clone(), eps.into())));
+    let keep = 1.0f32 - momentum;
+    let new_rm = B::float_add(B::float_mul_scalar(old_rm, keep.into()), B::float_mul_scalar(mean.clone(), momentum.into()));
+    let new_rv = B::float_add(B::float_mul_scalar(old_rv, keep.into()), B::float_mul_scalar(var, momentum.into()));
+    (mean, inv_std, new_rm, new_rv)
+}
+
+fn bn_fwd_act_plain<B: Backend>(
+    x: FloatTensor<B>,
+    gamma: FloatTensor<B>,
+    beta: FloatTensor<B>,
+    mean: FloatTensor<B>,
+    inv_std: FloatTensor<B>,
+    slope: f32,
+) -> FloatTensor<B> {
+    let dtype = x.dtype();
+    let [_, c, _, _, _] = x.shape().dims();
+    let to_f32 = |t: FloatTensor<B>| if t.dtype() != DType::F32 { B::float_cast(t, FloatDType::F32) } else { t };
+    let x = to_f32(x);
+    let pc = Shape::new([1, c, 1, 1, 1]);
+    let mean = B::float_reshape(to_f32(mean), pc.clone());
+    let inv_std = B::float_reshape(to_f32(inv_std), pc.clone());
+    let gamma = B::float_reshape(to_f32(gamma), pc.clone());
+    let beta = B::float_reshape(to_f32(beta), pc);
+    let z = B::float_add(B::float_mul(B::float_mul(B::float_sub(x, mean), inv_std), gamma), beta);
+    let y = if slope == 1.0 { z } else { B::leaky_relu(z, slope.into()) };
+    if dtype != DType::F32 { B::float_cast(y, dtype.into()) } else { y }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bn_bwd_act_plain<B: Backend>(
+    x: FloatTensor<B>,
+    gamma: FloatTensor<B>,
+    beta: FloatTensor<B>,
+    mean: FloatTensor<B>,
+    inv_std: FloatTensor<B>,
+    grad: FloatTensor<B>,
+    slope: f32,
+    is_train: bool,
+    need_x: bool,
+) -> (Option<FloatTensor<B>>, FloatTensor<B>, FloatTensor<B>) {
+    let dtype = x.dtype();
+    let [n, c, d, h, w] = x.shape().dims();
+    let m = n * d * h * w;
+    let to_f32 = |t: FloatTensor<B>| if t.dtype() != DType::F32 { B::float_cast(t, FloatDType::F32) } else { t };
+    let x = to_f32(x);
+    let grad = to_f32(grad);
+    let pc = Shape::new([1, c, 1, 1, 1]);
+    let mean_pc = B::float_reshape(to_f32(mean), pc.clone());
+    let inv_pc = B::float_reshape(to_f32(inv_std), pc.clone());
+    let gamma_pc = B::float_reshape(to_f32(gamma), pc.clone());
+    let beta_pc = B::float_reshape(to_f32(beta), pc.clone());
+    let xh = B::float_mul(B::float_sub(x, mean_pc), inv_pc.clone());
+    let dz = if slope == 1.0 {
+        grad
+    } else {
+        let z = B::float_add(B::float_mul(xh.clone(), gamma_pc.clone()), beta_pc);
+        leaky_grad_plain::<B>(z, grad, slope)
+    };
+    let flat = Shape::new([c, m]);
+    let dz_flat = B::float_reshape(B::float_swap_dims(dz.clone(), 0, 1), flat.clone());
+    let dxh_flat = B::float_reshape(B::float_swap_dims(B::float_mul(dz.clone(), xh.clone()), 0, 1), flat);
+    let dbeta = B::float_reshape(B::float_sum_dim(dz_flat, 1), Shape::new([c]));
+    let dgamma = B::float_reshape(B::float_sum_dim(dxh_flat, 1), Shape::new([c]));
+    let dx = need_x.then(|| {
+        let scale = B::float_mul(gamma_pc, inv_pc);
+        let core = if is_train && m > 0 {
+            let inv_m = 1.0f32 / (m as f32);
+            let mean_db = B::float_mul_scalar(B::float_reshape(dbeta.clone(), pc.clone()), inv_m.into());
+            let mean_dg = B::float_mul_scalar(B::float_reshape(dgamma.clone(), pc), inv_m.into());
+            B::float_sub(B::float_sub(dz, mean_db), B::float_mul(xh, mean_dg))
+        } else {
+            dz
+        };
+        let dx = B::float_mul(scale, core);
+        if dtype != DType::F32 { B::float_cast(dx, dtype.into()) } else { dx }
+    });
+    (dx, dgamma, dbeta)
 }
 
 impl Algo for Flex {}
@@ -1666,6 +1803,229 @@ mod cube {
         out.write(at + 3 * co + 3, a33);
     }
 
+    /// Shifted-mean partial reduction over contiguous NDHWC `x` `[M, C]`.
+    /// `part` packs `sum_d` at `0..units` and `sum_d2` at `units..2*units` (`f32`).
+    #[allow(clippy::too_many_arguments)]
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_bn_stats_part<F: Float, N: Size>(
+        x: LinearView<'_, Vector<F, N>>,
+        mut part: LinearViewMut<'_, Vector<f32, N>>,
+        total_vecs: usize,
+        units: usize,
+        steps: usize,
+        iv: usize,
+        #[define(F)] _dtype: ElemType,
+    ) {
+        let i = ABSOLUTE_POS;
+        if i >= units {
+            terminate!();
+        }
+        let ch = i % iv;
+        let anchor = Vector::<f32, N>::cast_from(x.read(ch));
+        let mut sum_d = Vector::new(0.0f32);
+        let mut sum_d2 = Vector::new(0.0f32);
+        for s in 0..steps {
+            let idx = s * units + i;
+            if idx < total_vecs {
+                let d = Vector::<f32, N>::cast_from(x.read(idx)) - anchor;
+                sum_d += d;
+                sum_d2 += d * d;
+            }
+        }
+        part.write(i, sum_d);
+        part.write(units + i, sum_d2);
+    }
+
+    /// Finalizes `blocks` partial shifted sums into `(mean, inv_std, var)` in `f32`.
+    #[allow(clippy::too_many_arguments)]
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_bn_stats_finalize<F: Float, N: Size>(
+        x: LinearView<'_, Vector<F, N>>,
+        part: LinearView<'_, Vector<f32, N>>,
+        mut mean: LinearViewMut<'_, Vector<f32, N>>,
+        mut inv_std: LinearViewMut<'_, Vector<f32, N>>,
+        mut var: LinearViewMut<'_, Vector<f32, N>>,
+        iv: usize,
+        blocks: usize,
+        inv_m: f32,
+        eps: f32,
+        #[define(F)] _dtype: ElemType,
+    ) {
+        let i = ABSOLUTE_POS;
+        if i >= iv {
+            terminate!();
+        }
+        let anchor = Vector::<f32, N>::cast_from(x.read(i));
+        let stride = blocks * iv;
+        let mut tot_d = Vector::new(0.0f32);
+        let mut tot_d2 = Vector::new(0.0f32);
+        for b in 0..blocks {
+            let idx = b * iv + i;
+            tot_d += part.read(idx);
+            tot_d2 += part.read(stride + idx);
+        }
+        let inv_m_v = Vector::new(inv_m);
+        let mean_d = tot_d * inv_m_v;
+        let mean_v = anchor + mean_d;
+        let raw_var = tot_d2 * inv_m_v - mean_d * mean_d;
+        let zero = Vector::new(0.0f32);
+        let var_v = select_many(raw_var.less_than(&zero), zero, raw_var);
+        let inv_std_v = Vector::new(1.0f32) / Vector::sqrt(var_v + Vector::new(eps));
+        mean.write(i, mean_v);
+        inv_std.write(i, inv_std_v);
+        var.write(i, var_v);
+    }
+
+    /// Fused BatchNorm + LeakyReLU directly on contiguous NDHWC `x` `[M, C]`.
+    /// `params` packs `[mean, inv_std, gamma, beta]` (`4 * iv` vectors in `f32`).
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_bn_fwd_act<F: Float, N: Size>(
+        x: LinearView<'_, Vector<F, N>>,
+        params: LinearView<'_, Vector<f32, N>>,
+        mut out: LinearViewMut<'_, Vector<F, N>>,
+        iv: usize,
+        slope: f32,
+        #[define(F)] _dtype: ElemType,
+    ) {
+        let i = ABSOLUTE_POS;
+        if !out.is_in_bounds(i) {
+            terminate!();
+        }
+        let ch = i % iv;
+        let xv = Vector::<f32, N>::cast_from(x.read(i));
+        let mv = params.read(ch);
+        let ivs = params.read(iv + ch);
+        let gv = params.read(2usize * iv + ch);
+        let bv = params.read(3usize * iv + ch);
+        let z = (xv - mv) * ivs * gv + bv;
+        let y = if slope == 1.0f32 {
+            z
+        } else {
+            let zero = Vector::new(0.0f32);
+            select_many(z.less_than(&zero), z * Vector::new(slope), z)
+        };
+        out.write(i, Vector::<F, N>::cast_from(y));
+    }
+
+    /// Partial sums for `dgamma = sum(dz * xh)` and `dbeta = sum(dz)` over NDHWC `[M, C]`.
+    /// `params` packs `[mean, inv_std, gamma, beta]`; `part` packs `[dgamma_part, dbeta_part]`.
+    #[allow(clippy::too_many_arguments)]
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_bn_bwd_part<F: Float, N: Size>(
+        x: LinearView<'_, Vector<F, N>>,
+        dy: LinearView<'_, Vector<F, N>>,
+        params: LinearView<'_, Vector<f32, N>>,
+        mut part: LinearViewMut<'_, Vector<f32, N>>,
+        total_vecs: usize,
+        units: usize,
+        steps: usize,
+        iv: usize,
+        slope: f32,
+        #[define(F)] _dtype: ElemType,
+    ) {
+        let i = ABSOLUTE_POS;
+        if i >= units {
+            terminate!();
+        }
+        let ch = i % iv;
+        let mv = params.read(ch);
+        let ivs = params.read(iv + ch);
+        let gv = params.read(2usize * iv + ch);
+        let bv = params.read(3usize * iv + ch);
+        let zero = Vector::new(0.0f32);
+        let sl = Vector::new(slope);
+        let mut acc_dg = Vector::new(0.0f32);
+        let mut acc_db = Vector::new(0.0f32);
+        for s in 0..steps {
+            let idx = s * units + i;
+            if idx < total_vecs {
+                let xv = Vector::<f32, N>::cast_from(x.read(idx));
+                let dyv = Vector::<f32, N>::cast_from(dy.read(idx));
+                let xh = (xv - mv) * ivs;
+                let dz = if slope == 1.0f32 {
+                    dyv
+                } else {
+                    let z = xh * gv + bv;
+                    select_many(z.less_than(&zero), dyv * sl, dyv)
+                };
+                acc_dg += dz * xh;
+                acc_db += dz;
+            }
+        }
+        part.write(i, acc_dg);
+        part.write(units + i, acc_db);
+    }
+
+    /// Reduces `blocks` partial `(dgamma, dbeta)` sums into `[C]` `f32` vectors.
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_bn_bwd_reduce<N: Size>(
+        part: LinearView<'_, Vector<f32, N>>,
+        mut dgamma: LinearViewMut<'_, Vector<f32, N>>,
+        mut dbeta: LinearViewMut<'_, Vector<f32, N>>,
+        iv: usize,
+        blocks: usize,
+    ) {
+        let i = ABSOLUTE_POS;
+        if i >= iv {
+            terminate!();
+        }
+        let stride = blocks * iv;
+        let mut sdg = Vector::new(0.0f32);
+        let mut sdb = Vector::new(0.0f32);
+        for b in 0..blocks {
+            let idx = b * iv + i;
+            sdg += part.read(idx);
+            sdb += part.read(stride + idx);
+        }
+        dgamma.write(i, sdg);
+        dbeta.write(i, sdb);
+    }
+
+    /// Computes `dx` directly on contiguous NDHWC `[M, C]` for train (`is_train != 0`) or eval.
+    /// `params` packs `[mean, inv_std, gamma, beta, dgamma, dbeta]` (`6 * iv` vectors in `f32`).
+    #[allow(clippy::too_many_arguments)]
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_bn_bwd_dx<F: Float, N: Size>(
+        x: LinearView<'_, Vector<F, N>>,
+        dy: LinearView<'_, Vector<F, N>>,
+        params: LinearView<'_, Vector<f32, N>>,
+        mut dx: LinearViewMut<'_, Vector<F, N>>,
+        iv: usize,
+        inv_m: f32,
+        slope: f32,
+        is_train: u32,
+        #[define(F)] _dtype: ElemType,
+    ) {
+        let i = ABSOLUTE_POS;
+        if !dx.is_in_bounds(i) {
+            terminate!();
+        }
+        let ch = i % iv;
+        let xv = Vector::<f32, N>::cast_from(x.read(i));
+        let dyv = Vector::<f32, N>::cast_from(dy.read(i));
+        let mv = params.read(ch);
+        let ivs = params.read(iv + ch);
+        let gv = params.read(2usize * iv + ch);
+        let bv = params.read(3usize * iv + ch);
+        let xh = (xv - mv) * ivs;
+        let dz = if slope == 1.0f32 {
+            dyv
+        } else {
+            let zero = Vector::new(0.0f32);
+            let z = xh * gv + bv;
+            select_many(z.less_than(&zero), dyv * Vector::new(slope), dyv)
+        };
+        let scale = gv * ivs;
+        let dxv = if is_train != 0u32 {
+            let dg = params.read(4usize * iv + ch);
+            let db = params.read(5usize * iv + ch);
+            scale * (dz - (db + xh * dg) * Vector::new(inv_m))
+        } else {
+            scale * dz
+        };
+        dx.write(i, Vector::<F, N>::cast_from(dxv));
+    }
+
     impl Algo for Cube {
         fn tunes() -> bool {
             true
@@ -2694,6 +3054,238 @@ mod cube {
             let out = acc.unwrap_or_else(|| Cube::float_zeros(out_nhwc_shape, &x_nhwc.device, DType::F32.into()));
             Some(Cube::float_permute(out, &[0, 4, 1, 2, 3]))
         }
+        fn bn_train_stats(
+            x: CubeTensor,
+            old_rm: CubeTensor,
+            old_rv: CubeTensor,
+            eps: f32,
+            momentum: f32,
+        ) -> (CubeTensor, CubeTensor, CubeTensor, CubeTensor) {
+            let dtype = x.dtype;
+            let [n, c, d, h, w] = x.meta.shape().dims();
+            let m = n * d * h * w;
+            if !kernels_enabled() || !supported_dtype(dtype) || m == 0 || c == 0 {
+                return bn_train_stats_plain::<Cube>(x, old_rm, old_rv, eps, momentum);
+            }
+            let el = elem_type(dtype);
+            let old_rm = if old_rm.dtype != DType::F32 { Cube::float_cast(old_rm, FloatDType::F32) } else { old_rm };
+            let old_rv = if old_rv.dtype != DType::F32 { Cube::float_cast(old_rv, FloatDType::F32) } else { old_rv };
+            let x_cl = into_contiguous(to_nhwc(x));
+            let flat = Cube::float_reshape(x_cl, Shape::new([m, c]));
+            let mean = fresh_contiguous(&flat, Shape::new([c]), DType::F32);
+            let inv_std = fresh_contiguous(&flat, Shape::new([c]), DType::F32);
+            let var = fresh_contiguous(&flat, Shape::new([c]), DType::F32);
+            let v = vec_size(&flat).min(vec_size(&mean));
+            let iv = c / v as usize;
+            let blocks = (8192 / iv.max(1)).clamp(1, 512).min(m);
+            let part = fresh_contiguous(&flat, Shape::new([2 * blocks, c]), DType::F32);
+            let units = blocks * iv;
+            let total_vecs = m * iv;
+            let steps = m.div_ceil(blocks);
+            let client = flat.client.clone();
+            let dim_p = CubeDim::new(&client, units);
+            let count_p = calculate_cube_count_elemwise(&client, units, dim_p);
+            unsafe {
+                tmv_bn_stats_part::launch_unchecked(
+                    &client,
+                    count_p,
+                    dim_p,
+                    addr_type(&[&flat, &part]),
+                    v,
+                    flat.clone().into_linear_view(),
+                    part.clone().into_linear_view(),
+                    total_vecs,
+                    units,
+                    steps,
+                    iv,
+                    el,
+                );
+            }
+            let dim_f = CubeDim::new(&client, iv);
+            let count_f = calculate_cube_count_elemwise(&client, iv, dim_f);
+            unsafe {
+                tmv_bn_stats_finalize::launch_unchecked(
+                    &client,
+                    count_f,
+                    dim_f,
+                    addr_type(&[&flat, &part, &mean, &inv_std, &var]),
+                    v,
+                    flat.into_linear_view(),
+                    part.into_linear_view(),
+                    mean.clone().into_linear_view(),
+                    inv_std.clone().into_linear_view(),
+                    var.clone().into_linear_view(),
+                    iv,
+                    blocks,
+                    1.0f32 / (m as f32),
+                    eps,
+                    el,
+                );
+            }
+            let keep = 1.0f32 - momentum;
+            let new_rm = Cube::float_add(
+                Cube::float_mul_scalar(old_rm, keep.into()),
+                Cube::float_mul_scalar(mean.clone(), momentum.into()),
+            );
+            let new_rv = Cube::float_add(
+                Cube::float_mul_scalar(old_rv, keep.into()),
+                Cube::float_mul_scalar(var, momentum.into()),
+            );
+            (mean, inv_std, new_rm, new_rv)
+        }
+        fn bn_fwd_act(
+            x: CubeTensor,
+            gamma: CubeTensor,
+            beta: CubeTensor,
+            mean: CubeTensor,
+            inv_std: CubeTensor,
+            slope: f32,
+        ) -> CubeTensor {
+            let dtype = x.dtype;
+            let [n, c, d, h, w] = x.meta.shape().dims();
+            let m = n * d * h * w;
+            if !kernels_enabled() || !supported_dtype(dtype) || m == 0 || c == 0 {
+                return bn_fwd_act_plain::<Cube>(x, gamma, beta, mean, inv_std, slope);
+            }
+            let el = elem_type(dtype);
+            let to_f32_1d = |t: CubeTensor| {
+                let t = if t.dtype != DType::F32 { Cube::float_cast(t, FloatDType::F32) } else { t };
+                Cube::float_reshape(t, Shape::new([c]))
+            };
+            let params = into_contiguous(Cube::float_cat(
+                vec![to_f32_1d(mean), to_f32_1d(inv_std), to_f32_1d(gamma), to_f32_1d(beta)],
+                0,
+            ));
+            let x_cl = into_contiguous(to_nhwc(x));
+            let out_cl = fresh_contiguous(&x_cl, Shape::new([n, d, h, w, c]), dtype);
+            let v_raw = vec_size(&x_cl).min(vec_size(&out_cl)).min(vec_size(&params));
+            let v = if c % (v_raw as usize) == 0 { v_raw } else { 1 };
+            let iv = c / v as usize;
+            let units = m * iv;
+            let client = out_cl.client.clone();
+            let dim = CubeDim::new(&client, units);
+            let count = calculate_cube_count_elemwise(&client, units, dim);
+            unsafe {
+                tmv_bn_fwd_act::launch_unchecked(
+                    &client,
+                    count,
+                    dim,
+                    addr_type(&[&x_cl, &params, &out_cl]),
+                    v,
+                    x_cl.into_linear_view(),
+                    params.into_linear_view(),
+                    out_cl.clone().into_linear_view(),
+                    iv,
+                    slope,
+                    el,
+                );
+            }
+            from_nhwc(out_cl)
+        }
+        fn bn_bwd_act(
+            x: CubeTensor,
+            gamma: CubeTensor,
+            beta: CubeTensor,
+            mean: CubeTensor,
+            inv_std: CubeTensor,
+            grad: CubeTensor,
+            slope: f32,
+            is_train: bool,
+            need_x: bool,
+        ) -> (Option<CubeTensor>, CubeTensor, CubeTensor) {
+            let dtype = x.dtype;
+            let [n, c, d, h, w] = x.meta.shape().dims();
+            let m = n * d * h * w;
+            if !kernels_enabled() || !supported_dtype(dtype) || grad.dtype != dtype || m == 0 || c == 0 {
+                return bn_bwd_act_plain::<Cube>(x, gamma, beta, mean, inv_std, grad, slope, is_train, need_x);
+            }
+            let el = elem_type(dtype);
+            let to_f32_1d = |t: CubeTensor| {
+                let t = if t.dtype != DType::F32 { Cube::float_cast(t, FloatDType::F32) } else { t };
+                Cube::float_reshape(t, Shape::new([c]))
+            };
+            let params4 = into_contiguous(Cube::float_cat(
+                vec![to_f32_1d(mean), to_f32_1d(inv_std), to_f32_1d(gamma), to_f32_1d(beta)],
+                0,
+            ));
+            let x_cl = into_contiguous(to_nhwc(x));
+            let dy_cl = into_contiguous(to_nhwc(grad));
+            let dgamma = fresh_contiguous(&x_cl, Shape::new([c]), DType::F32);
+            let dbeta = fresh_contiguous(&x_cl, Shape::new([c]), DType::F32);
+            let v_raw = vec_size(&x_cl).min(vec_size(&dy_cl)).min(vec_size(&dgamma));
+            let v = if c % (v_raw as usize) == 0 { v_raw } else { 1 };
+            let iv = c / v as usize;
+            let blocks = (8192 / iv.max(1)).clamp(1, 512).min(m);
+            let part = fresh_contiguous(&x_cl, Shape::new([2 * blocks, c]), DType::F32);
+            let units = blocks * iv;
+            let total_vecs = m * iv;
+            let steps = m.div_ceil(blocks);
+            let client = x_cl.client.clone();
+            let dim_p = CubeDim::new(&client, units);
+            let count_p = calculate_cube_count_elemwise(&client, units, dim_p);
+            unsafe {
+                tmv_bn_bwd_part::launch_unchecked(
+                    &client,
+                    count_p,
+                    dim_p,
+                    addr_type(&[&x_cl, &dy_cl, &params4, &part]),
+                    v,
+                    x_cl.clone().into_linear_view(),
+                    dy_cl.clone().into_linear_view(),
+                    params4.clone().into_linear_view(),
+                    part.clone().into_linear_view(),
+                    total_vecs,
+                    units,
+                    steps,
+                    iv,
+                    slope,
+                    el,
+                );
+            }
+            let dim_r = CubeDim::new(&client, iv);
+            let count_r = calculate_cube_count_elemwise(&client, iv, dim_r);
+            unsafe {
+                tmv_bn_bwd_reduce::launch_unchecked(
+                    &client,
+                    count_r,
+                    dim_r,
+                    addr_type(&[&part, &dgamma, &dbeta]),
+                    v,
+                    part.into_linear_view(),
+                    dgamma.clone().into_linear_view(),
+                    dbeta.clone().into_linear_view(),
+                    iv,
+                    blocks,
+                );
+            }
+            let dx = need_x.then(|| {
+                let params6 = into_contiguous(Cube::float_cat(vec![params4, dgamma.clone(), dbeta.clone()], 0));
+                let dx_cl = fresh_contiguous(&x_cl, Shape::new([n, d, h, w, c]), dtype);
+                let dx_units = m * iv;
+                let dim_dx = CubeDim::new(&client, dx_units);
+                let count_dx = calculate_cube_count_elemwise(&client, dx_units, dim_dx);
+                unsafe {
+                    tmv_bn_bwd_dx::launch_unchecked(
+                        &client,
+                        count_dx,
+                        dim_dx,
+                        addr_type(&[&x_cl, &dy_cl, &params6, &dx_cl]),
+                        v,
+                        x_cl.into_linear_view(),
+                        dy_cl.into_linear_view(),
+                        params6.into_linear_view(),
+                        dx_cl.clone().into_linear_view(),
+                        iv,
+                        1.0f32 / (m as f32),
+                        slope,
+                        u32::from(is_train),
+                        el,
+                    );
+                }
+                from_nhwc(dx_cl)
+            });
+            (dx, dgamma, dbeta)
+        }
     }
 
     pub(super) fn all_finite(grads: Vec<CubeTensor>) -> bool {
@@ -3060,6 +3652,36 @@ pub trait ConvGrad: Backend {
         let y = Self::float_add(ya, yb);
         if slope == 1.0 { y } else { Self::leaky_relu(y, slope.into()) }
     }
+    /// Fused 5D BatchNorm (training stats + running EMA update) + LeakyReLU (`slope == 1.0`: none).
+    #[allow(clippy::too_many_arguments)]
+    fn bn3d_train_act(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        old_rm: FloatTensor<Self>,
+        old_rv: FloatTensor<Self>,
+        eps: f32,
+        momentum: f32,
+        slope: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        let (mean, inv_std, new_rm, new_rv) = bn_train_stats_plain::<Self>(x.clone(), old_rm, old_rv, eps, momentum);
+        let out = bn_fwd_act_plain::<Self>(x, gamma, beta, mean, inv_std, slope);
+        (out, new_rm, new_rv)
+    }
+    /// Fused 5D BatchNorm (inference / frozen stats) + LeakyReLU (`slope == 1.0`: none).
+    fn bn3d_eval_act(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        var: FloatTensor<Self>,
+        eps: f32,
+        slope: f32,
+    ) -> FloatTensor<Self> {
+        let var_f32 = if var.dtype() != DType::F32 { Self::float_cast(var, FloatDType::F32) } else { var };
+        let inv_std = Self::float_recip(Self::float_sqrt(Self::float_add_scalar(var_f32, eps.into())));
+        bn_fwd_act_plain::<Self>(x, gamma, beta, mean, inv_std, slope)
+    }
 }
 
 /// Without gradients (the refill's guess, applying the network, the check
@@ -3114,6 +3736,34 @@ impl ConvGrad for Cube {
         let ya = forward_opt::<Self>(a, wa, Some(bias), stride, pad);
         let yb = forward_opt::<Self>(b, wb, None, stride, pad);
         <Self as Algo>::add_leaky(ya, yb, slope)
+    }
+    fn bn3d_train_act(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        old_rm: FloatTensor<Self>,
+        old_rv: FloatTensor<Self>,
+        eps: f32,
+        momentum: f32,
+        slope: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        let (mean, inv_std, new_rm, new_rv) = <Self as Algo>::bn_train_stats(x.clone(), old_rm, old_rv, eps, momentum);
+        let out = <Self as Algo>::bn_fwd_act(x, gamma, beta, mean, inv_std, slope);
+        (out, new_rm, new_rv)
+    }
+    fn bn3d_eval_act(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        var: FloatTensor<Self>,
+        eps: f32,
+        slope: f32,
+    ) -> FloatTensor<Self> {
+        use burn::backend::ops::FloatTensorOps;
+        let var_f32 = if var.dtype() != DType::F32 { Self::float_cast(var, FloatDType::F32) } else { var };
+        let inv_std = Self::float_recip(Self::float_sqrt(Self::float_add_scalar(var_f32, eps.into())));
+        <Self as Algo>::bn_fwd_act(x, gamma, beta, mean, inv_std, slope)
     }
 }
 impl ConvGrad for Flex {}
@@ -3390,6 +4040,118 @@ impl<B: Algo, C: CheckpointStrategy> ConvGrad for Autodiff<B, C> {
                 let ya = forward_opt::<B>(ap, wa, Some(bias_p), stride, pad);
                 let yb = forward_opt::<B>(bp_in, wb, None, stride, pad);
                 prep.finish(B::add_leaky(ya, yb, slope))
+            }
+        }
+    }
+
+    fn bn3d_train_act(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        old_rm: FloatTensor<Self>,
+        old_rv: FloatTensor<Self>,
+        eps: f32,
+        momentum: f32,
+        slope: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        #[derive(Debug)]
+        struct Bn3dActGrad;
+
+        impl<B: Algo> Backward<B, 3> for Bn3dActGrad {
+            /// `(x, gamma, beta, mean, inv_std, g_dtype, b_dtype, slope, is_train)`.
+            type State = (FloatTensor<B>, FloatTensor<B>, FloatTensor<B>, FloatTensor<B>, FloatTensor<B>, DType, DType, f32, bool);
+
+            fn backward(self, ops: Ops<Self::State, 3>, grads: &mut Gradients, _checkpointer: &mut Checkpointer) {
+                let [node_x, node_gamma, node_beta] = ops.parents;
+                let grad = grads.consume::<B>(&ops.node);
+                let (x, gamma, beta, mean, inv_std, g_dtype, b_dtype, slope, is_train) = ops.state;
+                let x_dtype = x.dtype();
+                let grad = if grad.dtype() != x_dtype { B::float_cast(grad, x_dtype.into()) } else { grad };
+                let (dx, dgamma, dbeta) = B::bn_bwd_act(x, gamma, beta, mean, inv_std, grad, slope, is_train, node_x.is_some());
+                if let (Some(node), Some(dx)) = (node_x, dx) {
+                    grads.register::<B>(node.id, dx);
+                }
+                if let Some(node) = node_gamma {
+                    let dg = if dgamma.dtype() != g_dtype { B::float_cast(dgamma, g_dtype.into()) } else { dgamma };
+                    grads.register::<B>(node.id, dg);
+                }
+                if let Some(node) = node_beta {
+                    let db = if dbeta.dtype() != b_dtype { B::float_cast(dbeta, b_dtype.into()) } else { dbeta };
+                    grads.register::<B>(node.id, db);
+                }
+            }
+        }
+
+        let rm_p = old_rm.into_primitive();
+        let rv_p = old_rv.into_primitive();
+        match Bn3dActGrad.prepare::<C>([x.node(), gamma.node(), beta.node()]).compute_bound().stateful() {
+            OpsKind::Tracked(prep) => {
+                let (xp, gp, bp) = (x.primitive().clone(), gamma.primitive().clone(), beta.primitive().clone());
+                let (g_dtype, b_dtype) = (gp.dtype(), bp.dtype());
+                let (mean, inv_std, new_rm, new_rv) = B::bn_train_stats(xp.clone(), rm_p, rv_p, eps, momentum);
+                let out = B::bn_fwd_act(xp.clone(), gp.clone(), bp.clone(), mean.clone(), inv_std.clone(), slope);
+                let out = prep.finish((xp, gp, bp, mean, inv_std, g_dtype, b_dtype, slope, true), out);
+                (out, Self::from_inner(new_rm), Self::from_inner(new_rv))
+            }
+            OpsKind::UnTracked(prep) => {
+                let (xp, gp, bp) = (x.into_primitive(), gamma.into_primitive(), beta.into_primitive());
+                let (mean, inv_std, new_rm, new_rv) = B::bn_train_stats(xp.clone(), rm_p, rv_p, eps, momentum);
+                let out = B::bn_fwd_act(xp, gp, bp, mean, inv_std, slope);
+                (prep.finish(out), Self::from_inner(new_rm), Self::from_inner(new_rv))
+            }
+        }
+    }
+
+    fn bn3d_eval_act(
+        x: FloatTensor<Self>,
+        gamma: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        mean: FloatTensor<Self>,
+        var: FloatTensor<Self>,
+        eps: f32,
+        slope: f32,
+    ) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct Bn3dEvalActGrad;
+
+        impl<B: Algo> Backward<B, 3> for Bn3dEvalActGrad {
+            type State = (FloatTensor<B>, FloatTensor<B>, FloatTensor<B>, FloatTensor<B>, FloatTensor<B>, DType, DType, f32);
+
+            fn backward(self, ops: Ops<Self::State, 3>, grads: &mut Gradients, _checkpointer: &mut Checkpointer) {
+                let [node_x, node_gamma, node_beta] = ops.parents;
+                let grad = grads.consume::<B>(&ops.node);
+                let (x, gamma, beta, mean, inv_std, g_dtype, b_dtype, slope) = ops.state;
+                let x_dtype = x.dtype();
+                let grad = if grad.dtype() != x_dtype { B::float_cast(grad, x_dtype.into()) } else { grad };
+                let (dx, dgamma, dbeta) = B::bn_bwd_act(x, gamma, beta, mean, inv_std, grad, slope, false, node_x.is_some());
+                if let (Some(node), Some(dx)) = (node_x, dx) {
+                    grads.register::<B>(node.id, dx);
+                }
+                if let Some(node) = node_gamma {
+                    let dg = if dgamma.dtype() != g_dtype { B::float_cast(dgamma, g_dtype.into()) } else { dgamma };
+                    grads.register::<B>(node.id, dg);
+                }
+                if let Some(node) = node_beta {
+                    let db = if dbeta.dtype() != b_dtype { B::float_cast(dbeta, b_dtype.into()) } else { dbeta };
+                    grads.register::<B>(node.id, db);
+                }
+            }
+        }
+
+        let mean_p = mean.into_primitive();
+        let var_p = var.into_primitive();
+        let var_f32 = if var_p.dtype() != DType::F32 { B::float_cast(var_p, FloatDType::F32) } else { var_p };
+        let inv_std = B::float_recip(B::float_sqrt(B::float_add_scalar(var_f32, eps.into())));
+        match Bn3dEvalActGrad.prepare::<C>([x.node(), gamma.node(), beta.node()]).compute_bound().stateful() {
+            OpsKind::Tracked(prep) => {
+                let (xp, gp, bp) = (x.primitive().clone(), gamma.primitive().clone(), beta.primitive().clone());
+                let (g_dtype, b_dtype) = (gp.dtype(), bp.dtype());
+                let out = B::bn_fwd_act(xp.clone(), gp.clone(), bp.clone(), mean_p.clone(), inv_std.clone(), slope);
+                prep.finish((xp, gp, bp, mean_p, inv_std, g_dtype, b_dtype, slope), out)
+            }
+            OpsKind::UnTracked(prep) => {
+                let (xp, gp, bp) = (x.into_primitive(), gamma.into_primitive(), beta.into_primitive());
+                prep.finish(B::bn_fwd_act(xp, gp, bp, mean_p, inv_std, slope))
             }
         }
     }
@@ -3845,6 +4607,50 @@ pub fn conv3d_cat_act(conv: &Conv3d, a: Tensor<5>, b: Tensor<5>, slope: f32) -> 
             ))
         }
         _ => conv3d_act(conv, cat_channels(a, b), slope),
+    }
+}
+
+/// Fused 5D BatchNorm + LeakyReLU (`slope == 1.0`: no activation) operating
+/// directly on channels-last (`NDHWC`) `f16`/`f32` activations without layout
+/// transposes or 5D `f16 <-> f32` copies; statistics and parameter gradients
+/// are accumulated in `f32`.
+pub fn batch_norm3d_act(bn: &BatchNorm, x: Tensor<5>, slope: f32) -> Tensor<5> {
+    if plain() || !fused() || !kernels_enabled() {
+        let orig_dtype = x.dtype();
+        let h = if orig_dtype != DType::F32 { x.cast(DType::F32) } else { x };
+        let h = bn.forward(h);
+        let h = if slope == 1.0 { h } else { burn::tensor::activation::leaky_relu(h, slope as f64) };
+        return if orig_dtype != DType::F32 { h.cast(orig_dtype) } else { h };
+    }
+    let dev = x.device();
+    if dev.is_autodiff() && bn.training.is_enabled() {
+        let old_rm = bn.running_mean.value_sync().to_device(&dev);
+        let old_rv = bn.running_var.value_sync().to_device(&dev);
+        let (out, new_rm, new_rv) = <Dispatch as ConvGrad>::bn3d_train_act(
+            x.into_dispatch(),
+            bn.gamma.val().into_dispatch(),
+            bn.beta.val().into_dispatch(),
+            old_rm.into_dispatch(),
+            old_rv.into_dispatch(),
+            bn.epsilon as f32,
+            bn.momentum as f32,
+            slope,
+        );
+        bn.running_mean.update(Tensor::<1>::from_dispatch(new_rm).detach());
+        bn.running_var.update(Tensor::<1>::from_dispatch(new_rv).detach());
+        Tensor::from_dispatch(out)
+    } else {
+        let mean = bn.running_mean.value().to_device(&dev);
+        let var = bn.running_var.value().to_device(&dev);
+        Tensor::from_dispatch(<Dispatch as ConvGrad>::bn3d_eval_act(
+            x.into_dispatch(),
+            bn.gamma.val().into_dispatch(),
+            bn.beta.val().into_dispatch(),
+            mean.into_dispatch(),
+            var.into_dispatch(),
+            bn.epsilon as f32,
+            slope,
+        ))
     }
 }
 
@@ -4628,6 +5434,155 @@ mod tests {
         }
         set_polyphase(true);
         set_skip_split(false);
+        set_amp(true);
+    }
+
+    #[cfg(feature = "train-cpu")]
+    #[test]
+    fn fused_batch_norm3d_act_matches_burn_reference() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        use burn::nn::BatchNormConfig;
+        set_kernels(true);
+        set_stock(false);
+        set_fused(true);
+        set_amp(false);
+
+        let cube = Device::cpu();
+        let ad = cube.clone().autodiff();
+        let normal = Distribution::Normal(0.0, 1.0);
+        let read5 = |t: Tensor<5>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let read1 = |t: Tensor<1>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let to_ndhwc = |t: Tensor<5>| -> Tensor<5> {
+            let p = t.try_into_primitive::<Cube>().unwrap();
+            let cl = burn_cubecl::kernel::into_contiguous(<Cube as burn::backend::ops::FloatTensorOps<Cube>>::float_permute(p, &[0, 2, 3, 4, 1]));
+            Tensor::from_primitive::<Cube>(<Cube as burn::backend::ops::FloatTensorOps<Cube>>::float_permute(cl, &[0, 4, 1, 2, 3]))
+        };
+        let close_f16 = |what: &str, a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len(), "{what}");
+            let scale = a.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-4);
+            let worst = a.iter().zip(b).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+            assert!(worst <= 5e-3 * scale, "{what}: {worst} against a scale of {scale}");
+        };
+
+        // Shapes covering C=1, non-multiple-of-4 C=3, C=4, C=16, non-256 sizes, DC offset, and slopes 1.0 & 0.01.
+        for (dims, slope, offset, use_ndhwc) in [
+            ([2, 16, 4, 5, 6], 0.01f32, 0.0f32, true),
+            ([2, 3, 3, 5, 7], 0.1f32, 0.0f32, true),
+            ([3, 1, 5, 6, 7], 0.01f32, 0.0f32, false),
+            ([2, 4, 4, 4, 4], 1.0f32, 100.0f32, true),
+            ([2, 8, 3, 4, 5], 0.01f32, -50.0f32, false),
+        ] {
+            let c = dims[1];
+            let bn_ref = BatchNormConfig::new(c).init(&ad);
+            let bn_fused = BatchNormConfig::new(c).init(&ad);
+            // Non-trivial gamma and beta.
+            let g_init = Tensor::<1>::random([c], Distribution::Uniform(0.5, 1.5), &ad);
+            let b_init = Tensor::<1>::random([c], Distribution::Uniform(-0.5, 0.5), &ad);
+            let mut bn_ref = bn_ref;
+            let mut bn_fused = bn_fused;
+            bn_ref.gamma = Param::initialized(bn_ref.gamma.id, g_init.clone().require_grad());
+            bn_ref.beta = Param::initialized(bn_ref.beta.id, b_init.clone().require_grad());
+            bn_fused.gamma = Param::initialized(bn_fused.gamma.id, g_init.require_grad());
+            bn_fused.beta = Param::initialized(bn_fused.beta.id, b_init.require_grad());
+
+            for step in 0..2 {
+                let base_x = Tensor::<5>::random(dims, normal, &cube) + offset;
+                let x_in = if use_ndhwc && c > 1 { to_ndhwc(base_x) } else { base_x };
+                let w_out = Tensor::<5>::random(dims, normal, &cube);
+
+                set_stock(true);
+                let xa_r = x_in.clone().autodiff().require_grad();
+                let y_r = batch_norm3d_act(&bn_ref, xa_r.clone(), slope);
+                let g_r = (y_r.clone() * w_out.clone().autodiff()).sum().backward();
+
+                set_stock(false);
+                let xa_f = x_in.clone().autodiff().require_grad();
+                let y_f = batch_norm3d_act(&bn_fused, xa_f.clone(), slope);
+                let g_f = (y_f.clone() * w_out.clone().autodiff()).sum().backward();
+
+                let tag = format!("bn3d f32 step={step} {dims:?} s={slope} off={offset} cl={use_ndhwc}");
+                let yr_v = read5(y_r.inner());
+                let yf_v = read5(y_f.inner());
+                close(&format!("{tag} out"), &yr_v, &yf_v);
+                close(&format!("{tag} rm"), &read1(bn_ref.running_mean.value_sync()), &read1(bn_fused.running_mean.value_sync()));
+                close(&format!("{tag} rv"), &read1(bn_ref.running_var.value_sync()), &read1(bn_fused.running_var.value_sync()));
+                let same_signs = slope == 1.0 || yr_v.iter().zip(&yf_v).all(|(a, b)| (*a < 0.0) == (*b < 0.0));
+                if same_signs {
+                    close(&format!("{tag} xgrad"), &read5(xa_r.grad(&g_r).unwrap()), &read5(xa_f.grad(&g_f).unwrap()));
+                    close(&format!("{tag} ggrad"), &read1(bn_ref.gamma.val().grad(&g_r).unwrap()), &read1(bn_fused.gamma.val().grad(&g_f).unwrap()));
+                    close(&format!("{tag} bgrad"), &read1(bn_ref.beta.val().grad(&g_r).unwrap()), &read1(bn_fused.beta.val().grad(&g_f).unwrap()));
+                }
+            }
+
+            // Eval / valid() inference parity.
+            let x_eval = Tensor::<5>::random(dims, normal, &cube) + offset;
+            let x_eval = if use_ndhwc && c > 1 { to_ndhwc(x_eval) } else { x_eval };
+            set_stock(true);
+            let e_r = read5(batch_norm3d_act(&bn_ref.clone().valid(), x_eval.clone(), slope));
+            set_stock(false);
+            let e_f = read5(batch_norm3d_act(&bn_fused.clone().valid(), x_eval.clone(), slope));
+            close(&format!("bn3d eval {dims:?} s={slope}"), &e_r, &e_f);
+
+            // Frozen BN on autodiff device (training disabled, gradients still flow to x).
+            let bn_ref_frz = bn_ref.clone().freeze();
+            let bn_fused_frz = bn_fused.clone().freeze();
+            let w_frz = Tensor::<5>::random(dims, normal, &cube);
+            set_stock(true);
+            let xf_r = x_eval.clone().autodiff().require_grad();
+            let yf_r = batch_norm3d_act(&bn_ref_frz, xf_r.clone(), slope);
+            let gf_r = (yf_r.clone() * w_frz.clone().autodiff()).sum().backward();
+            set_stock(false);
+            let xf_f = x_eval.clone().autodiff().require_grad();
+            let yf_f = batch_norm3d_act(&bn_fused_frz, xf_f.clone(), slope);
+            let gf_f = (yf_f.clone() * w_frz.autodiff()).sum().backward();
+            let yr_v = read5(yf_r.inner());
+            let yf_v = read5(yf_f.inner());
+            close(&format!("bn3d frozen out {dims:?}"), &yr_v, &yf_v);
+            if slope == 1.0 || yr_v.iter().zip(&yf_v).all(|(a, b)| (*a < 0.0) == (*b < 0.0)) {
+                close(&format!("bn3d frozen xgrad {dims:?}"), &read5(xf_r.grad(&gf_r).unwrap()), &read5(xf_f.grad(&gf_f).unwrap()));
+            }
+        }
+
+        // f16 AMP train + eval parity (quantized input fed to both reference and fused).
+        for (dims, slope) in [([2, 16, 4, 5, 6], 0.01f32), ([2, 3, 3, 4, 5], 1.0f32), ([2, 1, 4, 4, 4], 0.1f32)] {
+            let c = dims[1];
+            let bn_ref = BatchNormConfig::new(c).init(&ad);
+            let bn_fused = BatchNormConfig::new(c).init(&ad);
+            let x16 = {
+                let x = Tensor::<5>::random(dims, normal, &cube).cast(DType::F16);
+                if c > 1 { to_ndhwc(x) } else { x }
+            };
+            let w_out = Tensor::<5>::random(dims, normal, &cube);
+
+            set_stock(true);
+            let xa_r = x16.clone().autodiff().require_grad();
+            let y_r = batch_norm3d_act(&bn_ref, xa_r.clone(), slope);
+            assert_eq!(y_r.dtype(), DType::F16);
+            let g_r = (from_amp(y_r.clone()) * w_out.clone().autodiff()).sum().backward();
+
+            set_stock(false);
+            let xa_f = x16.clone().autodiff().require_grad();
+            let y_f = batch_norm3d_act(&bn_fused, xa_f.clone(), slope);
+            assert_eq!(y_f.dtype(), DType::F16);
+            let g_f = (from_amp(y_f.clone()) * w_out.autodiff()).sum().backward();
+
+            let yr_v = read5(y_r.inner());
+            let yf_v = read5(y_f.inner());
+            close_f16(&format!("bn3d f16 out {dims:?} s={slope}"), &yr_v, &yf_v);
+            close_f16(&format!("bn3d f16 rm {dims:?}"), &read1(bn_ref.running_mean.value_sync()), &read1(bn_fused.running_mean.value_sync()));
+            close_f16(&format!("bn3d f16 rv {dims:?}"), &read1(bn_ref.running_var.value_sync()), &read1(bn_fused.running_var.value_sync()));
+            if slope == 1.0 || yr_v.iter().zip(&yf_v).all(|(a, b)| (*a < 0.0) == (*b < 0.0)) {
+                close_f16(&format!("bn3d f16 xgrad {dims:?}"), &read5(xa_r.grad(&g_r).unwrap()), &read5(xa_f.grad(&g_f).unwrap()));
+                close_f16(&format!("bn3d f16 ggrad {dims:?}"), &read1(bn_ref.gamma.val().grad(&g_r).unwrap()), &read1(bn_fused.gamma.val().grad(&g_f).unwrap()));
+                close_f16(&format!("bn3d f16 bgrad {dims:?}"), &read1(bn_ref.beta.val().grad(&g_r).unwrap()), &read1(bn_fused.beta.val().grad(&g_f).unwrap()));
+            }
+            set_stock(true);
+            let e_r = read5(batch_norm3d_act(&bn_ref.valid(), x16.clone(), slope));
+            set_stock(false);
+            let e_f = read5(batch_norm3d_act(&bn_fused.valid(), x16, slope));
+            close_f16(&format!("bn3d f16 eval {dims:?}"), &e_r, &e_f);
+        }
+        set_stock(false);
         set_amp(true);
     }
 

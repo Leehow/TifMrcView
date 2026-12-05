@@ -870,10 +870,11 @@ impl NormLayer {
     }
 
     fn forward(&self, x: Tensor<5>, slope: f32) -> Tensor<5> {
+        if let Some(bn) = &self.bn {
+            return crate::conv_grad::batch_norm3d_act(bn, x, slope);
+        }
         let h = from_amp(x);
-        let h = if let Some(bn) = &self.bn {
-            bn.forward(h)
-        } else if let Some(gn) = &self.gn {
+        let h = if let Some(gn) = &self.gn {
             gn.forward(h)
         } else {
             h

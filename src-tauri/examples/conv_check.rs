@@ -14,9 +14,9 @@
 //! the output only: see `check`).
 use anyhow::Result;
 use burn::nn::conv::{Conv3d, Conv3dConfig};
-use burn::nn::PaddingConfig3d;
+use burn::nn::{BatchNormConfig, PaddingConfig3d};
 use burn::optim::GradientsParams;
-use burn::tensor::{Device, Distribution, Tensor};
+use burn::tensor::{DType, Device, Distribution, Tensor};
 use tifmrcview_lib::conv_grad::{self, Op};
 use burn::module::Module;
 use tifmrcview_lib::wedge::Net;
@@ -245,6 +245,60 @@ fn main() -> Result<()> {
             );
             conv_grad::set_skip_split(false);
         }
+
+        // Fused BatchNorm3d + LeakyReLU (f32, train + eval + running stats) on awkward shapes.
+        let bn_ref = BatchNormConfig::new(c).init(&ad);
+        let bn_fused = BatchNormConfig::new(c).init(&ad);
+        let r_bn = Tensor::<5>::random(dims, Distribution::Normal(0.0, 1.0), &dev);
+        for slope in [1.0f32, 0.01] {
+            conv_grad::set_stock(true);
+            let xr = x.clone().autodiff().require_grad();
+            let yr = conv_grad::batch_norm3d_act(&bn_ref, xr.clone(), slope);
+            let gr = (yr.clone() * r_bn.clone().autodiff()).sum().backward();
+
+            conv_grad::set_stock(false);
+            let xf = x.clone().autodiff().require_grad();
+            let yf = conv_grad::batch_norm3d_act(&bn_fused, xf.clone(), slope);
+            let gf = (yf.clone() * r_bn.clone().autodiff()).sum().backward();
+
+            let (yr_v, yf_v) = (read(yr.inner()), read(yf.inner()));
+            let errs_bn = [
+                rel(&yr_v, &yf_v),
+                rel(&read(xr.grad(&gr).unwrap()), &read(xf.grad(&gf).unwrap())),
+                rel(&read1(bn_ref.gamma.val().grad(&gr).unwrap()), &read1(bn_fused.gamma.val().grad(&gf).unwrap())),
+                rel(&read1(bn_ref.beta.val().grad(&gr).unwrap()), &read1(bn_fused.beta.val().grad(&gf).unwrap())),
+                rel(&read1(bn_ref.running_mean.value_sync()), &read1(bn_fused.running_mean.value_sync())),
+                rel(&read1(bn_ref.running_var.value_sync()), &read1(bn_fused.running_var.value_sync())),
+            ];
+            let worst_bn = if slope == 1.0 {
+                errs_bn.iter().cloned().fold(0f64, f64::max)
+            } else {
+                errs_bn[0].max(errs_bn[4]).max(errs_bn[5])
+            };
+            if worst_bn > 1e-3 {
+                bad += 1;
+            }
+            let note_bn = if worst_bn > 1e-3 {
+                "  BAD"
+            } else if slope != 1.0 && errs_bn.iter().any(|e| *e > 1e-3) {
+                "  (signs)"
+            } else {
+                ""
+            };
+            println!(
+                "bn3d-act    slope {slope:<4} {dims:?}: out {:.1e} xgrad {:.1e} ggrad {:.1e} bgrad {:.1e} rm {:.1e} rv {:.1e}{note_bn}",
+                errs_bn[0], errs_bn[1], errs_bn[2], errs_bn[3], errs_bn[4], errs_bn[5]
+            );
+        }
+        conv_grad::set_stock(true);
+        let er = read(conv_grad::batch_norm3d_act(&bn_ref.valid(), x.clone(), 0.01));
+        conv_grad::set_stock(false);
+        let ef = read(conv_grad::batch_norm3d_act(&bn_fused.valid(), x.clone(), 0.01));
+        let e_eval = rel(&er, &ef);
+        if e_eval > 1e-3 {
+            bad += 1;
+        }
+        println!("bn3d-eval   {dims:?}: out {e_eval:.1e}{}", if e_eval > 1e-3 { "  BAD" } else { "" });
     }
 
     // 2. Every layer of the missing-wedge network.
@@ -428,6 +482,64 @@ fn main() -> Result<()> {
                     errs[0], errs[1], errs[2], errs[3]
                 );
             }
+        }
+
+        // Fused BatchNorm3d + LeakyReLU in f16 AMP (train + eval + running stats).
+        for dims in [[2, 16, 12, 12, 12], [2, 3, 6, 12, 24], [3, 1, 5, 7, 9]] {
+            let c = dims[1];
+            let bn_ref = BatchNormConfig::new(c).init(&ad);
+            let bn_fused = BatchNormConfig::new(c).init(&ad);
+            let x16 = Tensor::<5>::random(dims, normal, &dev).cast(DType::F16);
+            let r_bn = Tensor::<5>::random(dims, Distribution::Normal(0.0, 1.0), &dev);
+            for slope in [1.0f32, 0.01] {
+                conv_grad::set_stock(true);
+                let xr = x16.clone().autodiff().require_grad();
+                let yr = conv_grad::batch_norm3d_act(&bn_ref, xr.clone(), slope);
+                let gr = (conv_grad::from_amp(yr.clone()) * r_bn.clone().autodiff()).sum().backward();
+
+                conv_grad::set_stock(false);
+                let xf = x16.clone().autodiff().require_grad();
+                let yf = conv_grad::batch_norm3d_act(&bn_fused, xf.clone(), slope);
+                let gf = (conv_grad::from_amp(yf.clone()) * r_bn.clone().autodiff()).sum().backward();
+
+                let (yr_v, yf_v) = (read(yr.inner()), read(yf.inner()));
+                let errs_bn = [
+                    rel(&yr_v, &yf_v),
+                    rel(&read(xr.grad(&gr).unwrap()), &read(xf.grad(&gf).unwrap())),
+                    rel(&read1(bn_ref.gamma.val().grad(&gr).unwrap()), &read1(bn_fused.gamma.val().grad(&gf).unwrap())),
+                    rel(&read1(bn_ref.beta.val().grad(&gr).unwrap()), &read1(bn_fused.beta.val().grad(&gf).unwrap())),
+                    rel(&read1(bn_ref.running_mean.value_sync()), &read1(bn_fused.running_mean.value_sync())),
+                    rel(&read1(bn_ref.running_var.value_sync()), &read1(bn_fused.running_var.value_sync())),
+                ];
+                let worst_bn = if slope == 1.0 {
+                    errs_bn.iter().cloned().fold(0f64, f64::max)
+                } else {
+                    errs_bn[0].max(errs_bn[4]).max(errs_bn[5])
+                };
+                if worst_bn > AMP_TOL {
+                    amp_bad += 1;
+                }
+                let note_bn = if worst_bn > AMP_TOL {
+                    "  BAD"
+                } else if slope != 1.0 && errs_bn.iter().any(|e| *e > AMP_TOL) {
+                    "  (signs)"
+                } else {
+                    ""
+                };
+                println!(
+                    "amp-bn3d    slope {slope:<4} {dims:?}: out {:.1e} xgrad {:.1e} ggrad {:.1e} bgrad {:.1e} rm {:.1e} rv {:.1e}{note_bn}",
+                    errs_bn[0], errs_bn[1], errs_bn[2], errs_bn[3], errs_bn[4], errs_bn[5]
+                );
+            }
+            conv_grad::set_stock(true);
+            let er = read(conv_grad::batch_norm3d_act(&bn_ref.valid(), x16.clone(), 0.01));
+            conv_grad::set_stock(false);
+            let ef = read(conv_grad::batch_norm3d_act(&bn_fused.valid(), x16, 0.01));
+            let e_eval = rel(&er, &ef);
+            if e_eval > AMP_TOL {
+                amp_bad += 1;
+            }
+            println!("amp-bn3d-eval {dims:?}: out {e_eval:.1e}{}", if e_eval > AMP_TOL { "  BAD" } else { "" });
         }
 
         // Full U-Net AMP forward + backward + no-gradients against Burn's f32 reference `want`
