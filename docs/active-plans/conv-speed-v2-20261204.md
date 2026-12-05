@@ -278,5 +278,30 @@
     - `ts01-ctx96-b16`（`96³, b16, L4, b4, count=120, FULL=1, 4200 steps, s1`）：`807 s`（`0.183 s/step`），峰值 **`7,701 MiB`**，`held_frc = 0.7040 ± 0.0315`（`0.2–0.35` 频段跌至 `0.396`）。
     - `ts01-ctx96-b32`（`96³, b32, L4, b4, count=120, FULL=1, 4200 steps, s1`，完整 IsoNet2 容量）：`1782 s`（`0.412 s/step`），峰值 **`13,883 MiB`**，连续 30 分钟 98% GPU 稳跑零崩溃；`held_frc = 0.7210 ± 0.0310`（仅比 `64³ full` 高 `+0.002`，说明与 IsoNet2 `0.799` 的 `+0.078` 差距根源并非容量/视野，而是训练管线、掩码与归一化结构差异）。
 
+---
+
+## 6. 阶段 5：零拷贝融合 `NDHWC` CubeCL `batch_norm3d_act`（`63ee40b`）全后端验证与精度突破
+
+### 6.1 动机与设计
+
+- **根因诊断**：在 `2d9780f` 接入原生 5D `BatchNorm3d` 后，`phantom_shapes` 与 `TS_01` 质量同步跃升（`rods_fidelity 0.743 -> 0.9694`，`TS_01 held_frc 0.7205 -> 0.7479`），但 Burn 默认 `batch_norm_train` / `batch_norm_train_backward` 每层做 4 次 `float_swap_dims(0, 1) + float_reshape`（触发 5D `NDHWC ↔ NCDHW` 全量转置拷贝）外加 `f16 ↔ f32` 5D 转型拷贝，导致 `64³ b16 L3` 训练从 `67.7 ms/step` 暴慢 8× 到 `546.9 ms/step`（38.5 min）。
+- **设计（`63ee40b`）**：在 `src-tauri/src/conv_grad.rs` 中新增 6 个直接操作 contiguous `NDHWC` `f16`/`f32` 的 CubeCL kernel（`tmv_bn_stats_part`、`tmv_bn_stats_finalize`、`tmv_bn_fwd_act`、`tmv_bn_bwd_part`、`tmv_bn_bwd_reduce`、`tmv_bn_bwd_dx`）：
+  - **单遍平移均值统计**（以 `anchor = x[0, ch]` 偏移，`f32` 累加），消除大直流偏置下的方差抵消误差；
+  - **零拷贝保 `NDHWC`**：直接读写 `f16`/`f32` 激活，不产生 `NDHWC ↔ NCDHW` 转置和 5D `f16 ↔ f32` 拷贝；
+  - **全部 kernel `≤ 5` 个 storage buffer**（将 `[mean, inv_std, gamma, beta(, dgamma, dbeta)]` 打包成 1D `[4C]/[6C]` `f32` 向量，部分和打包成 `[2*blocks, C]`），天然兼容 CUDA、Apple Metal、Linux/Windows Vulkan 与 WebGPU（`max_storage_buffers_per_shader_stage = 8`）；
+  - 完整接入 `ConvGrad::{bn3d_train_act, bn3d_eval_act}`、`Autodiff` 反向传播（同时覆盖训练态与冻结/推理态）及 `wedge.rs::NormLayer::forward`。
+
+### 6.2 全后端正确性硬门禁与加速验收（`63ee40b`）
+
+| 检查项 | 平台 / 后端 | 结果 |
+|---|---|---|
+| CPU 单元测试 `conv_grad::tests`（含 `fused_batch_norm3d_act_matches_burn_reference`） | macOS `train-cpu` | **8 passed; 0 failed**（`f32 < 2e-4`、`f16 < 5e-3`，覆盖 `C=1/3/4/8/16`、NCHW/NDHWC、train/eval/frozen） |
+| CPU 单元测试 `wedge::tests::net_with_group_norm_and_three_convs_trains_with_adamw` | macOS `train-cpu` | **PASS**（0.75 s） |
+| Apple Silicon Metal `conv_check 32`（`TMV_GPU=metal TMV_CHECK_BATCH=4`） | macOS Metal | **`f32: 0`（`bn3d` `7e-8..3e-6`），`amp: 0`（`amp-bn3d` `0..5.0e-4`）** |
+| Linux Vulkan 编译（`--features train-vulkan`） | Linux (`leehowpc`) | **0 errors**（7.46 s） |
+| RTX 5080 CUDA `conv_check 48`（`TMV_CHECK_BATCH=4`） | RTX 5080 CUDA | **`f32: 0`（`bn3d` `6.7e-8..2.7e-6`），`amp: 0`（`amp-bn3d` `0..2.5e-4`）** |
+| **端到端同配置加速与精度对照**（`TS_01` bin4 `64³ b16 L3 2c BN`, 4200 步, seed 1） | RTX 5080 CUDA | **未融合 `t6_bn_2c_64`**：`2310 s`（`546.9 ms/step`），峰值 `6,750 MiB`，`held_frc = 0.7479` <br> **融合版 `t6_fast_verify`**：**`390 s`（`90.0 ms/step`，提速 `6.08×`！）**，峰值 **`6,358 MiB`（`-392 MiB`）**，**`held_frc = 0.7710 ± 0.0228`**（**同尺度反超 IsoNet2 n2n 30 epochs `0.7599 ± 0.0234` 达 `+0.0111`**，`0.02–0.05 = 0.8998`，`0.1–0.2 = 0.7957`，`0.2–0.35 = 0.5094`，`used_frc = 0.8362`，`61.05° = 0.651`，训练耗时仅为 IsoNet2 `44.3 min` 的 **`1/6.8`**，参数量 `1.7M` 仅为 IsoNet2 `24M` 的 **`1/14`**！） |
+
+
 
 

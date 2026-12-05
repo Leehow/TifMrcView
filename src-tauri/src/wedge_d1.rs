@@ -86,6 +86,35 @@ impl MaskKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SpecimenMaskMode {
+    /// Disabled (default).
+    Off,
+    /// Coarse-scale (~bin8) cross-half covariance 3D specimen mask (<0.3 s CPU).
+    Cov,
+    /// Coarse-scale (~bin8) fast denoise+dewedge followed by 3D XZ/YZ specimen mask (~4 s GPU).
+    Dewedge,
+}
+
+impl SpecimenMaskMode {
+    pub fn parse(s: &str) -> Result<SpecimenMaskMode> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "none" | "false" => SpecimenMaskMode::Off,
+            "1" | "cov" | "fast" => SpecimenMaskMode::Cov,
+            "2" | "dewedge" | "full" => SpecimenMaskMode::Dewedge,
+            other => bail!("TMV_D1_SPECIMEN_MASK: 0/off, 1/cov or 2/dewedge, not {other:?}"),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SpecimenMaskMode::Off => "off",
+            SpecimenMaskMode::Cov => "cov",
+            SpecimenMaskMode::Dewedge => "dewedge",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
     Tomogram,
     Projection,
@@ -178,6 +207,8 @@ pub struct Config {
     pub weight_decay: f32,
     /// Cosine LR schedule floor as a fraction of `lr` (`0.1` default; `1.0` = constant LR).
     pub lr_min_ratio: f64,
+    /// Optional coarse-scale (~bin8) 3D specimen mask to filter empty cubes and soft-weight loss.
+    pub specimen_mask: SpecimenMaskMode,
 }
 
 impl Default for Config {
@@ -211,6 +242,7 @@ impl Default for Config {
             slope: 0.1,
             weight_decay: 0.0,
             lr_min_ratio: 0.1,
+            specimen_mask: SpecimenMaskMode::Off,
         }
     }
 }
@@ -231,6 +263,8 @@ pub struct Fit {
     /// ∂loss/∂result that lies in components the network's input lacks.
     /// That is what teaches it to fill; the rest teaches it to denoise.
     pub wedge_share: Vec<(usize, f32)>,
+    /// Optional full-resolution 3D specimen mask built during training (`[0, 1]`).
+    pub specimen_mask: Option<Vec<f32>>,
 }
 
 /// Most bytes in one projector matrix (GPU APIs limit one buffer's size).
@@ -361,6 +395,10 @@ pub(crate) fn slice_density(n: usize, tilts: &[f32], w: &[f32], ramp: bool) -> V
 /// Trains on the half tomograms `a` and `b` (standardised alike; beam
 /// along Z, tilt axis along Y). `progress(step, steps, running loss)`.
 pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &Config, mut progress: impl FnMut(usize, usize, f32)) -> Result<Fit> {
+    train_inner(dev, a, b, g, tilts, cfg, &mut progress)
+}
+
+fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &Config, progress: &mut dyn FnMut(usize, usize, f32)) -> Result<Fit> {
     g.check()?;
     if a.n != b.n || g.beam != 2 || g.tilt != 1 {
         bail!("两个半断层尺寸不同，或电子束不沿 Z、倾转轴不沿 Y");
@@ -376,16 +414,101 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
     let rots = wedge::rotations(g);
     let nr = rots.len();
     let free = if cfg.mode == Mode::Tomogram && cfg.free > 0.0 { wedge::free_turns(n, &keep, wedge::free_turn_count(n, 512 << 20), cfg.seed, dev) } else { vec![] };
+    let spec_mask: Option<Vol> = match cfg.specimen_mask {
+        SpecimenMaskMode::Off => None,
+        mode => {
+            let t_mask = std::time::Instant::now();
+            let min_dim = if mode == SpecimenMaskMode::Dewedge { 32usize } else { 24usize };
+            let mut factor = (a.n[0].max(a.n[1]) / 128).clamp(1, 4);
+            while factor > 1 && a.n.iter().any(|&d| d / factor < min_dim) {
+                factor /= 2;
+            }
+            let (mask_vol, info) = if mode == SpecimenMaskMode::Dewedge && a.n.iter().all(|&d| d / factor >= 32) {
+                let ca = wedge::downsample_box(a, factor);
+                let cb = wedge::downsample_box(b, factor);
+                let coarse_cfg = Config {
+                    mode: Mode::Tomogram,
+                    refill: true,
+                    steps: 300,
+                    cube: 32,
+                    count: 64,
+                    batch: 4,
+                    lr: 5e-4,
+                    base: 16,
+                    levels: 2,
+                    seed: cfg.seed ^ 0xB18B_0001,
+                    omega: 2.0,
+                    signal: true,
+                    ramp: true,
+                    probe: 0,
+                    full: true,
+                    free: 0.2,
+                    precut: false,
+                    known_low: 0.0,
+                    mask: MaskKind::Sphere,
+                    taper: false,
+                    std_match: true,
+                    apply_mask: true,
+                    fresh_noise: false,
+                    norm: NormKind::Batch,
+                    n_conv: 2,
+                    slope: 0.01,
+                    weight_decay: 0.01,
+                    lr_min_ratio: 1.0,
+                    specimen_mask: SpecimenMaskMode::Off,
+                };
+                let mut noop = |_: usize, _: usize, _: f32| {};
+                let cfit = train_inner(dev, &ca, &cb, g, tilts, &coarse_cfg, &mut noop)?;
+                let ckeep = build_keep_mask(32, g, tilts, MaskKind::Sphere, 0.0);
+                let da = Vol { n: ca.n, v: apply_cubic_masked(dev, &cfit.net, &ca, 32, &ckeep, ca.n).into() };
+                let db = Vol { n: cb.n, v: apply_cubic_masked(dev, &cfit.net, &cb, 32, &ckeep, cb.n).into() };
+                wedge::specimen_mask_from_coarse(&da, &db, a.n, factor)
+            } else {
+                wedge::specimen_mask_from_halves(a, b, factor)
+            };
+            eprintln!(
+                "specimen_mask ({}): factor={} coarse={:?} kept={:.1}% z_span={:?} in {:.2}s",
+                mode.name(),
+                info.factor,
+                info.coarse,
+                100.0 * info.kept_frac,
+                info.z_span,
+                t_mask.elapsed().as_secs_f64()
+            );
+            if info.kept_frac >= 0.12 && info.kept_frac <= 0.96 {
+                Some(mask_vol)
+            } else {
+                eprintln!("specimen_mask: kept_frac {:.3} outside [0.12, 0.96]; falling back to unmasked", info.kept_frac);
+                None
+            }
+        }
+    };
     let origins = if cfg.signal {
-        wedge::signal_cubes(a, Some(b), n, cfg.count.max(1), cfg.seed, false).0
+        wedge::signal_cubes_masked(a, Some(b), spec_mask.as_ref(), n, cfg.count.max(1), cfg.seed, false).0
     } else {
         let mean = Vol { n: a.n, v: a.v.par_iter().zip(&b.v[..]).map(|(x, y)| 0.5 * (x + y)).collect() };
         wedge::busiest(&mean, n, cfg.count.max(1), cfg.seed)
     };
+    if let Some(mv) = &spec_mask {
+        let avg_cov: f32 = origins
+            .iter()
+            .map(|&o| {
+                let c = mv.cube(o, [n; 3]);
+                c.iter().sum::<f32>() / c.len() as f32
+            })
+            .sum::<f32>()
+            / origins.len().max(1) as f32;
+        eprintln!("specimen_mask: selected {} cubes, mean mask coverage {:.3}", origins.len(), avg_cov);
+    }
     if !Bank::fits(origins.len(), n) {
         bail!("{} 个边长 {n} 的子块放不进显存预算，请减少 TMV_D1_COUNT", origins.len());
     }
     let bank: [Bank; 2] = [a, b].map(|h| Bank::new(&origins.iter().map(|&o| h.cube(o, [n; 3])).collect::<Vec<_>>(), n, dev));
+    let mask_cubes_host: Option<Vec<Vec<f32>>> = spec_mask.as_ref().map(|mv| origins.iter().map(|&o| mv.cube(o, [n; 3])).collect());
+    let mask_bank: Option<Bank> = match &mask_cubes_host {
+        Some(cubes) if Bank::fits(cubes.len(), n) && n <= 96 => Some(Bank::new(cubes, n, dev)),
+        _ => None,
+    };
     // Unit white noise for the refill, turned at random when used (skipped when fresh_noise=true).
     let noise = if !cfg.fresh_noise {
         let mut nrng = Rng((cfg.seed ^ 0x9E37_79B9_7F4A) | 1);
@@ -558,7 +681,22 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
         let l = match &loss {
             Loss::Tomogram(_) if cfg.full => {
                 let err = apply_taper(v - swap(turned).autodiff());
-                (err.clone() * err).sum() / (mm * n3) as f32
+                if spec_mask.is_some() {
+                    let m_half = match &mask_bank {
+                        Some(mb) => Tensor::cat(picks.iter().map(|&(i, _)| mb.cube(i)).collect(), 0),
+                        None => {
+                            let host = mask_cubes_host.as_ref().unwrap();
+                            let flat: Vec<f32> = picks.iter().flat_map(|&(i, _)| host[i].iter().copied()).collect();
+                            Tensor::<5>::from_data(TensorData::new(flat, [m, 1, n, n, n]), dev)
+                        }
+                    };
+                    let m_rot = turn_all(&m_half.repeat_dim(0, 2), false).clamp(0.0, 1.0);
+                    let w_soft = m_rot * 0.85 + 0.15;
+                    let w_norm = (w_soft.clone() / w_soft.mean().clamp_min(1e-6).unsqueeze::<5>()).autodiff();
+                    (err.clone() * err * w_norm).sum() / (mm * n3) as f32
+                } else {
+                    (err.clone() * err).sum() / (mm * n3) as f32
+                }
             }
             Loss::Tomogram(w) => wedge::spectral_error(apply_taper(v - swap(turned).autodiff()), &c_ad, &s_ad, weights(w)) / (mm as f32 * n3 as f32 * (1.0 + cfg.omega)),
             Loss::Slices(w) => wedge::spectral_error(apply_taper(v - swap(turn_all(&x, false)).autodiff()), &c_ad, &s_ad, weights(w)) / (mm * n3) as f32,
@@ -594,7 +732,16 @@ pub fn train(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg: &
         }
     }
     let seconds = started.elapsed().as_secs_f64();
-    Ok(Fit { net: net.valid(), loss: loss_avg, history, seconds, step_s: (seconds - warm_s) / (cfg.steps - warm).max(1) as f64, view_weights, wedge_share })
+    Ok(Fit {
+        net: net.valid(),
+        loss: loss_avg,
+        history,
+        seconds,
+        step_s: (seconds - warm_s) / (cfg.steps - warm).max(1) as f64,
+        view_weights,
+        wedge_share,
+        specimen_mask: spec_mask.map(|v| v.v[..].to_vec()),
+    })
 }
 
 /// What `run` made, in the halves' units.

@@ -726,6 +726,263 @@ pub(crate) fn signal_cubes(a: &Vol, b: Option<&Vol>, side: usize, count: usize, 
     (train, val)
 }
 
+/// Summary of a coarse-scale 3D specimen mask.
+#[derive(Clone, Debug)]
+pub(crate) struct SpecimenMaskInfo {
+    pub(crate) factor: usize,
+    pub(crate) coarse: [usize; 3],
+    pub(crate) kept_frac: f32,
+    pub(crate) z_span: [usize; 2],
+}
+
+/// Box-average downsampling by integer `factor` (`>= 1`).
+pub(crate) fn downsample_box(vol: &Vol, factor: usize) -> Vol {
+    if factor <= 1 {
+        return Vol { n: vol.n, v: vol.v.clone() };
+    }
+    let [w, h, d] = vol.n;
+    let small = [(w / factor).max(1), (h / factor).max(1), (d / factor).max(1)];
+    let inv = 1.0 / (factor * factor * factor) as f32;
+    let v: Vec<f32> = (0..small[0] * small[1] * small[2])
+        .into_par_iter()
+        .map(|i| {
+            let sx = (i % small[0]) * factor;
+            let sy = ((i / small[0]) % small[1]) * factor;
+            let sz = (i / (small[0] * small[1])) * factor;
+            let mut sum = 0.0f32;
+            for dz in 0..factor {
+                let z = (sz + dz).min(d - 1);
+                for dy in 0..factor {
+                    let y = (sy + dy).min(h - 1);
+                    let row = (z * h + y) * w;
+                    for dx in 0..factor {
+                        sum += vol.v[row + (sx + dx).min(w - 1)];
+                    }
+                }
+            }
+            sum * inv
+        })
+        .collect();
+    Vol { n: small, v: v.into() }
+}
+
+/// Trilinear upsampling of `vol` onto target grid `dst`.
+pub(crate) fn upsample_trilinear(vol: &Vol, dst: [usize; 3]) -> Vol {
+    if vol.n == dst {
+        return Vol { n: dst, v: vol.v.clone() };
+    }
+    let [sw, sh, sd] = vol.n;
+    let [w, h, d] = dst;
+    let scale = [sw as f32 / w as f32, sh as f32 / h as f32, sd as f32 / d as f32];
+    let at = |x: usize, y: usize, z: usize| vol.v[(z.min(sd - 1) * sh + y.min(sh - 1)) * sw + x.min(sw - 1)];
+    let v: Vec<f32> = (0..w * h * d)
+        .into_par_iter()
+        .map(|i| {
+            let coords = [i % w, (i / w) % h, i / (w * h)];
+            let p = [0, 1, 2].map(|a| ((coords[a] as f32 + 0.5) * scale[a] - 0.5).max(0.0));
+            let f = p.map(|c| c.floor());
+            let t = [p[0] - f[0], p[1] - f[1], p[2] - f[2]];
+            let [x, y, z] = f.map(|c| c as usize);
+            let mut s = 0.0f32;
+            for corner in 0..8 {
+                let (cx, cy, cz) = (corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+                let wgt = (if cx == 1 { t[0] } else { 1.0 - t[0] })
+                    * (if cy == 1 { t[1] } else { 1.0 - t[1] })
+                    * (if cz == 1 { t[2] } else { 1.0 - t[2] });
+                s += wgt * at(x + cx, y + cy, z + cz);
+            }
+            s
+        })
+        .collect();
+    Vol { n: dst, v: v.into() }
+}
+
+/// Separable 3D box max-dilation with radius `r` (morphological dilation).
+fn dilate_box(vol: &Vol, r: usize) -> Vol {
+    if r == 0 {
+        return Vol { n: vol.n, v: vol.v.clone() };
+    }
+    let n = vol.n;
+    let mut v = vol.v.clone();
+    let ri = r as isize;
+    for axis in 0..3 {
+        let stride = [1, n[0], n[0] * n[1]][axis];
+        let src = v.clone();
+        v.par_iter_mut().enumerate().for_each(|(i, o)| {
+            let c = (i / stride) % n[axis];
+            let base = i - c * stride;
+            let mut m = 0.0f32;
+            for d in -ri..=ri {
+                let p = (c as isize + d).clamp(0, n[axis] as isize - 1) as usize;
+                m = m.max(src[base + p * stride]);
+            }
+            *o = m;
+        });
+    }
+    Vol { n, v }
+}
+
+/// Estimates a continuous 3D specimen envelope `M(x, y, z) in [0, 1]` from two
+/// coarse-scale (`~bin8`) half volumes `(a_c, b_c)` via outlier-clipped local
+/// cross-half covariance `G_σ(a·b) - G_σ(a)·G_σ(b)`, 3D dilation, feathering,
+/// and trilinear upsampling back to `dst`.
+pub(crate) fn specimen_mask_from_coarse(a_c: &Vol, b_c: &Vol, dst: [usize; 3], factor: usize) -> (Vol, SpecimenMaskInfo) {
+    assert_eq!(a_c.n, b_c.n);
+    let cn = a_c.n;
+    // Clip extreme fiducials/outliers at ±4σ so gold beads never drown biological contrast.
+    let clip_vol = |v: &Vol| -> Vol {
+        let (m, s) = stats(&v.v);
+        let lim = 4.0 * s.max(1e-6);
+        Vol { n: v.n, v: v.v.par_iter().map(|&x| (x - m).clamp(-lim, lim)).collect() }
+    };
+    let ac = clip_vol(a_c);
+    let bc = clip_vol(b_c);
+    let prod = Vol { n: cn, v: ac.v.par_iter().zip(&bc.v[..]).map(|(&x, &y)| x * y).collect::<Vec<f32>>().into() };
+    let sigma = 2.0f32;
+    let ma = smooth(&ac, sigma);
+    let mb = smooth(&bc, sigma);
+    let mab = smooth(&prod, sigma);
+    let cov: Vec<f32> = mab
+        .v
+        .par_iter()
+        .zip(ma.v.par_iter().zip(&mb.v[..]))
+        .map(|(&ab, (&a, &b))| (ab - a * b).max(0.0))
+        .collect();
+
+    // Adaptive threshold from the distribution of positive cross-half covariance.
+    let mut sorted = cov.clone();
+    sorted.sort_by(f32::total_cmp);
+    let p50 = sorted[sorted.len() / 2];
+    let pos: Vec<f32> = sorted.iter().copied().filter(|&v| v > 0.0).collect();
+    let p95 = pos.get(pos.len() * 95 / 100).copied().unwrap_or(0.0);
+    let thresh = (p50 + 0.15 * (p95 - p50)).max(0.05 * p95);
+
+    let bin = Vol {
+        n: cn,
+        v: cov.par_iter().map(|&v| if v >= thresh && thresh > 0.0 { 1.0 } else { 0.0 }).collect::<Vec<f32>>().into(),
+    };
+    // Smooth isolated speckles, then dilate (margin around tilted/curved edges) and feather.
+    let cleaned = smooth(&bin, 1.0);
+    let core = Vol { n: cn, v: cleaned.v.par_iter().map(|&v| if v >= 0.35 { 1.0 } else { 0.0 }).collect::<Vec<f32>>().into() };
+    let dilated = dilate_box(&core, 2);
+    let feathered = smooth(&dilated, 1.5);
+    let clamped = Vol { n: cn, v: feathered.v.par_iter().map(|&v| v.clamp(0.0, 1.0)).collect::<Vec<f32>>().into() };
+    let full = upsample_trilinear(&clamped, dst);
+
+    let kept_cnt = full.v.par_iter().filter(|&&v| v >= 0.5).count();
+    let kept_frac = kept_cnt as f32 / full.v.len().max(1) as f32;
+    let [w, h, d] = dst;
+    let (mut z_lo, mut z_hi) = (d, 0usize);
+    for z in 0..d {
+        let plane = &full.v[z * w * h..(z + 1) * w * h];
+        let active = plane.iter().filter(|&&v| v >= 0.5).count();
+        if active * 20 >= w * h {
+            z_lo = z_lo.min(z);
+            z_hi = z_hi.max(z);
+        }
+    }
+    if z_lo > z_hi {
+        z_lo = 0;
+        z_hi = d.saturating_sub(1);
+    }
+    (full, SpecimenMaskInfo { factor, coarse: cn, kept_frac, z_span: [z_lo, z_hi] })
+}
+
+/// Convenience wrapper: box-downsamples `(a, b)` by `factor` then builds the 3D specimen mask.
+pub(crate) fn specimen_mask_from_halves(a: &Vol, b: &Vol, factor: usize) -> (Vol, SpecimenMaskInfo) {
+    let ac = downsample_box(a, factor);
+    let bc = downsample_box(b, factor);
+    specimen_mask_from_coarse(&ac, &bc, a.n, factor)
+}
+
+/// Mask-aware cube selection: identical to [`signal_cubes`] when `mask` is `None`;
+/// when `mask` is `Some`, filters out candidate cubes with low specimen coverage
+/// (`mean(mask) < 0.35`) and prioritizes cubes with high shared signal inside the specimen.
+pub(crate) fn signal_cubes_masked(
+    a: &Vol,
+    b: Option<&Vol>,
+    mask: Option<&Vol>,
+    side: usize,
+    count: usize,
+    seed: u64,
+    validate: bool,
+) -> (Vec<[isize; 3]>, Vec<[isize; 3]>) {
+    let Some(mask) = mask else {
+        return signal_cubes(a, b, side, count, seed, validate);
+    };
+    let mut rng = Rng(seed | 1);
+    let tries = (count * 12).max(512);
+    let origin = |rng: &mut Rng, ax: usize| -> isize {
+        let n = a.n[ax];
+        if n <= side {
+            return (n as isize - side as isize) / 2;
+        }
+        let m = if ax < 2 { (n / 16).min((n - side) / 2) } else { 0 };
+        (m + rng.below(n - side - 2 * m + 1)) as isize
+    };
+    let origins: Vec<[isize; 3]> = (0..tries).map(|_| std::array::from_fn(|ax| origin(&mut rng, ax))).collect();
+    let at = |v: &Vol, p: [isize; 3]| v.at(std::array::from_fn(|ax| reflect(p[ax], v.n[ax])));
+    let mut cands: Vec<([isize; 3], f32, f32, f32, f32)> = origins
+        .par_iter()
+        .map(|&o| {
+            let (mut k, mut su, mut sv, mut suv, mut suu, mut sm, mut peak) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f32);
+            for z in (0..side).step_by(2) {
+                for y in (0..side).step_by(2) {
+                    for x in (0..side).step_by(2) {
+                        let p = [o[0] + x as isize, o[1] + y as isize, o[2] + z as isize];
+                        let u = at(a, p);
+                        let v = match b {
+                            Some(b) => at(b, p),
+                            None => at(a, [p[0], p[1], p[2] + 2]),
+                        };
+                        k += 1.0;
+                        su += u as f64;
+                        sv += v as f64;
+                        suv += (u * v) as f64;
+                        suu += (u * u) as f64;
+                        sm += at(mask, p) as f64;
+                        peak = peak.max((0.5 * (u + v)).abs());
+                    }
+                }
+            }
+            let score = (suv / k - su / k * sv / k) as f32;
+            (o, score, peak, (suu / k - (su / k).powi(2)) as f32, (sm / k) as f32)
+        })
+        .collect();
+    let mut peaks: Vec<f32> = cands.iter().map(|c| c.2).collect();
+    peaks.sort_by(f32::total_cmp);
+    let usual = peaks.get(peaks.len() / 2).copied().unwrap_or(1.0).max(1e-6);
+    cands.retain(|c| c.3 > 1e-6 && c.2 <= 3.0 * usual);
+    if b.is_some() {
+        let positive = cands.iter().filter(|c| c.1 > 0.0).count();
+        if positive >= count.min(8) {
+            cands.retain(|c| c.1 > 0.0);
+        }
+    }
+    let covered = cands.iter().filter(|c| c.4 >= 0.35).count();
+    if covered >= count.min(16) {
+        cands.retain(|c| c.4 >= 0.35);
+    }
+    cands.sort_by(|x, y| (y.1 * y.4.max(0.01).sqrt()).total_cmp(&(x.1 * x.4.max(0.01).sqrt())));
+    let overlap = |p: &[isize; 3], q: &[isize; 3]| (0..3).all(|ax| (p[ax] - q[ax]).unsigned_abs() < side);
+    let want_val = if validate { (count / 8).max(2) } else { 0 };
+    let (mut train, mut val): (Vec<[isize; 3]>, Vec<[isize; 3]>) = (vec![], vec![]);
+    for (k, c) in cands.iter().enumerate() {
+        if train.len() >= count && val.len() >= want_val {
+            break;
+        }
+        if k % 8 == 4 && val.len() < want_val && !train.iter().any(|t| overlap(t, &c.0)) {
+            val.push(c.0);
+        } else if train.len() < count && !val.iter().any(|v| overlap(v, &c.0)) {
+            train.push(c.0);
+        }
+    }
+    if train.is_empty() {
+        return signal_cubes(a, b, side, count, seed, validate);
+    }
+    (train, val)
+}
+
 /// Measures the missing wedge from the power spectrum of the busiest cubes.
 pub fn detect(vol: &Vol) -> Detected {
     let side = match vol.n.iter().copied().min().unwrap() {
@@ -3334,5 +3591,78 @@ mod bench {
             let b = save(&m, m.token, &out, &|_, _| {}).unwrap();
             println!("  applied and saved on {b} in {:.1} s → {out}", t2.elapsed().as_secs_f64());
         }
+    }
+
+    #[test]
+    fn specimen_mask_finds_tilted_slab_and_filters_empty_cubes() {
+        let dims = [96, 96, 96];
+        let mut rng_s = Rng(12345);
+        let mut rng_a = Rng(67891);
+        let mut rng_b = Rng(98765);
+        let mut a = vec![0f32; 96 * 96 * 96];
+        let mut b = vec![0f32; 96 * 96 * 96];
+        // Tilted thin specimen slab: |z - (36 + 0.25*x)| <= 10, filled with correlated signal;
+        // outside slab: pure independent noise (empty ice / air).
+        let mut true_slab = vec![false; 96 * 96 * 96];
+        for z in 0..96 {
+            for y in 0..96 {
+                for x in 0..96 {
+                    let i = (z * 96 + y) * 96 + x;
+                    let z_mid = 36.0 + 0.25 * x as f32;
+                    let inside = (z as f32 - z_mid).abs() <= 10.0;
+                    true_slab[i] = inside;
+                    let sig = if inside {
+                        1.5 * ((x as f32 * 0.4).sin() * (y as f32 * 0.35).cos() + 0.5 * rng_s.gauss())
+                    } else {
+                        0.0
+                    };
+                    a[i] = sig + 0.8 * rng_a.gauss();
+                    b[i] = sig + 0.8 * rng_b.gauss();
+                }
+            }
+        }
+        let va = Vol { n: dims, v: a.into() };
+        let vb = Vol { n: dims, v: b.into() };
+        let (mask, info) = specimen_mask_from_halves(&va, &vb, 2);
+        assert_eq!(mask.n, dims);
+        assert!(info.kept_frac > 0.15 && info.kept_frac < 0.65, "kept_frac={}", info.kept_frac);
+        // Inside slab mean mask should be high; far outside (z < 10 or z > 84) should be near zero.
+        let mut in_sum = 0.0f64;
+        let mut in_cnt = 0usize;
+        let mut out_sum = 0.0f64;
+        let mut out_cnt = 0usize;
+        for z in 0..96 {
+            for y in 0..96 {
+                for x in 0..96 {
+                    let i = (z * 96 + y) * 96 + x;
+                    let z_mid = 36.0 + 0.25 * x as f32;
+                    let dist = (z as f32 - z_mid).abs();
+                    if dist <= 6.0 {
+                        in_sum += mask.v[i] as f64;
+                        in_cnt += 1;
+                    } else if dist >= 28.0 {
+                        out_sum += mask.v[i] as f64;
+                        out_cnt += 1;
+                    }
+                }
+            }
+        }
+        let in_mean = in_sum / in_cnt as f64;
+        let out_mean = out_sum / out_cnt as f64;
+        assert!(in_mean > 0.90, "expected high mask inside tilted slab, got {in_mean:.3}");
+        assert!(out_mean < 0.05, "expected near-zero mask far outside tilted slab, got {out_mean:.3}");
+
+        // Masked cube selection must avoid empty far-Z regions.
+        let (origins, _) = signal_cubes_masked(&va, Some(&vb), Some(&mask), 32, 24, 1, false);
+        assert_eq!(origins.len(), 24);
+        let avg_cov: f32 = origins
+            .iter()
+            .map(|&o| {
+                let c = mask.cube(o, [32; 3]);
+                c.iter().sum::<f32>() / c.len() as f32
+            })
+            .sum::<f32>()
+            / origins.len() as f32;
+        assert!(avg_cov > 0.55, "masked cubes should track tilted slab, got avg_cov={avg_cov:.3}");
     }
 }

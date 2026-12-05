@@ -259,12 +259,31 @@ fn save_xz(path: &str, vol: &[f32], [w, h, z]: [usize; 3]) -> Result<()> {
     Ok(())
 }
 
+/// The YZ section through the middle of X, fixed `[0, 1]` range (for masks).
+fn save_yz_01(path: &str, vol: &[f32], [w, h, z]: [usize; 3]) -> Result<()> {
+    let pixels: Vec<u8> = (0..z)
+        .flat_map(|k| (0..h).map(move |y| (vol[(k * h + y) * w + w / 2].clamp(0.0, 1.0) * 255.0) as u8))
+        .collect();
+    image::GrayImage::from_raw(h as u32, z as u32, pixels).context("PNG shape")?.save(path)?;
+    Ok(())
+}
+
+/// The XZ section through the middle of Y, fixed `[0, 1]` range (for masks).
+fn save_xz_01(path: &str, vol: &[f32], [w, h, z]: [usize; 3]) -> Result<()> {
+    let pixels: Vec<u8> = (0..z)
+        .flat_map(|k| (0..w).map(move |x| (vol[(k * h + h / 2) * w + x].clamp(0.0, 1.0) * 255.0) as u8))
+        .collect();
+    image::GrayImage::from_raw(w as u32, z as u32, pixels).context("PNG shape")?.save(path)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let d = load()?;
     let modes: Vec<Mode> = std::env::var("TMV_D1_MODE").unwrap_or_else(|_| "a,b".into()).split(',').filter(|m| *m != "none").map(Mode::parse).collect::<Result<_>>()?;
     let seeds: Vec<u64> = list("TMV_D1_SEEDS", "1,2,3");
     let mask = wedge_d1::MaskKind::parse(&std::env::var("TMV_D1_MASK").unwrap_or_else(|_| "tilts".into()))?;
     let norm = wedge::NormKind::parse(&std::env::var("TMV_D1_NORM").unwrap_or_else(|_| "none".into()))?;
+    let specimen_mask = wedge_d1::SpecimenMaskMode::parse(&std::env::var("TMV_D1_SPECIMEN_MASK").unwrap_or_else(|_| "0".into()))?;
     let base = Config {
         steps: env("TMV_D1_STEPS", 3000),
         cube: env("TMV_D1_CUBE", 48),
@@ -291,6 +310,7 @@ fn main() -> Result<()> {
         slope: env("TMV_D1_SLOPE", 0.1),
         weight_decay: env("TMV_D1_WD", 0.0),
         lr_min_ratio: env("TMV_D1_LR_MIN_RATIO", 0.1),
+        specimen_mask,
         ..Default::default()
     };
     if d.dims.iter().any(|&k| k < base.cube) {
@@ -397,9 +417,13 @@ fn main() -> Result<()> {
                 "data": d.name, "mode": mode.name(), "seed": seed, "backend": backend, "refill": cfg.refill, "steps": cfg.steps, "cube": cfg.cube,
                 "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "lr": cfg.lr, "omega": cfg.omega, "signal": cfg.signal, "ramp": cfg.ramp, "full": cfg.full, "free": cfg.free, "precut": cfg.precut,
                 "mask": cfg.mask.name(), "taper": cfg.taper, "stdMatch": cfg.std_match, "applyMask": cfg.apply_mask, "freshNoise": cfg.fresh_noise,
-                "norm": cfg.norm.name(), "nConv": cfg.n_conv, "slope": cfg.slope, "weightDecay": cfg.weight_decay, "lrMinRatio": cfg.lr_min_ratio, "wedgeShare": r.fit.wedge_share,
+                "norm": cfg.norm.name(), "nConv": cfg.n_conv, "slope": cfg.slope, "weightDecay": cfg.weight_decay, "lrMinRatio": cfg.lr_min_ratio, "specimenMask": cfg.specimen_mask.name(), "wedgeShare": r.fit.wedge_share,
                 "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights, "heldPerView": per_view(&score),
             }))?;
+            if let (Some(dir), Some(sm)) = (&out_dir, &r.fit.specimen_mask) {
+                save_xz_01(&format!("{dir}/{}_{}_s{seed}_mask.xz.png", d.name, mode.name()), sm, d.dims)?;
+                save_yz_01(&format!("{dir}/{}_{}_s{seed}_mask.yz.png", d.name, mode.name()), sm, d.dims)?;
+            }
             save(&format!("{}_s{seed}", mode.name()), &r.mean)?;
             rows.push((mode, seed, m));
         }
