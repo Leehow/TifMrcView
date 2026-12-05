@@ -35,6 +35,17 @@
 //!   TMV_D1_SLOPE 0.1 LeakyReLU negative slope (IsoNet2 uses 0.01)
 //!   TMV_D1_WD 0.0    decoupled AdamW weight decay (IsoNet2 uses 0.01)
 //!   TMV_D1_LR_MIN_RATIO 0.1 cosine LR floor / lr (1.0 = constant LR)
+//!   TMV_D1_SPECIMEN_MASK 0 0/off | 1/cov (~bin8 cross-half cov) | 2/dewedge (~bin8 coarse dewedge)
+//!   TMV_D1_FREQ_WEIGHT 0.0 self-supervised radial SNR/FSC-gated spectral whitening exponent (e.g. 0.35)
+//!   TMV_D1_COLOR_NOISE 0  1 = match refill noise radial spectrum N(r) from even - odd
+//!   TMV_D1_CONT_CROP 0    1 = continuous whole-volume random cropping instead of frozen Bank
+//!   TMV_D1_EMA 0.0        EMA teacher decay for refill & inference + BN recalibration (e.g. 0.995)
+//!   TMV_D1_CUT_REFILL 0   1 = apply spectral_cut to refill teacher input when std_match=0
+//!   TMV_D1_OCT 0          1 = all 40/44 zero-interpolation octahedral symmetries O_h (ICECREAM)
+//!   TMV_D1_TTA 1          exact wedge-preserving inference TTA folds (1 = off, 4 = universal, 8 = sym)
+//!   TMV_D1_RESBLOCK 0     1 = variance-preserving intra-block residual skip (h_last + h1) / sqrt(2)
+//!   TMV_D1_SKIP 1         1 = legacy global input + head(x) skip; 0 = direct U-Net output head(x)
+//!   TMV_D1_SPEC_L1 0.0    complex Fourier Charbonnier blend (0.0 = L2, 0.5 = hybrid, 1.0 = Charbonnier)
 //!   TMV_D1_PYRAMID 0 above 0: two scales (`wedge_d1::run_pyramid`): the
 //!                    halves binned by 2 first (cube TMV_D1_COARSE_CUBE 48),
 //!                    that result fills the wedge below this many cycles per
@@ -311,6 +322,16 @@ fn main() -> Result<()> {
         weight_decay: env("TMV_D1_WD", 0.0),
         lr_min_ratio: env("TMV_D1_LR_MIN_RATIO", 0.1),
         specimen_mask,
+        freq_weight: env("TMV_D1_FREQ_WEIGHT", 0.0),
+        color_noise: env("TMV_D1_COLOR_NOISE", 0) != 0,
+        cont_crop: env("TMV_D1_CONT_CROP", 0) != 0,
+        ema: env("TMV_D1_EMA", 0.0),
+        cut_refill: env("TMV_D1_CUT_REFILL", 0) != 0,
+        oct: env("TMV_D1_OCT", 0) != 0,
+        tta: env("TMV_D1_TTA", 1),
+        resblock: env("TMV_D1_RESBLOCK", 0) != 0,
+        global_skip: env("TMV_D1_SKIP", 1) != 0,
+        spec_l1: env("TMV_D1_SPEC_L1", 0.0),
         ..Default::default()
     };
     if d.dims.iter().any(|&k| k < base.cube) {

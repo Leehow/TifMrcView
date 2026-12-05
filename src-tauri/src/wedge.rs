@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Result};
-use burn::module::Module;
+use burn::module::{Module, Param};
 use burn::nn::conv::{Conv3d, Conv3dConfig};
 use burn::nn::{BatchNorm, BatchNormConfig, GroupNorm, GroupNormConfig, PaddingConfig3d};
 use burn::optim::{GradientsParams, ModuleOptimizer};
@@ -73,6 +73,37 @@ impl Vol {
         });
         out
     }
+
+    /// Returns a copy flipped along whichever axes have `flip[a] == true`.
+    pub(crate) fn flip_axes(&self, flip: [bool; 3]) -> Vol {
+        Vol { n: self.n, v: flip_vec(&self.v[..], self.n, flip).into() }
+    }
+}
+
+/// Flips a `[X, Y, Z]` (X-fastest) volume along any subset of axes. Self-inverting.
+pub(crate) fn flip_vec(v: &[f32], dims: [usize; 3], flip: [bool; 3]) -> Vec<f32> {
+    if !flip[0] && !flip[1] && !flip[2] {
+        return v.to_vec();
+    }
+    let [w, h, d] = dims;
+    let mut out = vec![0f32; w * h * d];
+    out.par_chunks_mut(w * h).enumerate().for_each(|(z, plane)| {
+        let sz = if flip[2] { d - 1 - z } else { z };
+        let src_plane = &v[sz * w * h..(sz + 1) * w * h];
+        for y in 0..h {
+            let sy = if flip[1] { h - 1 - y } else { y };
+            let src_row = &src_plane[sy * w..(sy + 1) * w];
+            let dst_row = &mut plane[y * w..(y + 1) * w];
+            if flip[0] {
+                for x in 0..w {
+                    dst_row[x] = src_row[w - 1 - x];
+                }
+            } else {
+                dst_row.copy_from_slice(src_row);
+            }
+        }
+    });
+    out
 }
 
 pub(crate) fn reflect(i: isize, n: usize) -> usize {
@@ -607,6 +638,436 @@ pub(crate) fn rotations(g: &Geometry) -> Vec<Rot> {
     out
 }
 
+/// Full octahedral group O_h (48 zero-interpolation cube symmetries: rotations +
+/// reflections), minus those that leave the missing wedge unchanged (8 for a
+/// symmetric wedge → 40 as in ICECREAM; 4 for an asymmetric wedge → 44).
+pub(crate) fn octahedral_symmetries(g: &Geometry) -> Vec<Rot> {
+    const PERMS: [[usize; 3]; 6] = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 2, 1], [2, 1, 0], [1, 0, 2]];
+    let asymmetric = g.min_tilt.is_some_and(|lo| (lo + g.max_tilt).abs() >= 1.0);
+    let mut out = vec![];
+    for perm in PERMS {
+        for bits in 0..8 {
+            let flip = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+            if perm[g.beam] == g.beam && perm[g.across()] == g.across() && (!asymmetric || flip[g.beam] == flip[g.across()]) {
+                continue;
+            }
+            out.push(Rot { perm, flip });
+        }
+    }
+    out
+}
+
+/// Device-resident volume split into Z-slabs (`<= BANK_SLAB` each) so random
+/// `n³` subvolumes can be sliced on-GPU without exceeding any backend's single-
+/// buffer size limit; returns `None` if a single `n`-thick slab exceeds `BANK_SLAB`.
+pub(crate) struct VolStore {
+    slabs: Vec<(usize, usize, Tensor<3>)>,
+    stride_z: usize,
+    n: usize,
+}
+
+impl VolStore {
+    pub(crate) fn try_new(vol: &Vol, n: usize, dev: &Device) -> Option<VolStore> {
+        let [w, h, d] = vol.n;
+        if w < n || h < n || d < n {
+            return None;
+        }
+        let plane_bytes = w * h * 4;
+        if plane_bytes * n > BANK_SLAB {
+            return None;
+        }
+        let slab_z = (BANK_SLAB / plane_bytes).max(n).min(d);
+        let stride_z = (slab_z - n + 1).max(1);
+        let mut slabs = vec![];
+        let mut z0 = 0usize;
+        loop {
+            let z1 = (z0 + slab_z).min(d);
+            let slice = &vol.v[z0 * w * h..z1 * w * h];
+            let t = Tensor::<3>::from_data(TensorData::new(slice.to_vec(), [z1 - z0, h, w]), dev);
+            slabs.push((z0, z1, t));
+            if z1 >= d {
+                break;
+            }
+            z0 = (z0 + stride_z).min(d - n);
+        }
+        Some(VolStore { slabs, stride_z, n })
+    }
+
+    /// Extracts `[1, 1, n, n, n]` (dims Z, Y, X) at integer origin `[x0, y0, z0]`.
+    pub(crate) fn crop(&self, origin: [usize; 3]) -> Tensor<5> {
+        let [x0, y0, z0] = origin;
+        let n = self.n;
+        let mut idx = (z0 / self.stride_z).min(self.slabs.len() - 1);
+        while idx > 0 && z0 < self.slabs[idx].0 {
+            idx -= 1;
+        }
+        while idx + 1 < self.slabs.len() && z0 + n > self.slabs[idx].1 {
+            idx += 1;
+        }
+        let (sz0, _, ref t) = self.slabs[idx];
+        t.clone().narrow(0, z0 - sz0, n).narrow(1, y0, n).narrow(2, x0, n).unsqueeze_dims::<5>(&[0, 1])
+    }
+}
+
+/// 3D summed-area table over a coarse grid for O(1) box averages.
+struct Sat3 {
+    n: [usize; 3],
+    s: Vec<f64>,
+}
+
+impl Sat3 {
+    fn build(n: [usize; 3], vals: &[f64]) -> Sat3 {
+        let [nx, ny, nz] = n;
+        let (sx, sy, sz) = (nx + 1, ny + 1, nz + 1);
+        let mut s = vec![0.0f64; sx * sy * sz];
+        for z in 0..nz {
+            for y in 0..ny {
+                let mut row_sum = 0.0f64;
+                for x in 0..nx {
+                    row_sum += vals[(z * ny + y) * nx + x];
+                    let dst = ((z + 1) * sy + (y + 1)) * sx + (x + 1);
+                    let prev_y = ((z + 1) * sy + y) * sx + (x + 1);
+                    let prev_z = (z * sy + (y + 1)) * sx + (x + 1);
+                    let prev_yz = (z * sy + y) * sx + (x + 1);
+                    s[dst] = row_sum + s[prev_y] + s[prev_z] - s[prev_yz];
+                }
+            }
+        }
+        Sat3 { n, s }
+    }
+
+    fn box_sum(&self, lo: [usize; 3], hi: [usize; 3]) -> f64 {
+        let [x0, y0, z0] = lo;
+        let [x1, y1, z1] = [hi[0].min(self.n[0]), hi[1].min(self.n[1]), hi[2].min(self.n[2])];
+        if x1 <= x0 || y1 <= y0 || z1 <= z0 {
+            return 0.0;
+        }
+        let (sx, sy) = (self.n[0] + 1, self.n[1] + 1);
+        let at = |x: usize, y: usize, z: usize| self.s[(z * sy + y) * sx + x];
+        at(x1, y1, z1) - at(x0, y1, z1) - at(x1, y0, z1) - at(x1, y1, z0) + at(x0, y0, z1) + at(x0, y1, z0) + at(x1, y0, z0) - at(x0, y0, z0)
+    }
+}
+
+/// Fast O(1) continuous random crop sampler backed by coarse 3D summed-area
+/// tables of cross-half covariance, outlier density, and optional specimen mask.
+pub(crate) struct ContCropper {
+    dims: [usize; 3],
+    side: usize,
+    stride: usize,
+    margin_xy: [usize; 2],
+    sat_a: Sat3,
+    sat_b: Sat3,
+    sat_ab: Sat3,
+    sat_out: Sat3,
+    sat_mask: Option<Sat3>,
+    signal: bool,
+}
+
+impl ContCropper {
+    pub(crate) fn new(a: &Vol, b: &Vol, mask: Option<&Vol>, side: usize, signal: bool) -> ContCropper {
+        let [w, h, d] = a.n;
+        let min_d = w.min(h).min(d);
+        let stride = if min_d >= 96 { 4 } else if min_d >= 48 { 2 } else { 1 };
+        let cn = [(w / stride).max(1), (h / stride).max(1), (d / stride).max(1)];
+        let clen = cn[0] * cn[1] * cn[2];
+        let mut va = vec![0.0f64; clen];
+        let mut vb = vec![0.0f64; clen];
+        let mut vab = vec![0.0f64; clen];
+        let mut vout = vec![0.0f64; clen];
+        let mut vmask = mask.map(|_| vec![0.0f64; clen]);
+        for cz in 0..cn[2] {
+            let z = (cz * stride + stride / 2).min(d - 1);
+            for cy in 0..cn[1] {
+                let y = (cy * stride + stride / 2).min(h - 1);
+                for cx in 0..cn[0] {
+                    let x = (cx * stride + stride / 2).min(w - 1);
+                    let i = (z * h + y) * w + x;
+                    let ci = (cz * cn[1] + cy) * cn[0] + cx;
+                    let ua = a.v[i] as f64;
+                    let ub = b.v[i] as f64;
+                    va[ci] = ua;
+                    vb[ci] = ub;
+                    vab[ci] = ua * ub;
+                    if (0.5 * (ua + ub)).abs() > 4.5 {
+                        vout[ci] = 1.0;
+                    }
+                    if let (Some(m), Some(vm)) = (mask, vmask.as_mut()) {
+                        vm[ci] = m.v[i] as f64;
+                    }
+                }
+            }
+        }
+        let margin_xy = [0, 1].map(|ax| if a.n[ax] > side { (a.n[ax] / 16).min((a.n[ax] - side) / 2) } else { 0 });
+        ContCropper {
+            dims: a.n,
+            side,
+            stride,
+            margin_xy,
+            sat_a: Sat3::build(cn, &va),
+            sat_b: Sat3::build(cn, &vb),
+            sat_ab: Sat3::build(cn, &vab),
+            sat_out: Sat3::build(cn, &vout),
+            sat_mask: vmask.map(|v| Sat3::build(cn, &v)),
+            signal,
+        }
+    }
+
+    /// Samples one continuous integer cube origin `[x0, y0, z0]` inside the volume.
+    pub(crate) fn sample(&self, rng: &mut Rng) -> [usize; 3] {
+        let mut best = [0usize; 3];
+        let mut best_score = f64::NEG_INFINITY;
+        let span = |ax: usize| -> (usize, usize) {
+            let n = self.dims[ax];
+            if n <= self.side {
+                return (0, 1);
+            }
+            let m = if ax < 2 { self.margin_xy[ax] } else { 0 };
+            (m, (n - self.side).saturating_sub(2 * m) + 1)
+        };
+        let (x_lo, x_cnt) = span(0);
+        let (y_lo, y_cnt) = span(1);
+        let (z_lo, z_cnt) = span(2);
+        for _ in 0..32 {
+            let o = [x_lo + rng.below(x_cnt), y_lo + rng.below(y_cnt), z_lo + rng.below(z_cnt)];
+            let lo = o.map(|c| c / self.stride);
+            let hi = [0, 1, 2].map(|a| ((o[a] + self.side).div_ceil(self.stride)).max(lo[a] + 1).min(self.sat_a.n[a]));
+            let vol = ((hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])).max(1) as f64;
+            let mask_cov = self.sat_mask.as_ref().map_or(1.0, |m| m.box_sum(lo, hi) / vol);
+            let out_frac = self.sat_out.box_sum(lo, hi) / vol;
+            let ma = self.sat_a.box_sum(lo, hi) / vol;
+            let mb = self.sat_b.box_sum(lo, hi) / vol;
+            let cov = self.sat_ab.box_sum(lo, hi) / vol - ma * mb;
+            let mask_ok = self.sat_mask.is_none() || mask_cov >= 0.35;
+            let sig_ok = !self.signal || cov > 0.0;
+            let out_ok = out_frac < 0.005;
+            if mask_ok && sig_ok && out_ok {
+                return o;
+            }
+            let score = (if mask_ok { 1.0 } else { mask_cov }) + cov.max(-1.0) - 20.0 * out_frac;
+            if score > best_score {
+                best_score = score;
+                best = o;
+            }
+        }
+        best
+    }
+}
+
+/// Self-supervised 1D radial spectrum measured directly from the two halves
+/// `(even, odd)` inside the measured Fourier cone `keep > 0.5`.
+#[derive(Clone, Debug)]
+pub(crate) struct RadialSpectrum {
+    pub(crate) n: usize,
+    /// Mean unbiased cross-power `Re(E·conj(O))` per integer radius bin.
+    #[allow(dead_code)]
+    pub(crate) signal: Vec<f32>,
+    /// Mean single-half noise power `0.5 * |E - O|²` per integer radius bin.
+    pub(crate) noise: Vec<f32>,
+    /// Mean single-half total power `0.5 * (|E|² + |O|²)` per integer radius bin.
+    pub(crate) power: Vec<f32>,
+    /// Smoothed half-map FSC per integer radius bin in `[0, 1]`.
+    pub(crate) fsc: Vec<f32>,
+}
+
+impl RadialSpectrum {
+    /// Measures radial `signal`, `noise`, `power`, and `fsc` from up to 32
+    /// tapered cubes of `(a, b)` on `dev` using the exact same 3D DFT as the loss.
+    pub(crate) fn measure(dev: &Device, a: &Vol, b: &Vol, origins: &[[isize; 3]], n: usize, keep: &[f32], taper: &Tensor<5>, c: &Tensor<2>, s: &Tensor<2>) -> RadialSpectrum {
+        let n3 = n * n * n;
+        let max_r = ((n as f32 * 0.5) * 3.0_f32.sqrt()).ceil() as usize + 1;
+        let sample_n = origins.len().min(32).max(1);
+        let step = (origins.len() / sample_n).max(1);
+        let picks: Vec<[isize; 3]> = origins.iter().step_by(step).take(sample_n).copied().collect();
+        let tap4 = taper.clone().reshape([1, n, n, n]);
+        let mut acc_cross = Tensor::<3>::zeros([n, n, n], dev);
+        let mut acc_diff2 = Tensor::<3>::zeros([n, n, n], dev);
+        let mut acc_pa = Tensor::<3>::zeros([n, n, n], dev);
+        let mut acc_pb = Tensor::<3>::zeros([n, n, n], dev);
+        for chunk in picks.chunks(4) {
+            let bs = chunk.len();
+            let fa: Vec<f32> = chunk.iter().flat_map(|&o| a.cube(o, [n; 3])).collect();
+            let fb: Vec<f32> = chunk.iter().flat_map(|&o| b.cube(o, [n; 3])).collect();
+            let ta = Tensor::<4>::from_data(TensorData::new(fa, [bs, n, n, n]), dev) * tap4.clone();
+            let tb = Tensor::<4>::from_data(TensorData::new(fb, [bs, n, n, n]), dev) * tap4.clone();
+            let (ar, ai) = dft3(ta, None, c, s);
+            let (br, bi) = dft3(tb, None, c, s);
+            let cross = ar.clone() * br.clone() + ai.clone() * bi.clone();
+            let dr = ar.clone() - br.clone();
+            let di = ai.clone() - bi.clone();
+            let diff2 = (dr.clone() * dr + di.clone() * di) * 0.5;
+            let pa = ar.clone() * ar + ai.clone() * ai;
+            let pb = br.clone() * br + bi.clone() * bi;
+            acc_cross = acc_cross + cross.sum_dim(0).reshape([n, n, n]);
+            acc_diff2 = acc_diff2 + diff2.sum_dim(0).reshape([n, n, n]);
+            acc_pa = acc_pa + pa.sum_dim(0).reshape([n, n, n]);
+            acc_pb = acc_pb + pb.sum_dim(0).reshape([n, n, n]);
+        }
+        let scale = 1.0 / (picks.len() as f64 * n3 as f64);
+        let to_vec = |t: Tensor<3>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let (v_cross, v_diff2, v_pa, v_pb) = (to_vec(acc_cross), to_vec(acc_diff2), to_vec(acc_pa), to_vec(acc_pb));
+        let (mut s_sum, mut n_sum, mut pa_sum, mut pb_sum, mut cnt) = (vec![0.0f64; max_r], vec![0.0f64; max_r], vec![0.0f64; max_r], vec![0.0f64; max_r], vec![0usize; max_r]);
+        let sf = |i: usize| if i <= n / 2 { i as f32 } else { i as f32 - n as f32 };
+        for z in 0..n {
+            let kz = sf(z);
+            for y in 0..n {
+                let ky = sf(y);
+                for x in 0..n {
+                    let i = (z * n + y) * n + x;
+                    if keep[i] <= 0.5 {
+                        continue;
+                    }
+                    let kx = sf(x);
+                    let r = (kx * kx + ky * ky + kz * kz).sqrt().round() as usize;
+                    if r < max_r {
+                        s_sum[r] += v_cross[i] as f64 * scale;
+                        n_sum[r] += v_diff2[i] as f64 * scale;
+                        pa_sum[r] += v_pa[i] as f64 * scale;
+                        pb_sum[r] += v_pb[i] as f64 * scale;
+                        cnt[r] += 1;
+                    }
+                }
+            }
+        }
+        let mut signal = vec![0.0f32; max_r];
+        let mut noise = vec![0.0f32; max_r];
+        let mut power = vec![0.0f32; max_r];
+        let mut fsc_raw = vec![0.0f32; max_r];
+        let mut last_valid = 0usize;
+        for r in 0..max_r {
+            if cnt[r] > 0 {
+                let c_f = cnt[r] as f64;
+                signal[r] = (s_sum[r] / c_f) as f32;
+                noise[r] = (n_sum[r] / c_f).max(0.0) as f32;
+                let pa_m = (pa_sum[r] / c_f).max(0.0);
+                let pb_m = (pb_sum[r] / c_f).max(0.0);
+                power[r] = (0.5 * (pa_m + pb_m)) as f32;
+                let den = (pa_m * pb_m).sqrt();
+                fsc_raw[r] = if den > 1e-20 { (s_sum[r] / c_f / den).clamp(0.0, 1.0) as f32 } else { 0.0 };
+                last_valid = r;
+            } else if r > 0 {
+                signal[r] = signal[last_valid];
+                noise[r] = noise[last_valid];
+                power[r] = power[last_valid];
+                fsc_raw[r] = fsc_raw[last_valid];
+            }
+        }
+        let mut fsc = fsc_raw.clone();
+        for r in 1..max_r.saturating_sub(1) {
+            fsc[r] = 0.25 * fsc_raw[r - 1] + 0.5 * fsc_raw[r] + 0.25 * fsc_raw[r + 1];
+        }
+        RadialSpectrum { n, signal, noise, power, fsc }
+    }
+
+    /// Evaluates the radial FSC at normalized frequency `f` (cycles/voxel).
+    pub(crate) fn fsc_at(&self, f: f32) -> f32 {
+        let r = ((f * self.n as f32).round() as usize).min(self.fsc.len().saturating_sub(1));
+        self.fsc[r]
+    }
+
+    /// Builds an isotropic 3D Fourier spectral weight cube `W(r)` for
+    /// `spectral_error`: inverse-power whitening `(P_ref / P(r))^gamma` gated
+    /// smoothly by `FSC(r) / 0.15` above 1.0 so high-SNR datasets amplify
+    /// under-trained mid/high frequencies while low-SNR datasets stay near 1.0
+    /// where only noise remains (still denoising, never amplifying noise).
+    pub(crate) fn spectral_weight_cube(&self, gamma: f32) -> (Vec<f32>, Vec<f32>) {
+        let n = self.n;
+        let max_r = self.power.len();
+        if gamma <= 0.0 {
+            return (vec![1.0; n * n * n], vec![1.0; max_r]);
+        }
+        let r_lo = ((0.06 * n as f32).round() as usize).max(1).min(max_r - 1);
+        let r_hi = ((0.14 * n as f32).round() as usize).max(r_lo).min(max_r - 1);
+        let mut log_sum = 0.0f64;
+        let mut log_cnt = 0usize;
+        for r in r_lo..=r_hi {
+            if self.power[r] > 1e-20 {
+                log_sum += (self.power[r] as f64).ln();
+                log_cnt += 1;
+            }
+        }
+        let p_ref = if log_cnt > 0 { (log_sum / log_cnt as f64).exp() as f32 } else { 1.0 };
+        let p_floor = (p_ref * 1e-4).max(1e-20);
+        let nyq = n / 2;
+        let mut w_shell = vec![1.0f32; max_r];
+        w_shell[0] = 0.5;
+        for r in 1..max_r {
+            let fsc_eff = if r <= nyq { self.fsc[r] } else { self.fsc[nyq.min(max_r - 1)] * 0.5 };
+            let raw = (p_ref / self.power[r].max(p_floor)).powf(gamma).clamp(0.35, 8.0);
+            let gate = (fsc_eff / 0.15).clamp(0.0, 1.0);
+            w_shell[r] = if raw > 1.0 { 1.0 + gate * (raw - 1.0) } else { raw };
+        }
+        let sf = |i: usize| if i <= n / 2 { i as f32 } else { i as f32 - n as f32 };
+        let mut cube = vec![1.0f32; n * n * n];
+        for z in 0..n {
+            let kz = sf(z);
+            for y in 0..n {
+                let ky = sf(y);
+                for x in 0..n {
+                    let kx = sf(x);
+                    let r = (kx * kx + ky * ky + kz * kz).sqrt().round() as usize;
+                    cube[(z * n + y) * n + x] = w_shell[r.min(max_r - 1)];
+                }
+            }
+        }
+        (cube, w_shell)
+    }
+
+    /// Isotropic 3D noise amplitude filter `sqrt(N(r))` normalized to unit RMS
+    /// (`mean(amp²) == 1`), strictly Hermitian symmetric.
+    pub(crate) fn noise_amplitude_cube(&self) -> Vec<f32> {
+        let n = self.n;
+        let max_r = self.noise.len();
+        let peak = self.noise.iter().copied().fold(0.0f32, f32::max);
+        let floor = (peak * 1e-4).max(1e-20);
+        let sf = |i: usize| if i <= n / 2 { i as f32 } else { i as f32 - n as f32 };
+        let mut amp = vec![1.0f32; n * n * n];
+        let mut sq_sum = 0.0f64;
+        for z in 0..n {
+            let kz = sf(z);
+            for y in 0..n {
+                let ky = sf(y);
+                for x in 0..n {
+                    let kx = sf(x);
+                    let r = (kx * kx + ky * ky + kz * kz).sqrt().round() as usize;
+                    let a = self.noise[r.min(max_r - 1)].max(floor).sqrt();
+                    amp[(z * n + y) * n + x] = a;
+                    sq_sum += (a * a) as f64;
+                }
+            }
+        }
+        let rms = (sq_sum / (n * n * n) as f64).sqrt().max(1e-12) as f32;
+        amp.iter_mut().for_each(|v| *v /= rms);
+        amp
+    }
+
+    /// Builds a `Bank` of `count` zero-mean, unit-variance 3D noise cubes whose
+    /// radial power spectrum matches `self.noise` (`N(r)` measured from `even - odd`).
+    pub(crate) fn colored_noise_bank(&self, count: usize, seed: u64, c: &Tensor<2>, s: &Tensor<2>, dev: &Device) -> Bank {
+        let n = self.n;
+        let n3 = n * n * n;
+        let amp = Tensor::<4>::from_data(TensorData::new(self.noise_amplitude_cube(), [1, n, n, n]), dev);
+        let s_inv = s.clone().neg();
+        let mut rng = Rng((seed ^ 0x9E37_79B9_7F4A) | 1);
+        let mut cubes: Vec<Vec<f32>> = Vec::with_capacity(count);
+        let mut left = count;
+        while left > 0 {
+            let bs = left.min(4);
+            let white: Vec<f32> = (0..bs * n3).map(|_| rng.gauss()).collect();
+            let t = Tensor::<4>::from_data(TensorData::new(white, [bs, n, n, n]), dev);
+            let (re, im) = dft3(t, None, c, s);
+            let (out, _) = dft3(re * amp.clone(), Some(im * amp.clone()), c, &s_inv);
+            let v = (out / n3 as f32).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+            for chunk in v.chunks_exact(n3) {
+                let (m, sd) = stats(chunk);
+                let inv = 1.0 / sd.max(1e-6);
+                cubes.push(chunk.iter().map(|&x| (x - m) * inv).collect());
+            }
+            left -= bs;
+        }
+        Bank::new(&cubes, n, dev)
+    }
+}
+
 // ---- Detecting the geometry ----
 
 #[derive(Serialize, Clone, Debug)]
@@ -1098,11 +1559,15 @@ pub struct NetArch {
     pub n_conv: usize,
     /// Negative slope of `LeakyReLU`.
     pub slope: f32,
+    /// Variance-preserving intra-block residual skip `(h_last + h1) / sqrt(2)`.
+    pub resblock: bool,
+    /// Global residual skip `input + head(x)` (`true` = legacy default; `false` = direct U-Net output like IsoNet2/DeepDeWedge).
+    pub global_skip: bool,
 }
 
 impl Default for NetArch {
     fn default() -> Self {
-        Self { norm: NormKind::None, n_conv: 2, slope: 0.1 }
+        Self { norm: NormKind::None, n_conv: 2, slope: 0.1, resblock: false, global_skip: true }
     }
 }
 
@@ -1138,6 +1603,36 @@ impl NormLayer {
         };
         to_amp(leaky_relu(h, slope as f64))
     }
+
+    fn ema_update(&mut self, src: &NormLayer, decay: f32) {
+        let a = decay;
+        let b = 1.0 - decay;
+        if let (Some(dst_bn), Some(src_bn)) = (&mut self.bn, &src.bn) {
+            dst_bn.gamma = Param::initialized(dst_bn.gamma.id, dst_bn.gamma.val() * a + src_bn.gamma.val().detach() * b);
+            dst_bn.beta = Param::initialized(dst_bn.beta.id, dst_bn.beta.val() * a + src_bn.beta.val().detach() * b);
+            let rm = dst_bn.running_mean.value_sync() * a + src_bn.running_mean.value_sync().detach() * b;
+            let rv = dst_bn.running_var.value_sync() * a + src_bn.running_var.value_sync().detach() * b;
+            dst_bn.running_mean.update(rm);
+            dst_bn.running_var.update(rv);
+        }
+        if let (Some(dst_gn), Some(src_gn)) = (&mut self.gn, &src.gn) {
+            if let (Some(dg), Some(sg)) = (&mut dst_gn.gamma, &src_gn.gamma) {
+                *dg = Param::initialized(dg.id, dg.val() * a + sg.val().detach() * b);
+            }
+            if let (Some(db), Some(sb)) = (&mut dst_gn.beta, &src_gn.beta) {
+                *db = Param::initialized(db.id, db.val() * a + sb.val().detach() * b);
+            }
+        }
+    }
+}
+
+fn ema_conv3d(dst: &mut Conv3d, src: &Conv3d, decay: f32) {
+    let a = decay;
+    let b = 1.0 - decay;
+    dst.weight = Param::initialized(dst.weight.id, dst.weight.val() * a + src.weight.val().detach() * b);
+    if let (Some(db), Some(sb)) = (&mut dst.bias, &src.bias) {
+        *db = Param::initialized(db.id, db.val() * a + sb.val().detach() * b);
+    }
 }
 
 /// Two (or three) 3×3×3 convolutions with leaky ReLU and optional normalization.
@@ -1150,6 +1645,7 @@ struct Block {
     n2: Option<NormLayer>,
     n3: Option<NormLayer>,
     slope: f32,
+    resblock: bool,
 }
 
 impl Block {
@@ -1164,17 +1660,18 @@ impl Block {
             n2: NormLayer::new(arch.norm, o, dev),
             n3: if has3 { NormLayer::new(arch.norm, o, dev) } else { None },
             slope: arch.slope,
+            resblock: arch.resblock,
         }
     }
 
     fn forward(&self, x: Tensor<5>) -> Tensor<5> {
-        let mut h = match &self.n1 {
+        let h1 = match &self.n1 {
             Some(n) => n.forward(conv3d(&self.c1, x), self.slope),
             None => conv3d_act(&self.c1, x, self.slope),
         };
-        h = match &self.n2 {
-            Some(n) => n.forward(conv3d(&self.c2, h), self.slope),
-            None => conv3d_act(&self.c2, h, self.slope),
+        let mut h = match &self.n2 {
+            Some(n) => n.forward(conv3d(&self.c2, h1.clone()), self.slope),
+            None => conv3d_act(&self.c2, h1.clone(), self.slope),
         };
         if let Some(c3) = &self.c3 {
             h = match &self.n3 {
@@ -1182,17 +1679,21 @@ impl Block {
                 None => conv3d_act(c3, h, self.slope),
             };
         }
-        h
+        if self.resblock {
+            (h + h1) * 0.70710677
+        } else {
+            h
+        }
     }
 
     fn forward_cat(&self, a: Tensor<5>, b: Tensor<5>) -> Tensor<5> {
-        let mut h = match &self.n1 {
+        let h1 = match &self.n1 {
             Some(n) => n.forward(conv3d_cat_act(&self.c1, a, b, 1.0), self.slope),
             None => conv3d_cat_act(&self.c1, a, b, self.slope),
         };
-        h = match &self.n2 {
-            Some(n) => n.forward(conv3d(&self.c2, h), self.slope),
-            None => conv3d_act(&self.c2, h, self.slope),
+        let mut h = match &self.n2 {
+            Some(n) => n.forward(conv3d(&self.c2, h1.clone()), self.slope),
+            None => conv3d_act(&self.c2, h1.clone(), self.slope),
         };
         if let Some(c3) = &self.c3 {
             h = match &self.n3 {
@@ -1200,7 +1701,28 @@ impl Block {
                 None => conv3d_act(c3, h, self.slope),
             };
         }
-        h
+        if self.resblock {
+            (h + h1) * 0.70710677
+        } else {
+            h
+        }
+    }
+
+    fn ema_update(&mut self, src: &Block, decay: f32) {
+        ema_conv3d(&mut self.c1, &src.c1, decay);
+        ema_conv3d(&mut self.c2, &src.c2, decay);
+        if let (Some(dc3), Some(sc3)) = (&mut self.c3, &src.c3) {
+            ema_conv3d(dc3, sc3, decay);
+        }
+        if let (Some(dn1), Some(sn1)) = (&mut self.n1, &src.n1) {
+            dn1.ema_update(sn1, decay);
+        }
+        if let (Some(dn2), Some(sn2)) = (&mut self.n2, &src.n2) {
+            dn2.ema_update(sn2, decay);
+        }
+        if let (Some(dn3), Some(sn3)) = (&mut self.n3, &src.n3) {
+            dn3.ema_update(sn3, decay);
+        }
     }
 }
 
@@ -1216,6 +1738,7 @@ pub struct Net {
     up: Vec<Block>,
     head: Conv3d,
     slope: f32,
+    global_skip: bool,
 }
 
 impl Net {
@@ -1233,9 +1756,13 @@ impl Net {
         // which transposed convolutions leave.
         let raise = (0..levels).rev().map(|l| Conv3dConfig::new([w(l + 1), w(l)], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(dev)).collect();
         let up = (0..levels).rev().map(|l| Block::new(2 * w(l), w(l), arch, dev)).collect();
-        // The head starts at zero: the network starts as the identity.
-        let head = Conv3dConfig::new([base, 1], [1, 1, 1]).with_initializer(burn::nn::Initializer::Zeros).init(dev);
-        Net { down, pool, pool_norm, bottom, raise, up, head, slope: arch.slope }
+        // With global skip, head starts at zero (identity); without global skip, use standard init.
+        let head = if arch.global_skip {
+            Conv3dConfig::new([base, 1], [1, 1, 1]).with_initializer(burn::nn::Initializer::Zeros).init(dev)
+        } else {
+            Conv3dConfig::new([base, 1], [1, 1, 1]).init(dev)
+        };
+        Net { down, pool, pool_norm, bottom, raise, up, head, slope: arch.slope, global_skip: arch.global_skip }
     }
 
     /// Sides fed in are multiples of this.
@@ -1261,7 +1788,36 @@ impl Net {
             x = raise3d_act(r, x, self.slope);
             x = b.forward_cat(x, skips.pop().unwrap());
         }
-        input + from_amp(conv3d(&self.head, x))
+        let out = from_amp(conv3d(&self.head, x));
+        if self.global_skip {
+            input + out
+        } else {
+            out
+        }
+    }
+
+    /// Exponential moving average update `self ← decay * self + (1 - decay) * src`
+    /// covering all convolution weights/biases and normalization parameters/running stats.
+    pub(crate) fn ema_update(&mut self, src: &Net, decay: f32) {
+        for (d, s) in self.down.iter_mut().zip(&src.down) {
+            d.ema_update(s, decay);
+        }
+        for (d, s) in self.pool.iter_mut().zip(&src.pool) {
+            ema_conv3d(d, s, decay);
+        }
+        for (d, s) in self.pool_norm.iter_mut().zip(&src.pool_norm) {
+            if let (Some(dn), Some(sn)) = (d, s) {
+                dn.ema_update(sn, decay);
+            }
+        }
+        self.bottom.ema_update(&src.bottom, decay);
+        for (d, s) in self.raise.iter_mut().zip(&src.raise) {
+            ema_conv3d(d, s, decay);
+        }
+        for (d, s) in self.up.iter_mut().zip(&src.up) {
+            d.ema_update(s, decay);
+        }
+        ema_conv3d(&mut self.head, &src.head, decay);
     }
 }
 
@@ -1591,6 +2147,28 @@ pub(crate) fn spectral_error(e: Tensor<5>, c: &Tensor<2>, s: &Tensor<2>, w: Tens
     let [b, _, n, _, _] = e.dims();
     let (re, im) = dft3(e.reshape([b, n, n, n]), None, c, s);
     ((re.clone() * re + im.clone() * im) * w).sum()
+}
+
+/// Hybrid Fourier L2 + complex Charbonnier (`alpha` in `[0, 1]`):
+/// `(1 - alpha) * Σ w·|F e|² + alpha * n³ · Σ w·(sqrt(|F e|²/n³ + ε²) - ε)`.
+/// Unbiased for circularly symmetric Noise2Noise complex noise while
+/// preventing high-frequency gradients from being squashed by squaring.
+pub(crate) fn spectral_error_charb(e: Tensor<5>, c: &Tensor<2>, s: &Tensor<2>, w: Tensor<4>, alpha: f32) -> Tensor<1> {
+    if alpha <= 0.0 {
+        return spectral_error(e, c, s, w);
+    }
+    let [b, _, n, _, _] = e.dims();
+    let n3 = (n * n * n) as f32;
+    let (re, im) = dft3(e.reshape([b, n, n, n]), None, c, s);
+    let mag2 = re.clone() * re + im.clone() * im;
+    let eps = 1e-2f32;
+    let l1 = (((mag2.clone() / n3 + eps * eps).sqrt() - eps) * w.clone()).sum() * n3;
+    if alpha >= 1.0 {
+        l1
+    } else {
+        let l2 = (mag2 * w).sum();
+        l2 * (1.0 - alpha) + l1 * alpha
+    }
 }
 
 /// x [B, n, n, n] with only the Fourier components where `mask` [1, n, n, n] is 1.
@@ -2902,7 +3480,7 @@ mod tests {
         let dev = Device::flex().autodiff();
         for norm in [NormKind::Group, NormKind::Batch] {
             dev.seed(7);
-            let arch = NetArch { norm, n_conv: 3, slope: 0.01 };
+            let arch = NetArch { norm, n_conv: 3, slope: 0.01, ..NetArch::default() };
             let mut net = Net::new_with_arch(8, 2, arch, &dev);
             let x = Tensor::<5>::random([2, 1, 8, 8, 8], burn::tensor::Distribution::Normal(0.0, 1.0), &dev);
             let y = Tensor::<5>::random([2, 1, 8, 8, 8], burn::tensor::Distribution::Normal(0.0, 1.0), &dev);
@@ -3664,5 +4242,135 @@ mod bench {
             .sum::<f32>()
             / origins.len() as f32;
         assert!(avg_cov > 0.55, "masked cubes should track tilted slab, got avg_cov={avg_cov:.3}");
+    }
+
+    #[test]
+    fn octahedral_symmetries_counts_and_moves_wedge() {
+        let g_sym = Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: Some(-60.0) };
+        let g_asym = Geometry { beam: 2, tilt: 1, max_tilt: 64.0, min_tilt: Some(-56.0) };
+        let o_sym = octahedral_symmetries(&g_sym);
+        let o_asym = octahedral_symmetries(&g_asym);
+        assert_eq!(o_sym.len(), 40);
+        assert_eq!(o_asym.len(), 44);
+        let k_sym = g_sym.mask(16);
+        for r in &o_sym {
+            let kt = turn_mask(&k_sym, 16, r);
+            assert!(kt.iter().zip(&k_sym).any(|(a, b)| (a - b).abs() > 0.5), "symmetry {r:?} failed to move symmetric wedge");
+        }
+        // Verify universal 4-fold TTA flips leave even an asymmetric wedge mask bit-identical.
+        let k_asym = g_asym.mask(16);
+        for fl in [[false, false, false], [false, true, false], [true, false, true], [true, true, true]] {
+            let kt = turn_mask(&k_asym, 16, &Rot { perm: [0, 1, 2], flip: fl });
+            assert_eq!(kt, k_asym, "universal TTA flip {fl:?} altered asymmetric wedge");
+        }
+        // Verify flip_vec is an exact involution.
+        let src: Vec<f32> = (0..12 * 10 * 8).map(|i| i as f32 * 0.25 - 7.0).collect();
+        for fl in [[true, false, false], [false, true, false], [true, false, true], [true, true, true]] {
+            let f1 = flip_vec(&src, [12, 10, 8], fl);
+            let f2 = flip_vec(&f1, [12, 10, 8], fl);
+            assert_eq!(src, f2);
+        }
+    }
+
+    #[test]
+    fn radial_spectrum_gates_low_snr_and_shapes_colored_noise() {
+        let dev = Device::flex();
+        let n = 16usize;
+        let n3 = n * n * n;
+        let g = Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: Some(-60.0) };
+        let keep = g.mask(n);
+        let (c, s) = dft(n, &dev);
+        let taper = Tensor::<5>::ones([1, 1, n, n, n], &dev);
+        // High-SNR synthetic halves: strong low-freq + moderate high-freq signal, tiny noise.
+        let mut r1 = Rng(101);
+        let mut r2 = Rng(202);
+        let mut hi_a = vec![0f32; n3];
+        let mut hi_b = vec![0f32; n3];
+        let mut lo_a = vec![0f32; n3];
+        let mut lo_b = vec![0f32; n3];
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let i = (z * n + y) * n + x;
+                    let low = 4.0 * (2.0 * std::f32::consts::PI * x as f32 / n as f32).sin()
+                        + 2.5 * (2.0 * std::f32::consts::PI * 2.0 * x as f32 / n as f32).cos();
+                    // Broadband weaker high-frequency signal across shells r = 3, 4, 5 (realistic 1/f^a decay).
+                    let high = 0.25 * (2.0 * std::f32::consts::PI * 3.0 * y as f32 / n as f32).cos()
+                        + 0.25 * (2.0 * std::f32::consts::PI * 4.0 * y as f32 / n as f32).cos()
+                        + 0.25 * (2.0 * std::f32::consts::PI * 5.0 * y as f32 / n as f32).cos();
+                    hi_a[i] = low + high + 0.05 * r1.gauss();
+                    hi_b[i] = low + high + 0.05 * r2.gauss();
+                    // Low-SNR: same low freq, pure independent high-freq noise.
+                    lo_a[i] = low + 1.5 * r1.gauss();
+                    lo_b[i] = low + 1.5 * r2.gauss();
+                }
+            }
+        }
+        let origins = vec![[0, 0, 0]];
+        let rs_hi = RadialSpectrum::measure(&dev, &Vol { n: [n; 3], v: hi_a.into() }, &Vol { n: [n; 3], v: hi_b.into() }, &origins, n, &keep, &taper, &c, &s);
+        let rs_lo = RadialSpectrum::measure(&dev, &Vol { n: [n; 3], v: lo_a.into() }, &Vol { n: [n; 3], v: lo_b.into() }, &origins, n, &keep, &taper, &c, &s);
+        assert!(rs_hi.fsc_at(0.25) > 0.80, "expected high FSC at 0.25 on high-SNR data, got {}", rs_hi.fsc_at(0.25));
+        assert!(rs_lo.fsc_at(0.25) < 0.25, "expected low FSC at 0.25 on noisy data, got {}", rs_lo.fsc_at(0.25));
+        let (_, w_hi) = rs_hi.spectral_weight_cube(0.4);
+        let (_, w_lo) = rs_lo.spectral_weight_cube(0.4);
+        let r4 = (0.25 * n as f32).round() as usize;
+        assert!(w_hi[r4] > 1.5, "high-SNR 0.25 shell should be boosted, got {}", w_hi[r4]);
+        assert!(w_lo[r4] < w_hi[r4], "low-SNR noisy 0.25 shell must be gated below high-SNR boost ({} vs {})", w_lo[r4], w_hi[r4]);
+
+        // Colored noise bank must produce finite zero-mean unit-std cubes.
+        let bank = rs_lo.colored_noise_bank(4, 7, &c, &s, &dev);
+        assert_eq!(bank.len(), 4);
+        let cube0 = bank.cube(0).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        assert!(cube0.iter().all(|v| v.is_finite()));
+        let (m, sd) = stats(&cube0);
+        assert!(m.abs() < 1e-4 && (sd - 1.0).abs() < 1e-3, "colored noise mean={m} std={sd}");
+    }
+
+    #[test]
+    fn vol_store_and_cont_cropper_match_exact_cubes() {
+        let dev = Device::flex();
+        let dims = [40, 36, 32];
+        let mut r = Rng(555);
+        let va = Vol { n: dims, v: (0..dims[0] * dims[1] * dims[2]).map(|i| (i as f32 * 0.001).sin() + 0.1 * r.gauss()).collect::<Vec<_>>().into() };
+        let vb = Vol { n: dims, v: (0..dims[0] * dims[1] * dims[2]).map(|i| (i as f32 * 0.001).sin() + 0.1 * r.gauss()).collect::<Vec<_>>().into() };
+        let store = VolStore::try_new(&va, 16, &dev).expect("fits");
+        for orig in [[0, 0, 0], [11, 7, 5], [24, 20, 16]] {
+            let gpu = store.crop(orig).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+            let cpu = va.cube(orig.map(|v| v as isize), [16; 3]);
+            let max_diff = gpu.iter().zip(&cpu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-6, "VolStore::crop mismatch at {orig:?}: {max_diff}");
+        }
+        // ContCropper should sample inside volume bounds.
+        let cropper = ContCropper::new(&va, &vb, None, 16, true);
+        let mut sr = Rng(99);
+        for _ in 0..16 {
+            let o = cropper.sample(&mut sr);
+            assert!(o[0] + 16 <= dims[0] && o[1] + 16 <= dims[1] && o[2] + 16 <= dims[2], "origin out of bounds: {o:?}");
+        }
+    }
+
+    #[test]
+    fn net_resblock_and_ema_update_work() {
+        let dev = Device::flex();
+        let ad = dev.clone().autodiff();
+        let arch = NetArch { norm: NormKind::Batch, n_conv: 2, slope: 0.01, resblock: true, global_skip: false };
+        ad.seed(11);
+        let net1 = Net::new_with_arch(4, 2, arch, &ad);
+        ad.seed(22);
+        let net2 = Net::new_with_arch(4, 2, arch, &ad);
+        let x = Tensor::<5>::random([2, 1, 16, 16, 16], burn::tensor::Distribution::Normal(0.0, 1.0), &ad);
+        let y1 = net1.forward(x.clone());
+        assert_eq!(y1.dims(), [2, 1, 16, 16, 16]);
+        let _ = net2.forward(x);
+        let mut ema = net1.valid();
+        let src = net2.valid();
+        let before = ema.down[0].c1.weight.val().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let target = src.down[0].c1.weight.val().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        ema.ema_update(&src, 0.8);
+        let after = ema.down[0].c1.weight.val().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        for ((&b, &t), &a) in before.iter().zip(&target).zip(&after) {
+            let want = 0.8 * b + 0.2 * t;
+            assert!((a - want).abs() < 1e-5, "ema mismatch: got {a}, want {want}");
+        }
     }
 }

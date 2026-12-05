@@ -209,6 +209,26 @@ pub struct Config {
     pub lr_min_ratio: f64,
     /// Optional coarse-scale (~bin8) 3D specimen mask to filter empty cubes and soft-weight loss.
     pub specimen_mask: SpecimenMaskMode,
+    /// Self-supervised radial SNR/FSC-gated spectral whitening exponent (`0.0` = flat; e.g. `0.25..0.5`).
+    pub freq_weight: f32,
+    /// Shape `refill` noise to match the radial noise spectrum `N(r)` measured from `even - odd`.
+    pub color_noise: bool,
+    /// Sample continuous random crops directly from the full volume instead of a frozen cube bank.
+    pub cont_crop: bool,
+    /// Exponential moving average teacher decay for `refill` and final inference (`0.0` = off; e.g. `0.995`).
+    pub ema: f32,
+    /// Apply `spectral_cut` to `x` before feeding the `refill` teacher (aligning refill/train inputs).
+    pub cut_refill: bool,
+    /// Use all 40/44 zero-interpolation octahedral symmetries `O_h` (ICECREAM) instead of 20/22 rotations.
+    pub oct: bool,
+    /// Exact wedge-preserving test-time augmentation folds at inference (`1` = off, `4` = universal, `8` = symmetric).
+    pub tta: usize,
+    /// Variance-preserving intra-block residual skip `(h_last + h1) / sqrt(2)`.
+    pub resblock: bool,
+    /// Global residual skip `input + head(x)` (`true` = legacy default; `false` = direct U-Net output).
+    pub global_skip: bool,
+    /// Blend of complex Fourier Charbonnier loss (`0.0` = pure L2, `0.5` = hybrid, `1.0` = pure Charbonnier).
+    pub spec_l1: f32,
 }
 
 impl Default for Config {
@@ -243,6 +263,16 @@ impl Default for Config {
             weight_decay: 0.0,
             lr_min_ratio: 0.1,
             specimen_mask: SpecimenMaskMode::Off,
+            freq_weight: 0.0,
+            color_noise: false,
+            cont_crop: false,
+            ema: 0.0,
+            cut_refill: false,
+            oct: false,
+            tta: 1,
+            resblock: false,
+            global_skip: true,
+            spec_l1: 0.0,
         }
     }
 }
@@ -408,10 +438,8 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         bail!("子块边长须为 {} 的倍数，且至少三个倾转角", 1 << cfg.levels);
     }
     let n3 = n * n * n;
-    let mut keep = build_keep_mask(n, g, tilts, cfg.mask, cfg.known_low);
-    let _ = &mut keep;
-    let keep = keep;
-    let rots = wedge::rotations(g);
+    let keep = build_keep_mask(n, g, tilts, cfg.mask, cfg.known_low);
+    let rots = if cfg.oct { wedge::octahedral_symmetries(g) } else { wedge::rotations(g) };
     let nr = rots.len();
     let free = if cfg.mode == Mode::Tomogram && cfg.free > 0.0 { wedge::free_turns(n, &keep, wedge::free_turn_count(n, 512 << 20), cfg.seed, dev) } else { vec![] };
     let spec_mask: Option<Vol> = match cfg.specimen_mask {
@@ -441,27 +469,24 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
                     signal: true,
                     ramp: true,
                     probe: 0,
-                    full: true,
+                    full: false,
                     free: 0.2,
-                    precut: false,
-                    known_low: 0.0,
-                    mask: MaskKind::Sphere,
-                    taper: false,
-                    std_match: true,
-                    apply_mask: true,
-                    fresh_noise: false,
+                    mask: MaskKind::Envelope,
+                    taper: true,
+                    std_match: false,
+                    apply_mask: false,
                     norm: NormKind::Batch,
                     n_conv: 2,
                     slope: 0.01,
                     weight_decay: 0.01,
                     lr_min_ratio: 1.0,
                     specimen_mask: SpecimenMaskMode::Off,
+                    ..Config::default()
                 };
                 let mut noop = |_: usize, _: usize, _: f32| {};
                 let cfit = train_inner(dev, &ca, &cb, g, tilts, &coarse_cfg, &mut noop)?;
-                let ckeep = build_keep_mask(32, g, tilts, MaskKind::Sphere, 0.0);
-                let da = Vol { n: ca.n, v: apply_cubic_masked(dev, &cfit.net, &ca, 32, &ckeep, ca.n).into() };
-                let db = Vol { n: cb.n, v: apply_cubic_masked(dev, &cfit.net, &cb, 32, &ckeep, cb.n).into() };
+                let da = Vol { n: ca.n, v: wedge::apply(dev, &cfit.net, &ca, [0; 3], ca.n, &mut |_, _| Ok(()))?.into() };
+                let db = Vol { n: cb.n, v: wedge::apply(dev, &cfit.net, &cb, [0; 3], cb.n, &mut |_, _| Ok(()))?.into() };
                 wedge::specimen_mask_from_coarse(&da, &db, a.n, factor)
             } else {
                 wedge::specimen_mask_from_halves(a, b, factor)
@@ -483,40 +508,6 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
             }
         }
     };
-    let origins = if cfg.signal {
-        wedge::signal_cubes_masked(a, Some(b), spec_mask.as_ref(), n, cfg.count.max(1), cfg.seed, false).0
-    } else {
-        let mean = Vol { n: a.n, v: a.v.par_iter().zip(&b.v[..]).map(|(x, y)| 0.5 * (x + y)).collect() };
-        wedge::busiest(&mean, n, cfg.count.max(1), cfg.seed)
-    };
-    if let Some(mv) = &spec_mask {
-        let avg_cov: f32 = origins
-            .iter()
-            .map(|&o| {
-                let c = mv.cube(o, [n; 3]);
-                c.iter().sum::<f32>() / c.len() as f32
-            })
-            .sum::<f32>()
-            / origins.len().max(1) as f32;
-        eprintln!("specimen_mask: selected {} cubes, mean mask coverage {:.3}", origins.len(), avg_cov);
-    }
-    if !Bank::fits(origins.len(), n) {
-        bail!("{} 个边长 {n} 的子块放不进显存预算，请减少 TMV_D1_COUNT", origins.len());
-    }
-    let bank: [Bank; 2] = [a, b].map(|h| Bank::new(&origins.iter().map(|&o| h.cube(o, [n; 3])).collect::<Vec<_>>(), n, dev));
-    let mask_cubes_host: Option<Vec<Vec<f32>>> = spec_mask.as_ref().map(|mv| origins.iter().map(|&o| mv.cube(o, [n; 3])).collect());
-    let mask_bank: Option<Bank> = match &mask_cubes_host {
-        Some(cubes) if Bank::fits(cubes.len(), n) && n <= 96 => Some(Bank::new(cubes, n, dev)),
-        _ => None,
-    };
-    // Unit white noise for the refill, turned at random when used (skipped when fresh_noise=true).
-    let noise = if !cfg.fresh_noise {
-        let mut nrng = Rng((cfg.seed ^ 0x9E37_79B9_7F4A) | 1);
-        let noise_cubes: Vec<Vec<f32>> = (0..(PART_BYTES / (4 * n3)).clamp(4, 32)).map(|_| (0..n3).map(|_| nrng.gauss()).collect()).collect();
-        Some(Bank::new(&noise_cubes, n, dev))
-    } else {
-        None
-    };
     let (c, s) = wedge::dft(n, dev);
     let (c_ad, s_ad) = (c.clone().autodiff(), s.clone().autodiff());
     let keep_t = Tensor::<4>::from_data(TensorData::new(keep.clone(), [1, n, n, n]), dev);
@@ -529,6 +520,108 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         .collect();
     let taper: Vec<f32> = (0..n3).map(|i| taper1[i % n] * taper1[(i / n) % n] * taper1[i / (n * n)]).collect();
     let taper = Tensor::<5>::from_data(TensorData::new(taper, [1, 1, n, n, n]), dev);
+
+    // Training data source: either continuous whole-volume random cropping or frozen cube bank.
+    let mut cont_cropper: Option<wedge::ContCropper> = None;
+    let mut vol_stores: Option<[wedge::VolStore; 2]> = None;
+    let mut mask_store: Option<wedge::VolStore> = None;
+    let mut bank: Option<[Bank; 2]> = None;
+    let mut mask_cubes_host: Option<Vec<Vec<f32>>> = None;
+    let mut mask_bank: Option<Bank> = None;
+    let origins: Vec<[isize; 3]>;
+    if cfg.cont_crop {
+        let cropper = wedge::ContCropper::new(a, b, spec_mask.as_ref(), n, cfg.signal);
+        let vs = match (wedge::VolStore::try_new(a, n, dev), wedge::VolStore::try_new(b, n, dev)) {
+            (Some(sa), Some(sb)) => Some([sa, sb]),
+            _ => None,
+        };
+        let ms = spec_mask.as_ref().and_then(|mv| wedge::VolStore::try_new(mv, n, dev));
+        let mut srng = Rng((cfg.seed ^ 0xC047_C90B) | 1);
+        origins = (0..32).map(|_| cropper.sample(&mut srng).map(|c| c as isize)).collect();
+        eprintln!(
+            "cont_crop: dims={:?} cube={n} on_gpu={} mask_on_gpu={}",
+            a.n,
+            vs.is_some(),
+            ms.is_some()
+        );
+        cont_cropper = Some(cropper);
+        vol_stores = vs;
+        mask_store = ms;
+    } else {
+        origins = if cfg.signal {
+            wedge::signal_cubes_masked(a, Some(b), spec_mask.as_ref(), n, cfg.count.max(1), cfg.seed, false).0
+        } else {
+            let mean = Vol { n: a.n, v: a.v.par_iter().zip(&b.v[..]).map(|(x, y)| 0.5 * (x + y)).collect() };
+            wedge::busiest(&mean, n, cfg.count.max(1), cfg.seed)
+        };
+        if let Some(mv) = &spec_mask {
+            let avg_cov: f32 = origins
+                .iter()
+                .map(|&o| {
+                    let c = mv.cube(o, [n; 3]);
+                    c.iter().sum::<f32>() / c.len() as f32
+                })
+                .sum::<f32>()
+                / origins.len().max(1) as f32;
+            eprintln!("specimen_mask: selected {} cubes, mean mask coverage {:.3}", origins.len(), avg_cov);
+        }
+        if !Bank::fits(origins.len(), n) {
+            bail!("{} 个边长 {n} 的子块放不进显存预算，请减少 TMV_D1_COUNT", origins.len());
+        }
+        bank = Some([a, b].map(|h| Bank::new(&origins.iter().map(|&o| h.cube(o, [n; 3])).collect::<Vec<_>>(), n, dev)));
+        let mch: Option<Vec<Vec<f32>>> = spec_mask.as_ref().map(|mv| origins.iter().map(|&o| mv.cube(o, [n; 3])).collect());
+        mask_bank = match &mch {
+            Some(cubes) if Bank::fits(cubes.len(), n) && n <= 96 => Some(Bank::new(cubes, n, dev)),
+            _ => None,
+        };
+        mask_cubes_host = mch;
+    }
+
+    // Self-supervised 1D radial spectrum from `(a, b)` for SNR-gated spectral whitening and/or colored refill noise.
+    let rad_spec: Option<wedge::RadialSpectrum> = if cfg.freq_weight > 0.0 || cfg.color_noise {
+        let rs = wedge::RadialSpectrum::measure(dev, a, b, &origins, n, &keep, &taper, &c, &s);
+        let (_, w_shell) = rs.spectral_weight_cube(cfg.freq_weight);
+        let at_w = |f: f32| w_shell[((f * n as f32).round() as usize).min(w_shell.len() - 1)];
+        eprintln!(
+            "radial_spec: fsc[0.05/0.10/0.20/0.30]=[{:.3}, {:.3}, {:.3}, {:.3}] W[0.05/0.10/0.20/0.30]=[{:.2}, {:.2}, {:.2}, {:.2}]",
+            rs.fsc_at(0.05),
+            rs.fsc_at(0.10),
+            rs.fsc_at(0.20),
+            rs.fsc_at(0.30),
+            at_w(0.05),
+            at_w(0.10),
+            at_w(0.20),
+            at_w(0.30)
+        );
+        Some(rs)
+    } else {
+        None
+    };
+    let rad_w: Vec<f32> = match &rad_spec {
+        Some(rs) if cfg.freq_weight > 0.0 => rs.spectral_weight_cube(cfg.freq_weight).0,
+        _ => vec![1.0; n3],
+    };
+
+    // Unit-variance refill noise (spectrum-matched colored when `color_noise=true`, else white).
+    let nb_count = (PART_BYTES / (4 * n3)).clamp(4, 32);
+    let noise = if !cfg.fresh_noise {
+        Some(match &rad_spec {
+            Some(rs) if cfg.color_noise => rs.colored_noise_bank(nb_count, cfg.seed, &c, &s, dev),
+            _ => {
+                let mut nrng = Rng((cfg.seed ^ 0x9E37_79B9_7F4A) | 1);
+                let noise_cubes: Vec<Vec<f32>> = (0..nb_count).map(|_| (0..n3).map(|_| nrng.gauss()).collect()).collect();
+                Bank::new(&noise_cubes, n, dev)
+            }
+        })
+    } else {
+        None
+    };
+    let fresh_noise_amp: Option<Tensor<4>> = if cfg.fresh_noise && cfg.color_noise {
+        rad_spec.as_ref().map(|rs| Tensor::<4>::from_data(TensorData::new(rs.noise_amplitude_cube(), [1, n, n, n]), dev))
+    } else {
+        None
+    };
+    let s_neg = s.clone().neg();
     let per_rot = |w: Vec<Vec<f32>>| -> Vec<Tensor<4>> { w.into_iter().map(|w| Tensor::<4>::from_data(TensorData::new(w, [1, n, n, n]), dev).autodiff()).collect() };
 
     // What the network's result is compared through.
@@ -548,9 +641,28 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
                     .map(|r| wedge::turn_mask(&keep, n, r))
                     .chain(free.iter().map(|f| f.mask.clone()))
                     .map(|target| {
-                        let both = target.iter().zip(&keep).filter(|(&t, &k)| t > 0.0 && k > 0.0).count().max(1) as f32;
-                        let new = target.iter().zip(&keep).filter(|(&t, &k)| t > 0.0 && k == 0.0).count().max(1) as f32;
-                        target.iter().zip(&keep).map(|(&t, &k)| t * if k > 0.0 { 1.0 / both } else { cfg.omega / new }).collect()
+                        let sum_both: f32 = target
+                            .iter()
+                            .zip(&keep)
+                            .zip(&rad_w)
+                            .filter(|((&t, &k), _)| t > 0.0 && k > 0.0)
+                            .map(|((&t, _), &rw)| t * rw)
+                            .sum::<f32>()
+                            .max(1e-12);
+                        let sum_new: f32 = target
+                            .iter()
+                            .zip(&keep)
+                            .zip(&rad_w)
+                            .filter(|((&t, &k), _)| t > 0.0 && k == 0.0)
+                            .map(|((&t, _), &rw)| t * rw)
+                            .sum::<f32>()
+                            .max(1e-12);
+                        target
+                            .iter()
+                            .zip(&keep)
+                            .zip(&rad_w)
+                            .map(|((&t, &k), &rw)| t * rw * if k > 0.0 { 1.0 / sum_both } else { cfg.omega / sum_new })
+                            .collect()
                     })
                     .collect(),
             ))
@@ -560,9 +672,16 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         // views count by 1/σ² (mean 1), in both forms of the loss.
         let plain = Projector::new(n, tilts, false, dev)?;
         let mut noise_power = vec![0f64; tilts.len()];
-        let sample = bank[0].len().min(16);
+        let sample = origins.len().min(16);
         for i in 0..sample {
-            for (acc, v) in noise_power.iter_mut().zip(plain.per_view((bank[0].cube(i) - bank[1].cube(i)) * taper.clone())) {
+            let (ca, cb) = match &bank {
+                Some(bk) => (bk[0].cube(i), bk[1].cube(i)),
+                None => (
+                    Tensor::<5>::from_data(TensorData::new(a.cube(origins[i], [n; 3]), [1, 1, n, n, n]), dev),
+                    Tensor::<5>::from_data(TensorData::new(b.cube(origins[i], [n; 3]), [1, 1, n, n, n]), dev),
+                ),
+            };
+            for (acc, v) in noise_power.iter_mut().zip(plain.per_view((ca - cb) * taper.clone())) {
                 *acc += v as f64 / sample as f64;
             }
         }
@@ -581,8 +700,9 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
 
     let ad = dev.clone().autodiff();
     ad.seed(cfg.seed);
-    let arch = NetArch { norm: cfg.norm, n_conv: cfg.n_conv, slope: cfg.slope };
+    let arch = NetArch { norm: cfg.norm, n_conv: cfg.n_conv, slope: cfg.slope, resblock: cfg.resblock, global_skip: cfg.global_skip };
     let mut net = Net::new_with_arch(cfg.base, cfg.levels, arch, &ad);
+    let mut ema_net: Option<Net> = (cfg.ema > 0.0).then(|| net.valid());
     let mut opt = crate::conv_grad::adamw(cfg.weight_decay);
     let mut scaler = crate::conv_grad::LossScaler::new();
     // Keep seed 1 identical to historical baselines while separating seeds 2, 3, ...
@@ -601,27 +721,51 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         }
         // The same picks whatever the mode and the refill: runs of one
         // seed see the same cubes, turned alike.
-        let picks: Vec<(usize, usize)> = (0..m)
-            .map(|_| {
-                let i = rng.below(origins.len());
+        let (picks_idx, picks_orig, picks_rot): (Vec<usize>, Vec<[usize; 3]>, Vec<usize>) = if let Some(cropper) = &cont_cropper {
+            let mut origs = Vec::with_capacity(m);
+            let mut rts = Vec::with_capacity(m);
+            for _ in 0..m {
+                origs.push(cropper.sample(&mut rng));
                 let r = if !free.is_empty() && (rng.below(1 << 20) as f32) < cfg.free * (1 << 20) as f32 { nr + rng.below(free.len()) } else { rng.below(nr) };
-                (i, r)
-            })
-            .collect();
+                rts.push(r);
+            }
+            (vec![], origs, rts)
+        } else {
+            let mut idxs = Vec::with_capacity(m);
+            let mut rts = Vec::with_capacity(m);
+            for _ in 0..m {
+                idxs.push(rng.below(origins.len()));
+                let r = if !free.is_empty() && (rng.below(1 << 20) as f32) < cfg.free * (1 << 20) as f32 { nr + rng.below(free.len()) } else { rng.below(nr) };
+                rts.push(r);
+            }
+            (idxs, vec![], rts)
+        };
         let noise_picks: Vec<(usize, usize)> = match &noise {
             Some(nb) => (0..mm).map(|_| (rng.below(nb.len()), rng.below(rots.len()))).collect(),
             None => vec![],
         };
-        let rot = |j: usize| &rots[picks[j % m].1.min(nr - 1)];
+        let rot = |j: usize| &rots[picks_rot[j % m].min(nr - 1)];
         // Sample j: half j / m at position j % m; its target is the other half.
-        let x = Tensor::cat((0..2).flat_map(|h| picks.iter().map(move |&(i, _)| (h, i))).map(|(h, i)| bank[h].cube(i)).collect(), 0);
+        let x = if cfg.cont_crop {
+            match &vol_stores {
+                Some(vs) => Tensor::cat((0..2).flat_map(|h| picks_orig.iter().map(move |&o| vs[h].crop(o))).collect(), 0),
+                None => {
+                    let vols = [a, b];
+                    let flat: Vec<f32> = (0..2).flat_map(|h| picks_orig.iter().flat_map(move |&o| vols[h].cube(o.map(|v| v as isize), [n; 3]))).collect();
+                    Tensor::<5>::from_data(TensorData::new(flat, [mm, 1, n, n, n]), dev)
+                }
+            }
+        } else {
+            let bk = bank.as_ref().unwrap();
+            Tensor::cat((0..2).flat_map(|h| picks_idx.iter().map(move |&i| bk[h].cube(i))).collect(), 0)
+        };
         let swap = |t: Tensor<5>| Tensor::cat(vec![t.clone().narrow(0, m, m), t.narrow(0, 0, m)], 0);
         let turn_all = |t: &Tensor<5>, back: bool| {
             Tensor::cat(
                 (0..mm)
                     .map(|j| {
                         let one = t.clone().narrow(0, j, 1);
-                        match picks[j % m].1.checked_sub(nr) {
+                        match picks_rot[j % m].checked_sub(nr) {
                             Some(f) if !back => wedge::free_turn_dev(one, &free[f]),
                             _ => turn_dev(one, &if back { rot(j).inverse() } else { *rot(j) }),
                         }
@@ -646,15 +790,32 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
             (x.clone(), None)
         };
         let filled = if cfg.refill {
-            // The network as it is now, without gradients, on both halves at once.
-            let p = net.valid().forward(x_work.clone());
+            // The teacher (EMA when enabled, else live student) without gradients, on both halves at once.
+            let x_refill = if cfg.cut_refill && !cfg.std_match {
+                wedge::spectral_cut(x_work.clone().reshape([mm, n, n, n]), &c, &s, &keep_t).reshape([mm, 1, n, n, n])
+            } else {
+                x_work.clone()
+            };
+            let p = match &ema_net {
+                Some(ema) => ema.forward(x_refill),
+                None => net.valid().forward(x_refill),
+            };
             // Noise of one half: what the halves disagree on; the guess
             // has less, and is topped up to the data's level.
             let spread = |t: &Tensor<5>| (t.clone().narrow(0, 0, m) - t.clone().narrow(0, m, m)).reshape([m, n3]).var(1);
             let short = ((spread(&x) - spread(&p)) * 0.5).clamp_min(0.0).sqrt().repeat_dim(0, 2).reshape([mm, 1, 1, 1, 1]);
             let z = match &noise {
                 Some(nb) => Tensor::cat(noise_picks.iter().map(|&(i, r)| turn_dev(nb.cube(i), &rots[r])).collect(), 0),
-                None => Tensor::<5>::random([mm, 1, n, n, n], Distribution::Normal(0.0, 1.0), dev),
+                None => {
+                    let raw = Tensor::<5>::random([mm, 1, n, n, n], Distribution::Normal(0.0, 1.0), dev);
+                    if let Some(amp) = &fresh_noise_amp {
+                        let (re, im) = wedge::dft3(raw.reshape([mm, n, n, n]), None, &c, &s);
+                        let (out, _) = wedge::dft3(re * amp.clone(), Some(im * amp.clone()), &c, &s_neg);
+                        (out / n3 as f32).reshape([mm, 1, n, n, n])
+                    } else {
+                        raw
+                    }
+                }
             };
             let guess = p + z * short;
             fill(x_work.clone().reshape([mm, n, n, n]), guess.reshape([mm, n, n, n]), &c, &s, &keep_t).reshape([mm, 1, n, n, n])
@@ -677,15 +838,25 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
             None => v,
         };
         let apply_taper = |d: Tensor<5>| if cfg.taper { d * taper.clone().repeat_dim(0, mm).autodiff() } else { d };
-        let weights = |w: &[Tensor<4>]| Tensor::cat((0..mm).map(|j| w[picks[j % m].1].clone()).collect(), 0);
+        let weights = |w: &[Tensor<4>]| Tensor::cat((0..mm).map(|j| w[picks_rot[j % m]].clone()).collect(), 0);
         let mask_weight = || -> Option<Tensor<5>> {
-            spec_mask.as_ref()?;
-            let m_half = match &mask_bank {
-                Some(mb) => Tensor::cat(picks.iter().map(|&(i, _)| mb.cube(i)).collect(), 0),
-                None => {
-                    let host = mask_cubes_host.as_ref().unwrap();
-                    let flat: Vec<f32> = picks.iter().flat_map(|&(i, _)| host[i].iter().copied()).collect();
-                    Tensor::<5>::from_data(TensorData::new(flat, [m, 1, n, n, n]), dev)
+            let mv = spec_mask.as_ref()?;
+            let m_half = if cfg.cont_crop {
+                match &mask_store {
+                    Some(ms) => Tensor::cat(picks_orig.iter().map(|&o| ms.crop(o)).collect(), 0),
+                    None => {
+                        let flat: Vec<f32> = picks_orig.iter().flat_map(|&o| mv.cube(o.map(|v| v as isize), [n; 3])).collect();
+                        Tensor::<5>::from_data(TensorData::new(flat, [m, 1, n, n, n]), dev)
+                    }
+                }
+            } else {
+                match &mask_bank {
+                    Some(mb) => Tensor::cat(picks_idx.iter().map(|&i| mb.cube(i)).collect(), 0),
+                    None => {
+                        let host = mask_cubes_host.as_ref().unwrap();
+                        let flat: Vec<f32> = picks_idx.iter().flat_map(|&i| host[i].iter().copied()).collect();
+                        Tensor::<5>::from_data(TensorData::new(flat, [m, 1, n, n, n]), dev)
+                    }
                 }
             };
             let m_rot = turn_all(&m_half.repeat_dim(0, 2), false).clamp(0.0, 1.0);
@@ -706,7 +877,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
                 if let Some(w_norm) = mask_weight() {
                     err = err * w_norm.sqrt().autodiff();
                 }
-                wedge::spectral_error(err, &c_ad, &s_ad, weights(w)) / (mm as f32 * n3 as f32 * (1.0 + cfg.omega))
+                wedge::spectral_error_charb(err, &c_ad, &s_ad, weights(w), cfg.spec_l1) / (mm as f32 * n3 as f32 * (1.0 + cfg.omega))
             }
             Loss::Slices(w) => wedge::spectral_error(apply_taper(v - swap(turn_all(&x, false)).autodiff()), &c_ad, &s_ad, weights(w)) / (mm * n3) as f32,
             Loss::Projection(p) => p.energy(apply_taper(turn_all(&v, true) - swap(x).autodiff())) / (mm * n * p.views * p.wd) as f32,
@@ -726,6 +897,14 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         let floor = cfg.lr_min_ratio.clamp(0.0, 1.0);
         let lr = cfg.lr * (floor + (1.0 - floor) * 0.5 * (1.0 + (std::f64::consts::PI * step as f64 / cfg.steps.max(1) as f64).cos()));
         net = scaler.step(&mut opt, lr, net, grads);
+        if let Some(ema) = ema_net.as_mut() {
+            let is_last = step + 1 == cfg.steps;
+            if step % 4 == 3 || is_last {
+                let k = if is_last && step % 4 != 3 { (step % 4 + 1) as i32 } else { 4 };
+                let eff_decay = cfg.ema.min(1.0 - 1.0 / ((step / 4 + 2) as f32));
+                ema.ema_update(&net.valid(), eff_decay.powi(k));
+            }
+        }
         if step % 5 == 4 || step + 1 == cfg.steps {
             wedge::settle(&mut pending, &mut loss_avg, &mut seen);
             if !loss_avg.is_finite() {
@@ -740,9 +919,41 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
             progress(step + 1, cfg.steps, loss_avg);
         }
     }
+    let final_net = match ema_net {
+        Some(mut ema) => {
+            // Refresh EMA BatchNorm running statistics over up to 40 training-distribution batches.
+            if cfg.norm == NormKind::Batch && cfg.steps > 0 {
+                let ema_ad = ema.to_device(&ad);
+                for _ in 0..cfg.steps.min(40) {
+                    let x = if let Some(cropper) = &cont_cropper {
+                        let origs: Vec<[usize; 3]> = (0..m).map(|_| cropper.sample(&mut rng)).collect();
+                        match &vol_stores {
+                            Some(vs) => Tensor::cat((0..2).flat_map(|h| origs.iter().map(move |&o| vs[h].crop(o))).collect(), 0),
+                            None => {
+                                let vols = [a, b];
+                                let flat: Vec<f32> = (0..2).flat_map(|h| origs.iter().flat_map(move |&o| vols[h].cube(o.map(|v| v as isize), [n; 3]))).collect();
+                                Tensor::<5>::from_data(TensorData::new(flat, [mm, 1, n, n, n]), dev)
+                            }
+                        }
+                    } else {
+                        let bk = bank.as_ref().unwrap();
+                        let idxs: Vec<usize> = (0..m).map(|_| rng.below(origins.len())).collect();
+                        Tensor::cat((0..2).flat_map(|h| idxs.iter().map(move |&i| bk[h].cube(i))).collect(), 0)
+                    };
+                    let r_picks: Vec<usize> = (0..m).map(|_| rng.below(nr)).collect();
+                    let turned = Tensor::cat((0..mm).map(|j| turn_dev(x.clone().narrow(0, j, 1), &rots[r_picks[j % m]])).collect(), 0);
+                    let inp = wedge::spectral_cut(turned.reshape([mm, n, n, n]), &c, &s, &keep_t).reshape([mm, 1, n, n, n]);
+                    let _ = ema_ad.forward(inp.autodiff());
+                }
+                ema = ema_ad.valid();
+            }
+            ema
+        }
+        None => net.valid(),
+    };
     let seconds = started.elapsed().as_secs_f64();
     Ok(Fit {
-        net: net.valid(),
+        net: final_net,
         loss: loss_avg,
         history,
         seconds,
@@ -782,14 +993,36 @@ pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f
     }
     let g = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
     let fit = train(dev, &a, &b, &g, tilts, cfg, progress)?;
-    let apply = |v: &Vol| -> Result<Vec<f32>> {
-        let raw = if cfg.apply_mask {
-            let keep = build_keep_mask(cfg.cube, &g, tilts, cfg.mask, cfg.known_low);
-            apply_cubic_masked(dev, &fit.net, v, cfg.cube, &keep, dims)
+    let keep_apply = cfg.apply_mask.then(|| build_keep_mask(cfg.cube, &g, tilts, cfg.mask, cfg.known_low));
+    let mut flips: Vec<[bool; 3]> = vec![[false, false, false]];
+    if cfg.tta >= 4 {
+        // Universal Friedel-invariant flips: exact for both symmetric and asymmetric tilt ranges.
+        flips.extend([[false, true, false], [true, false, true], [true, true, true]]);
+        if cfg.tta >= 8 && (lo + hi).abs() < 1.0 {
+            flips.extend([[true, false, false], [true, true, false], [false, false, true], [false, true, true]]);
+        }
+    }
+    let apply_one = |v: &Vol| -> Result<Vec<f32>> {
+        if let Some(keep) = &keep_apply {
+            Ok(apply_cubic_masked(dev, &fit.net, v, cfg.cube, keep, dims))
         } else {
-            wedge::apply(dev, &fit.net, v, [0; 3], dims, &mut |_, _| Ok(()))?
-        };
-        Ok(raw.into_par_iter().map(|x| x * std + mean).collect())
+            wedge::apply(dev, &fit.net, v, [0; 3], dims, &mut |_, _| Ok(()))
+        }
+    };
+    let apply = |v: &Vol| -> Result<Vec<f32>> {
+        let mut acc = vec![0.0f32; len];
+        for &fl in &flips {
+            let raw = if fl == [false; 3] {
+                apply_one(v)?
+            } else {
+                let fv = v.flip_axes(fl);
+                let out = apply_one(&fv)?;
+                wedge::flip_vec(&out, dims, fl)
+            };
+            acc.par_iter_mut().zip(&raw).for_each(|(a, &r)| *a += r);
+        }
+        let inv = 1.0 / flips.len() as f32;
+        Ok(acc.into_par_iter().map(|x| (x * inv) * std + mean).collect())
     };
     let halves = [apply(&a)?, apply(&b)?];
     let mean = halves[0].par_iter().zip(&halves[1]).map(|(x, y)| 0.5 * (x + y)).collect();
@@ -1720,5 +1953,45 @@ mod tests {
             assert!((0.7..1.4).contains(&whole[b]), "{whole:?}");
             assert!(wedged[b] < 0.25, "{wedged:?}");
         }
+    }
+
+    #[test]
+    fn v2_pipeline_end_to_end_smoke() {
+        let dev = Device::flex();
+        let (ph, kept, _, halves) = small();
+        let tilts: Vec<f32> = kept.iter().map(|&v| ph.angles[v] as f32).collect();
+        let cfg = Config {
+            mode: Mode::Tomogram,
+            steps: 6,
+            cube: 16,
+            count: 4,
+            batch: 2,
+            base: 4,
+            levels: 2,
+            seed: 7,
+            omega: 2.0,
+            mask: MaskKind::Envelope,
+            taper: true,
+            norm: NormKind::Batch,
+            n_conv: 2,
+            slope: 0.01,
+            weight_decay: 0.01,
+            lr_min_ratio: 1.0,
+            freq_weight: 0.35,
+            color_noise: true,
+            cont_crop: true,
+            ema: 0.95,
+            cut_refill: true,
+            oct: true,
+            tta: 4,
+            resblock: true,
+            global_skip: false,
+            spec_l1: 0.5,
+            ..Default::default()
+        };
+        let out = run(&dev, &halves[0], &halves[1], [16; 3], &tilts, &cfg, |_, _, _| {}).unwrap();
+        assert_eq!(out.mean.len(), 16 * 16 * 16);
+        assert!(out.mean.iter().all(|v| v.is_finite()));
+        assert!(out.fit.loss.is_finite());
     }
 }
