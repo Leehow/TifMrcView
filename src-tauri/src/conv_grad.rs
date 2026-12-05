@@ -2666,17 +2666,19 @@ pub fn set_polyphase(on: bool) {
     POLYPHASE.store(if on { 1 } else { 2 }, Ordering::Relaxed);
 }
 
-/// 0: not read yet, 1: split-input skip conv enabled (default), 2: disabled.
+/// 0: not read yet, 1: split-input skip conv enabled, 2: disabled (default).
 static SKIP_SPLIT: AtomicU8 = AtomicU8::new(0);
 
 /// Whether `conv3d_cat_act` splits `conv([a, b])` into `conv(a) + conv(b)`
-/// without materialising `cat_channels(a, b)` (`TMV_CONV_SKIP_SPLIT=0|1`).
+/// without materialising `cat_channels(a, b)` (`TMV_CONV_SKIP_SPLIT=1` enables;
+/// default `false` because NDHWC `cat_channels` + single `2C->C` conv is faster
+/// in `wgrad` on `48³` and `64³`).
 pub fn skip_split_enabled() -> bool {
     match SKIP_SPLIT.load(Ordering::Relaxed) {
         0 => {
-            let off = std::env::var("TMV_CONV_SKIP_SPLIT").is_ok_and(|v| v.trim() == "0");
-            SKIP_SPLIT.store(if off { 2 } else { 1 }, Ordering::Relaxed);
-            !off
+            let on = std::env::var("TMV_CONV_SKIP_SPLIT").is_ok_and(|v| v.trim() == "1");
+            SKIP_SPLIT.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
         }
         m => m == 1,
     }
@@ -3030,7 +3032,7 @@ mod tests {
             close(&format!("{ctag} bgrad"), &want_c.4, &got_c.4);
         }
         set_polyphase(true);
-        set_skip_split(true);
+        set_skip_split(false);
     }
 
     /// The kernels of the GPU backends, run by CubeCL's CPU runtime:
@@ -3258,6 +3260,8 @@ mod tests {
             let got_cat_inf = read(conv3d_cat_act(&c_cat.clone().valid(), a_in, b_in, slope));
             close(&format!("{ctag} untracked"), &want_c.0, &got_cat_inf);
         }
+        set_polyphase(true);
+        set_skip_split(false);
     }
 
     #[test]
