@@ -141,7 +141,7 @@ fn set_amp_force(on: bool) {
 /// (CUDA Tensor Cores, Metal `simdgroup_matrix<half>`, Vulkan `cooperativeMatrix`).
 pub fn has_f16_mma(dev: &Device) -> bool {
     #[cfg(not(feature = "train-fusion"))]
-    if let burn::backend::DispatchDevice::Cube(d) = dev.clone().inner() {
+    if let burn::backend::DispatchDevice::Cube(d) = dev.as_dispatch().clone().inner() {
         return cube::has_f16_mma_client(&d.client());
     }
     #[cfg(feature = "train-fusion")]
@@ -151,7 +151,7 @@ pub fn has_f16_mma(dev: &Device) -> bool {
 
 fn supports_f16_storage(dev: &Device) -> bool {
     #[cfg(not(feature = "train-fusion"))]
-    if let burn::backend::DispatchDevice::Cube(d) = dev.clone().inner() {
+    if let burn::backend::DispatchDevice::Cube(d) = dev.as_dispatch().clone().inner() {
         return cube::supports_f16_client(&d.client());
     }
     #[cfg(feature = "train-fusion")]
