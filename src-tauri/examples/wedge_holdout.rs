@@ -14,7 +14,8 @@
 //! HOLDOUT_PRODUCT=1: instead of those, the training the pipeline runs
 //! (`pipeline::halves_config`: refill, sized by this card; STEPS and CUBE
 //! are not used), with the data's lowest frequencies or without as
-//! TMV_WEDGE_RESTORE_LOW says (1 or unset: with; 0: without).
+//! TMV_WEDGE_RESTORE_LOW says (1 or unset: with; 0: without);
+//! HOLDOUT_FULL=1 / HOLDOUT_FREE=0.2 override `full_loss` / `free_turns`.
 use anyhow::{bail, Context, Result};
 use std::{path::Path, time::Instant};
 use tifmrcview_lib::{formats, image::OpenImage, tomo::{quality, recon}, wedge};
@@ -96,8 +97,14 @@ fn main() -> Result<()> {
         if let Some(seed) = seed {
             cfg.seed = seed;
         }
+        if let Some(v) = std::env::var("HOLDOUT_FULL").ok().and_then(|v| v.parse::<u8>().ok()) {
+            cfg.full_loss = v != 0;
+        }
+        if let Some(v) = std::env::var("HOLDOUT_FREE").ok().and_then(|v| v.parse::<f32>().ok()) {
+            cfg.free_turns = v;
+        }
         let total = cfg.iterations * cfg.steps;
-        println!("product: cube {}, {total} steps, batch {}, {} cubes, restore_low {}", cfg.cube, cfg.batch, cfg.count, std::env::var("TMV_WEDGE_RESTORE_LOW").unwrap_or_else(|_| "1 (default without a check)".into()));
+        println!("product: cube {}, {total} steps, batch {}, {} cubes, full_loss {}, free_turns {}, restore_low {}", cfg.cube, cfg.batch, cfg.count, cfg.full_loss, cfg.free_turns, std::env::var("TMV_WEDGE_RESTORE_LOW").unwrap_or_else(|_| "1 (default without a check)".into()));
         methods.push(("product (refill)", wedge::train_halves_and_apply(&dev, &a, &b, dims, &kept_tilts, &cfg, |p| {
             if p.iteration <= p.iterations && (p.step % 100 == 0 || p.step == p.steps) {
                 let done = (p.iteration - 1) * p.steps + p.step;

@@ -865,6 +865,15 @@ pub struct TrainConfig {
     /// tomogram the network is applied to never does. Takes the place of
     /// the equivariance steps.
     pub refill: bool,
+    /// With `refill`: score the whole (tapered) cube by its plain squared
+    /// error, as IsoNet2 does, instead of only what the target half
+    /// measured (Fourier weights, the wedge × `omega`).
+    #[serde(default)]
+    pub full_loss: bool,
+    /// With `refill`: share of the cubes turned by any angle
+    /// (`free_turns`) instead of one of the 20 right-angle turns.
+    #[serde(default)]
+    pub free_turns: f32,
     /// For timing only (never set by the app): the halves step as it was
     /// before the cubes moved to the card, turned on the host, uploaded at
     /// every step and read back once on the way to the network.
@@ -874,7 +883,7 @@ pub struct TrainConfig {
 
 impl Default for TrainConfig {
     fn default() -> Self {
-        TrainConfig { cube: 64, count: 120, iterations: 10, steps: 200, batch: 4, lr: 4e-4, noise: 0.0, base: 16, levels: 3, seed: 0x1503, smooth: 0.0, omega: 2.0, equivariant: 0.0, equi_from: 0.0, signal: false, validate: false, patience: 0, refill: false, legacy_step: false }
+        TrainConfig { cube: 64, count: 120, iterations: 10, steps: 200, batch: 4, lr: 4e-4, noise: 0.0, base: 16, levels: 3, seed: 0x1503, smooth: 0.0, omega: 2.0, equivariant: 0.0, equi_from: 0.0, signal: false, validate: false, patience: 0, refill: false, full_loss: false, free_turns: 0.0, legacy_step: false }
     }
 }
 
@@ -1174,6 +1183,9 @@ struct HalvesCard {
     bank: Option<[Bank; 2]>,
     /// Unit white noise for the refill, turned at random when used.
     noise: Option<Bank>,
+    /// Turns by any angle (`TrainConfig::free_turns`); their loss weights
+    /// follow the right-angle ones' in `w_rot`.
+    free: Vec<FreeTurn>,
 }
 
 /// Takes one step's loss into the running mean.
@@ -1225,13 +1237,19 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
     }
     let keep = tilt_mask(n, g, tilts);
     let rots = rotations(g);
+    let nr = rots.len();
+    let free_count = if cfg.refill && cfg.free_turns > 0.0 { free_turn_count(n, 512 << 20) } else { 0 };
+    let free_seed = cfg.seed ^ 0x0F4E_E7A1;
+    // Their masks, alike on every card (the turns themselves are made per card).
+    let free_masks: Vec<Vec<f32>> = if free_count > 0 { free_turns(n, &keep, free_count, free_seed, &Device::flex()).into_iter().map(|t| t.mask).collect() } else { vec![] };
     // Loss weights for each rotation: the part both input and target
     // measured (denoising) and the part only the target measured (the
     // wedge), each averaged over its own size, the wedge × omega.
     let weights: Vec<Vec<f32>> = rots
         .iter()
-        .map(|r| {
-            let target = turn_mask(&keep, n, r);
+        .map(|r| turn_mask(&keep, n, r))
+        .chain(free_masks)
+        .map(|target| {
             let both = target.iter().zip(&keep).filter(|(&t, &k)| t > 0.0 && k > 0.0).count().max(1) as f32;
             let new = target.iter().zip(&keep).filter(|(&t, &k)| t > 0.0 && k == 0.0).count().max(1) as f32;
             let w: Vec<f32> = target.iter().zip(&keep).map(|(&t, &k)| t * if k > 0.0 { 1.0 / both } else { cfg.omega / new }).collect();
@@ -1293,6 +1311,7 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
                 w_rot: weights.iter().map(|w| Tensor::<4>::from_data(TensorData::new(w.clone(), [1, n, n, n]), dev)).collect(),
                 bank: banked.then(|| [Bank::new(&orig[0], n, dev), Bank::new(&orig[1], n, dev)]),
                 noise: cfg.refill.then(|| Bank::new(&noise_cubes, n, dev)),
+                free: if free_count > 0 { free_turns(n, &keep, free_count, free_seed, dev) } else { vec![] },
             }
         })
         .collect();
@@ -1433,12 +1452,26 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
         let z = Tensor::cat((0..mm).map(|j| { let (i, r) = noise_picks[j % m]; turn_dev(noise.cube((i + j) % noise.len()), &rots_ref[r]) }).collect(), 0);
         let filled = fill(x.reshape([mm, n, n, n]), (guess + z * short).reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n]);
         profile::lap(&devs[k], 2, &mut t);
-        let turned = Tensor::cat((0..mm).map(|j| turn_dev(filled.clone().narrow(0, j, 1), &rots_ref[picks[j % m].1])).collect(), 0);
+        let turned = Tensor::cat(
+            (0..mm)
+                .map(|j| {
+                    let one = filled.clone().narrow(0, j, 1);
+                    let r = picks[j % m].1;
+                    if r < nr { turn_dev(one, &rots_ref[r]) } else { free_turn_dev(one, &pc.free[r - nr]) }
+                })
+                .collect(),
+            0,
+        );
         let input = spectral_cut(turned.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n]);
         let target = Tensor::cat(vec![turned.clone().narrow(0, m, m), turned.narrow(0, 0, m)], 0);
-        let w = Tensor::cat((0..mm).map(|j| pc.w_rot[picks[j % m].1].clone()).collect(), 0).autodiff();
         profile::lap(&devs[k], 3, &mut t);
-        let loss = spectral_error((net.forward(input.autodiff()) - target.autodiff()) * pc.taper.clone().repeat_dim(0, mm), &pc.c, &pc.s, w) / (mm as f32 * norm1);
+        let error = (net.forward(input.autodiff()) - target.autodiff()) * pc.taper.clone().repeat_dim(0, mm);
+        let loss = if cfg.full_loss {
+            error.powf_scalar(2.0).sum() / (mm * n3) as f32
+        } else {
+            let w = Tensor::cat((0..mm).map(|j| pc.w_rot[picks[j % m].1].clone()).collect(), 0).autodiff();
+            spectral_error(error, &pc.c, &pc.s, w) / (mm as f32 * norm1)
+        };
         profile::lap(&devs[k], 4, &mut t);
         loss
     };
@@ -1471,7 +1504,13 @@ fn halves_stretch(devs: &[Device], a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32]
                 bail!("已取消");
             }
             let grads = if cfg.refill || (eq && k_all >= equi_start) {
-                let picks: Vec<(usize, usize)> = (0..bh).map(|_| (rng.below(origins.len()), rng.below(rots.len()))).collect();
+                let picks: Vec<(usize, usize)> = (0..bh)
+                    .map(|_| {
+                        let i = rng.below(origins.len());
+                        let free = free_count > 0 && (rng.below(1 << 20) as f32) < cfg.free_turns * (1 << 20) as f32;
+                        (i, if free { nr + rng.below(free_count) } else { rng.below(nr) })
+                    })
+                    .collect();
                 // The refill's noise: a cube and a turn for each pick.
                 let extra = |rng: &mut Rng, m: usize| -> Vec<(usize, usize)> { if cfg.refill { (0..m).map(|_| (rng.below(1 << 16), rng.below(rots.len()))).collect() } else { vec![] } };
                 if lazy {
