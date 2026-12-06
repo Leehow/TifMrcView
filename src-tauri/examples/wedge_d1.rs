@@ -347,6 +347,10 @@ fn main() -> Result<()> {
         ang_weight: env("TMV_D1_ANG_WEIGHT", 0) != 0,
         ssdu_p: env("TMV_D1_SSDU_P", 0.0),
         stratified: env("TMV_D1_STRATIFIED", 0) != 0,
+        ssdu_v2: env("TMV_D1_SSDU_V2", 0) != 0,
+        ssdu_ctx: env("TMV_D1_SSDU_CTX", 0) != 0,
+        pyramid_v2: env("TMV_D1_PYRAMID_V2", 0) != 0,
+        terwilliger_dc: env("TMV_D1_TERWILLIGER_DC", 0) != 0,
         ..Default::default()
     };
     let save_halves = env("TMV_D1_SAVE_HALVES", 0) != 0;
