@@ -1382,6 +1382,15 @@ fn sta(o: &Opts) -> Result<Value> {
         opts.max_particles = n;
         crate::sta::options::save(&out, &opts)?;
     }
+    // `--seeds N`: number of independent alignment seeds for multi-seed consensus
+    // (CLI/MCP-only agent setting; default 4, range 1..32; 1 = single seed).
+    if let Some(sv) = o.get("seeds") {
+        let n: usize = sv.parse().with_context(|| format!("--seeds: `{sv}` is not a whole number"))?;
+        crate::params::check("sta", "seeds", n as f64)?;
+        let mut opts = crate::sta::options::load(&out);
+        opts.seeds = n;
+        crate::sta::options::save(&out, &opts)?;
+    }
     // `--align-<name> V`: the settings of the alignment on the tilt images
     // (`tmv params sta`; for agents), kept the same way.
     const ALIGN: [&str; 19] = ["align-mask", "align-shift-sigma", "align-global-step", "align-local-steps", "align-global-rounds", "align-start-res", "align-model-res", "align-extra-shells", "align-top", "align-mass", "align-keep", "align-patience", "align-held-out", "align-seed", "align-max-tilt", "align-max-dose", "align-low-res", "align-device", "align-box"];
@@ -2117,7 +2126,9 @@ mod tests {
             align_low_res_a: None,
             align_device: None,
             align_box: None,
+            align_box_choice: None,
             align_per_tomogram: None,
+            consensus: None,
             truncations: vec![],
             pattern: None,
             map: Some("o/average.mrc".into()),

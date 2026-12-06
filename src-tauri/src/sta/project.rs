@@ -211,9 +211,15 @@ pub struct Report {
     /// Tilt patch box size used for local alignment stages (32 or 64).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub align_box: Option<usize>,
+    /// Detailed per-stage alignment patch box choice and FSC-vs-cap reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align_box_choice: Option<super::tilt_align::BoxChoice>,
     /// Per-tomogram alignment telemetry of the kept round (when aligned on the tilt images).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align_per_tomogram: Option<Vec<super::tilt_align::SourceMetrics>>,
+    /// Multi-seed pose-consistency consensus summary (present when `--seeds >= 2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consensus: Option<super::consensus::ConsensusSummary>,
     /// Any particle caps that truncated candidates or kept particles.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub truncations: Vec<Truncation>,
@@ -678,7 +684,9 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
         align_low_res_a: None,
         align_device: None,
         align_box: None,
+        align_box_choice: None,
         align_per_tomogram: None,
+        consensus: None,
         truncations: vec![],
         pattern: None,
         map: None,
@@ -2062,7 +2070,9 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
         align_low_res_a: None,
         align_device: None,
         align_box: None,
+        align_box_choice: None,
         align_per_tomogram: None,
+        consensus: None,
         truncations: vec![],
         pattern,
         map: None,
@@ -2336,7 +2346,9 @@ pub fn keep_kinds(sources: &[Source], dir: &str, keep: &[usize], progress: Progr
         align_low_res_a: None,
         align_device: None,
         align_box: None,
+        align_box_choice: None,
         align_per_tomogram: None,
+        consensus: None,
         truncations: vec![],
         pattern: None,
         map: None,
@@ -3610,48 +3622,144 @@ pub fn run_places(
     let mut align_low_res_used: Option<f64> = None;
     let mut align_device_used: Option<String> = None;
     let mut align_box_used: Option<usize> = None;
+    let mut align_box_choice_used: Option<super::tilt_align::BoxChoice> = None;
     let mut align_per_tomo_used: Option<Vec<super::tilt_align::SourceMetrics>> = None;
+    let mut consensus_used: Option<super::consensus::ConsensusSummary> = None;
     if fine && !by_cubes && sources.iter().all(|s| s.series.is_some()) {
-        let made = (|| -> Result<(super::refine::Aligned, f64, Option<AlignViews>, Option<f64>, Option<String>, Option<usize>, Option<Vec<super::tilt_align::SourceMetrics>>)> {
+        type TiltOutcome = (
+            super::refine::Aligned,
+            Option<Vec<Cut>>,
+            f64,
+            Option<AlignViews>,
+            Option<f64>,
+            Option<String>,
+            Option<usize>,
+            Option<super::tilt_align::BoxChoice>,
+            Option<Vec<super::tilt_align::SourceMetrics>>,
+            Option<super::consensus::ConsensusSummary>,
+        );
+        let made = (|| -> Result<TiltOutcome> {
             let (start, de_novo) = match (start_map(voxel)?, found.frames.is_empty()) {
                 (Some(cube), _) => (cube, false),
                 (None, true) => (template.to_vec(), false),
                 (None, false) => (set.average(&poses, |_| true).finish(), true),
             };
-            // Every round goes to the job's record (for `tmv jobs` and an
-            // agent that follows the run) and, all of them, to align_rounds.json.
-            let rounds = std::sync::Mutex::new(Vec::<super::tilt_align::Metrics>::new());
-            let watch = |round: &super::tilt_align::Round| {
-                let mut all = rounds.lock().unwrap();
-                all.push(round.metrics.clone());
-                crate::jobs::note_here(&format!("align{}", all.len()), &round.metrics.summary, &serde_json::to_value(round.metrics).unwrap_or_default());
-                let _ = std::fs::write(Path::new(out_dir).join("align_rounds.json"), serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "rounds": *all })).unwrap_or_default());
-            };
-            let (found, outcome) = tilt_aligned(sources, &cuts, &start, BOX, voxel, de_novo, &opts.align, diameter_a, &sym, (!found.frames.is_empty()).then_some(&poses[..]), None, None, Some(&watch), progress, live)?;
-            let _ = std::fs::write(
-                Path::new(out_dir).join("align_rounds.json"),
-                serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "device": outcome.device, "kept": outcome.kept, "rounds": outcome.rounds })).unwrap_or_default(),
-            );
-            let kept_round = outcome.rounds.get(outcome.kept).or_else(|| outcome.rounds.last());
-            let low_res_a = kept_round.map(|r| r.low_res_a);
-            let device_name = Some(outcome.device.clone());
-            let box_used = kept_round.map(|r| r.box_px).or(Some(opts.align.box_px));
-            let per_tomo = kept_round.map(|r| r.per_tomogram.clone());
-            // The average at half the voxel of the cubes, as the fine pass below makes it.
             let px = pixel_of(&sources[cuts[0].source].path)?;
             let fine_voxel = px * ((0.5 * voxel / px).round() as usize).max(1) as f64;
             let views = views_of_source(&sources[cuts[0].source], align_gate).ok();
-            Ok((from_tilts(sources, &cuts, &found, 2 * BOX, fine_voxel, diameter_a, &sym, None, false, align_gate, progress)?, fine_voxel, views, low_res_a, device_name, box_used, per_tomo))
+            let oriented_arg = (!found.frames.is_empty()).then_some(&poses[..]);
+
+            if opts.seeds <= 1 {
+                // Single-seed path (`--seeds 1`): identical to legacy single-seed behaviour.
+                let rounds = std::sync::Mutex::new(Vec::<super::tilt_align::Metrics>::new());
+                let watch = |round: &super::tilt_align::Round| {
+                    let mut all = rounds.lock().unwrap();
+                    all.push(round.metrics.clone());
+                    crate::jobs::note_here(&format!("align{}", all.len()), &round.metrics.summary, &serde_json::to_value(round.metrics).unwrap_or_default());
+                    let _ = std::fs::write(Path::new(out_dir).join("align_rounds.json"), serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "rounds": *all })).unwrap_or_default());
+                };
+                let (found_poses, outcome) = tilt_aligned(sources, &cuts, &start, BOX, voxel, de_novo, &opts.align, diameter_a, &sym, oriented_arg, None, None, Some(&watch), progress, live)?;
+                let _ = std::fs::write(
+                    Path::new(out_dir).join("align_rounds.json"),
+                    serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "device": outcome.device, "kept": outcome.kept, "boxChoice": outcome.box_choice, "rounds": outcome.rounds })).unwrap_or_default(),
+                );
+                let kept_round = outcome.rounds.get(outcome.kept).or_else(|| outcome.rounds.last());
+                let low_res_a = kept_round.map(|r| r.low_res_a);
+                let device_name = Some(outcome.device.clone());
+                let box_used = outcome.box_choice.local_box_px.or(Some(outcome.box_choice.global_box_px));
+                let box_choice = Some(outcome.box_choice.clone());
+                let per_tomo = kept_round.map(|r| r.per_tomogram.clone());
+                let aligned = from_tilts(sources, &cuts, &found_poses, 2 * BOX, fine_voxel, diameter_a, &sym, None, false, align_gate, progress)?;
+                Ok((aligned, None, fine_voxel, views, low_res_a, device_name, box_used, box_choice, per_tomo, None))
+            } else {
+                // Multi-seed consensus path (`--seeds N`, default 4).
+                let source_names: Vec<String> = sources
+                    .iter()
+                    .map(|s| Path::new(&s.path).file_stem().and_then(|f| f.to_str()).unwrap_or("tomo").to_string())
+                    .collect();
+                let mut multi = run_multi_seed_tilt_align(
+                    sources,
+                    &source_names,
+                    &cuts,
+                    &start,
+                    BOX,
+                    voxel,
+                    de_novo,
+                    &opts.align,
+                    opts.seeds,
+                    diameter_a,
+                    &sym,
+                    oriented_arg,
+                    2 * BOX,
+                    fine_voxel,
+                    Path::new(out_dir),
+                    true,
+                    progress,
+                    live,
+                )?;
+                // Write consensus_poses.csv with existing pose columns + n_consistent, consensus_seed, in_subset.
+                let ccsv_path = Path::new(out_dir).join("consensus_poses.csv");
+                let mut ccsv = String::from("tomogram,x,y,z,rot,tilt,psi,score,half,blob,strength,darkest,n_consistent,consensus_seed,in_subset\n");
+                for ((c, p), pc) in cuts.iter().zip(&multi.consensus_poses).zip(&multi.per_particle) {
+                    let Pose { r, t, score } = *p;
+                    let [rot, tilt, psi] = angles(&r);
+                    let k = c.bin as f64;
+                    ccsv += &format!(
+                        "{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.4},{},{:.2},{:.4},{:.2},{},{},{}\n",
+                        sources[c.source].path,
+                        c.at[0] + t[0] * k,
+                        c.at[1] + t[1] * k,
+                        c.at[2] + t[2] * k,
+                        rot,
+                        tilt,
+                        psi,
+                        score,
+                        (c.half & 1) as usize + 1,
+                        c.score,
+                        c.strength,
+                        c.darkest,
+                        pc.n_consistent,
+                        pc.consensus_seed,
+                        pc.in_subset
+                    );
+                }
+                std::fs::write(&ccsv_path, ccsv)?;
+                multi.summary.consensus_poses_csv = Some(ccsv_path.to_string_lossy().into_owned());
+                write_consensus_outputs(Path::new(out_dir), &opts.align, &multi.summary, &multi.seed_rounds)?;
+                let first_seed = multi.summary.per_seed.first();
+                let device_name = first_seed.map(|s| s.device.clone());
+                let box_choice = first_seed.map(|s| s.box_choice.clone());
+                let box_used = box_choice.as_ref().and_then(|b| b.local_box_px.or(Some(b.global_box_px)));
+                let low_res_a = multi.seed_rounds.first().and_then(|rs| rs.last()).map(|r| r.low_res_a);
+                let per_tomo = first_seed.map(|s| s.per_tomogram.clone());
+                Ok((
+                    multi.primary_aligned,
+                    Some(multi.primary_cuts),
+                    fine_voxel,
+                    views,
+                    low_res_a,
+                    device_name,
+                    box_used,
+                    box_choice,
+                    per_tomo,
+                    Some(multi.summary),
+                ))
+            }
         })();
         match made {
-            Ok((out, fine_voxel, views, low_res_a, device_name, box_used, per_tomo)) => {
+            Ok((out, primary_cuts, fine_voxel, views, low_res_a, device_name, box_used, box_choice, per_tomo, cons)) => {
+                if let Some(sub_cuts) = primary_cuts {
+                    cuts = sub_cuts;
+                }
                 tilted = Some(out);
                 voxel = fine_voxel;
                 align_views_used = views;
                 align_low_res_used = low_res_a;
                 align_device_used = device_name;
                 align_box_used = box_used;
+                align_box_choice_used = box_choice;
                 align_per_tomo_used = per_tomo;
+                consensus_used = cons;
             }
             Err(e) => {
                 check_cancel()?;
@@ -3823,7 +3931,9 @@ pub fn run_places(
         align_low_res_a: None,
         align_device: None,
         align_box: None,
+        align_box_choice: None,
         align_per_tomogram: None,
+        consensus: None,
         truncations: vec![],
         pattern: None,
         map: None,
@@ -3837,7 +3947,9 @@ pub fn run_places(
     report.align_low_res_a = align_low_res_used;
     report.align_device = align_device_used;
     report.align_box = align_box_used;
+    report.align_box_choice = align_box_choice_used;
     report.align_per_tomogram = align_per_tomo_used;
+    report.consensus = consensus_used;
     report.truncations = truncations;
     // The same particles, where they now are, from the tilt images.
     let mut spare: Option<super::refine::Aligned> = None;
@@ -4090,7 +4202,8 @@ pub(super) fn tilt_aligned(
     let d: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(file).with_context(|| format!("cannot read {file}"))?)?;
     let Some(px) = d.optics.pixel_a else { bail!("the pixel size is not known") };
     let pixel = px * nearest_bin(px, TILT_WIDE * diameter_a / b as f64) as f64;
-    let local_b = settings.box_px;
+    let offer_local_64 = !matches!(settings.box_px, super::tilt_align::AlignBox::Px32);
+    let local_b = if offer_local_64 { 64 } else { b };
     let local_pixel = px * nearest_bin(px, TILT_WIDE * diameter_a / local_b as f64) as f64;
     let source_of: Vec<usize> = cuts.iter().map(|c| c.source).collect();
     let gate = ViewGate::from_settings(settings);
@@ -4101,7 +4214,7 @@ pub(super) fn tilt_aligned(
         sources: sources.len(),
         source_of: &source_of,
         open: &open,
-        local: (local_b != b).then_some((local_b, &open_local as &(dyn Fn(usize) -> Result<super::tilt::Series> + Sync))),
+        local: (offer_local_64 && local_b != b).then_some((local_b, &open_local as &(dyn Fn(usize) -> Result<super::tilt::Series> + Sync))),
     };
     // The orientations the places came with (a template found them) are
     // where the search starts looking, beside all the others.
@@ -4122,6 +4235,365 @@ pub(super) fn tilt_aligned(
     let out = align(&input, &mut particles, &seed, sym, &params, progress, live)?;
     let poses = particles.iter().zip(cuts).zip(&out.scores).map(|((p, c), s)| Pose { r: p.r, t: std::array::from_fn(|k| (p.at[k] - c.at[k]) / c.bin as f64), score: *s }).collect();
     Ok((poses, out))
+}
+
+fn clone_cut_meta(c: &Cut) -> Cut {
+    Cut {
+        source: c.source,
+        at: c.at,
+        bin: c.bin,
+        score: c.score,
+        strength: c.strength,
+        darkest: c.darkest,
+        half: c.half,
+        cube: vec![],
+    }
+}
+
+pub(super) struct MultiSeedOutcome {
+    pub(super) primary_cuts: Vec<Cut>,
+    pub(super) primary_aligned: super::refine::Aligned,
+    pub(super) consensus_poses: Vec<Pose>,
+    pub(super) per_particle: Vec<super::consensus::ParticleConsensus>,
+    pub(super) seed_poses: Vec<super::consensus::SeedPoses>,
+    pub(super) seed_rounds: Vec<Vec<super::tilt_align::Metrics>>,
+    pub(super) summary: super::consensus::ConsensusSummary,
+}
+
+pub(super) fn write_consensus_outputs(
+    out_dir: &Path,
+    settings: &super::tilt_align::Settings,
+    summary: &super::consensus::ConsensusSummary,
+    seed_rounds: &[Vec<super::tilt_align::Metrics>],
+) -> Result<()> {
+    std::fs::create_dir_all(out_dir)?;
+    std::fs::write(out_dir.join("consensus_summary.json"), serde_json::to_vec_pretty(summary)?)?;
+    let rounds_doc = serde_json::json!({
+        "settings": settings,
+        "seeds": summary.n_seeds,
+        "per_seed": summary.per_seed,
+        "boxChoices": summary.box_choices,
+        "seedScreening": summary.seed_screening,
+        "agreementDistribution": summary.agreement_distribution,
+        "countsPerTomogram": summary.counts_per_tomogram,
+        "subsetMap": summary.subset_map,
+        "fullMap": summary.full_map,
+        "consensusPosesCsv": summary.consensus_poses_csv,
+        "rounds": seed_rounds.first().cloned().unwrap_or_default(),
+        "perSeedRounds": seed_rounds,
+    });
+    std::fs::write(out_dir.join("align_rounds.json"), serde_json::to_vec_pretty(&rounds_doc)?)?;
+    Ok(())
+}
+
+/// Runs `n_seeds` (`>= 2`) independent tilt-image alignments sequentially (VRAM <= 12 GiB),
+/// differing only in `--align-seed` (`settings.seed .. settings.seed + n_seeds`), evaluates
+/// each seed's 64³ half-map FSC (0.143 & 0.5) and internal screening signals, computes
+/// `< 20°` maximal-clique consensus poses and the `>= ceil(3N/4)` consistent subset,
+/// and reconstructs both the full-set consensus average and consistent-subset average
+/// via `from_tilts` while strictly preserving and asserting identical half-set labels.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_multi_seed_tilt_align(
+    sources: &[Source],
+    source_names: &[String],
+    cuts: &[Cut],
+    start: &[f32],
+    start_n: usize,
+    start_voxel: f64,
+    de_novo: bool,
+    settings: &super::tilt_align::Settings,
+    n_seeds: usize,
+    diameter_a: f64,
+    sym: &[Mat],
+    oriented: Option<&[Pose]>,
+    avg_n: usize,
+    avg_voxel: f64,
+    out_dir: &Path,
+    report_job_notes: bool,
+    progress: Progress,
+    live: Live,
+) -> Result<MultiSeedOutcome> {
+    use super::consensus::{
+        compute_consensus, inter_half_offset, screen_seeds, ConsensusSummary, MapMetrics, SeedGuards, SeedPoses, SeedRecord, CONSENSUS_ANGLE_DEG, CONSENSUS_FRACTION,
+    };
+    if n_seeds < 2 {
+        bail!("run_multi_seed_tilt_align requires n_seeds >= 2 (got {n_seeds})");
+    }
+    std::fs::create_dir_all(out_dir)?;
+    let align_gate = ViewGate::from_settings(settings);
+    let base_halves: Vec<u8> = cuts.iter().map(|c| c.half & 1).collect();
+    let source_of: Vec<usize> = cuts.iter().map(|c| c.source).collect();
+    let h0_all = base_halves.iter().filter(|&&h| h == 0).count();
+    let h1_all = base_halves.len() - h0_all;
+    if h0_all < 2 || h1_all < 2 {
+        bail!("too few particles in a half set ({h0_all} vs {h1_all}) for multi-seed alignment");
+    }
+
+    let mut per_seed: Vec<SeedRecord> = Vec::with_capacity(n_seeds);
+    let mut seed_poses: Vec<SeedPoses> = Vec::with_capacity(n_seeds);
+    let mut seed_rounds: Vec<Vec<super::tilt_align::Metrics>> = Vec::with_capacity(n_seeds);
+
+    for k in 0..n_seeds {
+        check_cancel()?;
+        let seed = settings.seed + k as u64;
+        let mut s_set = settings.clone();
+        s_set.seed = seed;
+        eprintln!("sta: multi-seed consensus: starting seed {seed} ({}/{n_seeds}, box policy {})", k + 1, s_set.box_px);
+        let t_seed = Instant::now();
+        let rounds_acc = std::sync::Mutex::new(Vec::<super::tilt_align::Metrics>::new());
+        let seed_rounds_path = out_dir.join(format!("align_rounds_seed{seed}.json"));
+        let watch = |round: &super::tilt_align::Round| {
+            let mut all = rounds_acc.lock().unwrap();
+            all.push(round.metrics.clone());
+            if report_job_notes {
+                crate::jobs::note_here(&format!("seed{seed}_align{}", all.len()), &round.metrics.summary, &serde_json::to_value(round.metrics).unwrap_or_default());
+            }
+            let _ = std::fs::write(&seed_rounds_path, serde_json::to_vec_pretty(&serde_json::json!({ "seed": seed, "settings": s_set, "rounds": *all })).unwrap_or_default());
+        };
+        let seed_progress = |stage: &str, a: usize, b: usize| {
+            progress(&format!("seed {}/{n_seeds} · {stage}", k + 1), a, b);
+        };
+        let (poses, outcome) = tilt_aligned(sources, cuts, start, start_n, start_voxel, de_novo, &s_set, diameter_a, sym, oriented, None, None, Some(&watch), &seed_progress, live)?;
+        let align_seconds = t_seed.elapsed().as_secs_f64();
+        let _ = std::fs::write(
+            &seed_rounds_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "seed": seed,
+                "settings": s_set,
+                "device": outcome.device,
+                "kept": outcome.kept,
+                "boxChoice": outcome.box_choice,
+                "rounds": outcome.rounds
+            }))
+            .unwrap_or_default(),
+        );
+        // Assert strict half-split invariance across seeds.
+        assert!(
+            cuts.iter().enumerate().all(|(i, c)| (c.half & 1) == base_halves[i]),
+            "half-set labels changed during seed {seed}"
+        );
+
+        let t_avg = Instant::now();
+        let seed_avg = from_tilts(sources, cuts, &poses, avg_n, avg_voxel, diameter_a, sym, None, false, align_gate, &seed_progress)?;
+        let avg_seconds = t_avg.elapsed().as_secs_f64();
+        let wall_seconds = t_seed.elapsed().as_secs_f64();
+        let s64 = resolution(&seed_avg.fsc);
+        let fsc64_0143_a = if s64.limit > 0.0 { avg_n as f64 * avg_voxel / s64.limit } else { 0.0 };
+        let fsc64_05_a = crate::spa::post::resolution(&seed_avg.fsc, avg_n, avg_voxel, 0.5);
+        let (ih_rot, ih_shift) = inter_half_offset(&seed_avg.halves[0], &seed_avg.halves[1], avg_n, avg_voxel, diameter_a, &seed_avg.fsc);
+
+        let kept_round = outcome.rounds.get(outcome.kept).or_else(|| outcome.rounds.last());
+        let total_warnings: usize = outcome.rounds.iter().map(|r| r.warnings.len()).sum();
+        let guards = match kept_round {
+            Some(rk) => SeedGuards {
+                scatter: rk.scatter,
+                lambda_max: rk.lambda_max,
+                orientation_lambda_max: rk.orientation_lambda_max,
+                lopsided_px: rk.lopsided_px,
+                warnings: rk.warnings.clone(),
+                total_warnings,
+            },
+            None => SeedGuards {
+                scatter: 0.0,
+                lambda_max: 0.0,
+                orientation_lambda_max: [0.0; 3],
+                lopsided_px: 0.0,
+                warnings: vec![],
+                total_warnings,
+            },
+        };
+        let kept_gain = kept_round.map_or(0.0, |r| r.held_out_gain);
+        let kept_fit = kept_round.map_or(0.0, |r| r.held_out_fit);
+        let fsc_internal = kept_round.map_or(0.0, |r| r.resolution_a);
+        let per_tomo = kept_round.map_or_else(Vec::new, |r| r.per_tomogram.clone());
+        eprintln!(
+            "sta: seed {seed} ({}/{n_seeds}) done in {:.1}s (align {:.1}s, avg {:.1}s): kept R{}/{}, gain {:.3} (c/n {:.3}), {avg_n}^3 FSC 0.143={fsc64_0143_a:.2} Å (sh {:.2}, dip={}) / 0.5={fsc64_05_a:.2} Å, H1-H2={ih_rot:.2}°/{ih_shift:.2} Å, box={:?}, warns={total_warnings}",
+            k + 1,
+            wall_seconds,
+            align_seconds,
+            avg_seconds,
+            outcome.kept + 1,
+            outcome.rounds.len(),
+            kept_gain,
+            kept_fit,
+            s64.limit,
+            s64.dip,
+            outcome.box_choice.local_box_px.unwrap_or(outcome.box_choice.global_box_px)
+        );
+
+        per_seed.push(SeedRecord {
+            seed,
+            kept_round: outcome.kept + 1,
+            total_rounds: outcome.rounds.len(),
+            kept_held_out_gain: kept_gain,
+            kept_held_out_fit: kept_fit,
+            fsc_internal_0143_a: fsc_internal,
+            fsc64_0143_a,
+            fsc64_0143_shell: s64.limit,
+            fsc64_05_a,
+            fsc64_dip: s64.dip,
+            fsc64: seed_avg.fsc.clone(),
+            inter_half_rot_deg: Some(ih_rot),
+            inter_half_shift_a: Some(ih_shift),
+            guards,
+            per_tomogram: per_tomo,
+            device: outcome.device,
+            box_choice: outcome.box_choice,
+            align_seconds,
+            avg_seconds,
+            wall_seconds,
+            mean_pairwise_lt20_pct: 0.0,
+            agreement_with_others_consensus_pct: None,
+            screening_flags: vec![],
+            excluded: false,
+        });
+        seed_rounds.push(outcome.rounds);
+        seed_poses.push(SeedPoses {
+            seed,
+            poses,
+            aligned: outcome.aligned,
+            halves: base_halves.clone(),
+            source_of: source_of.clone(),
+        });
+    }
+
+    // Pure CPU pose-consistency consensus & report-only screening.
+    let analysis = compute_consensus(&seed_poses, source_names)?;
+    let seed_screening = screen_seeds(&mut per_seed, &analysis.seed_agreement);
+    eprintln!(
+        "sta: multi-seed consensus ({n_seeds} seeds, >= {}/{} clique <{CONSENSUS_ANGLE_DEG:.0}°): {}/{} aligned ({:.1}%, h0={}, h1={}; {} unaligned edge picks excluded); pairwise <20° {:.2}% +/- {:.2} pp",
+        analysis.min_clique,
+        n_seeds,
+        analysis.subset_particles,
+        analysis.aligned_particles,
+        analysis.subset_pct,
+        analysis.h0_subset,
+        analysis.h1_subset,
+        analysis.unaligned_particles,
+        analysis.pairwise_aligned.lt20_mean_pct,
+        analysis.pairwise_aligned.lt20_sd_pct
+    );
+
+    let shape = [avg_n, avg_n, avg_n];
+    let write_avg_set = |prefix: &str, aligned: &super::refine::Aligned, n_parts: usize, h0: usize, h1: usize| -> Result<MapMetrics> {
+        let f_avg = out_dir.join(format!("{prefix}_avg.mrc")).to_string_lossy().into_owned();
+        let f_h1 = out_dir.join(format!("{prefix}_h1.mrc")).to_string_lossy().into_owned();
+        let f_h2 = out_dir.join(format!("{prefix}_h2.mrc")).to_string_lossy().into_owned();
+        output::write_mrc(&f_avg, &aligned.map, shape, avg_voxel, false)?;
+        output::write_mrc(&f_h1, &aligned.halves[0], shape, avg_voxel, false)?;
+        output::write_mrc(&f_h2, &aligned.halves[1], shape, avg_voxel, false)?;
+        let s = resolution(&aligned.fsc);
+        let res_0143 = if s.limit > 0.0 { avg_n as f64 * avg_voxel / s.limit } else { 0.0 };
+        let res_05 = crate::spa::post::resolution(&aligned.fsc, avg_n, avg_voxel, 0.5);
+        Ok(MapMetrics {
+            particles: n_parts,
+            h0,
+            h1,
+            voxel_a: avg_voxel,
+            box_px: avg_n,
+            fsc_0143_a: res_0143,
+            fsc_0143_shell: s.limit,
+            fsc_05_a: res_05,
+            dip: s.dip,
+            fsc: aligned.fsc.clone(),
+            map_path: Some(f_avg),
+            halves_paths: Some([f_h1, f_h2]),
+        })
+    };
+
+    // 1. Full-set average from consensus poses (all aligned particles; strict inherited halves).
+    let mut full_cuts = Vec::with_capacity(analysis.aligned_particles);
+    let mut full_poses = Vec::with_capacity(analysis.aligned_particles);
+    let (mut h0_full, mut h1_full) = (0usize, 0usize);
+    for i in 0..cuts.len() {
+        if analysis.per_particle[i].aligned {
+            assert_eq!(cuts[i].half & 1, base_halves[i]);
+            if base_halves[i] == 0 {
+                h0_full += 1;
+            } else {
+                h1_full += 1;
+            }
+            full_cuts.push(clone_cut_meta(&cuts[i]));
+            full_poses.push(analysis.consensus_poses[i]);
+        }
+    }
+    let full_aligned = from_tilts(sources, &full_cuts, &full_poses, avg_n, avg_voxel, diameter_a, sym, None, false, align_gate, progress)?;
+    let full_map = write_avg_set("consensus_full", &full_aligned, full_cuts.len(), h0_full, h1_full)?;
+    eprintln!(
+        "sta: consensus full-set ({} aligned, h0={h0_full}, h1={h1_full}): {avg_n}^3 FSC 0.143={:.2} Å (sh {:.2}, dip={}) / 0.5={:.2} Å",
+        full_map.particles, full_map.fsc_0143_a, full_map.fsc_0143_shell, full_map.dip, full_map.fsc_05_a
+    );
+
+    // 2. Consistent-subset average (>= ceil(3N/4)-of-N consistent aligned particles; strict inherited halves).
+    let mut subset_cuts = Vec::with_capacity(analysis.subset_particles);
+    let mut subset_poses = Vec::with_capacity(analysis.subset_particles);
+    let (mut h0_sub, mut h1_sub) = (0usize, 0usize);
+    for i in 0..cuts.len() {
+        if analysis.per_particle[i].in_subset {
+            assert_eq!(cuts[i].half & 1, base_halves[i]);
+            if base_halves[i] == 0 {
+                h0_sub += 1;
+            } else {
+                h1_sub += 1;
+            }
+            subset_cuts.push(clone_cut_meta(&cuts[i]));
+            subset_poses.push(analysis.consensus_poses[i]);
+        }
+    }
+    let (primary_cuts, primary_aligned, subset_map, subset_fallback) = if subset_cuts.len() >= 4 && h0_sub >= 2 && h1_sub >= 2 {
+        let sub_aligned = from_tilts(sources, &subset_cuts, &subset_poses, avg_n, avg_voxel, diameter_a, sym, None, false, align_gate, progress)?;
+        let sub_map = write_avg_set("consensus_subset", &sub_aligned, subset_cuts.len(), h0_sub, h1_sub)?;
+        eprintln!(
+            "sta: consensus subset ({} >= {}/{n_seeds}, h0={h0_sub}, h1={h1_sub}): {avg_n}^3 FSC 0.143={:.2} Å (sh {:.2}, dip={}) / 0.5={:.2} Å",
+            sub_map.particles, analysis.min_clique, sub_map.fsc_0143_a, sub_map.fsc_0143_shell, sub_map.dip, sub_map.fsc_05_a
+        );
+        (subset_cuts, sub_aligned, Some(sub_map), false)
+    } else {
+        eprintln!(
+            "sta: warning: consistent subset has only {} particles (h0={h0_sub}, h1={h1_sub}); falling back to full-set consensus average",
+            subset_cuts.len()
+        );
+        (full_cuts, full_aligned, None, true)
+    };
+
+    let box_choices: Vec<super::tilt_align::BoxChoice> = per_seed.iter().map(|s| s.box_choice.clone()).collect();
+    let summary = ConsensusSummary {
+        n_seeds,
+        angle_threshold_deg: CONSENSUS_ANGLE_DEG,
+        min_clique_size: analysis.min_clique,
+        threshold_fraction: CONSENSUS_FRACTION,
+        total_particles: analysis.total_particles,
+        aligned_particles: analysis.aligned_particles,
+        unaligned_particles: analysis.unaligned_particles,
+        subset_particles: analysis.subset_particles,
+        subset_pct: analysis.subset_pct,
+        h0_subset: analysis.h0_subset,
+        h1_subset: analysis.h1_subset,
+        seed_picks: analysis.seed_picks,
+        intra_cluster_median_deg: analysis.intra_cluster_median_deg,
+        intra_cluster_mean_deg: analysis.intra_cluster_mean_deg,
+        agreement_distribution: analysis.agreement_distribution,
+        pairwise_aligned: analysis.pairwise_aligned,
+        pairwise_all: analysis.pairwise_all,
+        counts_per_tomogram: analysis.counts_per_tomogram,
+        per_seed,
+        seed_screening,
+        box_choices,
+        subset_map,
+        full_map: Some(full_map),
+        subset_fallback,
+        consensus_poses_csv: None,
+    };
+
+    Ok(MultiSeedOutcome {
+        primary_cuts,
+        primary_aligned,
+        consensus_poses: analysis.consensus_poses,
+        per_particle: analysis.per_particle,
+        seed_poses,
+        seed_rounds,
+        summary,
+    })
 }
 
 /// Test-only helper: start directly in the local stages (`settings.box_px`: 32 or 64)
@@ -4148,7 +4620,10 @@ pub(super) fn tilt_aligned_local_only(
 ) -> Result<(Vec<Pose>, super::tilt_align::Outcome)> {
     use super::tilt::Particle;
     use super::tilt_align::{align, Input, LocalStart, Params};
-    let b = settings.box_px;
+    let b = match settings.box_px {
+        super::tilt_align::AlignBox::Px32 => 32,
+        super::tilt_align::AlignBox::Px64 | super::tilt_align::AlignBox::Auto => 64,
+    };
     let Some(file) = sources.iter().find_map(|s| s.series.as_ref()) else { bail!("no tilt series") };
     let d: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(file).with_context(|| format!("cannot read {file}"))?)?;
     let Some(px) = d.optics.pixel_a else { bail!("the pixel size is not known") };

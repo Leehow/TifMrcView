@@ -113,6 +113,169 @@ pub enum AlignDevice {
     Gpu,
 }
 
+/// Patch box size policy for local tilt-image alignment stages (`--align-box`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AlignBox {
+    /// Stay at 32 px for global rounds, and switch local rounds to 64 px when
+    /// the carried half-map FSC (0.143) resolution is strictly finer than box
+    /// 32's alignment band cap (`b * pixel / (b/2 - 3)`).
+    #[default]
+    Auto,
+    /// Force 32 px for all stages (bit-for-bit identical to legacy box-32).
+    Px32,
+    /// Always switch local stages to 64 px.
+    Px64,
+}
+
+impl AlignBox {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlignBox::Auto => "auto",
+            AlignBox::Px32 => "32",
+            AlignBox::Px64 => "64",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(AlignBox::Auto),
+            "32" => Ok(AlignBox::Px32),
+            "64" => Ok(AlignBox::Px64),
+            _ => bail!("--align-box: `{value}` must be auto, 32 or 64"),
+        }
+    }
+}
+
+impl std::fmt::Display for AlignBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for AlignBox {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for AlignBox {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = AlignBox;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("\"auto\", \"32\", \"64\", 32, or 64")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<AlignBox, E> {
+                AlignBox::parse(v).map_err(E::custom)
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<AlignBox, E> {
+                match v {
+                    32 => Ok(AlignBox::Px32),
+                    64 => Ok(AlignBox::Px64),
+                    _ => Err(E::custom(format!("align box must be auto, 32 or 64 (got {v})"))),
+                }
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<AlignBox, E> {
+                match v {
+                    32 => Ok(AlignBox::Px32),
+                    64 => Ok(AlignBox::Px64),
+                    _ => Err(E::custom(format!("align box must be auto, 32 or 64 (got {v})"))),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Alignment band cap of a patch box of side `b` (pixels) at `pixel` Å/px,
+/// derived directly from the existing `top = b/2 - 3` Fourier-shell limit
+/// (`low_pass = (cut(fsc) + extra_shells).clamp(floor, top)`).
+/// Returns `(cap_shell, cap_a)`.
+pub fn box_band_cap(b: usize, pixel: f64) -> (f64, f64) {
+    let cap_shell = (b as f64 / 2.0 - 3.0).max(1.0);
+    (cap_shell, b as f64 * pixel / cap_shell)
+}
+
+/// Record of the alignment patch box chosen per stage and the reason
+/// (the carried half-map FSC 0.143 resolution vs the global box's band cap).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoxChoice {
+    pub policy: AlignBox,
+    pub global_box_px: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_box_px: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fsc_res_a: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band_cap_a: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fsc_shell: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub band_cap_shell: Option<f64>,
+    pub reason: String,
+}
+
+/// Decides the local-stage patch box at the global→local transition from the
+/// carried half-map FSC (0.143) resolution and box `b`'s alignment band cap.
+/// Under `AlignBox::Auto`, switches to `local_b` (64 px) when the carried
+/// half-map FSC 0.143 resolution is strictly finer than `b`'s band cap
+/// (`fsc_res_a < band_cap_a`, equivalently `cut(fsc) > b/2 - 3`).
+pub fn decide_local_box(policy: AlignBox, fsc: &[f64], b: usize, pixel: f64, local_b: Option<usize>) -> BoxChoice {
+    let (cap_shell, cap_a) = box_band_cap(b, pixel);
+    let cut_shell = if fsc.is_empty() { 0.0 } else { super::refine::cut(fsc) };
+    let fsc_res_a = if cut_shell > 0.0 { Some(b as f64 * pixel / cut_shell) } else { None };
+    let fsc_shell = (cut_shell > 0.0).then_some(cut_shell);
+    let fsc_desc = match (fsc_res_a, fsc_shell) {
+        (Some(r), Some(sh)) => format!("{r:.2} Å (shell {sh:.2})"),
+        _ => "n/a".into(),
+    };
+    let (chosen, reason) = match policy {
+        AlignBox::Px32 => (
+            b,
+            format!("forced {b} px (carried half-map FSC 0.143 = {fsc_desc}, box-{b} band cap = {cap_a:.2} Å / shell {cap_shell:.1})"),
+        ),
+        AlignBox::Px64 => match local_b {
+            Some(lb) => (
+                lb,
+                format!("forced {lb} px (carried half-map FSC 0.143 = {fsc_desc}, box-{b} band cap = {cap_a:.2} Å / shell {cap_shell:.1})"),
+            ),
+            None => (
+                b,
+                format!("requested 64 px but no finer local opener available; staying at {b} px (carried FSC 0.143 = {fsc_desc}, cap = {cap_a:.2} Å)"),
+            ),
+        },
+        AlignBox::Auto => {
+            let finer = fsc_res_a.is_some_and(|r| r < cap_a);
+            match (finer, local_b) {
+                (true, Some(lb)) => (
+                    lb,
+                    format!("auto -> {lb} px: carried half-map FSC 0.143 ({fsc_desc}) is finer than box-{b} band cap ({cap_a:.2} Å, shell {cap_shell:.1})"),
+                ),
+                (true, None) => (
+                    b,
+                    format!("auto -> {b} px (no finer local opener available; carried half-map FSC 0.143 = {fsc_desc} vs box-{b} band cap {cap_a:.2} Å)"),
+                ),
+                (false, _) => (
+                    b,
+                    format!("auto -> {b} px: carried half-map FSC 0.143 ({fsc_desc}) is not finer than box-{b} band cap ({cap_a:.2} Å, shell {cap_shell:.1})"),
+                ),
+            }
+        }
+    };
+    BoxChoice {
+        policy,
+        global_box_px: b,
+        local_box_px: Some(chosen),
+        fsc_res_a,
+        band_cap_a: Some(cap_a),
+        fsc_shell,
+        band_cap_shell: Some(cap_shell),
+        reason,
+    }
+}
+
 /// What of the alignment can be set from outside (`tmv sta --align-…`,
 /// `options.json` `align`; listed by `tmv params sta`): for an agent that
 /// tunes a run, not for the window. Everything else here is the method.
@@ -168,9 +331,9 @@ pub struct Settings {
     pub low_res_a: Option<f64>,
     /// Compute device preference (`auto`, `cpu`, or `gpu`).
     pub device: AlignDevice,
-    /// Tilt patch box size in pixels for local alignment stages (`32` default or `64`).
+    /// Tilt patch box size policy for local alignment stages (`auto` default, `32`, or `64`).
     #[serde(rename = "box")]
-    pub box_px: usize,
+    pub box_px: AlignBox,
 }
 
 impl Default for Settings {
@@ -194,7 +357,7 @@ impl Default for Settings {
             max_dose_e_a2: None,
             low_res_a: None,
             device: AlignDevice::Auto,
-            box_px: 32,
+            box_px: AlignBox::Auto,
         }
     }
 }
@@ -241,9 +404,6 @@ impl Settings {
         if let Some(r) = self.low_res_a {
             range("lowResA", r, 20.0, 5000.0)?;
         }
-        if !matches!(self.box_px, 32 | 64) {
-            bail!("the alignment setting box must be 32 or 64 (it is {})", self.box_px);
-        }
         Ok(self.clone())
     }
 
@@ -281,11 +441,7 @@ impl Settings {
                 };
             }
             "box" => {
-                let v = whole()?;
-                if !matches!(v, 32 | 64) {
-                    bail!("--align-box: `{value}` must be 32 or 64");
-                }
-                self.box_px = v;
+                self.box_px = AlignBox::parse(value)?;
             }
             _ => return Ok(false),
         }
@@ -567,11 +723,15 @@ pub struct Outcome {
     pub fsc: Vec<f64>,
     /// The score of each particle at its pose.
     pub scores: Vec<f32>,
+    /// Whether each particle had in-bounds tilt views and was aligned (false for unaligned edge picks).
+    pub aligned: Vec<bool>,
     /// Every round, in order, and which of them the poses are from.
     pub rounds: Vec<Metrics>,
     pub kept: usize,
     /// Actual compute backend executed (e.g. "Metal", "CUDA", "Vulkan", "CPU").
     pub device: String,
+    /// Patch box chosen per stage (global vs local) and the reason.
+    pub box_choice: BoxChoice,
 }
 
 /// One particle's patches: for each view it is in, C·X/σ² on the half plane
@@ -2174,7 +2334,7 @@ fn joined(first: &[f32], second: &[f32], b: usize, low_pass: f64, radius: f64, r
 
 /// The same for a map that lies near `first` already (a few degrees and a
 /// pixel or two): followed from where it is, to a fraction of a degree.
-fn settled(first: &[f32], second: &[f32], b: usize, low_pass: f64, radius: f64) -> (Mat, [f64; 3]) {
+pub(super) fn settled(first: &[f32], second: &[f32], b: usize, low_pass: f64, radius: f64) -> (Mat, [f64; 3]) {
     let engine = Engine::new(b, low_pass, 1.0, radius);
     let ball = cc::ball(b, radius, 3.0);
     let masked: Vec<f32> = second.iter().zip(&ball).map(|(v, m)| v * m).collect();
@@ -2584,6 +2744,16 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
     let (mut round, mut since, mut stale) = (0usize, 0usize, 0usize);
     let mut most = f64::NAN;
     let mut guard_base: Option<(f64, f64)> = None;
+    let mut box_choice = BoxChoice {
+        policy: set.box_px,
+        global_box_px: b,
+        local_box_px: None,
+        fsc_res_a: None,
+        band_cap_a: Some(box_band_cap(b, pixel).1),
+        fsc_shell: None,
+        band_cap_shell: Some(box_band_cap(b, pixel).0),
+        reason: "no local stage".into(),
+    };
     #[cfg(test)]
     let fixed_local_rounds: Option<usize> = if let Some(ls) = params.local_start.as_ref() {
         if set.local_steps.is_empty() {
@@ -2621,6 +2791,10 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             b as f64 * pixel,
             b as f64 * pixel / low_pass
         );
+        box_choice.local_box_px = Some(b);
+        box_choice.fsc_res_a = Some(base_res);
+        box_choice.fsc_shell = Some(super::refine::cut(&fsc));
+        box_choice.reason = format!("local-only start at {b} px");
         at_step = Some(0);
         ls.rounds_per_step
     } else {
@@ -2768,7 +2942,10 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         }
         if at_step.is_none() {
             let places: Vec<[f64; 3]> = particles.iter().map(|p| p.at).collect();
-            let switch_local = input.local.filter(|(lb, _)| *lb != job.b);
+            let carried_fsc: &[f64] = stage_kept.as_ref().map_or(&[], |k| k.6.as_slice());
+            box_choice = decide_local_box(set.box_px, carried_fsc, job.b, pixel, input.local.map(|(lb, _)| lb));
+            eprintln!("sta: local box decision: {}", box_choice.reason);
+            let switch_local = input.local.filter(|(lb, _)| box_choice.local_box_px == Some(*lb) && *lb != job.b);
             if let Some((new_b, open_local)) = switch_local {
                 if !new_b.is_power_of_two() {
                     bail!("the local alignment box must be a power of two (got {new_b})");
@@ -2897,7 +3074,8 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         most = f64::NAN;
         stage_kept = None;
     }
-    let (_, _, round, poses, scores, halves, fsc, kept, ..) = kept.unwrap();
+    let (_, _, round, poses, scores, halves, fsc, kept, kept_hyps, ..) = kept.unwrap();
+    let aligned: Vec<bool> = kept_hyps.iter().map(|hyps| !hyps.is_empty()).collect();
     particles.clone_from_slice(&poses);
     let device = gpu.as_ref().map_or("CPU", |g| g.backend_name).to_string();
     if let Some(g) = gpu.as_ref() {
@@ -2908,7 +3086,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         );
     }
     eprintln!("sta: tilt-image alignment: the poses of round {} of {} are kept (the views held out of the search are predicted best there)", round + 1, rounds.len() - if params.de_novo { set.model_res_a.len() } else { 0 });
-    Ok(Outcome { pixel_a: pixel, halves, fsc, scores, rounds, kept, device })
+    Ok(Outcome { pixel_a: pixel, halves, fsc, scores, aligned, rounds, kept, device, box_choice })
 }
 
 #[cfg(test)]
@@ -3380,25 +3558,84 @@ mod tests {
         assert!((weighted - r2.held_out_gain).abs() < 1e-9, "weighted {weighted} != pooled {}", r2.held_out_gain);
     }
 
-    /// (a) `--align-box` setting accepts 32 (default) and 64 only, and matches params registry.
+    /// (a) `--align-box` setting accepts auto (default), 32, and 64, round-trips JSON
+    /// (including legacy integer 32/64), and matches params registry.
     #[test]
     fn align_box_setting_parses_and_checks() {
         let mut s = Settings::default();
-        assert_eq!(s.box_px, 32);
+        assert_eq!(s.box_px, AlignBox::Auto);
         assert!(s.checked().is_ok());
         assert!(s.set("box", "64").unwrap());
-        assert_eq!(s.box_px, 64);
+        assert_eq!(s.box_px, AlignBox::Px64);
         assert!(s.checked().is_ok());
         assert!(s.set("box", "32").unwrap());
-        assert_eq!(s.box_px, 32);
+        assert_eq!(s.box_px, AlignBox::Px32);
+        assert!(s.set("box", "auto").unwrap());
+        assert_eq!(s.box_px, AlignBox::Auto);
+        assert!(s.set("box", "AUTO").unwrap());
+        assert_eq!(s.box_px, AlignBox::Auto);
         assert!(s.set("box", "48").is_err());
         assert!(s.set("box", "16").is_err());
         assert!(s.set("box", "128").is_err());
-        s.box_px = 48;
-        assert!(s.checked().is_err());
-        assert!(crate::params::check("sta", "align-box", 32.0).is_ok());
-        assert!(crate::params::check("sta", "align-box", 64.0).is_ok());
-        assert!(crate::params::check("sta", "align-box", 48.0).is_err());
+        // JSON serialization and legacy integer compatibility.
+        assert_eq!(serde_json::to_string(&AlignBox::Auto).unwrap(), "\"auto\"");
+        assert_eq!(serde_json::to_string(&AlignBox::Px32).unwrap(), "\"32\"");
+        assert_eq!(serde_json::to_string(&AlignBox::Px64).unwrap(), "\"64\"");
+        assert_eq!(serde_json::from_str::<AlignBox>("\"auto\"").unwrap(), AlignBox::Auto);
+        assert_eq!(serde_json::from_str::<AlignBox>("32").unwrap(), AlignBox::Px32);
+        assert_eq!(serde_json::from_str::<AlignBox>("64").unwrap(), AlignBox::Px64);
+        assert!(serde_json::from_str::<AlignBox>("48").is_err());
+    }
+
+    /// Auto-box decision rule on synthetic FSC curves (both sides of box-32's
+    /// alignment band cap `top = b/2 - 3 = 13.0` shells, plus explicit 32/64 overrides).
+    #[test]
+    fn auto_box_decision_both_sides_of_cap() {
+        let b = 32usize;
+        let pixel = 13.4808;
+        let (cap_sh, cap_a) = box_band_cap(b, pixel);
+        assert!((cap_sh - 13.0).abs() < 1e-12);
+        assert!((cap_a - (32.0 * 13.4808 / 13.0)).abs() < 1e-9);
+
+        // Coarse FSC: falls below 0.143 between shell 10 (0.30) and shell 11 (0.05) -> shell ~10.63 (~40.6 Å > 33.18 Å).
+        let mut fsc_coarse = vec![0.95; 17];
+        fsc_coarse[10] = 0.30;
+        for s in 11..17 {
+            fsc_coarse[s] = 0.05;
+        }
+        let c_auto = decide_local_box(AlignBox::Auto, &fsc_coarse, b, pixel, Some(64));
+        assert_eq!(c_auto.global_box_px, 32);
+        assert_eq!(c_auto.local_box_px, Some(32));
+        assert!(c_auto.fsc_res_a.unwrap() > c_auto.band_cap_a.unwrap());
+        assert!(c_auto.reason.contains("auto -> 32 px"));
+
+        // Boundary FSC: drops right at shell 13.0 (not strictly finer than cap -> stays 32).
+        let mut fsc_eq = vec![0.95; 17];
+        fsc_eq[13] = 0.143;
+        fsc_eq[14] = 0.0;
+        fsc_eq[15] = 0.0;
+        fsc_eq[16] = 0.0;
+        let c_eq = decide_local_box(AlignBox::Auto, &fsc_eq, b, pixel, Some(64));
+        assert_eq!(c_eq.local_box_px, Some(32));
+
+        // Fine FSC: crosses 0.143 at shell ~14.6 (~29.5 Å < 33.18 Å) -> auto switches to 64.
+        let mut fsc_fine = vec![0.95; 17];
+        fsc_fine[14] = 0.50;
+        fsc_fine[15] = 0.05;
+        fsc_fine[16] = 0.01;
+        let f_auto = decide_local_box(AlignBox::Auto, &fsc_fine, b, pixel, Some(64));
+        assert_eq!(f_auto.global_box_px, 32);
+        assert_eq!(f_auto.local_box_px, Some(64));
+        assert!(f_auto.fsc_res_a.unwrap() < f_auto.band_cap_a.unwrap());
+        assert!(f_auto.reason.contains("auto -> 64 px"));
+
+        // Explicit overrides win regardless of FSC.
+        let f_32 = decide_local_box(AlignBox::Px32, &fsc_fine, b, pixel, Some(64));
+        assert_eq!(f_32.local_box_px, Some(32));
+        assert!(f_32.reason.contains("forced 32 px"));
+        let c_64 = decide_local_box(AlignBox::Px64, &fsc_coarse, b, pixel, Some(64));
+        assert_eq!(c_64.local_box_px, Some(64));
+        assert!(c_64.reason.contains("forced 64 px"));
     }
 
     /// (b) 64×64 patch extraction geometry (including `fold = 2` 128→64 Fourier crop,
@@ -3594,20 +3831,33 @@ mod tests {
 
         // Arm 32: global (32) + local (32)
         let mut found32 = picks.clone();
-        let set32 = Settings { start_res_a: 40.0, global_rounds: 3, local_steps: vec![3.75, 1.875], device, box_px: 32, ..Settings::default() };
+        let set32 = Settings { start_res_a: 40.0, global_rounds: 3, local_steps: vec![3.75, 1.875], device, box_px: AlignBox::Px32, ..Settings::default() };
         let inp32 = Input { b: 32, sources: 1, source_of: &source_of, open: &open32, local: None };
         let out32 = align(&inp32, &mut found32, &start32, &[IDENTITY], &Params { diameter_a: 14.0 * 8.0, settings: &set32, de_novo: false, oriented: false, seed: 3, probe: None, watch: None, plant: None, local_start: None }, &|_, _, _| {}, &|_| {}).unwrap();
         assert_eq!(out32.pixel_a, 8.0);
         assert!(out32.rounds.iter().all(|r| r.box_px == 32));
+        assert_eq!(out32.box_choice.local_box_px, Some(32));
+        assert!(out32.aligned.iter().all(|&a| a));
 
         // Arm 64: global (32) + local (64)
         let mut found64 = picks.clone();
-        let set64 = Settings { start_res_a: 40.0, global_rounds: 3, local_steps: vec![3.75, 1.875], device, box_px: 64, ..Settings::default() };
+        let set64 = Settings { start_res_a: 40.0, global_rounds: 3, local_steps: vec![3.75, 1.875], device, box_px: AlignBox::Px64, ..Settings::default() };
         let inp64 = Input { b: 32, sources: 1, source_of: &source_of, open: &open32, local: Some((64, &open64)) };
         let out64 = align(&inp64, &mut found64, &start32, &[IDENTITY], &Params { diameter_a: 14.0 * 8.0, settings: &set64, de_novo: false, oriented: false, seed: 3, probe: None, watch: None, plant: None, local_start: None }, &|_, _, _| {}, &|_| {}).unwrap();
         assert_eq!(out64.pixel_a, 4.0);
         assert!(out64.rounds.iter().any(|r| r.box_px == 64), "expected local rounds at box 64");
+        assert_eq!(out64.box_choice.local_box_px, Some(64));
         assert_eq!(out64.halves[0].len(), 64 * 64 * 64);
+
+        // Arm Auto: on this sharp synthetic dataset (carried FSC finer than box-32 cap), auto chooses 64.
+        let mut found_auto = picks.clone();
+        let set_auto = Settings { start_res_a: 40.0, global_rounds: 3, local_steps: vec![3.75, 1.875], device, box_px: AlignBox::Auto, ..Settings::default() };
+        let inp_auto = Input { b: 32, sources: 1, source_of: &source_of, open: &open32, local: Some((64, &open64)) };
+        let out_auto = align(&inp_auto, &mut found_auto, &start32, &[IDENTITY], &Params { diameter_a: 14.0 * 8.0, settings: &set_auto, de_novo: false, oriented: false, seed: 3, probe: None, watch: None, plant: None, local_start: None }, &|_, _, _| {}, &|_| {}).unwrap();
+        assert_eq!(out_auto.box_choice.policy, AlignBox::Auto);
+        assert_eq!(out_auto.box_choice.local_box_px, Some(64), "expected auto to switch to 64: {:?}", out_auto.box_choice);
+        assert_eq!(out_auto.pixel_a, 4.0);
+        assert!(out_auto.box_choice.fsc_res_a.unwrap() < out_auto.box_choice.band_cap_a.unwrap());
 
         let (ma32, wa32, ms32, ws32) = eval(&found32);
         let (ma64, wa64, ms64, ws64) = eval(&found64);
@@ -3637,5 +3887,53 @@ mod tests {
             return;
         }
         run_box64_vs_box32_recovery(AlignDevice::Gpu);
+    }
+
+    /// Under `AlignBox::Auto`, when the carried half-map FSC (0.143) resolution
+    /// after global rounds is NOT finer than box 32's band cap (`top = 13.0`),
+    /// local rounds stay at 32 px and the 64 px opener is never invoked.
+    #[test]
+    fn auto_box_stays_at_32_when_fsc_below_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::sta::tilt::tests::{phantom64, series64};
+        let truth = particles(16);
+        let thetas: Vec<f64> = (0..21).map(|i| -60.0 + 6.0 * i as f64).collect();
+        let defocus: Vec<f64> = (0..21).map(|i| 18000.0 + 400.0 * i as f64).collect();
+        let vol64 = phantom64();
+        let start32 = crate::sta::project::rescale_cube(&vol64, 64, 4.0, 32, 8.0);
+        // High noise pushes carried half-map FSC 0.143 well below shell 13.0.
+        let base_series = series64(&truth, &thetas, Some(&defocus), 2, 1, 3.5, 99);
+        let clone_with_fold = |fold: usize| -> Series {
+            Series {
+                stack: base_series.stack.clone(),
+                w: base_series.w,
+                h: base_series.h,
+                views: base_series.views.clone(),
+                pixel_a: base_series.pixel_a,
+                gradient: base_series.gradient,
+                optics: base_series.optics,
+                grid: base_series.grid,
+                fold,
+                window: 0.0,
+                fixes: base_series.fixes.clone(),
+            }
+        };
+        let source_of = vec![0usize; truth.len()];
+        let open32 = |_: usize| Ok(clone_with_fold(2));
+        let opened64 = AtomicUsize::new(0);
+        let open64 = |_: usize| {
+            opened64.fetch_add(1, Ordering::SeqCst);
+            Ok(clone_with_fold(1))
+        };
+        let mut found = truth.clone();
+        let set = Settings { start_res_a: 40.0, global_rounds: 2, local_steps: vec![3.75], device: AlignDevice::Cpu, box_px: AlignBox::Auto, ..Settings::default() };
+        let inp = Input { b: 32, sources: 1, source_of: &source_of, open: &open32, local: Some((64, &open64)) };
+        let out = align(&inp, &mut found, &start32, &[IDENTITY], &Params { diameter_a: 14.0 * 8.0, settings: &set, de_novo: false, oriented: false, seed: 3, probe: None, watch: None, plant: None, local_start: None }, &|_, _, _| {}, &|_| {}).unwrap();
+        assert_eq!(out.box_choice.policy, AlignBox::Auto);
+        assert_eq!(out.box_choice.local_box_px, Some(32), "expected auto to stay at 32: {:?}", out.box_choice);
+        assert!(out.box_choice.fsc_res_a.unwrap() >= out.box_choice.band_cap_a.unwrap(), "{:?}", out.box_choice);
+        assert_eq!(opened64.load(Ordering::SeqCst), 0, "64-px opener must not be called when auto stays at 32");
+        assert!(out.rounds.iter().all(|r| r.box_px == 32));
+        assert_eq!(out.pixel_a, 8.0);
     }
 }

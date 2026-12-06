@@ -15,11 +15,18 @@ pub const DEFAULT_MAX_PARTICLES: usize = 3000;
 pub const MIN_MAX_PARTICLES: usize = 20;
 pub const MAX_MAX_PARTICLES: usize = 50_000;
 
+pub const DEFAULT_SEEDS: usize = 4;
+pub const MIN_SEEDS: usize = 1;
+pub const MAX_SEEDS: usize = 32;
+
 fn default_symmetry() -> String {
     "C1".into()
 }
 fn default_max_particles() -> usize {
     DEFAULT_MAX_PARTICLES
+}
+fn default_seeds() -> usize {
+    DEFAULT_SEEDS
 }
 fn default_true() -> bool {
     true
@@ -32,6 +39,10 @@ pub struct Options {
     pub symmetry: String,
     #[serde(default = "default_max_particles")]
     pub max_particles: usize,
+    /// Number of independent alignment seeds combined by multi-seed pose consensus
+    /// (`tmv sta --seeds N`, default 4; 1 runs a single seed with no consensus).
+    #[serde(default = "default_seeds")]
+    pub seeds: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_size_a: Option<f64>,
     #[serde(default = "default_true")]
@@ -52,6 +63,7 @@ impl Default for Options {
         Options {
             symmetry: default_symmetry(),
             max_particles: DEFAULT_MAX_PARTICLES,
+            seeds: DEFAULT_SEEDS,
             custom_size_a: None,
             refine_2d_poses: true,
             start_map: None,
@@ -72,6 +84,7 @@ pub fn load(dir: &Path) -> Options {
             if let Ok(mut o) = serde_json::from_slice::<Options>(&bytes) {
                 o.symmetry = normalize_sym(&o.symmetry).unwrap_or_else(|_| "C1".into());
                 o.max_particles = o.max_particles.clamp(MIN_MAX_PARTICLES, MAX_MAX_PARTICLES);
+                o.seeds = o.seeds.clamp(MIN_SEEDS, MAX_SEEDS);
                 if o.custom_size_a.is_some_and(|v| !v.is_finite() || v < 40.0 || v > 2000.0) {
                     o.custom_size_a = None;
                 }
@@ -94,6 +107,9 @@ pub fn save(out: &Path, opts: &Options) -> Result<Options> {
     if !(MIN_MAX_PARTICLES..=MAX_MAX_PARTICLES).contains(&opts.max_particles) {
         bail!("the particle limit must be between {MIN_MAX_PARTICLES} and {MAX_MAX_PARTICLES}");
     }
+    if !(MIN_SEEDS..=MAX_SEEDS).contains(&opts.seeds) {
+        bail!("the number of alignment seeds must be between {MIN_SEEDS} and {MAX_SEEDS}");
+    }
     let custom_size_a = match opts.custom_size_a {
         Some(v) => {
             if !v.is_finite() || !(40.0..=2000.0).contains(&v) {
@@ -106,6 +122,7 @@ pub fn save(out: &Path, opts: &Options) -> Result<Options> {
     let clean = Options {
         symmetry: sym,
         max_particles: opts.max_particles,
+        seeds: opts.seeds,
         custom_size_a,
         refine_2d_poses: opts.refine_2d_poses,
         start_map: opts.start_map.clone(),
@@ -132,8 +149,9 @@ mod tests {
     #[test]
     fn options_round_trip_and_inherit_from_parent() {
         let dir = tempfile::tempdir().unwrap();
-        let saved = save(dir.path(), &Options { symmetry: "c6".into(), max_particles: 8000, custom_size_a: Some(180.0), refine_2d_poses: true, start_map: None, align: Default::default() }).unwrap();
+        let saved = save(dir.path(), &Options { symmetry: "c6".into(), max_particles: 8000, seeds: 4, custom_size_a: Some(180.0), refine_2d_poses: true, start_map: None, align: Default::default() }).unwrap();
         assert_eq!(saved.symmetry, "C6");
+        assert_eq!(saved.seeds, 4);
         let sub = dir.path().join("drawn");
         std::fs::create_dir_all(&sub).unwrap();
         let got = load(&sub);
@@ -141,5 +159,8 @@ mod tests {
         assert_eq!(symmetry_group(&sub).len(), 6);
         assert!(save(dir.path(), &Options { symmetry: "Z9".into(), ..Default::default() }).is_err());
         assert!(save(dir.path(), &Options { max_particles: 5, ..Default::default() }).is_err());
+        assert!(save(dir.path(), &Options { seeds: 0, ..Default::default() }).is_err());
+        assert!(save(dir.path(), &Options { seeds: 64, ..Default::default() }).is_err());
+        assert_eq!(save(dir.path(), &Options { seeds: 1, ..Default::default() }).unwrap().seeds, 1);
     }
 }

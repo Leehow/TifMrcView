@@ -27,6 +27,7 @@ pub mod brush;
 pub mod cc;
 pub mod cc_gpu;
 pub mod circled;
+pub mod consensus;
 pub mod contrast;
 pub mod deep;
 pub mod export;

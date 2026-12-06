@@ -708,6 +708,89 @@ fn tilt_align_from_picks() {
         ref_views: ref_views_vec.as_deref(),
         amp_per_source: amp_per.as_deref(),
     });
+    let has_start_poses = std::env::var("DIAG_START_POSES").ok().is_some_and(|s| !s.trim().is_empty());
+    let default_seeds = if has_start_poses || plant.is_some() { 1 } else { crate::sta::options::DEFAULT_SEEDS };
+    let n_seeds: usize = std::env::var("DIAG_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(default_seeds);
+    assert!(
+        (crate::sta::options::MIN_SEEDS..=crate::sta::options::MAX_SEEDS).contains(&n_seeds),
+        "DIAG_SEEDS={n_seeds} outside valid range {}..={}",
+        crate::sta::options::MIN_SEEDS,
+        crate::sta::options::MAX_SEEDS
+    );
+    if n_seeds >= 2 && !has_start_poses && plant.is_none() {
+        eprintln!(
+            "DIAG multi-seed consensus: {} particles across {} tomograms, seeds={} (start seed {}), align-box {}, device {:?}",
+            cuts.len(),
+            sources.len(),
+            n_seeds,
+            settings.seed,
+            settings.box_px,
+            settings.device
+        );
+        let mut multi = run_multi_seed_tilt_align(
+            &sources,
+            &source_names,
+            &cuts,
+            &start,
+            start_n,
+            start_voxel,
+            de_novo,
+            &settings,
+            n_seeds,
+            260.0,
+            &[IDENTITY],
+            None,
+            64,
+            voxel,
+            Path::new(&out),
+            false,
+            &|_, _, _| {},
+            &|_| {},
+        )
+        .unwrap();
+        // Write consensus_poses.csv (existing pose columns + n_consistent, consensus_seed, in_subset)
+        let ccsv_path = Path::new(&out).join("consensus_poses.csv");
+        let mut ccsv = String::from("source,name,src_idx,x,y,z,rot,tilt,psi,score,half,n_consistent,consensus_seed,in_subset\n");
+        for (((c, p), row), pc) in cuts.iter().zip(&multi.consensus_poses).zip(&pick_rows).zip(&multi.per_particle) {
+            let a = crate::spa::geom::angles(&p.r);
+            let (x, y, z) = (c.at[0] + p.t[0], c.at[1] + p.t[1], c.at[2] + p.t[2]);
+            ccsv += &format!(
+                "{},{},{},{x:.2},{y:.2},{z:.2},{:.2},{:.2},{:.2},{:.2},{},{},{},{}\n",
+                c.source,
+                source_names[c.source],
+                row.src_idx,
+                a[0],
+                a[1],
+                a[2],
+                p.score,
+                c.half & 1,
+                pc.n_consistent,
+                pc.consensus_seed,
+                pc.in_subset
+            );
+        }
+        std::fs::write(&ccsv_path, ccsv).unwrap();
+        // Also write per-seed pose CSVs for downstream diagnostics / cross-checks.
+        for sp in &multi.seed_poses {
+            let mut pcsv = String::from("source,name,src_idx,x,y,z,rot,tilt,psi,score,half\n");
+            for ((c, p), row) in cuts.iter().zip(&sp.poses).zip(&pick_rows) {
+                let a = crate::spa::geom::angles(&p.r);
+                let (x, y, z) = (c.at[0] + p.t[0], c.at[1] + p.t[1], c.at[2] + p.t[2]);
+                pcsv += &format!("{},{},{},{x:.2},{y:.2},{z:.2},{:.2},{:.2},{:.2},{:.2},{}\n", c.source, source_names[c.source], row.src_idx, a[0], a[1], a[2], p.score, c.half & 1);
+            }
+            std::fs::write(Path::new(&out).join(format!("seed_{}_particles.csv", sp.seed)), pcsv).unwrap();
+        }
+        multi.summary.consensus_poses_csv = Some(ccsv_path.to_string_lossy().into_owned());
+        write_consensus_outputs(Path::new(&out), &settings, &multi.summary, &multi.seed_rounds).unwrap();
+        if let Some(ref fm) = multi.summary.full_map {
+            say_fsc("consensus_full", &fm.fsc, 64, voxel);
+        }
+        if let Some(ref sm) = multi.summary.subset_map {
+            say_fsc("consensus_subset", &sm.fsc, 64, voxel);
+        }
+        eprintln!("DIAG multi-seed total {:.0} s", started.elapsed().as_secs_f64());
+        return;
+    }
     let (poses, outcome) = if let Some(poses_path) = std::env::var("DIAG_START_POSES").ok().filter(|s| !s.trim().is_empty()) {
         // Test-only hook: start directly in the local stages from externally
         // saved particle poses (`aligned_start_particles.csv`), keeping the
@@ -765,7 +848,7 @@ fn tilt_align_from_picks() {
     };
     let _ = std::fs::write(
         Path::new(&out).join("align_rounds.json"),
-        serde_json::to_vec_pretty(&serde_json::json!({ "settings": settings, "device": outcome.device, "sourceNames": source_names, "kept": outcome.kept, "rounds": outcome.rounds })).unwrap_or_default(),
+        serde_json::to_vec_pretty(&serde_json::json!({ "settings": settings, "device": outcome.device, "sourceNames": source_names, "kept": outcome.kept, "boxChoice": outcome.box_choice, "rounds": outcome.rounds })).unwrap_or_default(),
     );
     eprintln!("DIAG aligned in {:.0} s (kept round {}, device {})", started.elapsed().as_secs_f64(), outcome.kept + 1, outcome.device);
     if plant.is_some() {
