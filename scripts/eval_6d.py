@@ -206,17 +206,18 @@ def dim_hf_preservation(vol: np.ndarray, px_a: float,
                         raw_even: np.ndarray | None, raw_odd: np.ndarray | None,
                         fwhm_xy: float, fwhm_z: float,
                         max_tilt_deg: float = 60.0, max_side: int = 256) -> dict:
-    """Dedicated High-Frequency Preservation & Sharpness Audit.
+    """Dedicated Biological High-Frequency Preservation & Sharpness Audit.
 
-    Key anti-blurring guardrails (impossible to game with isotropic smoothing or white noise):
-      - hf_signal_retention_{band}: scale-invariant, noise-unbiased cross-half signal amplitude gain
-            alpha(band) / alpha(0.02-0.08), where alpha(B) = 0.5*(Re<Xe,Yo> + Re<Xo,Ye>) / Re<Ye,Yo>.
-        Perfect preservation = 1.00; aggressive low-pass blur drops sharply (< 0.60).
-      - hf_fsc_out_{band}: cross-half reproducibility FSC(Xe, Xo) in high-freq shells.
-      - hf_fsc_to_raw_{band}: bounded cross-half phase fidelity 0.5*(FSC(Xe,Yo) + FSC(Xo,Ye)) against
-        raw opposite half-maps (cannot be inflated by hallucinating identical texture in both halves).
-      - hf_res_fsc05_a / hf_res_fsc0143_a: effective isotropic resolution (Angstrom) from FSC(Xe, Xo).
-      - autocorr_fwhm_xy_px / autocorr_fwhm_z_px: explicit real-space sharpness (never hidden in ratio).
+    Key anti-blurring & anti-gold-bead-hijacking guardrails:
+      1. Gold-bead outlier masking (|raw_z| > 6 sigma dilated & smoothed) so 1-2% metal
+         fiducials cannot hijack 50-90% of high-frequency Fourier power.
+      2. bio_fg_lap_gain / bio_fg_lap_corr: cross-half unbiased 3D Laplacian high-frequency
+         energy gain & correlation specifically on biological foreground structures
+         (raw_even/odd opposite-half cross-product -> zero noise bias, exposes real-space
+         biological over-smoothing immediately).
+      3. bio_hf_ret_{band} (0.18-0.26, 0.26-0.34, 0.34-0.42, 0.42-0.50): gold-masked
+         cross-half signal amplitude retention in known wedge.
+      4. hf_res_fsc05_a / hf_res_fsc0143_a + explicit autocorr_fwhm_xy_px & autocorr_fwhm_z_px.
     """
     out = {
         "autocorr_fwhm_xy_px": round(fwhm_xy, 3),
@@ -228,15 +229,38 @@ def dim_hf_preservation(vol: np.ndarray, px_a: float,
     se = central_crop(even, max_side)
     so = central_crop(odd, max_side)
     w = hann3d(se.shape)
-    Fxe = np.fft.rfftn((se - se.mean()) * w)
-    Fxo = np.fft.rfftn((so - so.mean()) * w)
+
+    # Build smooth biological mask excluding extreme metal gold-bead outliers (> 6 sigma in raw WBP)
+    bio_mask = np.ones(se.shape, dtype=np.float32)
+    bead_frac = 0.0
+    if raw_even is not None and raw_odd is not None:
+        re_sub = central_crop(raw_even, max_side)
+        ro_sub = central_crop(raw_odd, max_side)
+        wbp_sub = 0.5 * (re_sub + ro_sub)
+        wbp_z = (wbp_sub - wbp_sub.mean()) / (wbp_sub.std() + 1e-12)
+        bead_core = np.abs(wbp_z) > 6.0
+        if bead_core.any():
+            try:
+                from scipy.ndimage import binary_dilation, gaussian_filter
+                bead_zone = binary_dilation(bead_core, iterations=4)
+                bead_frac = float(bead_zone.mean())
+                bio_mask = (1.0 - gaussian_filter(bead_zone.astype(np.float32), sigma=1.5)).astype(np.float32)
+            except Exception:
+                bead_frac = float(bead_core.mean())
+                bio_mask = (~bead_core).astype(np.float32)
+    else:
+        re_sub = ro_sub = None
+    out["gold_bead_masked_pct"] = round(bead_frac * 100.0, 2)
+
+    mw = w * bio_mask
+    Fxe = np.fft.rfftn((se - se.mean()) * mw)
+    Fxo = np.fft.rfftn((so - so.mean()) * mw)
 
     nz, ny, nx = se.shape
     kz = np.fft.fftfreq(nz)[:, None, None]
     ky = np.fft.fftfreq(ny)[None, :, None]
     kx = np.fft.rfftfreq(nx)[None, None, :]
     R = np.sqrt(kx ** 2 + ky ** 2 + kz ** 2)
-    # Strictly inside the known tilt wedge (conservative 38 deg or min(max_tilt-2, 55))
     known_lim = min(max(max_tilt_deg - 2.0, 20.0), 55.0)
     ang_xz = np.degrees(np.arctan2(np.abs(kz), np.abs(kx) + 1e-12))
     in_known = ang_xz <= known_lim
@@ -245,14 +269,19 @@ def dim_hf_preservation(vol: np.ndarray, px_a: float,
     pxo = (Fxo.real ** 2 + Fxo.imag ** 2).astype(np.float64)
     x_cross = (Fxe * np.conj(Fxo)).real.astype(np.float64)
 
-    hf_bands = [("0.10-0.20", 0.10, 0.20), ("0.20-0.35", 0.20, 0.35), ("0.35-0.45", 0.35, 0.45)]
+    hf_bands = [
+        ("0.10-0.20", 0.10, 0.20),
+        ("0.20-0.35", 0.20, 0.35),
+        ("0.35-0.42", 0.35, 0.42),
+        ("0.42-0.50", 0.42, 0.50),
+    ]
     fsc_out_bands = {}
     for bname, r0, r1 in hf_bands:
         m = in_known & (R >= r0) & (R < r1)
         if m.any():
             denom = math.sqrt(max(float(pxe[m].sum()) * float(pxo[m].sum()), 1e-30))
             fsc_out_bands[bname] = round(float(x_cross[m].sum()) / denom, 4)
-    out["hf_fsc_out_known"] = fsc_out_bands
+    out["bio_hf_fsc_out_known"] = fsc_out_bands
 
     # Effective isotropic 3D resolution from cross-half FSC(Xe, Xo)
     shell_edges = np.linspace(0.02, 0.49, 48)
@@ -284,11 +313,9 @@ def dim_hf_preservation(vol: np.ndarray, px_a: float,
         out["hf_res_fsc05_a"] = round(px_a / max(f05, 1e-4), 2)
         out["hf_res_fsc0143_a"] = round(px_a / max(f0143, 1e-4), 2)
 
-    if raw_even is not None and raw_odd is not None:
-        re_sub = central_crop(raw_even, max_side)
-        ro_sub = central_crop(raw_odd, max_side)
-        Fye = np.fft.rfftn((re_sub - re_sub.mean()) * w)
-        Fyo = np.fft.rfftn((ro_sub - ro_sub.mean()) * w)
+    if re_sub is not None and ro_sub is not None:
+        Fye = np.fft.rfftn((re_sub - re_sub.mean()) * mw)
+        Fyo = np.fft.rfftn((ro_sub - ro_sub.mean()) * mw)
         pye = (Fye.real ** 2 + Fye.imag ** 2).astype(np.float64)
         pyo = (Fyo.real ** 2 + Fyo.imag ** 2).astype(np.float64)
         sig_raw = (Fye * np.conj(Fyo)).real.astype(np.float64)
@@ -296,7 +323,6 @@ def dim_hf_preservation(vol: np.ndarray, px_a: float,
         xy_oe = (Fxo * np.conj(Fye)).real.astype(np.float64)
         cross_raw = 0.5 * (xy_eo + xy_oe)
 
-        # Low-frequency anchor [0.02, 0.08] for scale invariance across tools
         m_lf = in_known & (R >= 0.02) & (R < 0.08)
         sr_lf = float(sig_raw[m_lf].sum()) if m_lf.any() else 0.0
         alpha_lf = float(cross_raw[m_lf].sum()) / sr_lf if abs(sr_lf) > 1e-20 else 1.0
@@ -310,27 +336,54 @@ def dim_hf_preservation(vol: np.ndarray, px_a: float,
                 continue
             sr = float(sig_raw[m].sum())
             cr = float(cross_raw[m].sum())
-            # Bounded cross-half FSC between predicted half and opposite raw half
             c_eo = float(xy_eo[m].sum()) / math.sqrt(max(float(pxe[m].sum()) * float(pyo[m].sum()), 1e-30))
             c_oe = float(xy_oe[m].sum()) / math.sqrt(max(float(pxo[m].sum()) * float(pye[m].sum()), 1e-30))
             fsc_to_raw[bname] = round(0.5 * (c_eo + c_oe), 4)
-            # Raw baseline cross-half FSC in same shell (lets us see if raw signal exists there!)
             rf_b = sr / math.sqrt(max(float(pye[m].sum()) * float(pyo[m].sum()), 1e-30))
             raw_fsc[bname] = round(rf_b, 4)
-            # Noise-unbiased amplitude retention only well-defined when raw has positive coherent signal (raw_fsc > 0.03)
             if rf_b > 0.03 and abs(alpha_lf) > 1e-12:
-                alpha_b = cr / sr
-                sig_ret[bname] = round(alpha_b / alpha_lf, 4)
+                sig_ret[bname] = round((cr / sr) / alpha_lf, 4)
             else:
                 sig_ret[bname] = None
 
-        out["hf_signal_retention"] = sig_ret
-        out["hf_fsc_to_raw_known"] = fsc_to_raw
-        out["hf_raw_fsc_known"] = raw_fsc
-        # Top-level flat conveniences for benchmark tables
-        out["hf_ret_0.20_0.35"] = sig_ret.get("0.20-0.35")
-        out["hf_ret_0.35_0.45"] = sig_ret.get("0.35-0.45")
-        out["hf_fsc_to_raw_0.20_0.35"] = fsc_to_raw.get("0.20-0.35")
+        out["bio_hf_signal_retention"] = sig_ret
+        out["bio_hf_fsc_to_raw_known"] = fsc_to_raw
+        out["bio_hf_raw_fsc_known"] = raw_fsc
+        out["bio_hf_ret_0.20_0.35"] = sig_ret.get("0.20-0.35")
+        out["bio_hf_ret_0.42_0.50"] = sig_ret.get("0.42-0.50")
+
+        # Real-space 3D Laplacian high-frequency preservation on BIOLOGICAL FOREGROUND ONLY
+        # (excludes both gold beads and empty background ice; cross-half unbiased!)
+        try:
+            from scipy.ndimage import laplace, uniform_filter
+            valid = bio_mask > 0.8
+            if valid.sum() > 1000:
+                wbp_sub = 0.5 * (re_sub + ro_sub)
+                w_mu, w_sd = float(wbp_sub[valid].mean()), float(wbp_sub[valid].std()) + 1e-8
+                wbp_n = (wbp_sub - w_mu) / w_sd
+                loc_var = uniform_filter(wbp_n ** 2, size=9) - uniform_filter(wbp_n, size=9) ** 2
+                fg = valid & (loc_var >= np.percentile(loc_var[valid], 75.0))
+                bg = valid & (loc_var <= np.percentile(loc_var[valid], 25.0))
+
+                avg_sub = 0.5 * (se + so)
+                m_sd = float(avg_sub[valid].std()) + 1e-8
+                le = laplace((se - float(se[valid].mean())) / m_sd)
+                lo = laplace((so - float(so[valid].mean())) / m_sd)
+                lre = laplace((re_sub - float(re_sub[valid].mean())) / w_sd)
+                lro = laplace((ro_sub - float(ro_sub[valid].mean())) / w_sd)
+
+                raw_fg_sig = float(np.mean(lre[fg] * lro[fg]))
+                out_fg_sig = float(np.mean(le[fg] * lo[fg]))
+                cross_fg = 0.5 * (float(np.mean(le[fg] * lro[fg])) + float(np.mean(lo[fg] * lre[fg])))
+                if raw_fg_sig > 1e-8:
+                    out["bio_fg_lap_gain"] = round(cross_fg / raw_fg_sig, 4)
+                    if out_fg_sig > 1e-8:
+                        out["bio_fg_lap_corr"] = round(cross_fg / math.sqrt(raw_fg_sig * out_fg_sig), 4)
+                lp_avg = laplace((avg_sub - float(avg_sub[valid].mean())) / m_sd)
+                out["bio_fg_hf_std"] = round(float(lp_avg[fg].std()), 3)
+                out["bio_bg_hf_std"] = round(float(lp_avg[bg].std()), 3)
+        except Exception:
+            pass
     return out
 
 
