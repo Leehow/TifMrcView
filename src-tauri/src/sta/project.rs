@@ -4214,7 +4214,7 @@ pub(super) fn tilt_aligned(
         sources: sources.len(),
         source_of: &source_of,
         open: &open,
-        local: (offer_local_64 && local_b != b).then_some((local_b, &open_local as &(dyn Fn(usize) -> Result<super::tilt::Series> + Sync))),
+        local: (offer_local_64 && local_b != b && local_pixel < pixel * 0.99).then_some((local_b, &open_local as &(dyn Fn(usize) -> Result<super::tilt::Series> + Sync))),
     };
     // The orientations the places came with (a template found them) are
     // where the search starts looking, beside all the others.
@@ -4314,7 +4314,7 @@ pub(super) fn run_multi_seed_tilt_align(
     live: Live,
 ) -> Result<MultiSeedOutcome> {
     use super::consensus::{
-        compute_consensus, inter_half_offset, screen_seeds, ConsensusSummary, MapMetrics, SeedGuards, SeedPoses, SeedRecord, CONSENSUS_ANGLE_DEG, CONSENSUS_FRACTION,
+        apply_rigid_frame_to_poses, compute_consensus, fsc_mid_shell_mean, rigid_map_offset, screen_seeds, ConsensusSummary, MapMetrics, SeedGuards, SeedPoses, SeedRecord, CONSENSUS_ANGLE_DEG, CONSENSUS_FRACTION,
     };
     if n_seeds < 2 {
         bail!("run_multi_seed_tilt_align requires n_seeds >= 2 (got {n_seeds})");
@@ -4323,6 +4323,22 @@ pub(super) fn run_multi_seed_tilt_align(
     let align_gate = ViewGate::from_settings(settings);
     let base_halves: Vec<u8> = cuts.iter().map(|c| c.half & 1).collect();
     let source_of: Vec<usize> = cuts.iter().map(|c| c.source).collect();
+    let cut_bins: Vec<usize> = cuts.iter().map(|c| c.bin.max(1)).collect();
+    // Exact tomogram-grid voxel size (Å/vx) per source for converting rigid-frame
+    // map shifts (Å) into `Pose::t` units (`cut.bin * tomo_voxel_a`).
+    let tomo_voxel_a: Vec<f64> = sources
+        .iter()
+        .map(|s| {
+            let from_series = s.series.as_ref().and_then(|file| {
+                let d: crate::tomo::dataset::Dataset = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+                let px = d.optics.pixel_a?;
+                let name = Path::new(&s.path).file_name();
+                let t = d.tomograms.iter().find(|t| Path::new(&t.path).file_name() == name)?;
+                Some(px * t.bin.max(1) as f64)
+            });
+            from_series.or_else(|| pixel_of(&s.path).ok()).unwrap_or(avg_voxel)
+        })
+        .collect();
     let h0_all = base_halves.iter().filter(|&&h| h == 0).count();
     let h1_all = base_halves.len() - h0_all;
     if h0_all < 2 || h1_all < 2 {
@@ -4332,6 +4348,8 @@ pub(super) fn run_multi_seed_tilt_align(
     let mut per_seed: Vec<SeedRecord> = Vec::with_capacity(n_seeds);
     let mut seed_poses: Vec<SeedPoses> = Vec::with_capacity(n_seeds);
     let mut seed_rounds: Vec<Vec<super::tilt_align::Metrics>> = Vec::with_capacity(n_seeds);
+    // Reference half-1 (`H0`) map from seed 0 for inter-seed rigid frame co-alignment.
+    let mut anchor_h0: Option<Vec<f32>> = None;
 
     for k in 0..n_seeds {
         check_cancel()?;
@@ -4353,7 +4371,7 @@ pub(super) fn run_multi_seed_tilt_align(
         let seed_progress = |stage: &str, a: usize, b: usize| {
             progress(&format!("seed {}/{n_seeds} · {stage}", k + 1), a, b);
         };
-        let (poses, outcome) = tilt_aligned(sources, cuts, start, start_n, start_voxel, de_novo, &s_set, diameter_a, sym, oriented, None, None, Some(&watch), &seed_progress, live)?;
+        let (mut poses, outcome) = tilt_aligned(sources, cuts, start, start_n, start_voxel, de_novo, &s_set, diameter_a, sym, oriented, None, None, Some(&watch), &seed_progress, live)?;
         let align_seconds = t_seed.elapsed().as_secs_f64();
         let _ = std::fs::write(
             &seed_rounds_path,
@@ -4375,12 +4393,52 @@ pub(super) fn run_multi_seed_tilt_align(
 
         let t_avg = Instant::now();
         let seed_avg = from_tilts(sources, cuts, &poses, avg_n, avg_voxel, diameter_a, sym, None, false, align_gate, &seed_progress)?;
-        let avg_seconds = t_avg.elapsed().as_secs_f64();
-        let wall_seconds = t_seed.elapsed().as_secs_f64();
+        let mut avg_seconds = t_avg.elapsed().as_secs_f64();
         let s64 = resolution(&seed_avg.fsc);
         let fsc64_0143_a = if s64.limit > 0.0 { avg_n as f64 * avg_voxel / s64.limit } else { 0.0 };
         let fsc64_05_a = crate::spa::post::resolution(&seed_avg.fsc, avg_n, avg_voxel, 0.5);
-        let (ih_rot, ih_shift) = inter_half_offset(&seed_avg.halves[0], &seed_avg.halves[1], avg_n, avg_voxel, diameter_a, &seed_avg.fsc);
+        let fsc64_mid = fsc_mid_shell_mean(&seed_avg.fsc);
+
+        // Downstream rigid co-alignment safety net (Addendum 1 & 2):
+        // (1) Measure H1-H2 rigid 6-DOF offset at low-to-mid shells (<= 12) and
+        // rigidly bring H2's particle poses into H1's frame before pose consensus.
+        let tf_half = rigid_map_offset(&seed_avg.halves[0], &seed_avg.halves[1], avg_n, avg_voxel, diameter_a, &seed_avg.fsc);
+        let (ih_rot, ih_shift) = (tf_half.rot_deg, tf_half.shift_a);
+        let (applied_half_rot, applied_half_shift) = if ih_rot >= 0.05 || ih_shift >= 0.05 {
+            apply_rigid_frame_to_poses(&mut poses, &outcome.aligned, &base_halves, &source_of, &cut_bins, &tomo_voxel_a, Some(1), &tf_half);
+            (ih_rot, ih_shift)
+        } else {
+            (0.0, 0.0)
+        };
+        // If a genuine inter-half split (>= 0.5 deg or >= 0.5 A) was caught by
+        // the safety net, re-evaluate this seed's 64^3 half-map FSC after co-alignment.
+        let (fsc64_coaligned_0143_a, fsc64_coaligned_05_a) = if ih_rot >= 0.5 || ih_shift >= 0.5 {
+            let t_re = Instant::now();
+            let co_avg = from_tilts(sources, cuts, &poses, avg_n, avg_voxel, diameter_a, sym, None, false, align_gate, &seed_progress)?;
+            avg_seconds += t_re.elapsed().as_secs_f64();
+            let cs = resolution(&co_avg.fsc);
+            let c143 = if cs.limit > 0.0 { avg_n as f64 * avg_voxel / cs.limit } else { 0.0 };
+            let c05 = crate::spa::post::resolution(&co_avg.fsc, avg_n, avg_voxel, 0.5);
+            (Some(c143), Some(c05))
+        } else {
+            (None, None)
+        };
+        // (2) Rigidly bring this seed's common frame (H0 -> seed 0's H0) into one
+        // shared consensus frame across all seeds before pose consensus (strictly
+        // H0-to-H0, zero cross-half mixing).
+        let (applied_seed_rot, applied_seed_shift) = if let Some(ref h0_ref) = anchor_h0 {
+            let tf_seed = rigid_map_offset(h0_ref, &seed_avg.halves[0], avg_n, avg_voxel, diameter_a, &seed_avg.fsc);
+            if tf_seed.rot_deg >= 0.05 || tf_seed.shift_a >= 0.05 {
+                apply_rigid_frame_to_poses(&mut poses, &outcome.aligned, &base_halves, &source_of, &cut_bins, &tomo_voxel_a, None, &tf_seed);
+                (tf_seed.rot_deg, tf_seed.shift_a)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            anchor_h0 = Some(seed_avg.halves[0].clone());
+            (0.0, 0.0)
+        };
+        let wall_seconds = t_seed.elapsed().as_secs_f64();
 
         let kept_round = outcome.rounds.get(outcome.kept).or_else(|| outcome.rounds.last());
         let total_warnings: usize = outcome.rounds.iter().map(|r| r.warnings.len()).sum();
@@ -4407,7 +4465,7 @@ pub(super) fn run_multi_seed_tilt_align(
         let fsc_internal = kept_round.map_or(0.0, |r| r.resolution_a);
         let per_tomo = kept_round.map_or_else(Vec::new, |r| r.per_tomogram.clone());
         eprintln!(
-            "sta: seed {seed} ({}/{n_seeds}) done in {:.1}s (align {:.1}s, avg {:.1}s): kept R{}/{}, gain {:.3} (c/n {:.3}), {avg_n}^3 FSC 0.143={fsc64_0143_a:.2} Å (sh {:.2}, dip={}) / 0.5={fsc64_05_a:.2} Å, H1-H2={ih_rot:.2}°/{ih_shift:.2} Å, box={:?}, warns={total_warnings}",
+            "sta: seed {seed} ({}/{n_seeds}) done in {:.1}s (align {:.1}s, avg {:.1}s): kept R{}/{}, gain {:.3} (c/n {:.3}), {avg_n}^3 FSC 0.143={fsc64_0143_a:.2} Å (sh {:.2}, dip={}) / 0.5={fsc64_05_a:.2} Å (mid {fsc64_mid:.3}), H1-H2={ih_rot:.2}°/{ih_shift:.2} Å (coalign half {applied_half_rot:.2}°, seed {applied_seed_rot:.2}°), box={:?}, warns={total_warnings}",
             k + 1,
             wall_seconds,
             align_seconds,
@@ -4431,10 +4489,17 @@ pub(super) fn run_multi_seed_tilt_align(
             fsc64_0143_a,
             fsc64_0143_shell: s64.limit,
             fsc64_05_a,
+            fsc64_mid_shell_mean: fsc64_mid,
             fsc64_dip: s64.dip,
             fsc64: seed_avg.fsc.clone(),
             inter_half_rot_deg: Some(ih_rot),
             inter_half_shift_a: Some(ih_shift),
+            coalign_half_applied_rot_deg: Some(applied_half_rot),
+            coalign_half_applied_shift_a: Some(applied_half_shift),
+            coalign_seed_applied_rot_deg: Some(applied_seed_rot),
+            coalign_seed_applied_shift_a: Some(applied_seed_shift),
+            fsc64_coaligned_0143_a,
+            fsc64_coaligned_05_a,
             guards,
             per_tomogram: per_tomo,
             device: outcome.device,

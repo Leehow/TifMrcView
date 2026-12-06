@@ -208,14 +208,35 @@ pub struct SeedRecord {
     pub fsc64_0143_shell: f64,
     /// Final 64³ `from_tilts` half-map FSC (0.5) resolution, Å.
     pub fsc64_05_a: f64,
+    /// Mean of `fsc64` over mid-resolution shells (`[N_shells/3 ..= 2*N_shells/3]`,
+    /// shells 11..=22 for 64³), complementing `fsc64_05_a` without single-shell 0.143 fragility.
+    pub fsc64_mid_shell_mean: f64,
     pub fsc64_dip: bool,
     pub fsc64: Vec<f64>,
-    /// Read-only internal diagnostic: rigid rotation (degrees) between this seed's
-    /// own 64³ half-1 and half-2 maps (`settled()`).
+    /// Pre-coalignment rigid rotation (degrees) between this seed's own 64³ half-1
+    /// and half-2 maps (`settled()`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inter_half_rot_deg: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inter_half_shift_a: Option<f64>,
+    /// Rotation (degrees) applied to half-2 poses by the downstream rigid half
+    /// co-alignment safety net before pose consensus.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coalign_half_applied_rot_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coalign_half_applied_shift_a: Option<f64>,
+    /// Rotation (degrees) applied to this seed's poses to bring it into seed 0's
+    /// common rigid frame before pose consensus (`0.0` for seed 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coalign_seed_applied_rot_deg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coalign_seed_applied_shift_a: Option<f64>,
+    /// Post-coalignment 64³ half-map FSC (0.143 / 0.5) when safety-net half
+    /// co-alignment exceeded 0.5° or 0.5 Å and triggered a seed half-map re-average.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fsc64_coaligned_0143_a: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fsc64_coaligned_05_a: Option<f64>,
     pub guards: SeedGuards,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_tomogram: Vec<SourceMetrics>,
@@ -245,7 +266,10 @@ pub struct SeedScreening {
     pub cohort_median_gain: f64,
     pub cohort_median_fsc64_0143_a: f64,
     pub cohort_median_fsc64_05_a: f64,
+    pub cohort_median_fsc64_mid_shell_mean: f64,
     pub cohort_median_pairwise_lt20_pct: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cohort_median_loo_consensus_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cohort_median_inter_half_rot_deg: Option<f64>,
     pub note: String,
@@ -786,15 +810,36 @@ pub fn compute_consensus(seeds: &[SeedPoses], source_names: &[String]) -> Result
     })
 }
 
+/// Mean of a half-map FSC curve across its mid-resolution shell band
+/// (`[n/3 ..= 2n/3]`, i.e. shells `11..=22` for a 64³ map with 33 shells),
+/// giving a smooth internal quality integral that is immune to single-shell
+/// CTF-trough grazes at `0.143`.
+pub fn fsc_mid_shell_mean(fsc: &[f64]) -> f64 {
+    let n = fsc.len();
+    if n <= 2 {
+        return fsc.iter().copied().sum::<f64>() / n.max(1) as f64;
+    }
+    let lo = (n / 3).max(2);
+    let hi = ((2 * n) / 3).min(n - 1).max(lo);
+    let slice = &fsc[lo..=hi];
+    slice.iter().copied().sum::<f64>() / slice.len() as f64
+}
+
 /// Report-only internal seed screening across all completed seeds.
 ///
-/// Never excludes any seed (`excluded = false`): across all 8 existing GPU
+/// Evaluates purely internal signals (zero EMD / RELION):
+/// 1. inter-half rigid rotation (`inter_half_rot_deg`),
+/// 2. kept 64³ half-map FSC `0.5` crossing and mid-shell mean integral,
+/// 3. leave-one-seed-out consensus agreement (`agreement_with_others_consensus_pct`),
+/// 4. aligner guard warnings and FSC dips.
+///
+/// Never excludes any seed (`excluded = false`): across all 8 pre-Step-0 GPU
 /// seeds (4 three-source + 4 four-source), 0 seeds suffered global pose-basin
-/// collapse, and the sole 64³ 0.143 outlier (Arm B seed 2, 21.6 Å vs 17.2–17.4 Å)
-/// was a `~2.7°` inter-half `settled()` frame split on genuinely aligned poses
-/// (held-out gain #2 of 4, leave-one-out agreement 83.8% vs 84.6–85.1%).
-/// Therefore the data do not support fitting an exclusion cutoff; all internal
-/// signals and informational flags are reported without dropping seeds.
+/// collapse, and the sole 64³ 0.143 anomaly (4-source seed 2: 21.6 Å vs 17.2–17.4 Å)
+/// was a `2.6°` inter-half `settled()` frame split (now fixed upstream by sub-voxel
+/// scoring in `settled()`, reducing all 4 seeds to `0.13°–0.22°`, and further
+/// guarded by the downstream rigid co-alignment safety net). With `n = 0` observed
+/// pose-basin collapses, no automatic exclusion cutoff is fitted.
 pub fn screen_seeds(per_seed: &mut [SeedRecord], seed_agreement: &[(f64, Option<f64>)]) -> SeedScreening {
     for (rec, &(mean_pw, loo)) in per_seed.iter_mut().zip(seed_agreement) {
         rec.mean_pairwise_lt20_pct = mean_pw;
@@ -805,7 +850,10 @@ pub fn screen_seeds(per_seed: &mut [SeedRecord], seed_agreement: &[(f64, Option<
     let med_gain = median_f64(per_seed.iter().map(|s| s.kept_held_out_gain).collect());
     let med_0143 = median_f64(per_seed.iter().map(|s| s.fsc64_0143_a).collect());
     let med_05 = median_f64(per_seed.iter().map(|s| s.fsc64_05_a).collect());
+    let med_mid = median_f64(per_seed.iter().map(|s| s.fsc64_mid_shell_mean).collect());
     let med_pw = median_f64(per_seed.iter().map(|s| s.mean_pairwise_lt20_pct).collect());
+    let loos: Vec<f64> = per_seed.iter().filter_map(|s| s.agreement_with_others_consensus_pct).collect();
+    let med_loo = (!loos.is_empty()).then(|| median_f64(loos));
     let rots: Vec<f64> = per_seed.iter().filter_map(|s| s.inter_half_rot_deg).collect();
     let med_rot = (!rots.is_empty()).then(|| median_f64(rots));
 
@@ -818,8 +866,19 @@ pub fn screen_seeds(per_seed: &mut [SeedRecord], seed_agreement: &[(f64, Option<
             rec.screening_flags.push("fsc64_dip".into());
         }
         if let (Some(rot), Some(m_rot)) = (rec.inter_half_rot_deg, med_rot) {
-            if n_seeds >= 3 && rot >= 2.0 && rot >= 2.0 * m_rot.max(0.5) {
+            if rot >= 1.5 && (n_seeds < 3 || rot >= 2.0 * m_rot.max(0.5)) {
                 rec.screening_flags.push(format!("inter_half_frame_offset({rot:.2}deg_vs_med_{m_rot:.2}deg)"));
+            }
+        }
+        if n_seeds >= 3 && med_05 > 0.0 && rec.fsc64_05_a > med_05 * 1.15 {
+            rec.screening_flags.push(format!("fsc64_05_degraded({:.2}A_vs_med_{med_05:.2}A)", rec.fsc64_05_a));
+        }
+        if n_seeds >= 3 && med_mid > 0.10 && rec.fsc64_mid_shell_mean < med_mid - 0.10 {
+            rec.screening_flags.push(format!("fsc64_mid_shell_low({:.3}_vs_med_{med_mid:.3})", rec.fsc64_mid_shell_mean));
+        }
+        if let (Some(loo), Some(m_loo)) = (rec.agreement_with_others_consensus_pct, med_loo) {
+            if n_seeds >= 3 && loo < m_loo - 10.0 {
+                rec.screening_flags.push(format!("loo_consensus_low({loo:.1}pct_vs_med_{m_loo:.1}pct)"));
             }
         }
     }
@@ -830,23 +889,79 @@ pub fn screen_seeds(per_seed: &mut [SeedRecord], seed_agreement: &[(f64, Option<
         cohort_median_gain: med_gain,
         cohort_median_fsc64_0143_a: med_0143,
         cohort_median_fsc64_05_a: med_05,
+        cohort_median_fsc64_mid_shell_mean: med_mid,
         cohort_median_pairwise_lt20_pct: med_pw,
+        cohort_median_loo_consensus_pct: med_loo,
         cohort_median_inter_half_rot_deg: med_rot,
-        note: "Report-only screening (no seeds excluded): across all 8 reference seeds (4 three-source + 4 four-source), n=0 seeds suffered pose-basin collapse and the sole 64^3 0.143 anomaly (4-source seed 2: 21.6 A vs 17.2-17.4 A) was an inter-half rigid frame split (~2.7 deg) with normal held-out gain (#2/4) and 83.8% leave-one-out pose agreement; n=0 collapses cannot support an automatic exclusion cutoff.".into(),
+        note: "Report-only screening (no seeds excluded; signals = inter-half rotation + 64^3 FSC 0.5 & mid-shell integral + leave-one-seed-out consensus agreement): across all 8 pre-fix GPU seeds (4 three-source + 4 four-source), n=0 seeds suffered pose-basin collapse and the sole 64^3 0.143 anomaly (4-source seed 2: 21.6 A vs 17.2-17.4 A) was a 2.6 deg inter-half settled() frame split (now fixed upstream by sub-voxel peak scoring to 0.13-0.22 deg and guarded downstream by rigid co-alignment); n=0 collapses cannot support an automatic exclusion cutoff.".into(),
     }
 }
 
-/// Read-only internal diagnostic: measures the rigid 6-DOF offset `(rot_deg, shift_a)`
-/// between a single seed's independent half-1 and half-2 maps (`n³` at `voxel_a` Å/px)
-/// using `tilt_align::settled`. Never modifies poses or half maps.
-pub fn inter_half_offset(h1: &[f32], h2: &[f32], n: usize, voxel_a: f64, diameter_a: f64, fsc: &[f64]) -> (f64, f64) {
+/// Measured 6-DOF rigid transformation bringing a `moving` map into the frame
+/// of a `target` map (`settled()` at low-to-mid Fourier shells).
+#[derive(Clone, Copy, Debug)]
+pub struct RigidTransform {
+    pub turn: crate::spa::geom::Mat,
+    /// Shift in pixels of the `n³` map at `voxel_a` Å/px.
+    pub shift_px: [f64; 3],
+    pub voxel_a: f64,
+    pub rot_deg: f64,
+    pub shift_a: f64,
+}
+
+/// Measures the rigid 6-DOF offset bringing `moving` into the frame of `target`
+/// (`n³` maps at `voxel_a` Å/px) using `tilt_align::settled` capped at low-to-mid
+/// Fourier shells (`<= 12` shells) so only the 6 global rigid-frame degrees of
+/// freedom are estimated with zero high-frequency coupling.
+pub fn rigid_map_offset(target: &[f32], moving: &[f32], n: usize, voxel_a: f64, diameter_a: f64, fsc: &[f64]) -> RigidTransform {
     let radius = (0.5 * diameter_a / voxel_a + 2.0).min(n as f64 / 2.0 - 3.0);
-    let top = (n as f64 / 2.0 - 3.0).min(14.0).max(4.0);
+    let top = (n as f64 / 2.0 - 3.0).min(12.0).max(4.0);
     let lp = super::refine::cut(fsc).clamp(4.0, top);
-    let (turn, shift) = super::tilt_align::settled(h1, h2, n, lp, radius);
+    let (turn, shift_px) = super::tilt_align::settled(target, moving, n, lp, radius);
     let rot_deg = distance(&turn, &IDENTITY);
-    let shift_a = (shift[0] * shift[0] + shift[1] * shift[1] + shift[2] * shift[2]).sqrt() * voxel_a;
-    (rot_deg, shift_a)
+    let shift_a = (shift_px[0] * shift_px[0] + shift_px[1] * shift_px[1] + shift_px[2] * shift_px[2]).sqrt() * voxel_a;
+    RigidTransform { turn, shift_px, voxel_a, rot_deg, shift_a }
+}
+
+/// Applies a rigid 6-DOF frame correction `tf` (which brings `moving` into the
+/// frame of `target`) to every aligned particle pose matching `target_half`
+/// (`None` = both halves, `Some(h)` = only half `h`).
+///
+/// `Pose::t` is expressed in units of `cut_bins[i] * tomo_voxel_a[source_of[i]]` Å,
+/// matching `project::from_tilts` (`at = cut.at + pose.t * cut.bin`).
+pub fn apply_rigid_frame_to_poses(
+    poses: &mut [Pose],
+    aligned: &[bool],
+    halves: &[u8],
+    source_of: &[usize],
+    cut_bins: &[usize],
+    tomo_voxel_a: &[f64],
+    target_half: Option<u8>,
+    tf: &RigidTransform,
+) {
+    for i in 0..poses.len() {
+        if !aligned[i] {
+            continue;
+        }
+        if let Some(h) = target_half {
+            if (halves[i] & 1) != (h & 1) {
+                continue;
+            }
+        }
+        let unit_a = (cut_bins[i].max(1) as f64) * tomo_voxel_a[source_of[i]].max(1e-9);
+        let scale = tf.voxel_a / unit_a;
+        let shift_pose = [tf.shift_px[0] * scale, tf.shift_px[1] * scale, tf.shift_px[2] * scale];
+        let moved = crate::spa::geom::apply(&poses[i].r, shift_pose);
+        poses[i].t = std::array::from_fn(|a| poses[i].t[a] + moved[a]);
+        poses[i].r = crate::spa::geom::mul(&poses[i].r, &tf.turn);
+    }
+}
+
+/// Measures the rigid 6-DOF offset `(rot_deg, shift_a)` between a single seed's
+/// independent half-1 and half-2 maps (`n³` at `voxel_a` Å/px).
+pub fn inter_half_offset(h1: &[f32], h2: &[f32], n: usize, voxel_a: f64, diameter_a: f64, fsc: &[f64]) -> (f64, f64) {
+    let tf = rigid_map_offset(h1, h2, n, voxel_a, diameter_a, fsc);
+    (tf.rot_deg, tf.shift_a)
 }
 
 #[cfg(test)]
@@ -1001,10 +1116,17 @@ mod tests {
                 fsc64_0143_a: 21.5 + 0.1 * k as f64,
                 fsc64_0143_shell: 20.0,
                 fsc64_05_a: 25.5,
+                fsc64_mid_shell_mean: 0.65,
                 fsc64_dip: false,
                 fsc64: vec![1.0, 0.9, 0.5, 0.1],
                 inter_half_rot_deg: Some(if k == 1 { 2.7 } else { 0.7 }),
                 inter_half_shift_a: Some(0.5),
+                coalign_half_applied_rot_deg: Some(if k == 1 { 2.7 } else { 0.7 }),
+                coalign_half_applied_shift_a: Some(0.5),
+                coalign_seed_applied_rot_deg: Some(0.0),
+                coalign_seed_applied_shift_a: Some(0.0),
+                fsc64_coaligned_0143_a: None,
+                fsc64_coaligned_05_a: None,
                 guards: SeedGuards { scatter: 1.5, lambda_max: 0.38, orientation_lambda_max: [0.35, 0.36, 0.38], lopsided_px: 1.0, warnings: vec![], total_warnings: 0 },
                 per_tomogram: vec![],
                 device: "CPU".into(),
@@ -1022,9 +1144,11 @@ mod tests {
         assert_eq!(screening.policy, "report_only");
         assert!(screening.excluded_seeds.is_empty());
         assert!(per_seed.iter().all(|s| !s.excluded));
-        // Seed 2 (k=1) gets purely informational inter_half_frame_offset flag (never excluded).
+        // Seed 2 (k=1) gets purely informational inter_half_frame_offset flag (never excluded);
+        // seeds 3 & 4 (k=2,3) have 100% LOO agreement and normal 0.7 deg inter-half rotation -> no flags.
         assert!(per_seed[1].screening_flags.iter().any(|f| f.starts_with("inter_half_frame_offset")));
-        assert!(per_seed[0].screening_flags.is_empty());
+        assert!(per_seed[2].screening_flags.is_empty(), "unexpected flags on clean seed 3: {:?}", per_seed[2].screening_flags);
+        assert!(per_seed[3].screening_flags.is_empty(), "unexpected flags on clean seed 4: {:?}", per_seed[3].screening_flags);
 
         let summary = ConsensusSummary {
             n_seeds: res.n_seeds,
@@ -1077,12 +1201,35 @@ mod tests {
         let fsc = vec![1.0; 33];
         // Identical halves -> ~0 deg.
         let (rot0, _) = inter_half_offset(&vol, &vol, 64, 4.0, 14.0 * 8.0, &fsc);
-        assert!(rot0 < 0.5, "identical halves rotation too large: {rot0}");
-        // Rotated by 2.66 deg about (+0.62, +0.56, -0.52) (exact Arm B seed-2 axis).
+        assert!(rot0 < 0.25, "identical halves rotation too large: {rot0}");
+        // Rotated by 2.66 deg about (+0.62, +0.56, -0.52) (exact Arm B seed-2 axis)
+        // plus a sub-voxel shift [0.45, -0.35, 0.55] px.
         let r = axis_angle([0.62, 0.56, -0.52], 2.66);
-        let tilted = crate::sta::cc::transform(&vol, 64, &r, [0.0; 3]);
-        let (rot1, _) = inter_half_offset(&vol, &tilted, 64, 4.0, 14.0 * 8.0, &fsc);
-        assert!((rot1 - 2.66).abs() < 0.7, "expected ~2.66 deg inter-half rotation, got {rot1:.2} deg");
+        let shift_in = [0.45, -0.35, 0.55];
+        let tilted = crate::sta::cc::transform(&vol, 64, &r, shift_in);
+        let tf = rigid_map_offset(&vol, &tilted, 64, 4.0, 14.0 * 8.0, &fsc);
+        assert!((tf.rot_deg - 2.66).abs() < 0.35, "expected ~2.66 deg inter-half rotation, got {:.2} deg", tf.rot_deg);
+        let want_sh_a = (shift_in[0].powi(2) + shift_in[1].powi(2) + shift_in[2].powi(2)).sqrt() * 4.0;
+        assert!((tf.shift_a - want_sh_a).abs() < 0.6, "expected ~{want_sh_a:.2} A shift, got {:.2} A", tf.shift_a);
+
+        // Verify apply_rigid_frame_to_poses brings a split half-1 pose back to the anchor frame:
+        // If tilted(v) = vol(r * v + shift_in), a particle whose half-1 pose drifted by (r, shift_in)
+        // satisfies hyp_r = p_r * r and hyp_t = p_r * shift_in (in map pixels = voxel_a / unit_a).
+        let base_r = euler(42.0, 71.0, -25.0);
+        let unit_a = 8.0; // tomo_voxel=8.0, cut_bin=1 -> 1 pose.t unit = 8 A = 2 map px
+        let drift_pose_t = crate::spa::geom::apply(&base_r, [shift_in[0] * 4.0 / unit_a, shift_in[1] * 4.0 / unit_a, shift_in[2] * 4.0 / unit_a]);
+        let mut poses = vec![
+            Pose { r: base_r, t: [0.0; 3], score: 10.0 },                                  // half 0 (untouched)
+            Pose { r: mul(&base_r, &r), t: drift_pose_t, score: 10.0 },                    // half 1 (split)
+            Pose { r: IDENTITY, t: [0.0; 3], score: 0.0 },                                 // unaligned (untouched)
+        ];
+        apply_rigid_frame_to_poses(&mut poses, &[true, true, false], &[0, 1, 1], &[0, 0, 0], &[1, 1, 1], &[unit_a], Some(1), &tf);
+        assert_eq!(distance(&poses[0].r, &base_r), 0.0, "half 0 must be untouched");
+        assert_eq!(distance(&poses[2].r, &IDENTITY), 0.0, "unaligned particle must be untouched");
+        let rem_ang = distance(&poses[1].r, &base_r);
+        let rem_shift_a = (0..3).map(|a| (poses[1].t[a] * unit_a).powi(2)).sum::<f64>().sqrt();
+        assert!(rem_ang < 0.35, "residual rotation after rigid co-alignment too large: {rem_ang:.3} deg");
+        assert!(rem_shift_a < 0.6, "residual shift after rigid co-alignment too large: {rem_shift_a:.3} A");
     }
 
     /// End-to-end synthetic multi-seed consensus parity between CPU and GPU
@@ -1183,7 +1330,8 @@ mod tests {
         assert_eq!(cons_n1.min_clique, 1);
         assert_eq!(cons_n1.subset_particles, 16);
         for i in 0..16 {
-            assert_eq!(distance(&cons_n1.consensus_poses[i].r, &sp_n1[0].poses[i].r), 0.0);
+            assert_eq!(cons_n1.consensus_poses[i].r, sp_n1[0].poses[i].r);
+            assert_eq!(cons_n1.consensus_poses[i].t, sp_n1[0].poses[i].t);
         }
 
         // 2. N=4 multi-seed consensus on CPU:
