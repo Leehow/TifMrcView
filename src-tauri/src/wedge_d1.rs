@@ -564,6 +564,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
     let mut mask_cubes_host: Option<Vec<Vec<f32>>> = None;
     let mut mask_bank: Option<Bank> = None;
     let origins: Vec<[isize; 3]>;
+    let spec_origins: Vec<[isize; 3]>;
     if cfg.cont_crop {
         let cropper = wedge::ContCropper::new(a, b, spec_mask.as_ref(), n, cfg.signal);
         let vs = match (wedge::VolStore::try_new(a, n, dev), wedge::VolStore::try_new(b, n, dev)) {
@@ -572,9 +573,9 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         };
         let ms = spec_mask.as_ref().and_then(|mv| wedge::VolStore::try_new(mv, n, dev));
         let mut srng = Rng((cfg.seed ^ 0xC047_C90B) | 1);
-        origins = (0..32)
-            .map(|_| (if cfg.stratified { cropper.sample_stratified(&mut srng) } else { cropper.sample(&mut srng) }).map(|c| c as isize))
-            .collect();
+        // Always measure RadialSpectrum on strong specimen cubes so empty ice never biases FSC(r)/Wiener!
+        spec_origins = (0..32).map(|_| cropper.sample(&mut srng).map(|c| c as isize)).collect();
+        origins = spec_origins.clone();
         eprintln!(
             "cont_crop: dims={:?} cube={n} on_gpu={} mask_on_gpu={} stratified={}",
             a.n,
@@ -594,6 +595,12 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         } else {
             let mean = Vol { n: a.n, v: a.v.par_iter().zip(&b.v[..]).map(|(x, y)| 0.5 * (x + y)).collect() };
             wedge::busiest(&mean, n, cfg.count.max(1), cfg.seed)
+        };
+        spec_origins = if cfg.signal && cfg.stratified {
+            let n_strong = ((origins.len() * 70 + 50) / 100).max(16).min(origins.len());
+            origins[..n_strong].to_vec()
+        } else {
+            origins.clone()
         };
         if let Some(mv) = &spec_mask {
             let avg_cov: f32 = origins
@@ -625,7 +632,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         keep.clone()
     };
     let rad_spec: Option<wedge::RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener || cfg.skip == SkipKind::WienerSep || cfg.unroll >= 2 || cfg.ang_weight {
-        let rs = wedge::RadialSpectrum::measure(dev, a, b, &origins, n, &phys_keep, &taper, &c, &s);
+        let rs = wedge::RadialSpectrum::measure(dev, a, b, &spec_origins, n, &phys_keep, &taper, &c, &s);
         let (_, w_shell) = rs.spectral_weight_cube(cfg.freq_weight);
         let at_w = |f: f32| w_shell[((f * n as f32).round() as usize).min(w_shell.len() - 1)];
         eprintln!(
@@ -1693,17 +1700,10 @@ pub fn run_pyramid(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], ti
     let prior = [up(&coarse.halves[0]), up(&coarse.halves[1])];
     let filled: Vec<Vec<f32>> = [(even, &prior[0]), (odd, &prior[1])]
         .into_iter()
-        .map(|(v, c)| {
-            if cfg.pyramid_v2 {
-                wedge::fill_wedge_low_v2(v.to_vec(), c, dims, tilts, eff_known)
-            } else {
-                wedge::fill_wedge_low(v.to_vec(), c, dims, tilts, eff_known)
-            }
-        })
+        .map(|(v, c)| wedge::fill_wedge_low(v.to_vec(), c, dims, tilts, eff_known))
         .collect();
-    let fine_known_low = if cfg.pyramid_v2 { 0.85 * eff_known } else { eff_known };
     let steps = cfg.steps;
-    let fine_cfg = Config { known_low: fine_known_low, terwilliger_dc: false, ..cfg.clone() };
+    let fine_cfg = Config { known_low: eff_known, terwilliger_dc: false, ..cfg.clone() };
     let mut fine = run(dev, &filled[0], &filled[1], dims, tilts, &fine_cfg, |a, _, l| progress(coarse_steps + a, coarse_steps + steps, l))?;
     if cfg.terwilliger_dc {
         fine.halves = wedge::terwilliger_dc_debiased(even, odd, &fine.halves[0], &fine.halves[1], dims, tilts);
