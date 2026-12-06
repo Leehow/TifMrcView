@@ -499,14 +499,14 @@ def dim_ground_truth(vol: np.ndarray, truth: np.ndarray, px_a: float,
         out["gt_res_fsc05_a"] = round(px_a / max(f05, 1e-4), 2)
         out["gt_res_fsc0143_a"] = round(px_a / max(f0143, 1e-4), 2)
 
-    # Optional SHREC class_mask breakdown (0=bg, 1..12=proteins, 13=vesicles/membranes, 14=gold fiducials)
+    # Optional SHREC 2021 class_mask breakdown (0=bg, 1..13=13 PDB proteins, 14=vesicles/membranes, 15=gold fiducials)
     if class_mask is not None and class_mask.shape == v.shape:
         cm = class_mask.astype(np.int32)
         regions = {
-            "proteins_only": (cm >= 1) & (cm <= 12),
-            "membranes_vesicles": (cm == 13),
-            "gold_fiducials": (cm == 14),
-            "all_bio_no_gold": (cm >= 1) & (cm <= 13),
+            "proteins_only": (cm >= 1) & (cm <= 13),
+            "membranes_vesicles": (cm == 14),
+            "gold_fiducials": (cm == 15),
+            "all_bio_no_gold": (cm >= 1) & (cm <= 14),
         }
         reg_cc = {}
         for rname, rmask in regions.items():
