@@ -1023,6 +1023,143 @@ pub(super) mod tests {
 
     pub(in crate::sta) const N: usize = 32;
 
+    /// Balls defining a 64³ synthetic phantom at 4.0 Å/px (same 256 Å FOV as
+    /// `phantom()` at 32³ × 8.0 Å/px), combining coarse asymmetric lobes with
+    /// finer asymmetric features resolvable only past the 32-box Nyquist (16 Å).
+    /// Each entry is `(amplitude, centre_px_at_64, sigma_px_at_64)`.
+    pub(in crate::sta) const BALLS_64: &[(f64, [f64; 3], f64)] = &[
+        (1.0, [8.0, 0.0, 2.0], 5.0),
+        (0.8, [-6.0, 8.0, 0.0], 4.0),
+        (0.6, [0.0, -6.0, -10.0], 4.0),
+        (0.55, [11.0, 5.0, -3.0], 1.6),
+        (0.50, [-8.0, -7.0, 6.0], 1.6),
+        (0.45, [3.0, -11.0, 4.0], 1.6),
+        (-0.40, [-4.0, 3.0, -9.0], 1.6),
+    ];
+
+    /// 64³ synthetic volume at 4.0 Å/px (`BALLS_64`), centred at voxel 32.
+    pub(in crate::sta) fn phantom64() -> Vec<f32> {
+        let n = 64usize;
+        let c = (n / 2) as f64;
+        (0..n * n * n)
+            .map(|i| {
+                let p = [(i % n) as f64 - c, (i / n % n) as f64 - c, (i / n / n) as f64 - c];
+                let v: f64 = BALLS_64
+                    .iter()
+                    .map(|&(amp, q, s)| amp * (-(0..3).map(|a| (p[a] - q[a]).powi(2)).sum::<f64>() / (2.0 * s * s)).exp())
+                    .sum();
+                v as f32
+            })
+            .collect()
+    }
+
+    pub(in crate::sta) fn corr_n(a: &[f32], b: &[f32], n: usize, radius: f64) -> f64 {
+        let c = (n / 2) as f64;
+        let inside: Vec<usize> = (0..a.len())
+            .filter(|i| {
+                let p = [(i % n) as f64 - c, (i / n % n) as f64 - c, (i / n / n) as f64 - c];
+                p.iter().map(|v| v * v).sum::<f64>().sqrt() < radius
+            })
+            .collect();
+        let mean = |v: &[f32]| inside.iter().map(|i| v[*i] as f64).sum::<f64>() / inside.len() as f64;
+        let (ma, mb) = (mean(a), mean(b));
+        let (mut ab, mut aa, mut bb) = (0.0, 0.0, 0.0);
+        for &i in &inside {
+            let (x, y) = (a[i] as f64 - ma, b[i] as f64 - mb);
+            ab += x * y;
+            aa += x * x;
+            bb += y * y;
+        }
+        ab / (aa * bb).sqrt()
+    }
+
+    /// Analytic tilt-image series of `BALLS_64` copies placed at `particles`
+    /// (tomogram voxels at 8.0 Å/vx on a 128×128×40 grid with z_offset=2.5).
+    /// `fine_per_tomo` is view pixels per tomogram voxel (2 → 4.0 Å/px view,
+    /// 4 → 2.0 Å/px view); `fold` is view pixels per patch pixel (so `fine=2,
+    /// fold=1` gives 64×64 @ 4 Å/px; `fine=2, fold=2` gives 32×32 @ 8 Å/px;
+    /// `fine=4, fold=2` gives 64×64 @ 4 Å/px via 128→64 Fourier crop).
+    pub(in crate::sta) fn series64(
+        particles: &[Particle],
+        thetas: &[f64],
+        ctf: Option<&[f64]>,
+        fine_per_tomo: usize,
+        fold: usize,
+        noise_sd: f64,
+        noise_seed: u64,
+    ) -> Series {
+        let (w, h) = (128 * fine_per_tomo, 128 * fine_per_tomo);
+        let px = 8.0 / fine_per_tomo as f64;
+        let grid = Grid { dims: [128, 128, 40], scale: fine_per_tomo as f64, z_offset: 2.5 };
+        let mut s = Series {
+            stack: vec![0.0; w * h * thetas.len()],
+            w,
+            h,
+            views: thetas.iter().enumerate().map(|(i, t)| View { theta: *t, ctf: ctf.map(|d| [d[i], d[i], 0.0]), dose: None }).collect(),
+            pixel_a: px,
+            gradient: 0,
+            optics: [300.0, 2.7, 0.07],
+            grid,
+            fold,
+            window: 0.0,
+            fixes: vec![Fix::default(); thetas.len()],
+        };
+        let planes: Vec<Vec<f32>> = (0..thetas.len())
+            .into_par_iter()
+            .map(|i| {
+                let mut plane = vec![0f32; w * h];
+                for p in particles {
+                    for &(amp, q64, sig64) in BALLS_64 {
+                        // q64 is in 4.0 Å voxels → 0.5 tomogram voxels (8.0 Å/vx).
+                        let q_tomo = [0.5 * q64[0], 0.5 * q64[1], 0.5 * q64[2]];
+                        let at: [f64; 3] = std::array::from_fn(|a| p.at[a] + p.r[a][0] * q_tomo[0] + p.r[a][1] * q_tomo[1] + p.r[a][2] * q_tomo[2]);
+                        let ([cx, cy], _) = s.place(at, i);
+                        // Integral along beam in 4.0 Å voxel units: sqrt(2π)·sig64.
+                        // Scaled to match discrete voxel sum at 4.0 Å/px.
+                        let sig_v = sig64 * (4.0 / px);
+                        let peak = amp * (2.0 * std::f64::consts::PI).sqrt() * sig64;
+                        let rad = (4.0 * sig_v).ceil() as isize;
+                        let (ix0, iy0) = (cx.round() as isize, cy.round() as isize);
+                        let inv2s2 = 0.5 / (sig_v * sig_v);
+                        for yy in (iy0 - rad).max(0)..=(iy0 + rad).min(h as isize - 1) {
+                            let dy2 = (yy as f64 - cy).powi(2);
+                            let row = yy as usize * w;
+                            for xx in (ix0 - rad).max(0)..=(ix0 + rad).min(w as isize - 1) {
+                                let d2 = (xx as f64 - cx).powi(2) + dy2;
+                                plane[row + xx as usize] += (peak * (-d2 * inv2s2).exp()) as f32;
+                            }
+                        }
+                    }
+                }
+                if let Some(d) = ctf {
+                    let fft = Fft::new(w);
+                    let (mut re, mut im) = ft2(&fft, w, &plane);
+                    let o = crate::ctf::Optics::of(300.0, 2.7, 0.07);
+                    for ky in 0..h {
+                        for kx in 0..w {
+                            let (fx, fy) = (crate::spa::fourier::freq(kx, w) as f64 / (w as f64 * px), crate::spa::fourier::freq(ky, h) as f64 / (h as f64 * px));
+                            let t = o.gamma(d[i], fx * fx + fy * fy, 0.0).sin() as f32;
+                            re[ky * w + kx] *= t;
+                            im[ky * w + kx] *= t;
+                        }
+                    }
+                    plane = crate::spa::fourier::ift2(&fft, w, &re, &im);
+                }
+                if noise_sd > 0.0 {
+                    let mut rng = Rng(noise_seed ^ ((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+                    for v in &mut plane {
+                        *v += (noise_sd * rng.gauss()) as f32;
+                    }
+                }
+                plane
+            })
+            .collect();
+        for (i, p) in planes.into_iter().enumerate() {
+            s.stack[i * w * h..][..w * h].copy_from_slice(&p);
+        }
+        s
+    }
+
     /// Three balls with no symmetry, about the centre N/2.
     pub(in crate::sta) fn phantom() -> Vec<f32> {
         let c = (N / 2) as f64;

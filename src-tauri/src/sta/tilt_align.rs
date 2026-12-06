@@ -168,6 +168,9 @@ pub struct Settings {
     pub low_res_a: Option<f64>,
     /// Compute device preference (`auto`, `cpu`, or `gpu`).
     pub device: AlignDevice,
+    /// Tilt patch box size in pixels for local alignment stages (`32` default or `64`).
+    #[serde(rename = "box")]
+    pub box_px: usize,
 }
 
 impl Default for Settings {
@@ -191,6 +194,7 @@ impl Default for Settings {
             max_dose_e_a2: None,
             low_res_a: None,
             device: AlignDevice::Auto,
+            box_px: 32,
         }
     }
 }
@@ -237,6 +241,9 @@ impl Settings {
         if let Some(r) = self.low_res_a {
             range("lowResA", r, 20.0, 5000.0)?;
         }
+        if !matches!(self.box_px, 32 | 64) {
+            bail!("the alignment setting box must be 32 or 64 (it is {})", self.box_px);
+        }
         Ok(self.clone())
     }
 
@@ -272,6 +279,13 @@ impl Settings {
                     "gpu" => AlignDevice::Gpu,
                     _ => bail!("--align-device: `{value}` must be auto, cpu or gpu"),
                 };
+            }
+            "box" => {
+                let v = whole()?;
+                if !matches!(v, 32 | 64) {
+                    bail!("--align-box: `{value}` must be 32 or 64");
+                }
+                self.box_px = v;
             }
             _ => return Ok(false),
         }
@@ -322,6 +336,21 @@ pub struct Input<'a> {
     /// The views of a source. Their pixel times `fold` is the patch's
     /// pixel, the same for all sources.
     pub open: &'a (dyn Fn(usize) -> Result<Series> + Sync),
+    /// Optional finer patch box and opener used for local stages (`--align-box 64`).
+    /// When `None` (default `--align-box 32`), local stages reuse `(b, open)`.
+    pub local: Option<(usize, &'a (dyn Fn(usize) -> Result<Series> + Sync))>,
+}
+
+/// Test-only hook: start directly in the local stages (`3.75°`, `1.875°`, ...)
+/// from externally supplied poses while preserving the original pick positions
+/// for the shift prior anchor.
+#[cfg(test)]
+pub struct LocalStart<'a> {
+    /// Original pick coordinates (tomogram voxels), one per particle.
+    pub picks: &'a [[f64; 3]],
+    /// Optional fixed number of rounds per local step (overrides `settled` / `patience`
+    /// so paired control/treatment arms execute identical round schedules).
+    pub rounds_per_step: Option<usize>,
 }
 
 pub struct Params<'a> {
@@ -341,6 +370,9 @@ pub struct Params<'a> {
     pub watch: Option<&'a (dyn Fn(&Round) + Sync)>,
     /// Diagnosis only: particles put into the patches (see `Plant`).
     pub plant: Option<&'a Plant<'a>>,
+    /// Test-only: skip the global stage and run local stages from the given poses.
+    #[cfg(test)]
+    pub local_start: Option<LocalStart<'a>>,
 }
 
 /// Diagnosis only: a known map added to every particle's patches at a known
@@ -478,6 +510,8 @@ pub struct Metrics {
     pub views_used: usize,
     /// Low-frequency floor of the alignment band, Å (box width at default 1 px).
     pub low_res_a: f64,
+    /// Patch box size in pixels used on this round (32 or 64).
+    pub box_px: usize,
     /// What the rounds are judged by: how much likelier than noise the
     /// views held out of the search are under the reference at the poses
     /// found, log likelihood per particle; and the cross term over the
@@ -604,7 +638,8 @@ fn diag_timing_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DIAG_TIMING").is_ok_and(|v| !v.is_empty() && v != "0"))
 }
 
-fn cut(input: &Input, at: &[[f64; 3]], half: &Half, diameter_a: f64, mask_a: Option<f64>, common: bool, saved_inv: Option<&[Vec<f32>]>, progress: Progress) -> Result<(Vec<Stack>, Vec<Group>, f64)> {
+#[allow(clippy::too_many_arguments)]
+fn cut_with(open: &(dyn Fn(usize) -> Result<Series> + Sync), sources: usize, source_of: &[usize], at: &[[f64; 3]], half: &Half, diameter_a: f64, mask_a: Option<f64>, common: bool, saved_inv: Option<&[Vec<f32>]>, progress: Progress) -> Result<(Vec<Stack>, Vec<Group>, f64)> {
     let t_cut_all = std::time::Instant::now();
     let (mut t_open, mut t_noise, mut t_patches, mut t_whiten) = (0.0, 0.0, 0.0, 0.0);
     let b = half.b;
@@ -613,16 +648,16 @@ fn cut(input: &Input, at: &[[f64; 3]], half: &Half, diameter_a: f64, mask_a: Opt
     let mut stacks: Vec<Stack> = (0..at.len()).map(|_| Stack { views: vec![], y: vec![], w: vec![] }).collect();
     let mut groups = vec![];
     let mut pixel = 0.0;
-    for s in 0..input.sources {
+    for s in 0..sources {
         check_cancel()?;
-        let ids: Vec<usize> = (0..at.len()).filter(|i| input.source_of[*i] == s).collect();
+        let ids: Vec<usize> = (0..at.len()).filter(|i| source_of[*i] == s).collect();
         if ids.is_empty() {
             groups.push(Group { frames: vec![], cs: vec![], g: 1.0, noise: vec![], inv_noise: vec![], scale: vec![] });
             continue;
         }
-        progress("cutting patches from the tilt images", s, input.sources);
+        progress("cutting patches from the tilt images", s, sources);
         let t0 = std::time::Instant::now();
-        let mut series = (input.open)(s)?;
+        let mut series = open(s)?;
         t_open += t0.elapsed().as_secs_f64();
         let fold = series.fold.max(1);
         let p = series.pixel_a * fold as f64;
@@ -769,7 +804,9 @@ fn cut(input: &Input, at: &[[f64; 3]], half: &Half, diameter_a: f64, mask_a: Opt
     Ok((stacks, groups, pixel))
 }
 
-/// Radius of the reference's mask, pixels, in a box of `b`.
+fn cut(input: &Input, at: &[[f64; 3]], half: &Half, diameter_a: f64, mask_a: Option<f64>, common: bool, saved_inv: Option<&[Vec<f32>]>, progress: Progress) -> Result<(Vec<Stack>, Vec<Group>, f64)> {
+    cut_with(input.open, input.sources, input.source_of, at, half, diameter_a, mask_a, common, saved_inv, progress)
+}
 fn radius_of(diameter_a: f64, pixel: f64, b: usize) -> f64 {
     (0.5 * diameter_a / pixel + 2.0).min(b as f64 / 2.0 - 3.0)
 }
@@ -1332,6 +1369,67 @@ impl Job<'_> {
         Ok(())
     }
 
+    /// Evaluates held-out views `(cross, power)` (pooled and per source/view) at
+    /// every particle's current best pose against `refs` on the band up to `low_pass`.
+    fn eval_held_out(&self, gpu: &mut Option<super::tilt_align_gpu::GpuCtx>, state: &[State], refs: &[Vec<f32>], low_pass: f64) -> Result<((f64, f64), Vec<Vec<(f64, f64)>>)> {
+        let m = state.len();
+        let b = self.b;
+        let ball = cc::ball(b, self.radius, 3.0);
+        let projectors: Vec<Projector> = refs
+            .iter()
+            .map(|r| {
+                let masked: Vec<f32> = r.iter().zip(&ball).map(|(a, w)| a * w).collect();
+                Projector::new(&masked, b, pad_for(b))
+            })
+            .collect();
+        let sub = Sub::new(&self.whole, low_pass, self.high_pass);
+        let mut seen_gpu: Option<Vec<Vec<(f64, f64)>>> = None;
+        if let Some(g) = gpu.as_mut() {
+            let mut pv_pids: Vec<usize> = Vec::new();
+            let mut pv_items: Vec<(usize, usize, Mat, [f64; 3])> = Vec::new();
+            for i in 0..m {
+                if let Some(h) = state[i].hyps.first() {
+                    if self.skip[i].iter().any(|s| *s) {
+                        pv_pids.push(i);
+                        pv_items.push((i, self.set_of[i], h.r, h.t));
+                    }
+                }
+            }
+            match crate::ctf_gpu::guarded(|| g.per_view_batch(&projectors, &self.whole, &sub, &pv_items)) {
+                Ok(Ok(pv_res)) => {
+                    let mut all = vec![vec![]; m];
+                    for (pi, vals) in pv_pids.into_iter().zip(pv_res) {
+                        all[pi] = vals;
+                    }
+                    seen_gpu = Some(all);
+                }
+                Ok(Err(e)) | Err(e) => self.handle_gpu_err(gpu, "per_view", e)?,
+            }
+        }
+        let seen: Vec<Vec<(f64, f64)>> = match seen_gpu {
+            Some(v) => v,
+            None => (0..m)
+                .into_par_iter()
+                .map(|i| match state[i].hyps.first() {
+                    Some(h) if self.skip[i].iter().any(|s| *s) => per_view(&self.stacks[i], &self.groups[self.source_of[i]], &projectors[self.set_of[i]], &self.whole, &sub, &h.r, h.t),
+                    _ => vec![],
+                })
+                .collect(),
+        };
+        let mut held = (0.0, 0.0);
+        let mut views: Vec<Vec<(f64, f64)>> = self.groups.iter().map(|g| vec![(0.0, 0.0); g.frames.len()]).collect();
+        for (i, vs) in seen.iter().enumerate() {
+            for (n, &(c, p)) in vs.iter().enumerate() {
+                if self.skip[i][n] {
+                    let cell = &mut views[self.source_of[i]][self.stacks[i].views[n] as usize];
+                    *cell = (cell.0 + c, cell.1 + p);
+                    held = (held.0 + c, held.1 + p);
+                }
+            }
+        }
+        Ok((held, views))
+    }
+
     /// The views' scales from how the reference predicted the patches held
     /// out: a view whose patches hold less of the model than the others'
     /// (thicker ice at high tilt, more damage than the dose says) counts
@@ -1665,7 +1763,7 @@ impl Job<'_> {
         if let Some(step) = stage.local {
             let steps = local(2.0 * step, 2);
             let mut local_gpu_done = false;
-            if reach <= 2 {
+            if reach <= 4 {
                 if let Some(g) = gpu.as_mut() {
                     let mut items: Vec<(usize, Mat)> = Vec::new();
                     let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(m);
@@ -2100,7 +2198,7 @@ fn trusted(fsc: &[f64], extra: f64) -> Vec<f64> {
 /// orientations are read only with `Params::oriented`) from `start`, a b³ map at the patches' pixel,
 /// and leaves each at its best pose.
 pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Mat], params: &Params, progress: Progress, live: Live) -> Result<Outcome> {
-    let b = input.b;
+    let mut b = input.b;
     let m = particles.len();
     if !b.is_power_of_two() || start.len() != b * b * b {
         bail!("the start map does not fit the patches");
@@ -2112,8 +2210,8 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
     let set = &params.settings.checked()?;
     let whole = Half::new(b, b as f64 / 2.0 - 2.0);
     let places: Vec<[f64; 3]> = particles.iter().map(|p| p.at).collect();
-    let (mut stacks, groups, pixel) = cut(input, &places, &whole, params.diameter_a, set.mask_diameter_a, params.de_novo, None, progress)?;
-    let radius = radius_of(params.diameter_a, pixel, b);
+    let (mut stacks, groups, mut pixel) = cut(input, &places, &whole, params.diameter_a, set.mask_diameter_a, params.de_novo, None, progress)?;
+    let mut radius = radius_of(params.diameter_a, pixel, b);
     if let Some(p) = params.plant {
         plant(&mut stacks, &groups, input.source_of, &whole, &places, radius, pixel, p);
     }
@@ -2146,11 +2244,11 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         })
         .collect();
     let mut rng = Rng(params.seed);
-    let top = b as f64 / 2.0 - 3.0;
-    let shell_of = |res_a: f64| (b as f64 * pixel / res_a).clamp(2.0, top);
+    let mut top = b as f64 / 2.0 - 3.0;
+    let shell_of = |res_a: f64, b: usize, pixel: f64, top: f64| (b as f64 * pixel / res_a).clamp(2.0, top);
     let turn = random_rotation(&mut rng);
-    let coarse = shell_of(set.global_step.to_radians() * params.diameter_a);
-    let floor = shell_of(set.start_res_a);
+    let coarse = shell_of(set.global_step.to_radians() * params.diameter_a, b, pixel, top);
+    let mut floor = shell_of(set.start_res_a, b, pixel, top);
     let high_pass = set.low_res_a.map_or(1.0, |r| (b as f64 * pixel / r).max(1.0)).min((floor - 1.0).max(1.0));
     let mut job = Job { b, whole, stacks, groups, source_of: input.source_of, set_of, skip: vec![], radius, prior_fall: 0.5 / (sigma * sigma), turn, coarse, high_pass, seed: params.seed, sym, set };
     job.hold();
@@ -2158,9 +2256,25 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
     let est_gpu = super::tilt_align_gpu::estimate_gpu_bytes(m, v_max, job.whole.len(), b, pad_for(b));
     let mut gpu = super::tilt_align_gpu::GpuCtx::select(set.device, est_gpu)?;
     job.sync_gpu_stacks(&mut gpu)?;
-    let known = |p: &Particle| if params.oriented { vec![Hyp { r: p.r, t: [0.0; 3], llr: 0.0, w: 1.0 }] } else { vec![] };
-    let mut state: Vec<State> = particles.iter().map(|p| State { at: p.at, pick: p.at, hyps: known(p), scatter: 1.0 }).collect();
-    let far = ((SHIFT_REACH * params.diameter_a / pixel).ceil() as usize).clamp(2, b / 4);
+    let known = |i: usize, p: &Particle| {
+        if params.oriented && !job.stacks[i].views.is_empty() {
+            vec![Hyp { r: p.r, t: [0.0; 3], llr: 0.0, w: 1.0 }]
+        } else {
+            vec![]
+        }
+    };
+    let mut state: Vec<State> = particles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            #[cfg(test)]
+            let pick = params.local_start.as_ref().map_or(p.at, |ls| ls.picks[i]);
+            #[cfg(not(test))]
+            let pick = p.at;
+            State { at: p.at, pick, hyps: known(i, p), scatter: 1.0 }
+        })
+        .collect();
+    let mut far = ((SHIFT_REACH * params.diameter_a / pixel).ceil() as usize).clamp(2, b / 4);
     // Dark on light or light on dark: a reference from elsewhere may be either.
     // Kept at high_pass = 1.0 so rotational averaging reads the isotropic l=0 blob.
     let mut refs = vec![start.to_vec(); 2 * FOLDS];
@@ -2197,9 +2311,9 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
                 count += h.w;
             }
         }
-        if count > 0.0 { (sum / (3.0 * count)).sqrt() } else { sigma }
+        if count > 0.0 { (sum / (3.0 * count)).sqrt() } else { (0.5 / job.prior_fall).sqrt() }
     };
-    let reach_of = |job: &Job| ((3.0 * (0.5 / job.prior_fall).sqrt()).ceil() as usize).clamp(2, far);
+    let reach_of = |job: &Job, far: usize| ((3.0 * (0.5 / job.prior_fall).sqrt()).ceil() as usize).clamp(2, far);
     let best_of = |state: &[State], particles: &mut [Particle], job: &Job| {
         for (i, (p, s)) in particles.iter_mut().zip(state).enumerate() {
             if let Some(h) = s.hyps.first() {
@@ -2221,7 +2335,8 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         let (c, n) = found.held;
         if n <= 0.0 { f64::NAN } else if free { c * c.abs() / n / m as f64 } else { (2.0 * c - n) / m as f64 }
     };
-    let said = |label: &str, of: &str, fsc: &[f64], next: f64, state: &[State], job: &Job, before: &Was, prior: f64, seconds: Seconds, found: &Found, free: bool, guard_base: Option<(f64, f64)>| -> Metrics {
+    let said = |label: &str, of: &str, fsc: &[f64], next: f64, state: &[State], job: &Job, pixel: f64, before: &Was, prior: f64, seconds: Seconds, found: &Found, free: bool, guard_base: Option<(f64, f64)>| -> Metrics {
+        let b = job.b;
         let median = |mut v: Vec<f64>| {
             v.sort_by(f64::total_cmp);
             if v.is_empty() { 0.0 } else { v[v.len() / 2] }
@@ -2306,6 +2421,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             lopsided_px: found.lopsided,
             views_used,
             low_res_a: b as f64 * pixel / job.high_pass,
+            box_px: b,
             held_out_gain,
             held_out_fit: if found.held.1 > 0.0 { found.held.0 / found.held.1 } else { f64::NAN },
             view_scale,
@@ -2385,9 +2501,9 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         for (round, res) in model_res.iter().enumerate() {
             check_cancel()?;
             let label = format!("model round {}/{}", round + 1, model_res.len());
-            let stage = Stage { global: true, local: None, near: None, reach: reach_of(&job), free: round == 0 };
+            let stage = Stage { global: true, local: None, near: None, reach: reach_of(&job, far), free: round == 0 };
             let before = poses_of(&state, &job);
-            let found = job.search(&mut gpu, &mut state, &refs, shell_of(*res), stage, params.probe, &|a, c| progress(&label, a, c))?;
+            let found = job.search(&mut gpu, &mut state, &refs, shell_of(*res, b, pixel, top), stage, params.probe, &|a, c| progress(&label, a, c))?;
             let mut spent = found.spent;
             let clock = std::time::Instant::now();
             let s = spread(&state, &job);
@@ -2408,9 +2524,9 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             live(&without(&parts, &|j| j >= FOLDS).reconstruct(Some(&weights[0])));
             refs = (0..2 * FOLDS).map(|k| own(&parts, k, Some(&weights[k / FOLDS]))).collect();
             best_of(&state, particles, &job);
-            let next = shell_of(*model_res.get(round + 1).unwrap_or(&set.start_res_a));
+            let next = shell_of(*model_res.get(round + 1).unwrap_or(&set.start_res_a), b, pixel, top);
             spent.average = clock.elapsed().as_secs_f64();
-            rounds.push(said(&label, "the two parts of each half (not independent)", &fsc, next, &state, &job, &before, s, spent, &found, stage.free, None));
+            rounds.push(said(&label, "the two parts of each half (not independent)", &fsc, next, &state, &job, pixel, &before, s, spent, &found, stage.free, None));
             if let Some(watch) = params.watch {
                 watch(&Round { metrics: rounds.last().unwrap(), particles });
             }
@@ -2418,7 +2534,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         let parts = job.sums(&mut gpu, &state)?;
         let model = |parts: &[Accum], h: usize| without(parts, &|j| j / FOLDS != h).reconstruct(Some(&weights[h]));
         let apart = post::fsc(&model(&parts, 0), &model(&parts, 1), b, radius + 2.0);
-        let (turn, shift, score) = joined(&model(&parts, 0), &model(&parts, 1), b, shell_of(*model_res.last().unwrap_or(&set.start_res_a)), radius, far)?;
+        let (turn, shift, score) = joined(&model(&parts, 0), &model(&parts, 1), b, shell_of(*model_res.last().unwrap_or(&set.start_res_a), b, pixel, top), radius, far)?;
         for (s, p) in state.iter_mut().zip(particles.iter()) {
             if p.half == 1 {
                 for h in s.hyps.iter_mut() {
@@ -2468,6 +2584,48 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
     let (mut round, mut since, mut stale) = (0usize, 0usize, 0usize);
     let mut most = f64::NAN;
     let mut guard_base: Option<(f64, f64)> = None;
+    #[cfg(test)]
+    let fixed_local_rounds: Option<usize> = if let Some(ls) = params.local_start.as_ref() {
+        if set.local_steps.is_empty() {
+            bail!("local-only start requires at least one local step");
+        }
+        if !params.oriented || params.de_novo {
+            bail!("local-only start requires oriented starting poses and a start anchor map");
+        }
+        // Build initial fold-out references from the starting poses, calibrate
+        // per-view scales once on the held-out views, and rebuild so local round 1
+        // starts on calibrated stacks and the run's own half-map FSC band.
+        let parts = job.sums(&mut gpu, &state)?;
+        let half = |h: usize| without(&parts, &|j| j / FOLDS != h);
+        let halves = [half(0).reconstruct(None), half(1).reconstruct(None)];
+        let fsc = post::fsc(&halves[0], &halves[1], b, radius + 2.0);
+        let weight = trusted(&fsc, set.extra_shells);
+        refs = (0..2 * FOLDS).map(|k| without(&parts, &|j| j / FOLDS != k / FOLDS || j == k).reconstruct(Some(&weight))).collect();
+        low_pass = (super::refine::cut(&fsc) + set.extra_shells).clamp(floor, top);
+        let (held0, views0) = job.eval_held_out(&mut gpu, &state, &refs, low_pass)?;
+        let init_found = Found { spent: Seconds::default(), held: held0, views: views0, lopsided: 0.0 };
+        job.scaled(&init_found, &mut gpu)?;
+        let parts = job.sums(&mut gpu, &state)?;
+        let half = |h: usize| without(&parts, &|j| j / FOLDS != h);
+        let halves = [half(0).reconstruct(None), half(1).reconstruct(None)];
+        let fsc = post::fsc(&halves[0], &halves[1], b, radius + 2.0);
+        let weight = trusted(&fsc, set.extra_shells);
+        refs = (0..2 * FOLDS).map(|k| without(&parts, &|j| j / FOLDS != k / FOLDS || j == k).reconstruct(Some(&weight))).collect();
+        low_pass = (super::refine::cut(&fsc) + set.extra_shells).clamp(floor, top);
+        let ((cb, nb), _) = job.eval_held_out(&mut gpu, &state, &refs, low_pass)?;
+        let base_gain = if nb > 0.0 { (2.0 * cb - nb) / m as f64 } else { f64::NAN };
+        let base_fit = if nb > 0.0 { cb / nb } else { f64::NAN };
+        let base_res = b as f64 * pixel / super::refine::cut(&fsc).max(1e-6);
+        eprintln!(
+            "sta: local-start baseline (box {b}, pixel {pixel:.4} Å, FOV {:.1} Å): halves FSC {base_res:.1} Å (low_pass {low_pass:.2} sh = {:.1} Å), starting held-out gain {base_gain:.3} (c/n {base_fit:.3})",
+            b as f64 * pixel,
+            b as f64 * pixel / low_pass
+        );
+        at_step = Some(0);
+        ls.rounds_per_step
+    } else {
+        None
+    };
     loop {
         check_cancel()?;
         let step = at_step.map_or(finest, |j| set.local_steps[j]);
@@ -2476,7 +2634,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             Some(_) => format!("align round {} (about each pose, {step}° apart)", round + 1),
         };
         let stage = match at_step {
-            None => Stage { global: true, local: (round > 0 || params.oriented).then_some(finest), near: None, reach: reach_of(&job), free: round == 0 && !params.de_novo },
+            None => Stage { global: true, local: (round > 0 || params.oriented).then_some(finest), near: None, reach: reach_of(&job, far), free: round == 0 && !params.de_novo },
             Some(_) => Stage { global: false, local: Some(step), near: Some(2.0 * step), reach: PLACE_REACH, free: false },
         };
         let before = poses_of(&state, &job);
@@ -2542,7 +2700,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
                 spent.average, t_scale, t_sums1, t_settled, t_sums2, t_rec
             );
         }
-        let metrics = said(&label, "the halves", &fsc, low_pass, &state, &job, &before, s, spent, &found, stage.free, guard_base);
+        let metrics = said(&label, "the halves", &fsc, low_pass, &state, &job, pixel, &before, s, spent, &found, stage.free, guard_base);
         if guard_base.is_none() {
             guard_base = Some((metrics.lambda_max, metrics.scatter));
         }
@@ -2559,7 +2717,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             let poses: Poses = state.iter().enumerate().map(|(i, s)| { let g = job.groups[job.source_of[i]].g; s.hyps.iter().map(|h| (h.r, std::array::from_fn(|a| s.at[a] * g + h.t[a]), h.llr, h.w)).collect() }).collect();
             (gain, stage.free, round, particles.to_vec(), state.iter().map(|s| s.hyps.first().map_or(0.0, |h| h.llr as f32)).collect(), halves.clone(), fsc.clone(), rounds.len() - 1, poses, refs.clone(), low_pass)
         };
-        let significant = most.is_nan() || (round == 1 && !params.de_novo) || gain > most + 0.01 * most.abs();
+        let significant = most.is_nan() || (stage_kept.as_ref().is_some_and(|k| k.1) && !stage.free) || gain > most + 0.01 * most.abs();
         if significant {
             most = gain;
             stale = 0;
@@ -2581,7 +2739,16 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         let settled = last.turned_median < 0.5 * step && last.moved_a < 0.25 * pixel;
         let next = match at_step {
             None => (since >= set.global_rounds || stale >= set.patience).then_some(0),
-            Some(j) => (settled || stale >= set.patience || since >= STEP_ROUNDS).then_some(j + 1),
+            Some(j) => {
+                #[cfg(test)]
+                let done_step = match fixed_local_rounds {
+                    Some(n_fixed) => since >= n_fixed,
+                    None => settled || stale >= set.patience || since >= STEP_ROUNDS,
+                };
+                #[cfg(not(test))]
+                let done_step = settled || stale >= set.patience || since >= STEP_ROUNDS;
+                done_step.then_some(j + 1)
+            }
         };
         let Some(next) = next else { continue };
         if next >= set.local_steps.len() {
@@ -2600,45 +2767,127 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             low_pass = k.10;
         }
         if at_step.is_none() {
-            // The places have settled: the patches are cut again about
-            // them (a particle near the edge of its patch is not all in it),
-            // reusing the noise estimate so held-out gains stay on one scale.
             let places: Vec<[f64; 3]> = particles.iter().map(|p| p.at).collect();
-            let saved_inv: Vec<Vec<f32>> = job.groups.iter().map(|g| g.inv_noise.clone()).collect();
-            let (mut stacks, groups, _) = cut(input, &places, &job.whole, params.diameter_a, set.mask_diameter_a, params.de_novo, Some(&saved_inv), progress)?;
-            if let Some(p) = params.plant {
-                plant(&mut stacks, &groups, input.source_of, &job.whole, &places, radius, pixel, p);
-            }
-            let scales: Vec<Vec<f64>> = job.groups.iter().map(|g| g.scale.clone()).collect();
-            job.stacks = stacks;
-            job.groups = groups;
-            job.scale(&scales);
-            job.hold();
-            job.sync_gpu_stacks(&mut gpu)?;
-            for (s, at) in state.iter_mut().zip(&places) {
-                let moved: [f64; 3] = s.hyps.first().map_or([0.0; 3], |h| h.t);
-                s.at = *at;
-                s.hyps.iter_mut().for_each(|h| h.t = std::array::from_fn(|a| h.t[a] - moved[a]));
-            }
-            // Re-baseline `kept`'s held-out gain on the re-cut stacks so local
-            // rounds are compared apples-to-apples against the carried poses.
-            if let Some(k) = kept.as_mut() {
-                let ball = cc::ball(b, job.radius, 3.0);
-                let projectors: Vec<Projector> = refs.iter().map(|r| { let m: Vec<f32> = r.iter().zip(&ball).map(|(a, w)| a * w).collect(); Projector::new(&m, b, pad_for(b)) }).collect();
-                let sub = Sub::new(&job.whole, low_pass, job.high_pass);
-                let (c, n): (f64, f64) = (0..m)
-                    .into_par_iter()
-                    .map(|i| match state[i].hyps.first() {
-                        Some(h) if job.skip[i].iter().any(|s| *s) => per_view(&job.stacks[i], &job.groups[job.source_of[i]], &projectors[job.set_of[i]], &job.whole, &sub, &h.r, h.t)
-                            .into_iter()
-                            .enumerate()
-                            .filter(|(n, _)| job.skip[i][*n])
-                            .fold((0.0, 0.0), |a, (_, (cv, nv))| (a.0 + cv, a.1 + nv)),
-                        _ => (0.0, 0.0),
-                    })
-                    .reduce(|| (0.0, 0.0), |a, c| (a.0 + c.0, a.1 + c.1));
-                if n > 0.0 {
-                    k.0 = (2.0 * c - n) / m as f64;
+            let switch_local = input.local.filter(|(lb, _)| *lb != job.b);
+            if let Some((new_b, open_local)) = switch_local {
+                if !new_b.is_power_of_two() {
+                    bail!("the local alignment box must be a power of two (got {new_b})");
+                }
+                let old_b = job.b;
+                let old_pixel = pixel;
+                let old_g: Vec<f64> = job.groups.iter().map(|g| g.g).collect();
+                let scales: Vec<Vec<f64>> = job.groups.iter().map(|g| g.scale.clone()).collect();
+                let new_whole = Half::new(new_b, new_b as f64 / 2.0 - 2.0);
+                let (mut stacks, groups, new_pixel) = cut_with(open_local, input.sources, input.source_of, &places, &new_whole, params.diameter_a, set.mask_diameter_a, params.de_novo, None, progress)?;
+                let new_radius = radius_of(params.diameter_a, new_pixel, new_b);
+                if let Some(p) = params.plant {
+                    plant(&mut stacks, &groups, input.source_of, &new_whole, &places, new_radius, new_pixel, p);
+                }
+                b = new_b;
+                pixel = new_pixel;
+                radius = new_radius;
+                top = b as f64 / 2.0 - 3.0;
+                floor = shell_of(set.start_res_a, b, pixel, top);
+                far = ((SHIFT_REACH * params.diameter_a / pixel).ceil() as usize).clamp(2, b / 4);
+                let new_sigma = (set.shift_sigma_a.unwrap_or(SHIFT_SIGMA * params.diameter_a) / pixel).max(SIGMA_LEAST);
+                job.b = b;
+                job.whole = new_whole;
+                job.radius = radius;
+                job.prior_fall = 0.5 / (new_sigma * new_sigma);
+                job.coarse = shell_of(set.global_step.to_radians() * params.diameter_a, b, pixel, top);
+                job.high_pass = set.low_res_a.map_or(1.0, |r| (b as f64 * pixel / r).max(1.0)).min((floor - 1.0).max(1.0));
+                job.stacks = stacks;
+                job.groups = groups;
+                job.scale(&scales);
+                job.hold();
+                if let Some(g) = gpu.as_mut() {
+                    let v_max = job.stacks.iter().map(|s| s.views.len()).max().unwrap_or(1);
+                    let est_local = super::tilt_align_gpu::estimate_gpu_bytes(m, v_max, job.whole.len(), b, pad_for(b));
+                    g.drop_stacks();
+                    if let Err(e) = g.check_budget(est_local.saturating_add(256 << 20)) {
+                        job.handle_gpu_err(&mut gpu, "local box budget", e)?;
+                    }
+                }
+                job.sync_gpu_stacks(&mut gpu)?;
+                for (i, (s, at)) in state.iter_mut().zip(&places).enumerate() {
+                    let src = input.source_of[i];
+                    let ratio = job.groups[src].g / old_g[src].max(1e-12);
+                    let moved: [f64; 3] = s.hyps.first().map_or([0.0; 3], |h| h.t);
+                    s.at = *at;
+                    s.hyps.iter_mut().for_each(|h| h.t = std::array::from_fn(|a| (h.t[a] - moved[a]) * ratio));
+                }
+                anchor = super::project::rescale_cube(&anchor, old_b, old_pixel, b, pixel);
+                let parts = job.sums(&mut gpu, &state)?;
+                let half = |h: usize| without(&parts, &|j| j / FOLDS != h);
+                let halves = [half(0).reconstruct(None), half(1).reconstruct(None)];
+                let fsc = post::fsc(&halves[0], &halves[1], b, radius + 2.0);
+                let weight = trusted(&fsc, set.extra_shells);
+                refs = (0..2 * FOLDS).map(|k| without(&parts, &|j| j / FOLDS != k / FOLDS || j == k).reconstruct(Some(&weight))).collect();
+                low_pass = (super::refine::cut(&fsc) + set.extra_shells).clamp(floor, top);
+                eprintln!(
+                    "sta: local stage switches to box {b} ({pixel:.4} Å/px, FOV {:.1} Å): carried halves agree to {:.1} Å (next limit {:.1} Å, shell {low_pass:.2})",
+                    b as f64 * pixel,
+                    b as f64 * pixel / super::refine::cut(&fsc).max(1e-6),
+                    b as f64 * pixel / low_pass
+                );
+                if let Some(k) = kept.as_mut() {
+                    let ((c, n), _) = job.eval_held_out(&mut gpu, &state, &refs, low_pass)?;
+                    if n > 0.0 {
+                        k.0 = (2.0 * c - n) / m as f64;
+                    }
+                    k.5 = halves;
+                    k.6 = fsc;
+                    k.8 = state
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            let g = job.groups[job.source_of[i]].g;
+                            s.hyps.iter().map(|h| (h.r, std::array::from_fn(|a| s.at[a] * g + h.t[a]), h.llr, h.w)).collect()
+                        })
+                        .collect();
+                    k.9 = refs.clone();
+                    k.10 = low_pass;
+                }
+            } else {
+                // The places have settled: the patches are cut again about
+                // them (a particle near the edge of its patch is not all in it),
+                // reusing the noise estimate so held-out gains stay on one scale.
+                let saved_inv: Vec<Vec<f32>> = job.groups.iter().map(|g| g.inv_noise.clone()).collect();
+                let (mut stacks, groups, _) = cut(input, &places, &job.whole, params.diameter_a, set.mask_diameter_a, params.de_novo, Some(&saved_inv), progress)?;
+                if let Some(p) = params.plant {
+                    plant(&mut stacks, &groups, input.source_of, &job.whole, &places, radius, pixel, p);
+                }
+                let scales: Vec<Vec<f64>> = job.groups.iter().map(|g| g.scale.clone()).collect();
+                job.stacks = stacks;
+                job.groups = groups;
+                job.scale(&scales);
+                job.hold();
+                job.sync_gpu_stacks(&mut gpu)?;
+                for (s, at) in state.iter_mut().zip(&places) {
+                    let moved: [f64; 3] = s.hyps.first().map_or([0.0; 3], |h| h.t);
+                    s.at = *at;
+                    s.hyps.iter_mut().for_each(|h| h.t = std::array::from_fn(|a| h.t[a] - moved[a]));
+                }
+                // Re-baseline `kept`'s held-out gain on the re-cut stacks so local
+                // rounds are compared apples-to-apples against the carried poses.
+                if let Some(k) = kept.as_mut() {
+                    let ball = cc::ball(b, job.radius, 3.0);
+                    let projectors: Vec<Projector> = refs.iter().map(|r| { let m: Vec<f32> = r.iter().zip(&ball).map(|(a, w)| a * w).collect(); Projector::new(&m, b, pad_for(b)) }).collect();
+                    let sub = Sub::new(&job.whole, low_pass, job.high_pass);
+                    let (c, n): (f64, f64) = (0..m)
+                        .into_par_iter()
+                        .map(|i| match state[i].hyps.first() {
+                            Some(h) if job.skip[i].iter().any(|s| *s) => per_view(&job.stacks[i], &job.groups[job.source_of[i]], &projectors[job.set_of[i]], &job.whole, &sub, &h.r, h.t)
+                                .into_iter()
+                                .enumerate()
+                                .filter(|(n, _)| job.skip[i][*n])
+                                .fold((0.0, 0.0), |a, (_, (cv, nv))| (a.0 + cv, a.1 + nv)),
+                            _ => (0.0, 0.0),
+                        })
+                        .reduce(|| (0.0, 0.0), |a, c| (a.0 + c.0, a.1 + c.1));
+                    if n > 0.0 {
+                        k.0 = (2.0 * c - n) / m as f64;
+                    }
                 }
             }
         }
@@ -2688,7 +2937,7 @@ mod tests {
         let defocus: Vec<f64> = (0..21).map(|i| 20000.0 + 500.0 * i as f64).collect();
         let source_of = vec![0; truth.len()];
         let open = |_: usize| Ok(series(&truth, &thetas, Some(&defocus)));
-        let input = Input { b: N, sources: 1, source_of: &source_of, open: &open };
+        let input = Input { b: N, sources: 1, source_of: &source_of, open: &open, local: None };
         let mut rng = Rng(5);
         let mut found: Vec<Particle> = truth.iter().map(|p| Particle { at: std::array::from_fn(|a| p.at[a] + 1.2 * rng.gauss().clamp(-1.5, 1.5)), r: IDENTITY, half: p.half }).collect();
         let mut settings = Settings { start_res_a: 40.0, device, ..Settings::default() };
@@ -2708,7 +2957,7 @@ mod tests {
             eprintln!("{}: degrees off {}", round.metrics.round, all.iter().map(|d| format!("{d:.1}")).collect::<Vec<_>>().join(" "));
             worst.lock().unwrap().push(all.into_iter().fold(0.0, f64::max));
         };
-        let params = Params { diameter_a: 14.0 * 8.0, settings: &settings, de_novo: false, oriented: false, seed: 3, probe: None, watch: Some(&watch), plant: None };
+        let params = Params { diameter_a: 14.0 * 8.0, settings: &settings, de_novo: false, oriented: false, seed: 3, probe: None, watch: Some(&watch), plant: None, local_start: None };
         let out = align(&input, &mut found, &phantom(), &[IDENTITY], &params, &|_, _, _| {}, &|_| {}).unwrap();
         assert_eq!(out.pixel_a, 8.0);
         (found.iter().zip(&truth).map(|(f, t)| off(f, t)).collect(), [corr(&out.halves[0], &phantom()), corr(&out.halves[1], &phantom())], worst.into_inner().unwrap(), out.device)
@@ -2826,7 +3075,7 @@ mod tests {
         let thetas: Vec<f64> = (0..21).map(|i| -60.0 + 6.0 * i as f64).collect();
         let source_of = vec![0; truth.len()];
         let open = |_: usize| Ok(series(&truth, &thetas, None));
-        let input = Input { b: N, sources: 1, source_of: &source_of, open: &open };
+        let input = Input { b: N, sources: 1, source_of: &source_of, open: &open, local: None };
         let whole = Half::new(N, N as f64 / 2.0 - 2.0);
         let places: Vec<[f64; 3]> = truth.iter().map(|p| p.at).collect();
         let (stacks, groups, _) = cut(&input, &places, &whole, 1e9, None, false, None, &|_, _, _| {}).unwrap();
@@ -2949,7 +3198,7 @@ mod tests {
         let thetas: Vec<f64> = (0..21).map(|i| -60.0 + 6.0 * i as f64).collect();
         let source_of = vec![0; truth.len()];
         let open = |_: usize| Ok(series(&truth, &thetas, None));
-        let input = Input { b: N, sources: 1, source_of: &source_of, open: &open };
+        let input = Input { b: N, sources: 1, source_of: &source_of, open: &open, local: None };
         let whole = Half::new(N, N as f64 / 2.0 - 2.0);
         let places: Vec<[f64; 3]> = truth.iter().map(|p| p.at).collect();
         let (stacks, groups, _) = cut(&input, &places, &whole, 14.0 * 8.0, None, false, None, &|_, _, _| {}).unwrap();
@@ -3107,9 +3356,9 @@ mod tests {
                 Ok(series(&truth_b, &thetas, None))
             }
         };
-        let input = Input { b: N, sources: 2, source_of: &source_of, open: &open };
+        let input = Input { b: N, sources: 2, source_of: &source_of, open: &open, local: None };
         let set = Settings { global_rounds: 2, local_steps: vec![], global_step: 30.0, start_res_a: 40.0, patience: 2, ..Default::default() };
-        let out = align(&input, &mut parts, &ref_vol, &[IDENTITY], &Params { diameter_a: 18.0, settings: &set, de_novo: false, oriented: false, seed: 3, probe: None, watch: None, plant: None }, &|_, _, _| {}, &|_| {}).unwrap();
+        let out = align(&input, &mut parts, &ref_vol, &[IDENTITY], &Params { diameter_a: 18.0, settings: &set, de_novo: false, oriented: false, seed: 3, probe: None, watch: None, plant: None, local_start: None }, &|_, _, _| {}, &|_| {}).unwrap();
         assert_eq!(out.rounds.len(), 2);
         for (ri, r) in out.rounds.iter().enumerate() {
             assert_eq!(r.per_tomogram.len(), 2, "round {ri} missing per_tomogram entries");
@@ -3129,5 +3378,264 @@ mod tests {
         let r2 = &out.rounds[1];
         let weighted = (r2.per_tomogram[0].count as f64 * r2.per_tomogram[0].held_out_gain + r2.per_tomogram[1].count as f64 * r2.per_tomogram[1].held_out_gain) / 15.0;
         assert!((weighted - r2.held_out_gain).abs() < 1e-9, "weighted {weighted} != pooled {}", r2.held_out_gain);
+    }
+
+    /// (a) `--align-box` setting accepts 32 (default) and 64 only, and matches params registry.
+    #[test]
+    fn align_box_setting_parses_and_checks() {
+        let mut s = Settings::default();
+        assert_eq!(s.box_px, 32);
+        assert!(s.checked().is_ok());
+        assert!(s.set("box", "64").unwrap());
+        assert_eq!(s.box_px, 64);
+        assert!(s.checked().is_ok());
+        assert!(s.set("box", "32").unwrap());
+        assert_eq!(s.box_px, 32);
+        assert!(s.set("box", "48").is_err());
+        assert!(s.set("box", "16").is_err());
+        assert!(s.set("box", "128").is_err());
+        s.box_px = 48;
+        assert!(s.checked().is_err());
+        assert!(crate::params::check("sta", "align-box", 32.0).is_ok());
+        assert!(crate::params::check("sta", "align-box", 64.0).is_ok());
+        assert!(crate::params::check("sta", "align-box", 48.0).is_err());
+    }
+
+    /// (b) 64×64 patch extraction geometry (including `fold = 2` 128→64 Fourier crop,
+    /// sub-pixel phase centering, CTF transfer, and `g = grid.scale / fold`) matches
+    /// direct 3D Fourier-slice projection of the synthetic 64³ volume and reconstructs
+    /// signal strictly past the b=32 Nyquist limit (shell 16).
+    #[test]
+    fn box64_patch_extraction_geometry_matches_direct() {
+        use crate::sta::tilt::tests::{corr_n, phantom64, series64};
+        let truth = particles(16);
+        let thetas: Vec<f64> = (0..21).map(|i| -60.0 + 6.0 * i as f64).collect();
+        let defocus: Vec<f64> = (0..21).map(|i| 15000.0 + 400.0 * i as f64).collect();
+        let vol64 = phantom64();
+        let b = 64usize;
+        let whole = Half::new(b, b as f64 / 2.0 - 2.0);
+        let k = whole.len();
+        assert!(k > 1300, "expected ~1409 half-plane points at b=64, got {k}");
+
+        // Render at fine_per_tomo=4 (2.0 Å/px) with fold=2 → 64×64 patches at 4.0 Å/px
+        // via 128×128 FFT + Fourier crop (identical to real bin-1 / fold-2 b=64 extraction).
+        let ser = series64(&truth, &thetas, Some(&defocus), 4, 2, 0.0, 1);
+        let source_of = vec![0usize; truth.len()];
+        let open = |_: usize| Ok(Series {
+            stack: ser.stack.clone(),
+            w: ser.w,
+            h: ser.h,
+            views: ser.views.clone(),
+            pixel_a: ser.pixel_a,
+            gradient: ser.gradient,
+            optics: ser.optics,
+            grid: ser.grid,
+            fold: ser.fold,
+            window: 0.0,
+            fixes: ser.fixes.clone(),
+        });
+        let input = Input { b, sources: 1, source_of: &source_of, open: &open, local: None };
+        let places: Vec<[f64; 3]> = truth.iter().map(|p| p.at).collect();
+        let (stacks, groups, pixel) = cut(&input, &places, &whole, 1e9, None, false, None, &|_, _, _| {}).unwrap();
+        assert!((pixel - 4.0).abs() < 1e-9, "pixel {pixel}");
+        assert!((groups[0].g - 2.0).abs() < 1e-9, "g {}", groups[0].g);
+
+        // Compare extracted patch spectra (`X = st.y / (C · inv_n)`, removing the
+        // per-shell whitening weight so zero-noise high-k shells are not blown up)
+        // directly against `C · Projector::slice(vol64)` across all 21 tilts,
+        // exercising `fold = 2` (128→64 Fourier crop), sub-pixel phase shift,
+        // and CTF transfer at `b = 64` (4.0 Å/px).
+        let iso = vec![truth[0]];
+        let defocus_iso: Vec<f64> = (0..21).map(|i| 5000.0 + 250.0 * i as f64).collect();
+        let ser_iso = series64(&iso, &thetas, Some(&defocus_iso), 4, 2, 0.0, 1);
+        let src_iso = vec![0usize];
+        let open_iso = |_: usize| Ok(Series {
+            stack: ser_iso.stack.clone(),
+            w: ser_iso.w,
+            h: ser_iso.h,
+            views: ser_iso.views.clone(),
+            pixel_a: ser_iso.pixel_a,
+            gradient: ser_iso.gradient,
+            optics: ser_iso.optics,
+            grid: ser_iso.grid,
+            fold: ser_iso.fold,
+            window: 0.0,
+            fixes: ser_iso.fixes.clone(),
+        });
+        let inp_iso = Input { b, sources: 1, source_of: &src_iso, open: &open_iso, local: None };
+        let (st_iso, gr_iso, _) = cut(&inp_iso, &[iso[0].at], &whole, 1e9, None, false, None, &|_, _, _| {}).unwrap();
+        let proj = Projector::new(&vol64, b, pad_for(b));
+        let mut slice = vec![0f32; 2 * k];
+        let shells = b / 2 + 2;
+        let mut min_view_corr = 1.0f64;
+        for (n, &v) in st_iso[0].views.iter().enumerate() {
+            let vi = v as usize;
+            proj.slice(&mul(&gr_iso[0].frames[vi], &iso[0].r), &whole, &mut slice);
+            let (_, df) = ser_iso.place(iso[0].at, vi);
+            let ctf = ser_iso.transfer(vi, df, &whole);
+            let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+            for j in 0..k {
+                let sh = whole.shell[j] as usize;
+                if !(1..=26).contains(&sh) {
+                    continue;
+                }
+                let inv_n = gr_iso[0].inv_noise[vi * shells + sh] as f64;
+                let c = ctf[j] as f64;
+                if c.abs() < 1e-3 || inv_n <= 0.0 {
+                    continue;
+                }
+                let dr = slice[2 * j] as f64 * c;
+                let di = slice[2 * j + 1] as f64 * c;
+                let er = st_iso[0].y[(n * k + j) * 2] as f64 / (c * inv_n);
+                let ei = st_iso[0].y[(n * k + j) * 2 + 1] as f64 / (c * inv_n);
+                ab += dr * er + di * ei;
+                aa += dr * dr + di * di;
+                bb += er * er + ei * ei;
+            }
+            let r = ab / (aa * bb).sqrt().max(1e-30);
+            min_view_corr = min_view_corr.min(r);
+        }
+        eprintln!("box64 geometry direct-vs-extracted min view correlation across 21 tilts: {min_view_corr:.5}");
+        assert!(min_view_corr > 0.99, "64-box direct vs extracted spectrum correlation too low: {min_view_corr}");
+
+        // Reconstruct 64³ half-maps from all 16 particles via `Job::sums` and verify
+        // high-resolution fidelity strictly beyond shell 16 (the b=32 Nyquist).
+        let set_of: Vec<usize> = (0..truth.len()).map(|i| (truth[i].half & 1) * FOLDS + (i / 2) % FOLDS).collect();
+        let job = Job {
+            b,
+            whole,
+            stacks,
+            groups,
+            source_of: &source_of,
+            set_of,
+            skip: vec![vec![]; truth.len()],
+            radius: 22.0,
+            prior_fall: 0.0,
+            turn: IDENTITY,
+            coarse: 8.0,
+            high_pass: 1.0,
+            seed: 1,
+            sym: &[IDENTITY],
+            set: &Settings::default(),
+        };
+        let state: Vec<State> = truth
+            .iter()
+            .map(|p| State { at: p.at, pick: p.at, hyps: vec![Hyp { r: p.r, t: [0.0; 3], llr: 0.0, w: 1.0 }], scatter: 1.0 })
+            .collect();
+        let parts = job.sums(&mut None, &state).unwrap();
+        let h0 = without(&parts, &|j| j >= FOLDS).reconstruct(None);
+        let h1 = without(&parts, &|j| j < FOLDS).reconstruct(None);
+        let c0 = corr_n(&h0, &vol64, b, 22.0);
+        let c1 = corr_n(&h1, &vol64, b, 22.0);
+        let fsc = post::fsc(&h0, &h1, b, 24.0);
+        eprintln!("box64 recon corr ({c0:.4}, {c1:.4}), FSC[17..23] = {:?}", &fsc[17..23]);
+        assert!(c0 > 0.95 && c1 > 0.95, "64³ recon corr too low: {c0}, {c1}");
+        assert!(fsc[17..21].iter().all(|&f| f > 0.85) && fsc[17..23].iter().all(|&f| f > 0.70), "expected strong signal past b=32 Nyquist: {:?}", &fsc[17..23]);
+    }
+
+    /// (d) End-to-end synthetic planted-pose recovery: local stage at box 64 (4.0 Å/px)
+    /// matches or beats box 32 (8.0 Å/px) on the same synthetic tilt images (both CPU and GPU).
+    fn run_box64_vs_box32_recovery(device: AlignDevice) {
+        use crate::sta::tilt::tests::{corr_n, phantom64, series64};
+        let truth = particles(16);
+        let thetas: Vec<f64> = (0..21).map(|i| -60.0 + 6.0 * i as f64).collect();
+        let defocus: Vec<f64> = (0..21).map(|i| 18000.0 + 400.0 * i as f64).collect();
+        let vol64 = phantom64();
+        let start32 = crate::sta::project::rescale_cube(&vol64, 64, 4.0, 32, 8.0);
+        // Same physical tilt series at 4.0 Å/px (fine_per_tomo=2):
+        // fold=2 → 32×32 @ 8.0 Å/px; fold=1 → 64×64 @ 4.0 Å/px (same 256 Å FOV).
+        // With `noise_sd = 0.35`, the 64³ half-map FSC crosses well past the
+        // b=32 Nyquist (16 Å / shell 16) so the b=64 local stage actually aligns
+        // on the finer asymmetric features (`BALLS_64` σ=1.6 px).
+        let base_series = series64(&truth, &thetas, Some(&defocus), 2, 1, 0.35, 42);
+        let clone_with_fold = |fold: usize| -> Series {
+            Series {
+                stack: base_series.stack.clone(),
+                w: base_series.w,
+                h: base_series.h,
+                views: base_series.views.clone(),
+                pixel_a: base_series.pixel_a,
+                gradient: base_series.gradient,
+                optics: base_series.optics,
+                grid: base_series.grid,
+                fold,
+                window: 0.0,
+                fixes: base_series.fixes.clone(),
+            }
+        };
+        let source_of = vec![0usize; truth.len()];
+        let open32 = |_: usize| Ok(clone_with_fold(2));
+        let open64 = |_: usize| Ok(clone_with_fold(1));
+
+        // Start both arms from the exact same perturbed picks (up to ~1.5 tomogram vx off).
+        let mut rng = Rng(13);
+        let picks: Vec<Particle> = truth
+            .iter()
+            .map(|p| Particle {
+                at: std::array::from_fn(|a| p.at[a] + 1.0 * rng.gauss().clamp(-1.5, 1.5)),
+                r: IDENTITY,
+                half: p.half,
+            })
+            .collect();
+
+        let eval = |found: &[Particle]| -> (f64, f64, f64, f64) {
+            let mut angs: Vec<f64> = found.iter().zip(&truth).map(|(f, t)| distance(&f.r, &t.r)).collect();
+            let mut shifts: Vec<f64> = found
+                .iter()
+                .zip(&truth)
+                .map(|(f, t)| (0..3).map(|a| (f.at[a] - t.at[a]).powi(2)).sum::<f64>().sqrt() * 8.0)
+                .collect();
+            let mean_ang = angs.iter().sum::<f64>() / angs.len() as f64;
+            let mean_sh = shifts.iter().sum::<f64>() / shifts.len() as f64;
+            angs.sort_by(f64::total_cmp);
+            shifts.sort_by(f64::total_cmp);
+            (mean_ang, *angs.last().unwrap(), mean_sh, *shifts.last().unwrap())
+        };
+
+        // Arm 32: global (32) + local (32)
+        let mut found32 = picks.clone();
+        let set32 = Settings { start_res_a: 40.0, global_rounds: 3, local_steps: vec![3.75, 1.875], device, box_px: 32, ..Settings::default() };
+        let inp32 = Input { b: 32, sources: 1, source_of: &source_of, open: &open32, local: None };
+        let out32 = align(&inp32, &mut found32, &start32, &[IDENTITY], &Params { diameter_a: 14.0 * 8.0, settings: &set32, de_novo: false, oriented: false, seed: 3, probe: None, watch: None, plant: None, local_start: None }, &|_, _, _| {}, &|_| {}).unwrap();
+        assert_eq!(out32.pixel_a, 8.0);
+        assert!(out32.rounds.iter().all(|r| r.box_px == 32));
+
+        // Arm 64: global (32) + local (64)
+        let mut found64 = picks.clone();
+        let set64 = Settings { start_res_a: 40.0, global_rounds: 3, local_steps: vec![3.75, 1.875], device, box_px: 64, ..Settings::default() };
+        let inp64 = Input { b: 32, sources: 1, source_of: &source_of, open: &open32, local: Some((64, &open64)) };
+        let out64 = align(&inp64, &mut found64, &start32, &[IDENTITY], &Params { diameter_a: 14.0 * 8.0, settings: &set64, de_novo: false, oriented: false, seed: 3, probe: None, watch: None, plant: None, local_start: None }, &|_, _, _| {}, &|_| {}).unwrap();
+        assert_eq!(out64.pixel_a, 4.0);
+        assert!(out64.rounds.iter().any(|r| r.box_px == 64), "expected local rounds at box 64");
+        assert_eq!(out64.halves[0].len(), 64 * 64 * 64);
+
+        let (ma32, wa32, ms32, ws32) = eval(&found32);
+        let (ma64, wa64, ms64, ws64) = eval(&found64);
+        let c64 = 0.5 * (corr_n(&out64.halves[0], &vol64, 64, 22.0) + corr_n(&out64.halves[1], &vol64, 64, 22.0));
+        eprintln!(
+            "synthetic recovery ({device:?}, dev32={}, dev64={}): box32 mean={ma32:.2}° max={wa32:.2}° shift={ms32:.2}Å (max {ws32:.2}Å) | box64 mean={ma64:.2}° max={wa64:.2}° shift={ms64:.2}Å (max {ws64:.2}Å) | 64³ half corr={c64:.4}",
+            out32.device, out64.device
+        );
+        if device == AlignDevice::Gpu {
+            assert_ne!(out64.device, "CPU");
+        }
+        assert!(wa32 < 6.0 && wa64 < 6.0, "worst angle too large: box32={wa32:.2}° box64={wa64:.2}°");
+        assert!(ma64 <= ma32 + 0.15, "box64 mean angle worse than box32: {ma64:.2}° vs {ma32:.2}°");
+        assert!(ms64 <= ms32 + 0.3, "box64 mean shift worse than box32: {ms64:.2} Å vs {ms32:.2} Å");
+        assert!(c64 > 0.90, "64³ half-map correlation too low: {c64:.4}");
+    }
+
+    #[test]
+    fn box64_local_recovery_matches_or_beats_box32() {
+        run_box64_vs_box32_recovery(AlignDevice::Cpu);
+    }
+
+    #[test]
+    fn box64_local_recovery_matches_or_beats_box32_gpu() {
+        if crate::sta::tilt_align_gpu::GpuCtx::select(AlignDevice::Auto, 64 << 20).unwrap().is_none() {
+            assert!(std::env::var_os("TMV_REQUIRE_GPU").is_none(), "GPU required by TMV_REQUIRE_GPU");
+            return;
+        }
+        run_box64_vs_box32_recovery(AlignDevice::Gpu);
     }
 }

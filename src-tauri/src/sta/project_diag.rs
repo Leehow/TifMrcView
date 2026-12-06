@@ -650,6 +650,11 @@ fn tilt_align_from_picks() {
             settings.set("device", dev.trim()).unwrap();
         }
     }
+    if let Ok(bx) = std::env::var("DIAG_ALIGN_BOX") {
+        if !bx.trim().is_empty() {
+            settings.set("box", bx.trim()).unwrap();
+        }
+    }
     let watch = |round: &Round| {
         let r: Vec<Mat> = round.particles.iter().map(|p| p.r).collect();
         let at: Vec<[f64; 3]> = round.particles.iter().map(|p| p.at).collect();
@@ -703,7 +708,61 @@ fn tilt_align_from_picks() {
         ref_views: ref_views_vec.as_deref(),
         amp_per_source: amp_per.as_deref(),
     });
-    let (poses, outcome) = tilt_aligned(&sources, &cuts, &start, start_n, start_voxel, de_novo, &settings, 260.0, &[IDENTITY], None, ((std::env::var("DIAG_PROBE").is_ok() && has_truth) || plant.is_some()).then_some(&probe[..]), plant.as_ref(), Some(&watch), &|_, _, _| {}, &|_| {}).unwrap();
+    let (poses, outcome) = if let Some(poses_path) = std::env::var("DIAG_START_POSES").ok().filter(|s| !s.trim().is_empty()) {
+        // Test-only hook: start directly in the local stages from externally
+        // saved particle poses (`aligned_start_particles.csv`), keeping the
+        // original picks from `cuts` for the shift prior anchor.
+        let text = std::fs::read_to_string(&poses_path).unwrap_or_else(|e| panic!("read DIAG_START_POSES {poses_path}: {e}"));
+        let mut start_at: Vec<[f64; 3]> = Vec::with_capacity(cuts.len());
+        let mut start_r: Vec<Mat> = Vec::with_capacity(cuts.len());
+        for (idx, line) in text.lines().skip(1).filter(|l| !l.trim().is_empty()).enumerate() {
+            let cols: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+            assert!(cols.len() >= 11, "DIAG_START_POSES row {idx} expected >=11 cols, got {}", cols.len());
+            let src: usize = cols[0].parse().unwrap();
+            let src_idx: usize = cols[2].parse().unwrap();
+            let x: f64 = cols[3].parse().unwrap();
+            let y: f64 = cols[4].parse().unwrap();
+            let z: f64 = cols[5].parse().unwrap();
+            let rot: f64 = cols[6].parse().unwrap();
+            let tilt: f64 = cols[7].parse().unwrap();
+            let psi: f64 = cols[8].parse().unwrap();
+            let half: u8 = cols[10].parse().unwrap();
+            assert_eq!(src, cuts[idx].source, "DIAG_START_POSES source mismatch at row {idx}");
+            assert_eq!(src_idx, pick_rows[idx].src_idx, "DIAG_START_POSES src_idx mismatch at row {idx}");
+            assert_eq!(half & 1, cuts[idx].half & 1, "DIAG_START_POSES half mismatch at row {idx}");
+            start_at.push([x, y, z]);
+            start_r.push(euler(rot, tilt, psi));
+        }
+        assert_eq!(start_at.len(), cuts.len(), "DIAG_START_POSES row count mismatch");
+        let rounds_per_step: Option<usize> = std::env::var("DIAG_LOCAL_ROUNDS").ok().and_then(|s| s.parse().ok());
+        eprintln!(
+            "DIAG local-only start from {poses_path} ({} particles, align-box {}, local_steps {:?}, fixed rounds/step {:?})",
+            start_at.len(),
+            settings.box_px,
+            settings.local_steps,
+            rounds_per_step
+        );
+        tilt_aligned_local_only(
+            &sources,
+            &cuts,
+            &start_at,
+            &start_r,
+            rounds_per_step,
+            &start,
+            start_n,
+            start_voxel,
+            &settings,
+            260.0,
+            &[IDENTITY],
+            (std::env::var("DIAG_PROBE").is_ok() && has_truth).then_some(&probe[..]),
+            Some(&watch),
+            &|_, _, _| {},
+            &|_| {},
+        )
+        .unwrap()
+    } else {
+        tilt_aligned(&sources, &cuts, &start, start_n, start_voxel, de_novo, &settings, 260.0, &[IDENTITY], None, ((std::env::var("DIAG_PROBE").is_ok() && has_truth) || plant.is_some()).then_some(&probe[..]), plant.as_ref(), Some(&watch), &|_, _, _| {}, &|_| {}).unwrap()
+    };
     let _ = std::fs::write(
         Path::new(&out).join("align_rounds.json"),
         serde_json::to_vec_pretty(&serde_json::json!({ "settings": settings, "device": outcome.device, "sourceNames": source_names, "kept": outcome.kept, "rounds": outcome.rounds })).unwrap_or_default(),

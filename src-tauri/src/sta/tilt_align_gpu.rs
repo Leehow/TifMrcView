@@ -55,6 +55,9 @@ const PLACE_SCRATCH_TARGET: usize = 160 << 20;
 /// Target scratch memory per batch for GEMM shifted particles / turned refs.
 const GLOBAL_SCRATCH_TARGET: usize = 160 << 20;
 
+/// Target scratch memory per particle chunk for `local_search` `prepared` buffers (bytes).
+const LOCAL_PREPARED_TARGET: usize = 256 << 20;
+
 fn fold_grid(groups: usize) -> (CubeCount, u32) {
     let g = groups.max(1) as u32;
     let gx = g.min(65535);
@@ -286,6 +289,10 @@ impl GpuCtx {
             peak_estimated_bytes: est_resident_bytes,
             stacks: None,
         }))
+    }
+
+    pub fn drop_stacks(&mut self) {
+        self.stacks = None;
     }
 
     pub fn check_budget(&mut self, extra_bytes: u64) -> Result<()> {
@@ -1310,13 +1317,22 @@ impl GpuCtx {
         }
         let s = reach.min(engine.n / 2 - 1);
         anyhow::ensure!(engine.n.is_power_of_two(), "GPU local_search requires power-of-2 box (got {})", engine.n);
-        anyhow::ensure!(s <= 2, "GPU local_search supports reach <= 2 (got {s})");
+        anyhow::ensure!(s <= 4, "GPU local_search supports reach <= 4 (got {s})");
         let side = 2 * s + 1;
         let big = 2 * engine.n;
         let vol = big * big * big;
         let n_sets = on_band.len();
 
-        let extra_est = (n_sets * vol * 8 + p_total * m * 12 + n_items * 60) as u64;
+        // Chunk particles so `prepared` GPU buffers stay within `LOCAL_PREPARED_TARGET`
+        // (essential for `b = 64` at large `P` and high `low_pass`).
+        let p_chunk_max = (LOCAL_PREPARED_TARGET / (m * 12).max(1)).clamp(1, p_total);
+        let n_chunks = p_total.div_ceil(p_chunk_max);
+        let mut chunk_items: Vec<Vec<(usize, usize, Mat)>> = vec![Vec::new(); n_chunks];
+        for (orig_idx, &(pi, r)) in items.iter().enumerate() {
+            chunk_items[pi / p_chunk_max].push((orig_idx, pi, r));
+        }
+        let max_chunk_items = chunk_items.iter().map(|c| c.len()).max().unwrap_or(0);
+        let extra_est = (n_sets * vol * 8 + p_chunk_max * m * 12 + max_chunk_items * 60) as u64;
         self.check_budget(extra_est)?;
 
         let (ref_re_host, ref_im_host, _) = pack_refs_2b(on_band);
@@ -1324,88 +1340,95 @@ impl GpuCtx {
         let ref_im = upload_f32(&self.client, &ref_im_host);
         let band_gpu = BandGpu::upload(&self.client, engine);
         anyhow::ensure!(
-            band_gpu.max_rows_per_kz * side <= 320,
-            "GPU local_search shared table overflow: rows={} * side={} > 320",
-            band_gpu.max_rows_per_kz,
-            side
+            band_gpu.max_rows_per_kz <= 64,
+            "GPU local_search shared table overflow: rows={} > 64",
+            band_gpu.max_rows_per_kz
         );
         let (wc_host, ws_host) = build_wave_tables(engine.band.reach, s as i32, engine.n);
         let wave_c = upload_f32(&self.client, &wc_host);
         let wave_s = upload_f32(&self.client, &ws_host);
         let h_fall = upload_f32(&self.client, fall_axis);
 
-        let mut xr_h = Vec::with_capacity(p_total * m);
-        let mut xi_h = Vec::with_capacity(p_total * m);
-        let mut w_h = Vec::with_capacity(p_total * m);
-        for (p, w) in prepared {
-            xr_h.extend_from_slice(&p.re);
-            xi_h.extend_from_slice(&p.im);
-            w_h.extend_from_slice(w);
-        }
-        let h_xr = upload_f32(&self.client, &xr_h);
-        let h_xi = upload_f32(&self.client, &xi_h);
-        let h_w = upload_f32(&self.client, &w_h);
+        let mut out = vec![(0f32, [0.0; 3]); n_items];
+        for (chunk_idx, citems) in chunk_items.iter().enumerate() {
+            if citems.is_empty() {
+                continue;
+            }
+            let p0 = chunk_idx * p_chunk_max;
+            let p1 = (p0 + p_chunk_max).min(p_total);
+            let pc = p1 - p0;
+            let mut xr_h = Vec::with_capacity(pc * m);
+            let mut xi_h = Vec::with_capacity(pc * m);
+            let mut w_h = Vec::with_capacity(pc * m);
+            for (p, w) in &prepared[p0..p1] {
+                xr_h.extend_from_slice(&p.re);
+                xi_h.extend_from_slice(&p.im);
+                w_h.extend_from_slice(w);
+            }
+            let h_xr = upload_f32(&self.client, &xr_h);
+            let h_xi = upload_f32(&self.client, &xi_h);
+            let h_w = upload_f32(&self.client, &w_h);
 
-        let mut item_p = Vec::with_capacity(n_items);
-        let mut item_s = Vec::with_capacity(n_items);
-        let mut item_r = Vec::with_capacity(n_items * 9);
-        for &(pi, ref r) in items {
-            item_p.push(pi as u32);
-            item_s.push(set_of[pi] as u32);
-            for i in 0..3 {
-                for j in 0..3 {
-                    item_r.push((2.0 * r[j][i]) as f32);
+            let nc = citems.len();
+            let mut item_p = Vec::with_capacity(nc);
+            let mut item_s = Vec::with_capacity(nc);
+            let mut item_r = Vec::with_capacity(nc * 9);
+            for &(_, pi, ref r) in citems {
+                item_p.push((pi - p0) as u32);
+                item_s.push(set_of[pi] as u32);
+                for i in 0..3 {
+                    for j in 0..3 {
+                        item_r.push((2.0 * r[j][i]) as f32);
+                    }
                 }
             }
+            let h_ip = upload_u32(&self.client, &item_p);
+            let h_is = upload_u32(&self.client, &item_s);
+            let h_ir = upload_f32(&self.client, &item_r);
+            let h_out = alloc_f32(&self.client, nc * 4);
+
+            let (cc, gx) = fold_grid(nc);
+            kernels::tmv_sta_local_fused::launch(
+                &self.client,
+                cc,
+                CubeDim::new_1d(32),
+                unsafe { BufferArg::from_raw_parts(ref_re.clone(), n_sets * vol) },
+                unsafe { BufferArg::from_raw_parts(ref_im.clone(), n_sets * vol) },
+                unsafe { BufferArg::from_raw_parts(h_xr, pc * m) },
+                unsafe { BufferArg::from_raw_parts(h_xi, pc * m) },
+                unsafe { BufferArg::from_raw_parts(h_w, pc * m) },
+                unsafe { BufferArg::from_raw_parts(h_ip, nc) },
+                unsafe { BufferArg::from_raw_parts(h_is, nc) },
+                unsafe { BufferArg::from_raw_parts(h_ir, nc * 9) },
+                unsafe { BufferArg::from_raw_parts(band_gpu.k_xyz.clone(), m * 3) },
+                unsafe { BufferArg::from_raw_parts(band_gpu.weight.clone(), m) },
+                unsafe { BufferArg::from_raw_parts(band_gpu.kz_start.clone(), band_gpu.deep) },
+                unsafe { BufferArg::from_raw_parts(band_gpu.kz_end.clone(), band_gpu.deep) },
+                unsafe { BufferArg::from_raw_parts(band_gpu.row_ky.clone(), band_gpu.n_rows) },
+                unsafe { BufferArg::from_raw_parts(band_gpu.row_first.clone(), band_gpu.n_rows) },
+                unsafe { BufferArg::from_raw_parts(band_gpu.row_last.clone(), band_gpu.n_rows) },
+                unsafe { BufferArg::from_raw_parts(wave_c.clone(), wc_host.len()) },
+                unsafe { BufferArg::from_raw_parts(wave_s.clone(), ws_host.len()) },
+                unsafe { BufferArg::from_raw_parts(h_fall.clone(), side) },
+                unsafe { BufferArg::from_raw_parts(h_out.clone(), nc * 4) },
+                nc as u32,
+                m as u32,
+                big as u32,
+                vol as u32,
+                band_gpu.deep as u32,
+                band_gpu.reach_band,
+                free as u32,
+                gx,
+                side,
+            );
+
+            let raw = download_f32(&self.client, h_out, nc * 4)?;
+            for (k_i, &(orig_idx, _, _)) in citems.iter().enumerate() {
+                let off = k_i * 4;
+                out[orig_idx] = (raw[off], [raw[off + 1] as f64, raw[off + 2] as f64, raw[off + 3] as f64]);
+            }
         }
-        let h_ip = upload_u32(&self.client, &item_p);
-        let h_is = upload_u32(&self.client, &item_s);
-        let h_ir = upload_f32(&self.client, &item_r);
-        let h_out = alloc_f32(&self.client, n_items * 4);
-
-        let (cc, gx) = fold_grid(n_items);
-        kernels::tmv_sta_local_fused::launch(
-            &self.client,
-            cc,
-            CubeDim::new_1d(32),
-            unsafe { BufferArg::from_raw_parts(ref_re, n_sets * vol) },
-            unsafe { BufferArg::from_raw_parts(ref_im, n_sets * vol) },
-            unsafe { BufferArg::from_raw_parts(h_xr, p_total * m) },
-            unsafe { BufferArg::from_raw_parts(h_xi, p_total * m) },
-            unsafe { BufferArg::from_raw_parts(h_w, p_total * m) },
-            unsafe { BufferArg::from_raw_parts(h_ip, n_items) },
-            unsafe { BufferArg::from_raw_parts(h_is, n_items) },
-            unsafe { BufferArg::from_raw_parts(h_ir, n_items * 9) },
-            unsafe { BufferArg::from_raw_parts(band_gpu.k_xyz, m * 3) },
-            unsafe { BufferArg::from_raw_parts(band_gpu.weight, m) },
-            unsafe { BufferArg::from_raw_parts(band_gpu.kz_start, band_gpu.deep) },
-            unsafe { BufferArg::from_raw_parts(band_gpu.kz_end, band_gpu.deep) },
-            unsafe { BufferArg::from_raw_parts(band_gpu.row_ky, band_gpu.n_rows) },
-            unsafe { BufferArg::from_raw_parts(band_gpu.row_first, band_gpu.n_rows) },
-            unsafe { BufferArg::from_raw_parts(band_gpu.row_last, band_gpu.n_rows) },
-            unsafe { BufferArg::from_raw_parts(wave_c, wc_host.len()) },
-            unsafe { BufferArg::from_raw_parts(wave_s, ws_host.len()) },
-            unsafe { BufferArg::from_raw_parts(h_fall, side) },
-            unsafe { BufferArg::from_raw_parts(h_out.clone(), n_items * 4) },
-            n_items as u32,
-            m as u32,
-            big as u32,
-            vol as u32,
-            band_gpu.deep as u32,
-            band_gpu.reach_band,
-            side as u32,
-            s as i32,
-            free as u32,
-            gx,
-        );
-
-        let raw = download_f32(&self.client, h_out, n_items * 4)?;
-        Ok((0..n_items)
-            .map(|i| {
-                let off = i * 4;
-                (raw[off], [raw[off + 1] as f64, raw[off + 2] as f64, raw[off + 3] as f64])
-            })
-            .collect())
+        Ok(out)
     }
 
     /// Exact 2D-slice rescoring of all `(particle, candidate)` items on GPU:
@@ -1593,6 +1616,10 @@ impl GpuCtx {
         let pvol = pn * pn * pn;
         let b_f32 = whole.b as f32;
 
+        let extra_est = (n_proj * pvol * 8 + n_items * v_max * 8 + n_items * 64) as u64;
+        self.check_budget(extra_est)?;
+        let st = self.stacks.as_ref().unwrap();
+
         let mut proj_re_h = Vec::with_capacity(n_proj * pvol);
         let mut proj_im_h = Vec::with_capacity(n_proj * pvol);
         for p in projectors {
@@ -1723,7 +1750,8 @@ impl GpuCtx {
             return Ok((0..n_folds).map(|_| Accum::new(b, pad)).collect());
         }
 
-        let extra_est = (total_vox as u64) * 12 + (n_hyps as u64) * 64;
+        let max_hyps_chunk = (1_000_000_000usize / k.max(1)).max(1).min(n_hyps);
+        let extra_est = (total_vox as u64) * 12 + (max_hyps_chunk as u64) * 64;
         self.check_budget(extra_est)?;
 
         let st = self.stacks.as_ref().unwrap();
@@ -1742,10 +1770,6 @@ impl GpuCtx {
         }
         let h_k = upload_f32(&self.client, &k_h);
         let h_sym = upload_f32(&self.client, &sym_h);
-        let h_hp = upload_u32(&self.client, &hyp_p);
-        let h_hf = upload_u32(&self.client, &hyp_fold);
-        let h_hwt = upload_f32(&self.client, &hyp_wt);
-        let h_hr = upload_f32(&self.client, &hyp_r);
 
         // Allocate and zero the 3 flat accumulation buffers `[n_folds * vol]`.
         let h_re = alloc_f32(&self.client, total_vox);
@@ -1763,70 +1787,78 @@ impl GpuCtx {
             gx_z,
         );
 
-        let total_work = n_hyps * k;
-        let (cc_s, gx_s) = fold_grid(total_work.div_ceil(256));
-        if self.supports_f32_atomic_add {
-            kernels::tmv_sta_accum_splat_f32::launch(
-                &self.client,
-                cc_s,
-                CubeDim::new_1d(256),
-                unsafe { BufferArg::from_raw_parts(st.y_re.clone(), st.n_particles * v_max * k) },
-                unsafe { BufferArg::from_raw_parts(st.y_im.clone(), st.n_particles * v_max * k) },
-                unsafe { BufferArg::from_raw_parts(st.w.clone(), st.n_particles * v_max * k) },
-                unsafe { BufferArg::from_raw_parts(st.n_views.clone(), st.n_particles) },
-                unsafe { BufferArg::from_raw_parts(st.view_gidx.clone(), st.n_particles * v_max) },
-                unsafe { BufferArg::from_raw_parts(st.view_frames.clone(), st.total_views * 6) },
-                unsafe { BufferArg::from_raw_parts(st.view_cs.clone(), st.total_views * 2) },
-                unsafe { BufferArg::from_raw_parts(h_k, k * 2) },
-                unsafe { BufferArg::from_raw_parts(h_sym, sym.len() * 9) },
-                unsafe { BufferArg::from_raw_parts(h_hp, n_hyps) },
-                unsafe { BufferArg::from_raw_parts(h_hf, n_hyps) },
-                unsafe { BufferArg::from_raw_parts(h_hwt, n_hyps * 4) },
-                unsafe { BufferArg::from_raw_parts(h_hr, n_hyps * 9) },
-                unsafe { BufferArg::from_raw_parts(h_re.clone(), total_vox) },
-                unsafe { BufferArg::from_raw_parts(h_im.clone(), total_vox) },
-                unsafe { BufferArg::from_raw_parts(h_den.clone(), total_vox) },
-                n_hyps as u32,
-                v_max as u32,
-                k as u32,
-                sym.len() as u32,
-                n as u32,
-                vol as u32,
-                pad as f32,
-                b as f32,
-                gx_s,
-            );
-        } else {
-            kernels::tmv_sta_accum_splat_cas::launch(
-                &self.client,
-                cc_s,
-                CubeDim::new_1d(256),
-                unsafe { BufferArg::from_raw_parts(st.y_re.clone(), st.n_particles * v_max * k) },
-                unsafe { BufferArg::from_raw_parts(st.y_im.clone(), st.n_particles * v_max * k) },
-                unsafe { BufferArg::from_raw_parts(st.w.clone(), st.n_particles * v_max * k) },
-                unsafe { BufferArg::from_raw_parts(st.n_views.clone(), st.n_particles) },
-                unsafe { BufferArg::from_raw_parts(st.view_gidx.clone(), st.n_particles * v_max) },
-                unsafe { BufferArg::from_raw_parts(st.view_frames.clone(), st.total_views * 6) },
-                unsafe { BufferArg::from_raw_parts(st.view_cs.clone(), st.total_views * 2) },
-                unsafe { BufferArg::from_raw_parts(h_k, k * 2) },
-                unsafe { BufferArg::from_raw_parts(h_sym, sym.len() * 9) },
-                unsafe { BufferArg::from_raw_parts(h_hp, n_hyps) },
-                unsafe { BufferArg::from_raw_parts(h_hf, n_hyps) },
-                unsafe { BufferArg::from_raw_parts(h_hwt, n_hyps * 4) },
-                unsafe { BufferArg::from_raw_parts(h_hr, n_hyps * 9) },
-                unsafe { BufferArg::from_raw_parts(h_re.clone(), total_vox) },
-                unsafe { BufferArg::from_raw_parts(h_im.clone(), total_vox) },
-                unsafe { BufferArg::from_raw_parts(h_den.clone(), total_vox) },
-                n_hyps as u32,
-                v_max as u32,
-                k as u32,
-                sym.len() as u32,
-                n as u32,
-                vol as u32,
-                pad as f32,
-                b as f32,
-                gx_s,
-            );
+        for h0 in (0..n_hyps).step_by(max_hyps_chunk) {
+            let h1 = (h0 + max_hyps_chunk).min(n_hyps);
+            let hc = h1 - h0;
+            let h_hp = upload_u32(&self.client, &hyp_p[h0..h1]);
+            let h_hf = upload_u32(&self.client, &hyp_fold[h0..h1]);
+            let h_hwt = upload_f32(&self.client, &hyp_wt[h0 * 4..h1 * 4]);
+            let h_hr = upload_f32(&self.client, &hyp_r[h0 * 9..h1 * 9]);
+            let total_work = hc * k;
+            let (cc_s, gx_s) = fold_grid(total_work.div_ceil(256));
+            if self.supports_f32_atomic_add {
+                kernels::tmv_sta_accum_splat_f32::launch(
+                    &self.client,
+                    cc_s,
+                    CubeDim::new_1d(256),
+                    unsafe { BufferArg::from_raw_parts(st.y_re.clone(), st.n_particles * v_max * k) },
+                    unsafe { BufferArg::from_raw_parts(st.y_im.clone(), st.n_particles * v_max * k) },
+                    unsafe { BufferArg::from_raw_parts(st.w.clone(), st.n_particles * v_max * k) },
+                    unsafe { BufferArg::from_raw_parts(st.n_views.clone(), st.n_particles) },
+                    unsafe { BufferArg::from_raw_parts(st.view_gidx.clone(), st.n_particles * v_max) },
+                    unsafe { BufferArg::from_raw_parts(st.view_frames.clone(), st.total_views * 6) },
+                    unsafe { BufferArg::from_raw_parts(st.view_cs.clone(), st.total_views * 2) },
+                    unsafe { BufferArg::from_raw_parts(h_k.clone(), k * 2) },
+                    unsafe { BufferArg::from_raw_parts(h_sym.clone(), sym.len() * 9) },
+                    unsafe { BufferArg::from_raw_parts(h_hp, hc) },
+                    unsafe { BufferArg::from_raw_parts(h_hf, hc) },
+                    unsafe { BufferArg::from_raw_parts(h_hwt, hc * 4) },
+                    unsafe { BufferArg::from_raw_parts(h_hr, hc * 9) },
+                    unsafe { BufferArg::from_raw_parts(h_re.clone(), total_vox) },
+                    unsafe { BufferArg::from_raw_parts(h_im.clone(), total_vox) },
+                    unsafe { BufferArg::from_raw_parts(h_den.clone(), total_vox) },
+                    hc as u32,
+                    v_max as u32,
+                    k as u32,
+                    sym.len() as u32,
+                    n as u32,
+                    vol as u32,
+                    pad as f32,
+                    b as f32,
+                    gx_s,
+                );
+            } else {
+                kernels::tmv_sta_accum_splat_cas::launch(
+                    &self.client,
+                    cc_s,
+                    CubeDim::new_1d(256),
+                    unsafe { BufferArg::from_raw_parts(st.y_re.clone(), st.n_particles * v_max * k) },
+                    unsafe { BufferArg::from_raw_parts(st.y_im.clone(), st.n_particles * v_max * k) },
+                    unsafe { BufferArg::from_raw_parts(st.w.clone(), st.n_particles * v_max * k) },
+                    unsafe { BufferArg::from_raw_parts(st.n_views.clone(), st.n_particles) },
+                    unsafe { BufferArg::from_raw_parts(st.view_gidx.clone(), st.n_particles * v_max) },
+                    unsafe { BufferArg::from_raw_parts(st.view_frames.clone(), st.total_views * 6) },
+                    unsafe { BufferArg::from_raw_parts(st.view_cs.clone(), st.total_views * 2) },
+                    unsafe { BufferArg::from_raw_parts(h_k.clone(), k * 2) },
+                    unsafe { BufferArg::from_raw_parts(h_sym.clone(), sym.len() * 9) },
+                    unsafe { BufferArg::from_raw_parts(h_hp, hc) },
+                    unsafe { BufferArg::from_raw_parts(h_hf, hc) },
+                    unsafe { BufferArg::from_raw_parts(h_hwt, hc * 4) },
+                    unsafe { BufferArg::from_raw_parts(h_hr, hc * 9) },
+                    unsafe { BufferArg::from_raw_parts(h_re.clone(), total_vox) },
+                    unsafe { BufferArg::from_raw_parts(h_im.clone(), total_vox) },
+                    unsafe { BufferArg::from_raw_parts(h_den.clone(), total_vox) },
+                    hc as u32,
+                    v_max as u32,
+                    k as u32,
+                    sym.len() as u32,
+                    n as u32,
+                    vol as u32,
+                    pad as f32,
+                    b as f32,
+                    gx_s,
+                );
+            }
         }
 
         // One single batched readback for all 3 buffers!
@@ -2538,6 +2570,7 @@ mod kernels {
 
     /// Fused `local` 3D-band scoring: on-the-fly trilinear reference lookup + separable 3D shift DFT
     /// + shift prior + parabolic peak (`CubeDim = 32`, 1 warp per candidate `(particle, rot)`).
+    /// Supports `side <= 9` (`reach <= 4`) and `max_rows_per_kz <= 64` (up to `b = 64` Nyquist).
     #[cube(launch)]
     pub fn tmv_sta_local_fused(
         ref_re: &[f32],
@@ -2565,19 +2598,19 @@ mod kernels {
         vol: u32,
         deep: u32,
         reach_band: i32,
-        side: u32,
-        s_i32: i32,
         free: u32,
         grid_x: u32,
+        #[comptime] side: usize,
     ) {
         let item_id = CUBE_POS_Y * grid_x + CUBE_POS_X;
         if item_id < n_items {
             let tid = usize::cast_from(UNIT_POS_X);
             let iid = usize::cast_from(item_id);
             let mu = usize::cast_from(m);
-            let sd = usize::cast_from(side);
-            let s2 = sd * sd;
-            let scube = s2 * sd;
+            let s2 = comptime!(side * side);
+            let scube = comptime!(side * side * side);
+            let s_i32 = comptime!((side as i32) / 2);
+            let lim_hi = comptime!(side as i32 - 1);
             let p_base = usize::cast_from(item_p[iid]) * mu;
             let r_base = usize::cast_from(item_s[iid]) * usize::cast_from(vol);
             let roff = iid * 9usize;
@@ -2593,9 +2626,9 @@ mod kernels {
             let big_u = usize::cast_from(big);
             let mask = i32::cast_from(big) - 1i32;
 
-            let mut s_lr = Shared::<[f32]>::new_slice(320usize);
-            let mut s_li = Shared::<[f32]>::new_slice(320usize);
-            let mut s_cube = Shared::<[f32]>::new_slice(128usize);
+            let mut s_lr = Shared::<[f32]>::new_slice(comptime!(64usize * side));
+            let mut s_li = Shared::<[f32]>::new_slice(comptime!(64usize * side));
+            let mut s_cube = Shared::<[f32]>::new_slice(comptime!(side * side * side));
             let mut s_pow = Shared::<[f32]>::new_slice(32usize);
 
             let mut ci_init = tid;
@@ -2615,10 +2648,10 @@ mod kernels {
                     let row = rs + ri;
                     let first = usize::cast_from(row_first[row]);
                     let last = usize::cast_from(row_last[row]);
-                    let mut lr = Array::<f32>::new(5usize);
-                    let mut li = Array::<f32>::new(5usize);
+                    let mut lr = Array::<f32>::new(side);
+                    let mut li = Array::<f32>::new(side);
                     #[unroll]
-                    for t in 0..5usize {
+                    for t in 0..side {
                         lr[t] = 0.0f32;
                         li[t] = 0.0f32;
                     }
@@ -2641,44 +2674,49 @@ mod kernels {
                         my_pow += w[p_base + mi] * (pr * pr + pi * pi);
                         let cr = a * pr + b * pi;
                         let ci = b * pr - a * pi;
-                        let kxo = usize::cast_from(kx_i + reach_band) * sd;
-                        for tx in 0..sd {
+                        let kxo = usize::cast_from(kx_i + reach_band) * side;
+                        #[unroll]
+                        for tx in 0..side {
                             let wc = wave_c[kxo + tx];
                             let ws = wave_s[kxo + tx];
                             lr[tx] += cr * wc - ci * ws;
                             li[tx] += cr * ws + ci * wc;
                         }
                     }
-                    for tx in 0..sd {
-                        s_lr[ri * sd + tx] = lr[tx];
-                        s_li[ri * sd + tx] = li[tx];
+                    #[unroll]
+                    for tx in 0..side {
+                        s_lr[ri * side + tx] = lr[tx];
+                        s_li[ri * side + tx] = li[tx];
                     }
                     ri += 32usize;
                 }
                 sync_cube();
 
-                if tid < s2 {
-                    let ty = tid / sd;
-                    let tx = tid % sd;
+                let mut t_xy = tid;
+                while t_xy < s2 {
+                    let ty = t_xy / side;
+                    let tx = t_xy % side;
                     let mut pr_y = 0.0f32;
                     let mut pi_y = 0.0f32;
                     for ri2 in 0..nr {
                         let ky = row_ky[rs + ri2];
-                        let kyo = usize::cast_from(ky + reach_band) * sd + ty;
+                        let kyo = usize::cast_from(ky + reach_band) * side + ty;
                         let wc = wave_c[kyo];
                         let ws = wave_s[kyo];
-                        let lr_v = s_lr[ri2 * sd + tx];
-                        let li_v = s_li[ri2 * sd + tx];
+                        let lr_v = s_lr[ri2 * side + tx];
+                        let li_v = s_li[ri2 * side + tx];
                         pr_y += lr_v * wc - li_v * ws;
                         pi_y += lr_v * ws + li_v * wc;
                     }
-                    let kzo = usize::cast_from(i32::cast_from(kz_u) + reach_band) * sd;
-                    for tz in 0..sd {
+                    let kzo = usize::cast_from(i32::cast_from(kz_u) + reach_band) * side;
+                    #[unroll]
+                    for tz in 0..side {
                         let wc = wave_c[kzo + tz];
                         let ws = wave_s[kzo + tz];
-                        let idx = tz * s2 + tid;
+                        let idx = tz * s2 + t_xy;
                         s_cube[idx] += pr_y * wc - pi_y * ws;
                     }
+                    t_xy += 32usize;
                 }
                 sync_cube();
             }
@@ -2691,16 +2729,16 @@ mod kernels {
                     power += s_pow[k_i];
                 }
                 let mut best_v = 0.0f32;
-            best_v -= 3.4028234e38f32;
+                best_v -= 3.4028234e38f32;
                 let mut bx = 0usize;
                 let mut by = 0usize;
                 let mut bz = 0usize;
-                for z in 0..sd {
+                for z in 0..side {
                     let fz = fall_axis[z];
-                    for y in 0..sd {
+                    for y in 0..side {
                         let off = 0.5f32 * (fz + fall_axis[y]);
-                        for x in 0..sd {
-                            let idx = (z * sd + y) * sd + x;
+                        for x in 0..side {
+                            let idx = (z * side + y) * side + x;
                             let v = s_cube[idx] - (off + 0.5f32 * fall_axis[x]);
                             if v > best_v {
                                 best_v = v;
@@ -2714,8 +2752,8 @@ mod kernels {
                 let mut tx = f32::cast_from(i32::cast_from(bx) - s_i32);
                 let mut ty = f32::cast_from(i32::cast_from(by) - s_i32);
                 let mut tz = f32::cast_from(i32::cast_from(bz) - s_i32);
-                let bidx = bz * s2 + by * sd + bx;
-                if bx > 0usize && bx + 1usize < sd {
+                let bidx = bz * s2 + by * side + bx;
+                if bx > 0usize && bx + 1usize < side {
                     let lo = s_cube[bidx - 1usize] - 0.5f32 * (fall_axis[bz] + fall_axis[by] + fall_axis[bx - 1usize]);
                     let hi = s_cube[bidx + 1usize] - 0.5f32 * (fall_axis[bz] + fall_axis[by] + fall_axis[bx + 1usize]);
                     let d = lo - 2.0f32 * best_v + hi;
@@ -2723,15 +2761,15 @@ mod kernels {
                         tx += clamp_f32(0.5f32 * (lo - hi) / d, -0.5f32, 0.5f32);
                     }
                 }
-                if by > 0usize && by + 1usize < sd {
-                    let lo = s_cube[bidx - sd] - 0.5f32 * (fall_axis[bz] + fall_axis[by - 1usize] + fall_axis[bx]);
-                    let hi = s_cube[bidx + sd] - 0.5f32 * (fall_axis[bz] + fall_axis[by + 1usize] + fall_axis[bx]);
+                if by > 0usize && by + 1usize < side {
+                    let lo = s_cube[bidx - side] - 0.5f32 * (fall_axis[bz] + fall_axis[by - 1usize] + fall_axis[bx]);
+                    let hi = s_cube[bidx + side] - 0.5f32 * (fall_axis[bz] + fall_axis[by + 1usize] + fall_axis[bx]);
                     let d = lo - 2.0f32 * best_v + hi;
                     if d < 0.0f32 {
                         ty += clamp_f32(0.5f32 * (lo - hi) / d, -0.5f32, 0.5f32);
                     }
                 }
-                if bz > 0usize && bz + 1usize < sd {
+                if bz > 0usize && bz + 1usize < side {
                     let lo = s_cube[bidx - s2] - 0.5f32 * (fall_axis[bz - 1usize] + fall_axis[by] + fall_axis[bx]);
                     let hi = s_cube[bidx + s2] - 0.5f32 * (fall_axis[bz + 1usize] + fall_axis[by] + fall_axis[bx]);
                     let d = lo - 2.0f32 * best_v + hi;
@@ -2739,11 +2777,10 @@ mod kernels {
                         tz += clamp_f32(0.5f32 * (lo - hi) / d, -0.5f32, 0.5f32);
                     }
                 }
-                let lim_hi = i32::cast_from(side) - 1i32;
                 let nx = usize::cast_from(clamp_i32(round_away(tx) + s_i32, 0i32, lim_hi));
                 let ny = usize::cast_from(clamp_i32(round_away(ty) + s_i32, 0i32, lim_hi));
                 let nz = usize::cast_from(clamp_i32(round_away(tz) + s_i32, 0i32, lim_hi));
-                let nidx = nz * s2 + ny * sd + nx;
+                let nidx = nz * s2 + ny * side + nx;
                 let top = s_cube[nidx];
                 let prior = -(fall_axis[nx] + fall_axis[ny] + fall_axis[nz]);
                 let score = llr_f32(top, power, free) + prior;
@@ -4513,6 +4550,244 @@ mod tests {
         assert!(GpuCtx::select(AlignDevice::Auto, over).unwrap().is_none());
         // `Gpu` returns an error when over 12 GiB cap.
         assert!(GpuCtx::select(AlignDevice::Gpu, over).is_err());
+        // At 4,858 particles × 21 views × 64² patches (`k = 1409`, `pad = 2`),
+        // resident estimate must stay well below the 12 GiB cap.
+        let k64 = Half::new(64, 30.0).len();
+        let est64 = estimate_gpu_bytes(4858, 21, k64, 64, pad_for(64));
+        eprintln!("estimate_gpu_bytes(4858, 21, k={k64}, b=64, pad=2) = {:.1} MiB", est64 as f64 / (1024.0 * 1024.0));
+        assert!(est64 < 3u64 * 1024 * 1024 * 1024, "b=64 residency estimate unexpectedly large: {est64}");
+        assert!(est64 + (512 << 20) < MAX_GPU_BYTES);
+    }
+
+    /// (c) CPU vs GPU parity at box 64 (`low_pass = 21.5` shells, past the b=32 Nyquist):
+    /// checks `local_search` (for `reach = 1, 2, 3`, `side = 3, 5, 7`), `per_view_batch`,
+    /// `exact_rescore_batch` (`free = false, true`), and `sums` (`128³ × 8 folds`).
+    #[test]
+    fn gpu_vs_cpu_box64_parity() {
+        use crate::sta::tilt::tests::{corr_n, phantom64, series64};
+        let Some(mut gpu) = require_gpu_or_skip() else { return };
+        eprintln!("gpu_vs_cpu_box64_parity on {} (f32_atomic={})", gpu.backend_name, gpu.supports_f32_atomic_add);
+        let b = 64usize;
+        let n_particles = 12usize;
+        let n_views = 21usize;
+        let truth = particles(n_particles);
+        let thetas: Vec<f64> = (0..n_views).map(|i| -40.0 + 80.0 * i as f64 / (n_views - 1) as f64).collect();
+        let defocus: Vec<f64> = (0..n_views).map(|i| 18000.0 + 400.0 * i as f64).collect();
+        let ser = series64(&truth, &thetas, Some(&defocus), 2, 1, 0.5, 19);
+        let whole = Half::new(b, b as f64 / 2.0 - 2.0);
+        let k = whole.len();
+        let fft = crate::fft::Fft::new(b);
+        let mut stacks = Vec::with_capacity(n_particles);
+        for p in &truth {
+            let mut st = Stack { views: vec![], y: vec![], w: vec![] };
+            for v in 0..n_views {
+                let (centre, df) = ser.place(p.at, v);
+                let Some((re, im, off)) = ser.patch(v, centre, b, &fft) else { continue };
+                st.views.push(v as u16);
+                let tr = ser.transfer(v, df, &whole);
+                for j in 0..k {
+                    let [kx, ky] = whole.k[j];
+                    let a = 2.0 * std::f64::consts::PI * (kx as f64 * off[0] + ky as f64 * off[1]) / b as f64;
+                    let (sn, cs) = (a.sin() as f32, a.cos() as f32);
+                    let (r, m) = (re[whole.idx[j] as usize], im[whole.idx[j] as usize]);
+                    let c = tr[j];
+                    st.y.push((r * cs - m * sn) * c * 0.01);
+                    st.y.push((r * sn + m * cs) * c * 0.01);
+                    st.w.push(c * c * 0.01);
+                }
+            }
+            stacks.push(st);
+        }
+        let group = Group {
+            frames: ser.views.iter().map(|v| frame(v.theta)).collect(),
+            cs: ser.views.iter().map(|v| (v.theta.to_radians().cos(), v.theta.to_radians().sin())).collect(),
+            g: 2.0,
+            noise: vec![100.0; b / 2 + 2],
+            inv_noise: vec![0.01; n_views * (b / 2 + 2)],
+            scale: vec![1.0; n_views],
+        };
+        let groups = vec![group];
+        let source_of = vec![0usize; n_particles];
+        let set_of: Vec<usize> = (0..n_particles).map(|i| i % 8).collect();
+        let skip: Vec<Vec<bool>> = (0..n_particles).map(|i| (0..stacks[i].views.len()).map(|n| (i + n) % 8 == 0).collect()).collect();
+        gpu.upload_stacks(&stacks, &groups, &source_of, &skip, k).unwrap();
+
+        let model = phantom64();
+        let lp = 21.5f64;
+        let radius = 22.0f64;
+        let mut rng = Rng(41);
+
+        // 1) `local_search` at b=64, low_pass=21.5, reach = 1, 2, 3, 4 (`side = 3, 5, 7, 9`)
+        let engine = Engine::new(b, lp, 1.0, radius);
+        let m = engine.band.k.len();
+        eprintln!("  b=64 lp={lp} band_m={m} k_whole={k}");
+        let on_band: Vec<cc::Reference> = (0..8).map(|_| engine.reference(&model)).collect();
+        let prepared: Vec<(Prepared, Vec<f32>)> = (0..n_particles)
+            .map(|_| {
+                let re: Vec<f32> = (0..m).map(|_| rng.gauss() as f32 * 0.25).collect();
+                let im: Vec<f32> = (0..m).map(|_| rng.gauss() as f32 * 0.25).collect();
+                let w: Vec<f32> = (0..m).map(|_| 0.05 + 0.5 * rng.unit() as f32).collect();
+                (Prepared { re, im, open: vec![true; m], norm: 1.0 }, w)
+            })
+            .collect();
+        let items: Vec<(usize, Mat)> = (0..n_particles)
+            .flat_map(|i| (0..4).map(move |_| (i, random_rotation(&mut Rng(100 + i as u64)))))
+            .collect();
+        for (reach, free) in [(1usize, false), (2usize, false), (3usize, false), (3usize, true), (4usize, false)] {
+            let s = reach as i32;
+            let side = 2 * reach + 1;
+            let fall_near = 0.12;
+            let fall_axis: Vec<f32> = (-s..=s).map(|d| ((d as f64).powi(2) * fall_near) as f32).collect();
+            let got = gpu.local_search(&engine, &on_band, &prepared, &set_of, &items, reach, &fall_axis, free).unwrap();
+            let mut max_abs = 0f32;
+            let mut max_rel = 0f32;
+            let mut max_dt = 0f64;
+            for (idx, &(pi, ref r)) in items.iter().enumerate() {
+                let (x, w) = &prepared[pi];
+                let turned = engine.turn(&on_band[set_of[pi]], r);
+                let power = engine.power(&turned, w);
+                let mut cube = engine.shifts(x, &turned, reach);
+                for z in 0..side {
+                    for y in 0..side {
+                        for xx in 0..side {
+                            cube[(z * side + y) * side + xx] -= 0.5 * (fall_axis[z] + fall_axis[y] + fall_axis[xx]);
+                        }
+                    }
+                }
+                let (_, ct) = cc::peak(&cube, s);
+                let near: [usize; 3] = std::array::from_fn(|a| (ct[a].round() as i32 + s) as usize);
+                let top = cube[(near[2] * side + near[1]) * side + near[0]] as f64
+                    + 0.5 * (fall_axis[near[2]] + fall_axis[near[1]] + fall_axis[near[0]]) as f64;
+                let prior = -(fall_axis[near[2]] + fall_axis[near[1]] + fall_axis[near[0]]) as f64;
+                let cs = (llr(top, power, free) + prior) as f32;
+                let (gs, gt) = got[idx];
+                let abs_err = (cs - gs).abs();
+                let rel_err = abs_err / cs.abs().max(1.0);
+                let dt = (0..3).map(|a| (ct[a] - gt[a]).powi(2)).sum::<f64>().sqrt();
+                max_abs = max_abs.max(abs_err);
+                max_rel = max_rel.max(rel_err);
+                max_dt = max_dt.max(dt);
+                let tol = (5e-2f32).max(5e-4 * cs.abs());
+                assert!(abs_err <= tol, "b64 local reach={reach} free={free} idx={idx}: cpu={cs} gpu={gs} err={abs_err} tol={tol}");
+                assert!(dt <= 0.02, "b64 local reach={reach} free={free} idx={idx}: cpu_t={ct:?} gpu_t={gt:?} dt={dt}");
+            }
+            eprintln!("  b64 local_fused reach={reach} free={free}: max_abs={max_abs:.5} max_rel={max_rel:.2e} max_dt={max_dt:.5}px");
+        }
+
+        // 2) `per_view_batch` and `exact_rescore_batch` at b=64, low_pass=21.5
+        let ball = cc::ball(b, radius, 3.0);
+        let masked: Vec<f32> = model.iter().zip(&ball).map(|(a, m)| a * m).collect();
+        let projectors: Vec<Projector> = (0..8).map(|_| Projector::new(&masked, b, pad_for(b))).collect();
+        let sub = Sub::new(&whole, lp, 1.0);
+        let pv_items: Vec<(usize, usize, Mat, [f64; 3])> = (0..n_particles)
+            .map(|i| (i, set_of[i], random_rotation(&mut rng), [rng.gauss() * 0.8, rng.gauss() * 0.8, rng.gauss() * 0.8]))
+            .collect();
+        let gpu_pv = gpu.per_view_batch(&projectors, &whole, &sub, &pv_items).unwrap();
+        let (mut max_dc, mut max_dp) = (0f64, 0f64);
+        for (idx, &(pi, si, r, t)) in pv_items.iter().enumerate() {
+            let cpu_v = per_view(&stacks[pi], &groups[0], &projectors[si], &whole, &sub, &r, t);
+            for (v, (&(cc, cp), &(gc, gp))) in cpu_v.iter().zip(&gpu_pv[idx]).enumerate() {
+                let (dc, dp) = ((cc - gc).abs(), (cp - gp).abs());
+                max_dc = max_dc.max(dc);
+                max_dp = max_dp.max(dp);
+                assert!(dc <= (5e-3f64).max(5e-4 * cc.abs()), "b64 per_view item={idx} v={v}: c cpu={cc} gpu={gc}");
+                assert!(dp <= (5e-3f64).max(5e-4 * cp.abs()), "b64 per_view item={idx} v={v}: p cpu={cp} gpu={gp}");
+            }
+        }
+        eprintln!("  b64 per_view (12×21, ks={}): max_dc={max_dc:.6} max_dp={max_dp:.6}", sub.half.len());
+
+        let ex_items: Vec<(usize, usize, Mat, [f64; 3], Prior)> = (0..n_particles)
+            .flat_map(|i| {
+                let mut v = vec![];
+                for _ in 0..4 {
+                    v.push((i, set_of[i], random_rotation(&mut rng), [rng.gauss() * 0.6, rng.gauss() * 0.6, rng.gauss() * 0.6], Prior { centre: [0.1, -0.2, 0.2], fall: 0.08 }));
+                }
+                v
+            })
+            .collect();
+        for free in [false, true] {
+            let gpu_ex = gpu.exact_rescore_batch(&projectors, &whole, &sub, &ex_items, free).unwrap();
+            let (mut max_ds, mut max_dt) = (0f64, 0f64);
+            for (idx, &(pi, si, r, t0, pr)) in ex_items.iter().enumerate() {
+                let (cs, ct, _, _) = exact(&stacks[pi], &groups[0], &projectors[si], &whole, &sub, &r, t0, &pr, free, &skip[pi]);
+                let (gs, gt, _, _) = gpu_ex[idx];
+                let ds = (cs - gs).abs();
+                let dt = (0..3).map(|a| (ct[a] - gt[a]).powi(2)).sum::<f64>().sqrt();
+                max_ds = max_ds.max(ds);
+                max_dt = max_dt.max(dt);
+                let tol = (5e-2f64).max(5e-4 * cs.abs());
+                assert!(ds <= tol, "b64 exact free={free} idx={idx}: cpu={cs} gpu={gs} ds={ds} tol={tol}");
+                assert!(dt <= 0.02, "b64 exact free={free} idx={idx}: cpu_t={ct:?} gpu_t={gt:?} dt={dt}");
+            }
+            eprintln!("  b64 exact free={free} (48 items, ks={}): max_ds={max_ds:.6} max_dt={max_dt:.6}px", sub.half.len());
+        }
+
+        // 3) `sums` at b=64, pad=2 (128³ × 8 folds)
+        let state: Vec<State> = (0..n_particles)
+            .map(|_| State {
+                at: [0.0; 3],
+                pick: [0.0; 3],
+                hyps: (0..4)
+                    .map(|h| Hyp {
+                        r: random_rotation(&mut rng),
+                        t: [rng.gauss() * 0.8, rng.gauss() * 0.8, rng.gauss() * 0.8],
+                        llr: 0.0,
+                        w: 1.0 / (h + 1) as f64,
+                    })
+                    .collect(),
+                scatter: 1.0,
+            })
+            .collect();
+        let pad = pad_for(b);
+        let sym = [IDENTITY];
+        let mut cpu_acc: Vec<Accum> = (0..8).map(|_| Accum::new(b, pad)).collect();
+        for i in 0..n_particles {
+            let st = &stacks[i];
+            let gr = &groups[0];
+            let mut out = vec![];
+            let (mut x, mut c2) = (vec![0f32; 2 * k], vec![0f32; k]);
+            for h in &state[i].hyps {
+                let wt = h.w as f32;
+                for (n, &v) in st.views.iter().enumerate() {
+                    let (cs, sn) = gr.cs[v as usize];
+                    let u = cs * h.t[0] + sn * h.t[2];
+                    for j in 0..k {
+                        let [kx, ky] = whole.k[j];
+                        let a = 2.0 * std::f64::consts::PI * (kx as f64 * u + ky as f64 * h.t[1]) / b as f64;
+                        let (sa, ca) = (a.sin() as f32, a.cos() as f32);
+                        let (yr, yi) = (st.y[(n * k + j) * 2], st.y[(n * k + j) * 2 + 1]);
+                        x[2 * j] = (yr * ca - yi * sa) * wt;
+                        x[2 * j + 1] = (yr * sa + yi * ca) * wt;
+                        c2[j] = st.w[n * k + j] * wt;
+                    }
+                    cpu_acc[set_of[i]].points(&mul(&gr.frames[v as usize], &h.r), &sym, &whole, &x, &c2, &mut out);
+                }
+            }
+            cpu_acc[set_of[i]].insert(&out);
+        }
+        let gpu_acc = gpu.sums(b, pad, 8, &whole, &state, &set_of, &sym).unwrap();
+        let (mut sq_err, mut sq_ref) = (0f64, 0f64);
+        for f in 0..8 {
+            for (a, c) in cpu_acc[f].re.iter().zip(&gpu_acc[f].re) {
+                sq_err += (*a as f64 - *c as f64).powi(2);
+                sq_ref += (*a as f64).powi(2);
+            }
+            for (a, c) in cpu_acc[f].im.iter().zip(&gpu_acc[f].im) {
+                sq_err += (*a as f64 - *c as f64).powi(2);
+                sq_ref += (*a as f64).powi(2);
+            }
+            for (a, c) in cpu_acc[f].den.iter().zip(&gpu_acc[f].den) {
+                sq_err += (*a as f64 - *c as f64).powi(2);
+                sq_ref += (*a as f64).powi(2);
+            }
+        }
+        let rel_l2 = (sq_err / sq_ref.max(1e-30)).sqrt();
+        let rec_cpu = cpu_acc[0].reconstruct(None);
+        let rec_gpu = gpu_acc[0].reconstruct(None);
+        let c = corr_n(&rec_cpu, &rec_gpu, b, radius);
+        eprintln!("  b64 sums (12 parts × 4 hyps × 21 views, 128³×8): rel_l2={rel_l2:.2e}, reconstruct corr={c:.7}");
+        assert!(rel_l2 < 1e-4, "b64 sums rel_l2 too high: {rel_l2}");
+        assert!(c > 0.99999, "b64 reconstruct corr too low: {c}");
     }
 
     /// G0 Microbenchmark: Head-to-head CPU vs GPU Design 1A (Separable) vs Design 1B (GEMM)

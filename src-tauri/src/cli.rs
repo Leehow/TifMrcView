@@ -1384,7 +1384,7 @@ fn sta(o: &Opts) -> Result<Value> {
     }
     // `--align-<name> V`: the settings of the alignment on the tilt images
     // (`tmv params sta`; for agents), kept the same way.
-    const ALIGN: [&str; 18] = ["align-mask", "align-shift-sigma", "align-global-step", "align-local-steps", "align-global-rounds", "align-start-res", "align-model-res", "align-extra-shells", "align-top", "align-mass", "align-keep", "align-patience", "align-held-out", "align-seed", "align-max-tilt", "align-max-dose", "align-low-res", "align-device"];
+    const ALIGN: [&str; 19] = ["align-mask", "align-shift-sigma", "align-global-step", "align-local-steps", "align-global-rounds", "align-start-res", "align-model-res", "align-extra-shells", "align-top", "align-mass", "align-keep", "align-patience", "align-held-out", "align-seed", "align-max-tilt", "align-max-dose", "align-low-res", "align-device", "align-box"];
     if let Some((k, _)) = o.named.iter().find(|(k, _)| k.starts_with("align-") && !ALIGN.contains(&k.as_str())) {
         bail!("--{k}: no such alignment setting (see tmv params sta)");
     }
@@ -2116,6 +2116,7 @@ mod tests {
             align_views: None,
             align_low_res_a: None,
             align_device: None,
+            align_box: None,
             align_per_tomogram: None,
             truncations: vec![],
             pattern: None,
