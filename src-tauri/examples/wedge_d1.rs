@@ -346,6 +346,7 @@ fn main() -> Result<()> {
         refill_scale: env("TMV_D1_REFILL_SCALE", 0) != 0,
         ang_weight: env("TMV_D1_ANG_WEIGHT", 0) != 0,
         ssdu_p: env("TMV_D1_SSDU_P", 0.0),
+        stratified: env("TMV_D1_STRATIFIED", 0) != 0,
         ..Default::default()
     };
     let save_halves = env("TMV_D1_SAVE_HALVES", 0) != 0;

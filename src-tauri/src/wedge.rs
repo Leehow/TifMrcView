@@ -863,6 +863,79 @@ impl ContCropper {
         }
         best_valid.map_or(best_fallback, |(o, _)| o)
     }
+
+    /// Structure-agnostic 70 / 20 / 10 stratified continuous sampler:
+    /// - 70% high-signal tier (best-of-6 cross-half covariance, keeps wedge recovery sharp)
+    /// - 20% weak/moderate-signal tier (uniform over any clean region with positive cross-half covariance,
+    ///   protecting thin membranes, delicate filaments, and sparse complexes from starvation)
+    /// - 10% clean background/ice tier (outlier-free low/non-positive covariance regions, teaching
+    ///   the network to leave empty ice smooth and hallucination-free)
+    pub(crate) fn sample_stratified(&self, rng: &mut Rng) -> [usize; 3] {
+        let tier = rng.below(100);
+        if tier < 70 {
+            return self.sample(rng);
+        }
+        let span = |ax: usize| -> (usize, usize) {
+            let n = self.dims[ax];
+            if n <= self.side {
+                return (0, 1);
+            }
+            let m = if ax < 2 { self.margin_xy[ax] } else { 0 };
+            (m, (n - self.side).saturating_sub(2 * m) + 1)
+        };
+        let (x_lo, x_cnt) = span(0);
+        let (y_lo, y_cnt) = span(1);
+        let (z_lo, z_cnt) = span(2);
+        let stats_at = |o: [usize; 3]| -> (f64, f64, f64) {
+            let lo = o.map(|c| c / self.stride);
+            let hi = [0, 1, 2].map(|a| ((o[a] + self.side).div_ceil(self.stride)).max(lo[a] + 1).min(self.sat_a.n[a]));
+            let vol = ((hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])).max(1) as f64;
+            let mask_cov = self.sat_mask.as_ref().map_or(1.0, |m| m.box_sum(lo, hi) / vol);
+            let out_frac = self.sat_out.box_sum(lo, hi) / vol;
+            let ma = self.sat_a.box_sum(lo, hi) / vol;
+            let mb = self.sat_b.box_sum(lo, hi) / vol;
+            let cov = self.sat_ab.box_sum(lo, hi) / vol - ma * mb;
+            (mask_cov, out_frac, cov)
+        };
+        if tier < 90 {
+            // 20%: uniform over all clean positive-covariance structures (no tournament ranking).
+            let mut fallback = [x_lo, y_lo, z_lo];
+            let mut best_score = f64::NEG_INFINITY;
+            for _ in 0..48 {
+                let o = [x_lo + rng.below(x_cnt), y_lo + rng.below(y_cnt), z_lo + rng.below(z_cnt)];
+                let (mask_cov, out_frac, cov) = stats_at(o);
+                let mask_ok = self.sat_mask.is_none() || mask_cov >= 0.35;
+                let sig_ok = !self.signal || cov > 0.0;
+                let out_ok = out_frac < 0.005;
+                if mask_ok && sig_ok && out_ok {
+                    return o;
+                }
+                let score = (if mask_ok { 1.0 } else { mask_cov }) + cov.max(-1.0) - 20.0 * out_frac;
+                if score > best_score {
+                    best_score = score;
+                    fallback = o;
+                }
+            }
+            return fallback;
+        }
+        // 10%: clean empty-ice / lowest-covariance background (outlier-free).
+        let mut quietest = [x_lo, y_lo, z_lo];
+        let mut min_cov = f64::INFINITY;
+        for _ in 0..24 {
+            let o = [x_lo + rng.below(x_cnt), y_lo + rng.below(y_cnt), z_lo + rng.below(z_cnt)];
+            let (_, out_frac, cov) = stats_at(o);
+            if out_frac < 0.005 {
+                if cov <= 0.0 {
+                    return o;
+                }
+                if cov < min_cov {
+                    min_cov = cov;
+                    quietest = o;
+                }
+            }
+        }
+        quietest
+    }
 }
 
 /// Self-supervised 1D radial spectrum measured directly from the two halves
@@ -1668,6 +1741,139 @@ pub(crate) fn signal_cubes_masked(
     }
     if train.is_empty() {
         return signal_cubes(a, b, side, count, seed, validate);
+    }
+    (train, val)
+}
+
+/// Structure-agnostic 70 / 20 / 10 stratified cube bank selection:
+/// 70% top cross-half covariance (strong structures), 20% uniform across
+/// remaining positive-covariance regions (weak membranes / thin filaments),
+/// 10% clean background/ice (`cov <= 0` or lowest-covariance clean regions).
+pub(crate) fn signal_cubes_stratified(
+    a: &Vol,
+    b: Option<&Vol>,
+    mask: Option<&Vol>,
+    side: usize,
+    count: usize,
+    seed: u64,
+    validate: bool,
+) -> (Vec<[isize; 3]>, Vec<[isize; 3]>) {
+    let mut rng = Rng(seed | 1);
+    let tries = (count * 12).max(512);
+    let origin = |rng: &mut Rng, ax: usize| -> isize {
+        let n = a.n[ax];
+        if n <= side {
+            return (n as isize - side as isize) / 2;
+        }
+        let m = if ax < 2 { (n / 16).min((n - side) / 2) } else { 0 };
+        (m + rng.below(n - side - 2 * m + 1)) as isize
+    };
+    let origins: Vec<[isize; 3]> = (0..tries).map(|_| std::array::from_fn(|ax| origin(&mut rng, ax))).collect();
+    let at = |v: &Vol, p: [isize; 3]| v.at(std::array::from_fn(|ax| reflect(p[ax], v.n[ax])));
+    let mut cands: Vec<([isize; 3], f32, f32, f32, f32)> = origins
+        .par_iter()
+        .map(|&o| {
+            let (mut k, mut su, mut sv, mut suv, mut suu, mut sm, mut peak) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64, 0f32);
+            for z in (0..side).step_by(2) {
+                for y in (0..side).step_by(2) {
+                    for x in (0..side).step_by(2) {
+                        let p = [o[0] + x as isize, o[1] + y as isize, o[2] + z as isize];
+                        let u = at(a, p);
+                        let v = match b {
+                            Some(b) => at(b, p),
+                            None => at(a, [p[0], p[1], p[2] + 2]),
+                        };
+                        k += 1.0;
+                        su += u as f64;
+                        sv += v as f64;
+                        suv += (u * v) as f64;
+                        suu += (u * u) as f64;
+                        sm += mask.map_or(1.0, |m| at(m, p) as f64);
+                        peak = peak.max((0.5 * (u + v)).abs());
+                    }
+                }
+            }
+            let score = (suv / k - su / k * sv / k) as f32;
+            (o, score, peak, (suu / k - (su / k).powi(2)) as f32, (sm / k) as f32)
+        })
+        .collect();
+    // Use 90th-percentile peak (not median!) so sparse specimens in >50% empty ice
+    // never get rejected as gold-bead outliers.
+    let mut peaks: Vec<f32> = cands.iter().map(|c| c.2).collect();
+    peaks.sort_by(f32::total_cmp);
+    let p90 = peaks.get((peaks.len() * 9) / 10).copied().unwrap_or(1.0).max(1e-6);
+    cands.retain(|c| c.3 > 1e-6 && c.2 <= 4.0 * p90);
+    if cands.is_empty() {
+        return signal_cubes_masked(a, b, mask, side, count, seed, validate);
+    }
+    let mut pos: Vec<_> = cands.iter().copied().filter(|c| c.1 > 0.0).collect();
+    if mask.is_some() {
+        let cov_pos: Vec<_> = pos.iter().copied().filter(|c| c.4 >= 0.35).collect();
+        if cov_pos.len() >= count.min(16) {
+            pos = cov_pos;
+        }
+    }
+    pos.sort_by(|x, y| (y.1 * y.4.max(0.01).sqrt()).total_cmp(&(x.1 * x.4.max(0.01).sqrt())));
+    let mut bg: Vec<_> = cands.iter().copied().filter(|c| c.1 <= 0.0).collect();
+    if bg.is_empty() {
+        // Densely packed volume: fall back to the quietest positive-covariance tail.
+        bg = pos.iter().rev().take((count / 5).max(8)).copied().collect();
+    }
+    let overlap = |p: &[isize; 3], q: &[isize; 3]| (0..3).all(|ax| (p[ax] - q[ax]).unsigned_abs() < side);
+    let want_val = if validate { (count / 8).max(2) } else { 0 };
+    let n_strong = (count * 70 + 50) / 100;
+    let n_weak = (count * 20 + 50) / 100;
+    let n_bg = count.saturating_sub(n_strong + n_weak);
+    let (mut train, mut val): (Vec<[isize; 3]>, Vec<[isize; 3]>) = (vec![], vec![]);
+    // Tier 1 (70%): top cross-half covariance.
+    let mut strong_end = 0usize;
+    for (k, c) in pos.iter().enumerate() {
+        strong_end = k + 1;
+        if train.len() >= n_strong && val.len() >= want_val {
+            break;
+        }
+        if k % 8 == 4 && val.len() < want_val && !train.iter().any(|t| overlap(t, &c.0)) {
+            val.push(c.0);
+        } else if train.len() < n_strong && !val.iter().any(|v| overlap(v, &c.0)) {
+            train.push(c.0);
+        }
+    }
+    // Tier 2 (20%): evenly spread across remaining weaker positive-covariance regions.
+    let weak_pool = &pos[strong_end.min(pos.len())..];
+    if !weak_pool.is_empty() && n_weak > 0 {
+        let step = (weak_pool.len() / n_weak.max(1)).max(1);
+        for c in weak_pool.iter().step_by(step) {
+            if train.len() >= n_strong + n_weak {
+                break;
+            }
+            if !val.iter().any(|v| overlap(v, &c.0)) {
+                train.push(c.0);
+            }
+        }
+    }
+    // Tier 3 (10%): clean low-signal / empty-ice background.
+    if !bg.is_empty() && n_bg > 0 {
+        let step = (bg.len() / n_bg.max(1)).max(1);
+        for c in bg.iter().step_by(step) {
+            if train.len() >= count {
+                break;
+            }
+            if !val.iter().any(|v| overlap(v, &c.0)) {
+                train.push(c.0);
+            }
+        }
+    }
+    // Top up from remaining positive candidates if any tier fell short.
+    for c in &pos {
+        if train.len() >= count {
+            break;
+        }
+        if !val.iter().any(|v| overlap(v, &c.0)) && !train.contains(&c.0) {
+            train.push(c.0);
+        }
+    }
+    if train.is_empty() {
+        return signal_cubes_masked(a, b, mask, side, count, seed, validate);
     }
     (train, val)
 }
@@ -5089,5 +5295,89 @@ mod bench {
         }
         let max_diff = batched.iter().zip(&manual).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(max_diff < 1e-4, "batched TTA mismatch: {max_diff}");
+        // Also verify batched TTA with NormKind::Batch (production default) matches manual single-flip eval.
+        let bn_arch = NetArch { norm: NormKind::Batch, n_conv: 2, slope: 0.01, resblock: false, skip: SkipKind::On, max_ch: 8 };
+        ad.seed(41);
+        let bn_net = Net::new_with_arch(4, 2, bn_arch, &ad).valid();
+        let bn_batched = apply_buf_tta(&[dev.clone()], &bn_net, &vol, [0; 3], dims, 4, &tilts, &mut |_, _| Ok(())).unwrap();
+        let mut bn_manual = vec![0.0f32; raw.len()];
+        for &fl in &flips {
+            let fv = if fl == [false; 3] { raw.clone() } else { flip_vec(&raw, dims, fl) };
+            let vfl = Vol { n: dims, v: crate::bigbuf::Buf::from(fv) };
+            let out = apply_buf_tta(&[dev.clone()], &bn_net, &vfl, [0; 3], dims, 1, &tilts, &mut |_, _| Ok(())).unwrap();
+            let back = if fl == [false; 3] { out.into_vec() } else { flip_vec(&out, dims, fl) };
+            for (a, &b) in bn_manual.iter_mut().zip(&back) {
+                *a += b / flips.len() as f32;
+            }
+        }
+        let bn_diff = bn_batched.iter().zip(&bn_manual).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(bn_diff < 1e-4, "batched BN TTA mismatch: {bn_diff}");
+    }
+
+    #[test]
+    fn stratified_sampler_covers_strong_weak_and_background_without_outliers() {
+        // Volume [96, 64, 64] divided along X into 3 zones:
+        // [0..32): strong signal (amp 5.0), [32..64): weak membrane/filament signal (amp 0.8),
+        // [64..96): pure empty ice (independent noise only) + 1 gold-bead outlier spike at (80, 32, 32).
+        let dims = [96, 64, 64];
+        let mut rng = Rng(12345);
+        let len = dims[0] * dims[1] * dims[2];
+        let mut a_v = vec![0.0f32; len];
+        let mut b_v = vec![0.0f32; len];
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    let i = (z * dims[1] + y) * dims[0] + x;
+                    let sig = if x < 32 {
+                        5.0 * ((x as f32 * 0.4).sin() * (y as f32 * 0.4).cos())
+                    } else if x < 64 {
+                        0.8 * ((x as f32 * 0.5).sin() * (z as f32 * 0.5).cos())
+                    } else {
+                        0.0
+                    };
+                    a_v[i] = sig + 0.5 * rng.gauss();
+                    b_v[i] = sig + 0.5 * rng.gauss();
+                }
+            }
+        }
+        // Inject a gold-bead outlier block inside x in [86..92]
+        for z in 28..36 {
+            for y in 28..36 {
+                for x in 86..92 {
+                    let i = (z * dims[1] + y) * dims[0] + x;
+                    a_v[i] = 50.0;
+                    b_v[i] = 50.0;
+                }
+            }
+        }
+        let va = Vol { n: dims, v: crate::bigbuf::Buf::from(a_v) };
+        let vb = Vol { n: dims, v: crate::bigbuf::Buf::from(b_v) };
+        let cropper = ContCropper::new(&va, &vb, None, 16, true);
+        let mut srng = Rng(777);
+        let (mut n_strong, mut n_weak, mut n_bg) = (0usize, 0usize, 0usize);
+        for _ in 0..400 {
+            let o = cropper.sample_stratified(&mut srng);
+            let cx = o[0] + 8;
+            if cx < 32 {
+                n_strong += 1;
+            } else if cx < 64 {
+                n_weak += 1;
+            } else {
+                n_bg += 1;
+            }
+        }
+        assert!(n_strong >= 200, "expected strong tier majority, got strong={n_strong}, weak={n_weak}, bg={n_bg}");
+        assert!(n_weak >= 25, "expected weak structures sampled, got strong={n_strong}, weak={n_weak}, bg={n_bg}");
+        assert!(n_bg >= 15, "expected clean background sampled, got strong={n_strong}, weak={n_weak}, bg={n_bg}");
+        // Also verify Bank stratified selection covers all three zones.
+        let (bank_o, _) = signal_cubes_stratified(&va, Some(&vb), None, 16, 40, 99, false);
+        assert_eq!(bank_o.len(), 40);
+        let b_strong = bank_o.iter().filter(|o| o[0] + 8 < 32).count();
+        let b_weak = bank_o.iter().filter(|o| o[0] + 8 >= 32 && o[0] + 8 < 64).count();
+        let b_bg = bank_o.iter().filter(|o| o[0] + 8 >= 64).count();
+        assert!(b_strong >= 20 && b_weak >= 4 && b_bg >= 2, "bank stratified imbalance: strong={b_strong} weak={b_weak} bg={b_bg}");
+        // Verify none of the selected bank cubes overlap the gold-bead outlier spike at [86..92, 28..36, 28..36].
+        let hits_bead = bank_o.iter().filter(|o| o[0] + 16 > 86 && o[0] < 92 && o[1] + 16 > 28 && o[1] < 36 && o[2] + 16 > 28 && o[2] < 36).count();
+        assert_eq!(hits_bead, 0, "stratified bank should reject gold-bead outlier, got {hits_bead} hits");
     }
 }

@@ -241,6 +241,8 @@ pub struct Config {
     pub ang_weight: bool,
     /// Probability of native-orientation tilt-holdout supervision (`SSDU-tilt`, e.g. `0.25`; Claude #3 / Codex #1).
     pub ssdu_p: f32,
+    /// Use structure-agnostic 70/20/10 stratified sampling (high-signal / weak-structure / clean-background).
+    pub stratified: bool,
 }
 
 impl Default for Config {
@@ -291,6 +293,7 @@ impl Default for Config {
             refill_scale: false,
             ang_weight: false,
             ssdu_p: 0.0,
+            stratified: false,
         }
     }
 }
@@ -557,18 +560,24 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         };
         let ms = spec_mask.as_ref().and_then(|mv| wedge::VolStore::try_new(mv, n, dev));
         let mut srng = Rng((cfg.seed ^ 0xC047_C90B) | 1);
-        origins = (0..32).map(|_| cropper.sample(&mut srng).map(|c| c as isize)).collect();
+        origins = (0..32)
+            .map(|_| (if cfg.stratified { cropper.sample_stratified(&mut srng) } else { cropper.sample(&mut srng) }).map(|c| c as isize))
+            .collect();
         eprintln!(
-            "cont_crop: dims={:?} cube={n} on_gpu={} mask_on_gpu={}",
+            "cont_crop: dims={:?} cube={n} on_gpu={} mask_on_gpu={} stratified={}",
             a.n,
             vs.is_some(),
-            ms.is_some()
+            ms.is_some(),
+            cfg.stratified
         );
         cont_cropper = Some(cropper);
         vol_stores = vs;
         mask_store = ms;
     } else {
-        origins = if cfg.signal {
+        origins = if cfg.signal && cfg.stratified {
+            eprintln!("stratified_bank: 70/20/10 sampling enabled (count={})", cfg.count.max(1));
+            wedge::signal_cubes_stratified(a, Some(b), spec_mask.as_ref(), n, cfg.count.max(1), cfg.seed, false).0
+        } else if cfg.signal {
             wedge::signal_cubes_masked(a, Some(b), spec_mask.as_ref(), n, cfg.count.max(1), cfg.seed, false).0
         } else {
             let mean = Vol { n: a.n, v: a.v.par_iter().zip(&b.v[..]).map(|(x, y)| 0.5 * (x + y)).collect() };
@@ -824,7 +833,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
             let mut origs = Vec::with_capacity(m);
             let mut rts = Vec::with_capacity(m);
             for _ in 0..m {
-                origs.push(cropper.sample(&mut rng));
+                origs.push(if cfg.stratified { cropper.sample_stratified(&mut rng) } else { cropper.sample(&mut rng) });
                 let r = if !free.is_empty() && (rng.below(1 << 20) as f32) < cfg.free * (1 << 20) as f32 { nr + rng.below(free.len()) } else { rng.below(nr) };
                 rts.push(r);
             }
@@ -1072,7 +1081,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
                 let ema_ad = ema.to_device(&ad);
                 for _ in 0..cfg.steps.min(40) {
                     let x = if let Some(cropper) = &cont_cropper {
-                        let origs: Vec<[usize; 3]> = (0..m).map(|_| cropper.sample(&mut rng)).collect();
+                        let origs: Vec<[usize; 3]> = (0..m).map(|_| if cfg.stratified { cropper.sample_stratified(&mut rng) } else { cropper.sample(&mut rng) }).collect();
                         match &vol_stores {
                             Some(vs) => Tensor::cat((0..2).flat_map(|h| origs.iter().map(move |&o| vs[h].crop(o))).collect(), 0),
                             None => {
