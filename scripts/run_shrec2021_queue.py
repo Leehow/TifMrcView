@@ -25,6 +25,42 @@ import paper_bench_runner as pbr
 
 
 SHREC_CONFIGS = {
+    "ts01_bin1": {
+        "name": "empiar10164_ts01_bin1",
+        "d1_prefix": "stacks",
+        "d1_env": {
+            "TMV_D1_DATA": "stacks",
+            "TMV_D1_EVEN_STACK": "/content/data/ts01-bin1/aligned_even.mrc",
+            "TMV_D1_ODD_STACK": "/content/data/ts01-bin1/aligned_odd.mrc",
+            "TMV_D1_TLT": "/content/data/ts01-bin1/tilts.tlt",
+            "TMV_D1_THICKNESS": "480",
+            "TMV_D1_HOLD": "40,90",
+            "TMV_D1_PYRAMID": "0.18",
+            "TMV_D1_PYRAMID_V2": "1",
+            "TMV_D1_COARSE_CUBE": "64",
+        },
+        "apix": 5.4,
+        "tilt_min": -57.6,
+        "tilt_max": 39.7,
+        "max_kept_tilt": 40.0,
+        "use_cont": True,
+        "tmv_steps": 6000,
+        "tmv_mask": "tilts",
+        "iso_cube": 96,
+        "iso_batch": 8,
+        "iso_subtomos": 1200,
+        "iso_epochs": 30,
+        "denoise_subtomos": 800,
+        "denoise_epochs": 25,
+        "ddw_subtomo": 96,
+        "ddw_strides": [128, 192, 192],
+        "ddw_mw_angle": 100.0,
+        "ddw_target_steps": 3600,
+        "run_6d": True,
+        "is_capsid": True,
+        "run_denoise": False,
+        "run_l2": False,
+    },
     "shrec2021_snr50": {
         "name": "shrec2021_snr50",
         "d1_prefix": "tomograms",
@@ -189,7 +225,7 @@ def post_evaluate_shrec(key: str):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wait-pid", type=int, default=0)
-    ap.add_argument("--keys", nargs="+", default=["shrec2021_snr50", "shrec2021_snr17"])
+    ap.add_argument("--keys", nargs="+", default=["ts01_bin1", "shrec2021_snr50", "shrec2021_snr17"])
     args = ap.parse_args()
 
     wait_for_pid(args.wait_pid)
@@ -197,8 +233,9 @@ def main():
         pbr.DATASETS[k] = v
     for k in args.keys:
         pbr.run_dataset(k)
-        post_evaluate_shrec(k)
-    print("\n=== SHREC2021_BENCH_ALL_DONE ===", flush=True)
+        if k.startswith("shrec2021"):
+            post_evaluate_shrec(k)
+    print("\n=== SHREC2021_AND_BIN1_BENCH_ALL_DONE ===", flush=True)
 
 
 if __name__ == "__main__":
