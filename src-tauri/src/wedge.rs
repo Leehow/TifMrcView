@@ -1220,141 +1220,6 @@ impl RadialSpectrum {
         ker
     }
 
-    /// Designs a zero-parameter multi-scale separable isotropic Gaussian + Dirac-δ
-    /// Wiener skip filter `H_sep(r) = c0 + Σ c_k G_k(r)` (effective 25×25×25 support,
-    /// `168 MACs/voxel` — 2× faster than dense `7³`, sharp cutoff even on `-10 dB` `bin1`).
-    /// Returns `(c0, Vec<(weight, kernel_1d)>, H_at_[0.05, 0.10, 0.20, 0.30, 0.40])`.
-    pub(crate) fn wiener_skip_separable(&self) -> (f32, Vec<(f32, Vec<f32>)>, [f32; 5]) {
-        const SIGMAS: [f64; 4] = [0.75, 1.5, 3.0, 6.0];
-        const RADII: [usize; 4] = [2, 4, 8, 12];
-        let mut ker1d: Vec<Vec<f64>> = Vec::with_capacity(4);
-        for (&sig, &rad) in SIGMAS.iter().zip(&RADII) {
-            let mut k: Vec<f64> = (-(rad as isize)..=(rad as isize))
-                .map(|d| (-(d as f64 * d as f64) / (2.0 * sig * sig)).exp())
-                .collect();
-            let s: f64 = k.iter().sum();
-            for v in &mut k {
-                *v /= s;
-            }
-            ker1d.push(k);
-        }
-        // Exact discrete 1D frequency response of each truncated kernel at frequency f (cyc/vox).
-        let basis_resp = |k_idx: usize, f: f64| -> f64 {
-            if k_idx == 0 {
-                return 1.0;
-            }
-            let ker = &ker1d[k_idx - 1];
-            let rad = RADII[k_idx - 1] as isize;
-            let two_pi_f = 2.0 * std::f64::consts::PI * f;
-            let mut acc = 0.0f64;
-            for (i, &w) in ker.iter().enumerate() {
-                let d = i as isize - rad;
-                acc += w * (two_pi_f * d as f64).cos();
-            }
-            acc
-        };
-        // Smooth radial FSC target with noise-floor suppression `(fsc - 0.03)+ / 0.97`.
-        let max_r = self.fsc.len().saturating_sub(1);
-        let fsc_interp = |f: f64| -> f64 {
-            if f <= 0.0 {
-                return 1.0;
-            }
-            let pos = (f * self.n as f64).clamp(0.0, max_r as f64);
-            let i0 = (pos.floor() as usize).min(max_r);
-            let i1 = (i0 + 1).min(max_r);
-            let t = pos - i0 as f64;
-            let raw = (1.0 - t) * self.fsc[i0] as f64 + t * self.fsc[i1] as f64;
-            ((raw - 0.03).max(0.0) / 0.97).clamp(0.0, 1.0)
-        };
-        // Solve r²-weighted ridge regression with exact unit DC constraint Σ c_k = 1.
-        // Increase ridge automatically if frequency overshoot exceeds 1.03.
-        let mut reg = 1e-3f64;
-        let mut coeffs = [0.0f64; 5];
-        for _ in 0..6 {
-            let mut a = [[0.0f64; 6]; 6];
-            let mut b = [0.0f64; 6];
-            for s_idx in 1..=64 {
-                let f = 0.5 * (s_idx as f64) / 64.0;
-                let w = f * f + 1e-3;
-                let tgt = fsc_interp(f);
-                let phi: [f64; 5] = std::array::from_fn(|j| basis_resp(j, f));
-                for i in 0..5 {
-                    b[i] += w * phi[i] * tgt;
-                    for j in 0..5 {
-                        a[i][j] += w * phi[i] * phi[j];
-                    }
-                }
-            }
-            for i in 0..5 {
-                a[i][i] += reg;
-                a[i][5] = 1.0;
-                a[5][i] = 1.0;
-            }
-            b[5] = 1.0;
-            // Gaussian elimination with partial pivoting on 6×6 KKT system.
-            let mut aug = [[0.0f64; 7]; 6];
-            for i in 0..6 {
-                for j in 0..6 {
-                    aug[i][j] = a[i][j];
-                }
-                aug[i][6] = b[i];
-            }
-            for col in 0..6 {
-                let mut piv = col;
-                for row in col + 1..6 {
-                    if aug[row][col].abs() > aug[piv][col].abs() {
-                        piv = row;
-                    }
-                }
-                aug.swap(col, piv);
-                let div = aug[col][col];
-                if div.abs() < 1e-14 {
-                    continue;
-                }
-                for j in col..7 {
-                    aug[col][j] /= div;
-                }
-                for row in 0..6 {
-                    if row != col {
-                        let factor = aug[row][col];
-                        for j in col..7 {
-                            aug[row][j] -= factor * aug[col][j];
-                        }
-                    }
-                }
-            }
-            for i in 0..5 {
-                coeffs[i] = aug[i][6];
-            }
-            // Check overshoot & under-shoot across [0, 0.5].
-            let mut bad = false;
-            for s_idx in 0..=64 {
-                let f = 0.5 * (s_idx as f64) / 64.0;
-                let h: f64 = (0..5).map(|j| coeffs[j] * basis_resp(j, f)).sum();
-                if h > 1.03 || h < -0.05 {
-                    bad = true;
-                    break;
-                }
-            }
-            if !bad {
-                break;
-            }
-            reg *= 4.0;
-        }
-        let probe_f = [0.05, 0.10, 0.20, 0.30, 0.40];
-        let diag: [f32; 5] = std::array::from_fn(|pi| {
-            let f = probe_f[pi];
-            (0..5).map(|j| coeffs[j] * basis_resp(j, f)).sum::<f64>() as f32
-        });
-        let terms: Vec<(f32, Vec<f32>)> = (0..4)
-            .filter_map(|k| {
-                let w = coeffs[k + 1] as f32;
-                (w.abs() > 1e-4).then(|| (w, ker1d[k].iter().map(|&v| v as f32).collect()))
-            })
-            .collect();
-        (coeffs[0] as f32, terms, diag)
-    }
-
     /// Evaluates the radial FSC at normalized frequency `f` (cycles/voxel).
     pub(crate) fn fsc_at(&self, f: f32) -> f32 {
         let r = ((f * self.n as f32).round() as usize).min(self.fsc.len().saturating_sub(1));
@@ -2128,15 +1993,13 @@ pub enum SkipKind {
     /// Fixed residual skip `input + head(x)` (legacy default).
     #[default]
     On,
-    /// Adaptive skip: resolved from measured half-map `FSC(0.20) >= 0.55` in training
-    /// (or a learnable scalar gate `sigmoid(4 * logit) * input + head(x)` when constructed directly on `Net`).
+    /// Three-regime physics-adaptive skip resolved from measured half-map `FSC(0.20)`:
+    /// `>= 0.55 → On` (high SNR, crisp identity skip), `0.25..0.55 → Wiener` (mid-low SNR,
+    /// frozen isotropic 7³ FIR Wiener skip), `< 0.25 → Off` (ultra-low SNR, zero noise leak).
     Auto,
-    /// Frequency-resolved frozen isotropic Wiener skip `h_G ⊛ input + head(x)` (Claude #4):
+    /// Frequency-resolved frozen isotropic 7³ FIR Wiener skip `h_G ⊛ input + head(x)`:
     /// passes clean low frequencies straight through while blocking high-frequency shot noise.
     Wiener,
-    /// Multi-scale separable 1D Gaussian + Dirac-δ Wiener skip (effective 25³ brick-wall cutoff,
-    /// 2× faster than dense 7³, zero high-frequency leak even on -10 dB bin1).
-    WienerSep,
 }
 
 impl SkipKind {
@@ -2146,8 +2009,7 @@ impl SkipKind {
             "1" | "on" | "true" => SkipKind::On,
             "2" | "auto" | "learn" | "gate" => SkipKind::Auto,
             "3" | "wiener" | "fir" => SkipKind::Wiener,
-            "4" | "wiener_sep" | "sep" => SkipKind::WienerSep,
-            other => bail!("TMV_D1_SKIP: 0/off, 1/on, 2/auto, 3/wiener or 4/wiener_sep, not {other:?}"),
+            other => bail!("TMV_D1_SKIP: 0/off, 1/on, 2/auto or 3/wiener, not {other:?}"),
         })
     }
 }
@@ -2332,21 +2194,6 @@ impl Block {
     }
 }
 
-#[derive(Module, Debug)]
-struct SepGaussTerm {
-    kz: Tensor<5>,
-    ky: Tensor<5>,
-    kx: Tensor<5>,
-    weight: f32,
-    pad: usize,
-}
-
-#[derive(Module, Debug)]
-struct SeparableWiener {
-    c0: f32,
-    terms: Vec<SepGaussTerm>,
-}
-
 /// 3D U-Net: strided convolutions down, transposed ones up, widths
 /// base, 2·base, … ; predicts a correction added to its input.
 #[derive(Module, Debug)]
@@ -2360,7 +2207,6 @@ pub struct Net {
     head: Conv3d,
     skip_logit: Option<Param<Tensor<1>>>,
     wiener_skip: Option<Tensor<5>>,
-    wiener_sep: Option<SeparableWiener>,
     slope: f32,
     global_skip: bool,
 }
@@ -2383,7 +2229,7 @@ impl Net {
         // which transposed convolutions leave.
         let raise = (0..levels).rev().map(|l| Conv3dConfig::new([w(l + 1), w(l)], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(dev)).collect();
         let up = (0..levels).rev().map(|l| Block::new(2 * w(l), w(l), arch, dev)).collect();
-        let head = if arch.skip == SkipKind::On || arch.skip == SkipKind::Wiener || arch.skip == SkipKind::WienerSep {
+        let head = if arch.skip == SkipKind::On || arch.skip == SkipKind::Wiener {
             Conv3dConfig::new([base, 1], [1, 1, 1]).with_initializer(burn::nn::Initializer::Zeros).init(dev)
         } else {
             Conv3dConfig::new([base, 1], [1, 1, 1]).init(dev)
@@ -2391,28 +2237,12 @@ impl Net {
         let skip_logit = (arch.skip == SkipKind::Auto).then(|| {
             Param::from_tensor(Tensor::<1>::zeros([1], dev).require_grad())
         });
-        Net { down, pool, pool_norm, bottom, raise, up, head, skip_logit, wiener_skip: None, wiener_sep: None, slope: arch.slope, global_skip: arch.skip == SkipKind::On }
+        Net { down, pool, pool_norm, bottom, raise, up, head, skip_logit, wiener_skip: None, slope: arch.slope, global_skip: arch.skip == SkipKind::On }
     }
 
     /// Attaches a frozen isotropic `ksize³` (odd) Wiener FIR kernel to the global skip path.
     pub(crate) fn set_wiener_skip(&mut self, kernel: &[f32], ksize: usize, dev: &Device) {
         self.wiener_skip = Some(Tensor::<5>::from_data(TensorData::new(kernel.to_vec(), [1, 1, ksize, ksize, ksize]), dev));
-    }
-
-    /// Attaches a frozen multi-scale separable Gaussian + Dirac-δ Wiener skip filter.
-    pub(crate) fn set_wiener_skip_sep(&mut self, c0: f32, terms: &[(f32, Vec<f32>)], dev: &Device) {
-        let built = terms
-            .iter()
-            .map(|(w, k1d)| {
-                let l = k1d.len();
-                let pad = l / 2;
-                let kz = Tensor::<5>::from_data(TensorData::new(k1d.clone(), [1, 1, l, 1, 1]), dev);
-                let ky = Tensor::<5>::from_data(TensorData::new(k1d.clone(), [1, 1, 1, l, 1]), dev);
-                let kx = Tensor::<5>::from_data(TensorData::new(k1d.clone(), [1, 1, 1, 1, l]), dev);
-                SepGaussTerm { kz, ky, kx, weight: *w, pad }
-            })
-            .collect();
-        self.wiener_sep = Some(SeparableWiener { c0, terms: built });
     }
 
     /// Learned global skip weight `sigmoid(4 * skip_logit)` when `SkipKind::Auto` is active.
@@ -2447,19 +2277,7 @@ impl Net {
             x = b.forward_cat(x, skips.pop().unwrap());
         }
         let out = from_amp(conv3d(&self.head, x));
-        if let Some(sw) = &self.wiener_sep {
-            // Subtract per-sample spatial mean so zero-padded 1D convs have zero edge DC drift.
-            let m = input.clone().mean_dim(4).mean_dim(3).mean_dim(2);
-            let dx = input - m.clone();
-            let mut filt = dx.clone() * sw.c0;
-            for t in &sw.terms {
-                let h = burn::tensor::module::conv3d(dx.clone(), t.kz.clone(), None, burn::tensor::ops::ConvOptions::new([1, 1, 1], [t.pad, 0, 0], [1, 1, 1], 1));
-                let h = burn::tensor::module::conv3d(h, t.ky.clone(), None, burn::tensor::ops::ConvOptions::new([1, 1, 1], [0, t.pad, 0], [1, 1, 1], 1));
-                let h = burn::tensor::module::conv3d(h, t.kx.clone(), None, burn::tensor::ops::ConvOptions::new([1, 1, 1], [0, 0, t.pad], [1, 1, 1], 1));
-                filt = filt + h * t.weight;
-            }
-            filt + m + out
-        } else if let Some(wk) = &self.wiener_skip {
+        if let Some(wk) = &self.wiener_skip {
             let pad = wk.dims()[2] / 2;
             let filt = burn::tensor::module::conv3d(
                 input,
@@ -2614,6 +2432,27 @@ pub struct TrainConfig {
     /// Automatically use GPU-resident Z-slab continuous best-of-6 cropping on large tomograms (`V > 40 * cube³`).
     #[serde(default)]
     pub auto_cont_crop: bool,
+    /// Native-orientation tilt-holdout step probability (`SSDU-tilt v2`: 20 Edge+Sector masks
+    /// with Millard-Chiew global unbiased normalization; `0.0` off, `0.25` production default).
+    #[serde(default)]
+    pub ssdu_p: f32,
+    /// Structure-agnostic 70/20/10 stratified cube bank selection (`signal_cubes_stratified`
+    /// with `p90` outlier filter) on compact tomograms (`!use_cont`), protecting weak membranes,
+    /// thin filaments, and empty ice while keeping `RadialSpectrum` strictly on strong specimen cubes.
+    #[serde(default)]
+    pub stratified: bool,
+    /// Automatic two-scale smooth-Gaussian coarse-to-fine Pyramid (`bin2 → bin1`) for giant
+    /// full-resolution tomograms (`min(w, h, d) >= 256` and `voxels >= 128M`).
+    #[serde(default)]
+    pub pyramid: bool,
+    /// Internal: radius (cycles/voxel) already filled in the missing wedge by a coarse pyramid stage;
+    /// kept separate from `phys_keep` so `RadialSpectrum` and `SSDU-tilt v2` only trust physical tilts.
+    #[serde(skip)]
+    pub known_low: f32,
+    /// Internal: inside a two-scale pyramid's coarse stage, prefer `SkipKind::Wiener` for all
+    /// `FSC(0.20) >= 0.25` so the upsampled low/mid-frequency prior is maximally denoised.
+    #[serde(skip)]
+    pub coarse_wiener_skip: bool,
     /// For timing only (never set by the app): the halves step as it was
     /// before the cubes moved to the card, turned on the host, uploaded at
     /// every step and read back once on the way to the network.
@@ -2663,6 +2502,11 @@ impl Default for TrainConfig {
             skip: SkipKind::On,
             specimen_mask: false,
             auto_cont_crop: false,
+            ssdu_p: 0.0,
+            stratified: false,
+            pyramid: false,
+            known_low: 0.0,
+            coarse_wiener_skip: false,
             legacy_step: false,
         }
     }
@@ -2995,6 +2839,8 @@ struct HalvesCard {
     /// Turns by any angle (`TrainConfig::free_turns`); their loss weights
     /// follow the right-angle ones' in `w_rot`.
     free: Vec<FreeTurn>,
+    /// Native-orientation `SSDU-tilt v2` `(sub_keep, w_ssdu)` masks on this card.
+    ssdu_masks: Vec<(Tensor<4>, Tensor<4>)>,
 }
 
 /// One refill mini-batch slice handed to a card.
@@ -3004,6 +2850,110 @@ struct RefillPart {
     picks: Vec<([usize; 3], usize, usize)>,
     /// `(noise_cube_idx, noise_rot_idx)` per half-pair.
     noise: Vec<(usize, usize)>,
+    /// When `Some(idx)`, run a native-orientation `SSDU-tilt v2` step using mask `idx`.
+    ssdu_idx: Option<usize>,
+}
+
+/// Builds 20 native-orientation `SSDU-tilt v2` masks (asymmetric/symmetric edge cuts
+/// plus 6 interior sectors) with Millard-Chiew global unbiased normalization (`mean_sum_new`)
+/// and strict `phys_keep` provenance separation.
+fn build_ssdu_v2_masks(
+    n: usize,
+    tilts: &[f32],
+    keep: &[f32],
+    phys_keep: &[f32],
+    rad_w: &[f32],
+    known_low: f32,
+    omega: f32,
+) -> Vec<(Vec<f32>, Vec<f32>)> {
+    if tilts.len() < 10 {
+        return vec![];
+    }
+    let mut sorted: Vec<f32> = tilts.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let (lo_t, hi_t) = (sorted[0], *sorted.last().unwrap());
+    let n3 = n * n * n;
+    let sf = |i: usize| if i <= n / 2 { i as f32 / n as f32 } else { (i as f32 - n as f32) / n as f32 };
+    #[derive(Clone, Copy)]
+    enum Spec {
+        Edge(f32, f32),
+        Sector(f32, f32),
+    }
+    let mut specs: Vec<Spec> = Vec::with_capacity(20);
+    for &d in &[6.0f32, 10.0, 15.0, 20.0, 26.0] {
+        if hi_t - d > lo_t + 25.0 {
+            specs.push(Spec::Edge(lo_t, hi_t - d));
+        }
+        if lo_t + d < hi_t - 25.0 {
+            specs.push(Spec::Edge(lo_t + d, hi_t));
+        }
+    }
+    for &d in &[6.0f32, 9.0, 12.0, 15.0] {
+        if hi_t - d > lo_t + d + 25.0 {
+            specs.push(Spec::Edge(lo_t + d, hi_t - d));
+        }
+    }
+    let (s_lo, s_hi) = (lo_t + 12.0, hi_t - 12.0);
+    if s_hi > s_lo + 12.0 {
+        for k in 0..6 {
+            let tc = s_lo + (s_hi - s_lo) * (k as f32 + 0.5) / 6.0;
+            specs.push(Spec::Sector(tc - 7.0, tc + 7.0));
+        }
+    }
+    let angle_kept = |spec: Spec, fx: f32, fz: f32| -> bool {
+        let (mut a, mut b) = (fx, fz);
+        if a < 0.0 || (a == 0.0 && b < 0.0) {
+            a = -a;
+            b = -b;
+        }
+        if a == 0.0 && b == 0.0 {
+            return true;
+        }
+        let deg = b.atan2(a).to_degrees();
+        match spec {
+            Spec::Edge(l, h) => deg >= l - 1e-4 && deg <= h + 1e-4,
+            Spec::Sector(l, h) => !(deg >= l && deg <= h),
+        }
+    };
+    let mut raw: Vec<(Vec<f32>, f32, f32)> = Vec::new();
+    for spec in specs {
+        let mut sub_keep = vec![0.0f32; n3];
+        for z in 0..n {
+            let fz = sf(z);
+            for y in 0..n {
+                let fy = sf(y);
+                let row = (z * n + y) * n;
+                for x in 0..n {
+                    let fx = sf(x);
+                    let idx = row + x;
+                    if keep[idx] <= 0.0 {
+                        continue;
+                    }
+                    let r = (fx * fx + fy * fy + fz * fz).sqrt();
+                    if (known_low > 0.0 && r < known_low) || angle_kept(spec, fx, fz) {
+                        sub_keep[idx] = keep[idx];
+                    }
+                }
+            }
+        }
+        let sum_both: f32 = phys_keep.iter().zip(&sub_keep).zip(rad_w).filter(|((&t, &k), _)| t > 0.0 && k > 0.0).map(|((&t, _), &w)| t * w).sum();
+        let sum_new: f32 = phys_keep.iter().zip(&sub_keep).zip(rad_w).filter(|((&t, &k), _)| t > 0.0 && k == 0.0).map(|((&t, _), &w)| t * w).sum();
+        if sum_both > 1e-6 && sum_new > 1e-6 {
+            raw.push((sub_keep, sum_both, sum_new));
+        }
+    }
+    let mean_sum_new = (raw.iter().map(|m| m.2).sum::<f32>() / raw.len().max(1) as f32).max(1e-6);
+    raw.into_iter()
+        .map(|(sub_keep, sum_both, _)| {
+            let w_ssdu: Vec<f32> = phys_keep
+                .iter()
+                .zip(&sub_keep)
+                .zip(rad_w)
+                .map(|((&t, &k), &w)| t * w * if k > 0.0 { 1.0 / sum_both } else { omega / mean_sum_new })
+                .collect();
+            (sub_keep, w_ssdu)
+        })
+        .collect()
 }
 
 /// Takes one step's loss into the running mean.
@@ -3063,7 +3013,28 @@ fn halves_stretch(
         bail!("子块边长须为 {} 的倍数", 1 << cfg.levels);
     }
     let n3 = n * n * n;
-    let keep = tilt_mask(n, g, tilts);
+    let phys_keep = tilt_mask(n, g, tilts);
+    let keep = if cfg.known_low > 0.0 {
+        let mut k = phys_keep.clone();
+        let sf = |i: usize| if i <= n / 2 { i as f32 / n as f32 } else { (i as f32 - n as f32) / n as f32 };
+        let r2_max = cfg.known_low * cfg.known_low;
+        for z in 0..n {
+            let fz = sf(z);
+            for y in 0..n {
+                let fy = sf(y);
+                let row = (z * n + y) * n;
+                for x in 0..n {
+                    let fx = sf(x);
+                    if fx * fx + fy * fy + fz * fz < r2_max {
+                        k[row + x] = 1.0;
+                    }
+                }
+            }
+        }
+        k
+    } else {
+        phys_keep.clone()
+    };
     let rots = if cfg.oct { octahedral_symmetries(g) } else { rotations(g) };
     let free_count = if cfg.refill && cfg.free_turns > 0.0 { free_turn_count(n, 512 << 20) } else { 0 };
     let free_seed = cfg.seed ^ 0x0F4E_E7A1;
@@ -3097,6 +3068,8 @@ fn halves_stretch(
     let (origins, held) = if let Some(cropper) = &cont_cropper {
         let mut srng = Rng((cfg.seed ^ 0xC047_C90B) | 1);
         ((0..32).map(|_| cropper.sample(&mut srng).map(|c| c as isize)).collect(), vec![])
+    } else if cfg.signal && cfg.stratified {
+        signal_cubes_stratified(a, Some(b), None, n, cfg.count.max(1), cfg.seed, cfg.validate)
     } else if cfg.signal || cfg.validate {
         signal_cubes(a, Some(b), n, cfg.count.max(1), cfg.seed, cfg.validate)
     } else {
@@ -3111,11 +3084,19 @@ fn halves_stretch(
         let mean = Vol { n: a.n, v: a.v.par_iter().zip(&b.v[..]).map(|(x, y)| 0.5 * (x + y)).collect() };
         busiest(&mean, n, cfg.count.max(1) * 2, cfg.seed).into_iter().filter(|o| !held.iter().any(|h| (0..3).all(|ax| (o[ax] - h[ax]).unsigned_abs() < n))).take(cfg.count.max(1)).collect()
     };
+    // Measure RadialSpectrum on strong specimen cubes only so empty ice in stratified banks
+    // never biases FSC(r), W(r), or the Wiener skip kernel.
+    let spec_origins: &[[isize; 3]] = if !use_cont && cfg.signal && cfg.stratified {
+        let n_strong = ((origins.len() * 70 + 50) / 100).max(16).min(origins.len());
+        &origins[..n_strong]
+    } else {
+        &origins[..]
+    };
     // Self-supervised 1D radial spectrum for Wiener FSC weighting, empirical colored refill noise, and/or physics SkipKind::Auto/Wiener.
     let rad_spec: Option<RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener {
         let (c0, s0) = dft(n, &devs[0]);
         let taper_t = Tensor::<5>::from_data(TensorData::new(taper.clone(), [1, 1, n, n, n]), &devs[0]);
-        Some(RadialSpectrum::measure(&devs[0], a, b, &origins, n, &keep, &taper_t, &c0, &s0))
+        Some(RadialSpectrum::measure(&devs[0], a, b, spec_origins, n, &phys_keep, &taper_t, &c0, &s0))
     } else {
         None
     };
@@ -3123,6 +3104,12 @@ fn halves_stretch(
         Some(rs) if cfg.freq_weight != 0.0 => rs.spectral_weight_cube(cfg.freq_weight).0,
         _ => vec![1.0; n3],
     };
+    let ssdu_host: Vec<(Vec<f32>, Vec<f32>)> = if cfg.refill && cfg.ssdu_p > 0.0 && !cfg.full_loss {
+        build_ssdu_v2_masks(n, tilts, &keep, &phys_keep, &rad_w, cfg.known_low, cfg.omega)
+    } else {
+        vec![]
+    };
+    let n_ssdu = ssdu_host.len();
     // Loss weights for each rotation: the part both input and target
     // measured (denoising) and the part only the target measured (the
     // wedge), each averaged over its own weighted size, the wedge × omega.
@@ -3197,6 +3184,15 @@ fn halves_stretch(
                 mask_store,
                 noise,
                 free: if free_count > 0 { free_turns(n, &keep, free_count, free_seed, dev) } else { vec![] },
+                ssdu_masks: ssdu_host
+                    .iter()
+                    .map(|(sk, sw)| {
+                        (
+                            Tensor::<4>::from_data(TensorData::new(sk.clone(), [1, n, n, n]), dev),
+                            Tensor::<4>::from_data(TensorData::new(sw.clone(), [1, n, n, n]), dev),
+                        )
+                    })
+                    .collect(),
             }
         })
         .collect();
@@ -3205,10 +3201,19 @@ fn halves_stretch(
     let bh = (cfg.batch / 2).max(1).max(cards);
     let batch = cfg.batch.max(cards);
     drop(white_noise_cubes);
+    drop(ssdu_host);
     let resolved_skip = match cfg.skip {
         SkipKind::Auto => {
             let fsc20 = rad_spec.as_ref().map_or(0.0, |rs| rs.fsc_at(0.20));
-            if fsc20 >= 0.25 { SkipKind::Wiener } else { SkipKind::Off }
+            if cfg.coarse_wiener_skip {
+                if fsc20 >= 0.25 { SkipKind::Wiener } else { SkipKind::Off }
+            } else if fsc20 >= 0.55 {
+                SkipKind::On
+            } else if fsc20 >= 0.25 {
+                SkipKind::Wiener
+            } else {
+                SkipKind::Off
+            }
         }
         other => other,
     };
@@ -3351,24 +3356,6 @@ fn halves_stretch(
             }
         };
         profile::lap(&devs[k], 0, &mut t);
-        let x_refill = if cfg.cut_refill {
-            spectral_cut(x.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n])
-        } else {
-            x.clone()
-        };
-        let guess = match teacher {
-            Some(ema) => ema.forward(x_refill),
-            None => net.valid().forward(x_refill),
-        };
-        profile::lap(&devs[k], 1, &mut t);
-        // Noise of one half: what the halves disagree on; the guess has
-        // less, and is topped up.
-        let spread = |t: &Tensor<5>| (t.clone().narrow(0, 0, m) - t.clone().narrow(0, m, m)).reshape([m, n3]).var(1);
-        let short = ((spread(&x) - spread(&guess)) * 0.5).clamp_min(0.0).sqrt().repeat_dim(0, 2).reshape([mm, 1, 1, 1, 1]);
-        let noise = pc.noise.as_ref().expect("noise for the refill");
-        let z = Tensor::cat((0..mm).map(|j| { let (i, r) = part.noise[j % m]; turn_dev(noise.cube((i + j) % noise.len()), &rots_ref[r]) }).collect(), 0);
-        let filled = fill(x.reshape([mm, n, n, n]), (guess + z * short).reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n]);
-        profile::lap(&devs[k], 2, &mut t);
         let turn_batch = |src: &Tensor<5>| {
             Tensor::cat(
                 (0..mm)
@@ -3381,10 +3368,36 @@ fn halves_stretch(
                 0,
             )
         };
-        let turned = turn_batch(&filled);
-        let input = spectral_cut(turned.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n]);
-        let target = Tensor::cat(vec![turned.clone().narrow(0, m, m), turned.narrow(0, 0, m)], 0);
-        profile::lap(&devs[k], 3, &mut t);
+        let (input, target) = if let Some(si) = part.ssdu_idx {
+            let inp = spectral_cut(x.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.ssdu_masks[si].0).reshape([mm, 1, n, n, n]);
+            let tgt = Tensor::cat(vec![x.clone().narrow(0, m, m), x.narrow(0, 0, m)], 0);
+            profile::lap(&devs[k], 3, &mut t);
+            (inp, tgt)
+        } else {
+            let x_refill = if cfg.cut_refill {
+                spectral_cut(x.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n])
+            } else {
+                x.clone()
+            };
+            let guess = match teacher {
+                Some(ema) => ema.forward(x_refill),
+                None => net.valid().forward(x_refill),
+            };
+            profile::lap(&devs[k], 1, &mut t);
+            // Noise of one half: what the halves disagree on; the guess has
+            // less, and is topped up.
+            let spread = |t: &Tensor<5>| (t.clone().narrow(0, 0, m) - t.clone().narrow(0, m, m)).reshape([m, n3]).var(1);
+            let short = ((spread(&x) - spread(&guess)) * 0.5).clamp_min(0.0).sqrt().repeat_dim(0, 2).reshape([mm, 1, 1, 1, 1]);
+            let noise = pc.noise.as_ref().expect("noise for the refill");
+            let z = Tensor::cat((0..mm).map(|j| { let (i, r) = part.noise[j % m]; turn_dev(noise.cube((i + j) % noise.len()), &rots_ref[r]) }).collect(), 0);
+            let filled = fill(x.reshape([mm, n, n, n]), (guess + z * short).reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n]);
+            profile::lap(&devs[k], 2, &mut t);
+            let turned = turn_batch(&filled);
+            let inp = spectral_cut(turned.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n]);
+            let tgt = Tensor::cat(vec![turned.clone().narrow(0, m, m), turned.narrow(0, 0, m)], 0);
+            profile::lap(&devs[k], 3, &mut t);
+            (inp, tgt)
+        };
         let mut error = (net.forward(input.autodiff()) - target.autodiff()) * pc.taper.clone().repeat_dim(0, mm);
         if let Some(mv) = &spec_mask {
             let m_half = match &pc.mask_store {
@@ -3395,12 +3408,18 @@ fn halves_stretch(
                 }
             };
             let m_both = Tensor::cat(vec![m_half.clone(), m_half], 0);
-            error = error * turn_batch(&m_both).autodiff();
+            let m_rot = if part.ssdu_idx.is_some() { m_both.clamp(0.0, 1.0) } else { turn_batch(&m_both).clamp(0.0, 1.0) };
+            let w_soft = m_rot * 0.85 + 0.15;
+            let w_sq = (w_soft.clone() / w_soft.mean().clamp_min(1e-6).unsqueeze::<5>()).sqrt();
+            error = error * w_sq.autodiff();
         }
         let loss = if cfg.full_loss {
             error.powf_scalar(2.0).sum() / (mm * n3) as f32
         } else {
-            let w = Tensor::cat((0..mm).map(|j| pc.w_rot[part.picks[j % m].2].clone()).collect(), 0).autodiff();
+            let w = match part.ssdu_idx {
+                Some(si) => pc.ssdu_masks[si].1.clone().repeat_dim(0, mm).autodiff(),
+                None => Tensor::cat((0..mm).map(|j| pc.w_rot[part.picks[j % m].2].clone()).collect(), 0).autodiff(),
+            };
             spectral_error(error, &pc.c, &pc.s, w) / (mm as f32 * norm1)
         };
         profile::lap(&devs[k], 4, &mut t);
@@ -3428,6 +3447,9 @@ fn halves_stretch(
     }
     let last = span.end;
     let span_start = span.start;
+    let mut cont_seen: Vec<[isize; 3]> = vec![];
+    let mut cont_seen_cells: std::collections::HashSet<[usize; 3]> = std::collections::HashSet::new();
+    let seen_q = (n / 4).max(1);
     'outer: for k_all in span {
         {
             let (it, step) = (k_all / cfg.steps.max(1), k_all % cfg.steps.max(1));
@@ -3438,24 +3460,35 @@ fn halves_stretch(
                 let picks: Vec<([usize; 3], usize, usize)> = (0..bh)
                     .map(|_| {
                         let (o, i) = match &cont_cropper {
-                            Some(cropper) => (cropper.sample(&mut rng), 0),
+                            Some(cropper) => {
+                                let o = cropper.sample(&mut rng);
+                                if cont_seen.len() < 2048 && cont_seen_cells.insert([o[0] / seen_q, o[1] / seen_q, o[2] / seen_q]) {
+                                    cont_seen.push(o.map(|c| c as isize));
+                                }
+                                (o, 0)
+                            }
                             None => ([0; 3], rng.below(origins.len())),
                         };
                         let free = free_count > 0 && (rng.below(1 << 20) as f32) < cfg.free_turns * (1 << 20) as f32;
                         (o, i, if free { nr + rng.below(free_count) } else { rng.below(nr) })
                     })
                     .collect();
+                let ssdu_idx = if n_ssdu > 0 && (rng.below(1 << 20) as f32) < cfg.ssdu_p * (1 << 20) as f32 {
+                    Some(rng.below(n_ssdu))
+                } else {
+                    None
+                };
                 let extra = |rng: &mut Rng, m: usize| -> Vec<(usize, usize)> { (0..m).map(|_| (rng.below(1 << 16), rng.below(rots.len()))).collect() };
                 if lazy {
                     let noise = extra(&mut rng, picks.len());
                     let loss_fn = |net: &Net, part: RefillPart, k: usize| refill_loss(net, ema_net.as_ref(), part, k);
-                    one(&net, RefillPart { picks, noise }, &loss_fn, &mut pending, &mut scaler, &devs[0])
+                    one(&net, RefillPart { picks, noise, ssdu_idx }, &loss_fn, &mut pending, &mut scaler, &devs[0])
                 } else {
                     let mut parts = vec![];
                     let mut at = 0;
                     for k in 0..cards {
                         let m = crate::multi_gpu::share(bh, cards, k);
-                        parts.push((RefillPart { picks: picks[at..at + m].to_vec(), noise: extra(&mut rng, m) }, m));
+                        parts.push((RefillPart { picks: picks[at..at + m].to_vec(), noise: extra(&mut rng, m), ssdu_idx }, m));
                         at += m;
                     }
                     let ema_cards: Vec<Option<Net>> = devs.iter().map(|d| ema_net.as_ref().map(|e| e.clone().to_device(d))).collect();
@@ -3579,7 +3612,8 @@ fn halves_stretch(
             None => (None, net.valid()),
         },
     };
-    Ok(((net, ema_net, opt, scaler), HalvesFit { net: made, loss: loss_avg, val, history, steps: ran, cards, origins, map: None }))
+    let fit_origins = if use_cont && !cont_seen.is_empty() { cont_seen } else { origins };
+    Ok(((net, ema_net, opt, scaler), HalvesFit { net: made, loss: loss_avg, val, history, steps: ran, cards, origins: fit_origins, map: None }))
 }
 
 /// Removes from a tomogram (X fastest, beam along Z, tilt axis Y) what lies
@@ -3760,423 +3794,6 @@ pub fn restore_low<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf:
     out
 }
 
-/// Upgraded low-frequency wedge fill (`Direction B Pyramid v2`):
-/// 1. Replaces Gaussian roll-off (`0.50` at `f_cut`) with a flat-top Tukey window
-///    (`1.0` up to `0.85 * f_cut`, smooth cosine taper `[0.85, 1.15] * f_cut`, `0.0` beyond)
-///    so the filled coarse scaffold preserves 100% physical amplitude across `r <= 0.85 * f_cut`.
-/// 2. Gently compensates `2×2×2` box-binning (`cos(πf)`) + trilinear upsampling (`sinc²(2f)`)
-///    attenuation ONLY on `prior` (`comp <= 1.25`), NEVER on `-out`:
-///    `out_new(k) = (1 - w_t) * out(k) + (w_t * comp) * prior(k)`.
-pub fn fill_wedge_low_v2<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf::Trim>(mut out: B, prior: &[f32], dims: [usize; 3], tilts: &[f32], f_cut: f32) -> B {
-    let [w, h, d] = dims;
-    let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
-    let (lo, hi) = (lo as f64 - 1e-6, hi as f64 + 1e-6);
-    let fc = f_cut.clamp(0.04, 0.20) as f64;
-    let f_flat = 0.85 * fc;
-    let f_zero = 1.15 * fc;
-    let tukey = |r: f64| -> f64 {
-        if r <= f_flat {
-            1.0
-        } else if r >= f_zero {
-            0.0
-        } else {
-            0.5 * (1.0 + (std::f64::consts::PI * (r - f_flat) / (f_zero - f_flat)).cos())
-        }
-    };
-    let ry = 12isize;
-    let mut ky_prior = vec![0.0f32; (2 * ry + 1) as usize];
-    let mut ky_out = vec![0.0f32; (2 * ry + 1) as usize];
-    let n_grid = 128usize;
-    let two_pi = 2.0 * std::f64::consts::PI / n_grid as f64;
-    let transfer1d = |f: f64| -> f64 {
-        let c = (std::f64::consts::PI * f).cos().max(0.2);
-        let u = 2.0 * f;
-        let sinc = if u.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * u).sin() / (std::f64::consts::PI * u) };
-        (c * sinc * sinc).max(0.25)
-    };
-    for (idx, dy) in (-ry..=ry).enumerate() {
-        let hann = 0.5 * (1.0 + (std::f64::consts::PI * dy as f64 / (ry as f64 + 1.0)).cos());
-        let (mut acc_p, mut acc_o) = (0.0f64, 0.0f64);
-        for k in 0..n_grid {
-            let fk = (if k <= n_grid / 2 { k as f64 } else { k as f64 - n_grid as f64 }) / n_grid as f64;
-            let w_t = tukey(fk.abs());
-            let cs = (two_pi * (dy as f64) * (k as f64)).cos();
-            let comp = (1.0 / transfer1d(fk.abs())).min(1.15);
-            acc_p += w_t * comp * cs;
-            acc_o += w_t * cs;
-        }
-        ky_prior[idx] = (acc_p / n_grid as f64 * hann) as f32;
-        ky_out[idx] = (acc_o / n_grid as f64 * hann) as f32;
-    }
-    let sum_o: f32 = ky_out.iter().sum();
-    if sum_o.abs() > 1e-6 {
-        for v in &mut ky_out {
-            *v /= sum_o;
-        }
-        let sum_p: f32 = ky_prior.iter().sum();
-        if sum_p.abs() > 1e-6 {
-            for v in &mut ky_prior {
-                *v /= sum_p;
-            }
-        }
-    }
-    let pad = 16usize;
-    let (px, pz) = ((w + pad).next_power_of_two(), (d + pad).next_power_of_two());
-    let f = |i: usize, n: usize| (if i <= n / 2 { i as f64 } else { i as f64 - n as f64 }) / n as f64;
-    let (mut filt_p, mut filt_o) = (vec![0.0f32; px * pz], vec![0.0f32; px * pz]);
-    for i in 0..px * pz {
-        let (mut a, mut b) = (f(i % px, px), f(i / px, pz));
-        if a < 0.0 || (a == 0.0 && b < 0.0) {
-            (a, b) = (-a, -b);
-        }
-        if a == 0.0 && b == 0.0 || (lo..=hi).contains(&b.atan2(a).to_degrees()) {
-            continue;
-        }
-        let r = (a * a + b * b).sqrt();
-        let w_t = tukey(r);
-        if w_t <= 0.0 {
-            continue;
-        }
-        let comp = (1.0 / (transfer1d(a.abs()) * transfer1d(b.abs()))).min(1.25);
-        filt_p[i] = (w_t * comp) as f32;
-        filt_o[i] = w_t as f32;
-    }
-    let (fx, fz) = (Fft::new(px), Fft::new(pz));
-    let band = (rayon::current_num_threads() * 4).max(1);
-    for y0 in (0..h).step_by(band) {
-        let planes: Vec<Vec<f32>> = (y0..(y0 + band).min(h))
-            .into_par_iter()
-            .map(|y| {
-                let (mut rp, mut ro) = (vec![0.0f32; px * pz], vec![0.0f32; px * pz]);
-                for z in 0..d {
-                    let dst = z * px;
-                    for j in 0..ky_out.len() {
-                        let yy = (y as isize + j as isize - ry).clamp(0, h as isize - 1) as usize;
-                        let src = (z * h + yy) * w;
-                        let kp = ky_prior[j];
-                        let ko = ky_out[j];
-                        for x in 0..w {
-                            let pv = prior[src + x];
-                            let ov = out[src + x];
-                            if pv.is_finite() {
-                                rp[dst + x] += kp * pv;
-                            }
-                            if ov.is_finite() {
-                                ro[dst + x] += ko * ov;
-                            }
-                        }
-                    }
-                }
-                let (mut ip, mut io) = (vec![0.0f32; px * pz], vec![0.0f32; px * pz]);
-                let pass = |re: &mut Vec<f32>, im: &mut Vec<f32>| {
-                    for z in 0..pz {
-                        fx.run(&mut re[z * px..(z + 1) * px], &mut im[z * px..(z + 1) * px]);
-                    }
-                    for x in 0..px {
-                        let (mut cr, mut ci): (Vec<f32>, Vec<f32>) = ((0..pz).map(|z| re[z * px + x]).collect(), (0..pz).map(|z| im[z * px + x]).collect());
-                        fz.run(&mut cr, &mut ci);
-                        for z in 0..pz {
-                            re[z * px + x] = cr[z];
-                            im[z * px + x] = ci[z];
-                        }
-                    }
-                };
-                pass(&mut rp, &mut ip);
-                pass(&mut ro, &mut io);
-                // Inside the missing wedge: delta = w_t * (comp * prior - out) -> strictly convex blend on out!
-                for i in 0..px * pz {
-                    let fp = filt_p[i];
-                    let fo = filt_o[i];
-                    rp[i] = fp * rp[i] - fo * ro[i];
-                    ip[i] = -(fp * ip[i] - fo * io[i]);
-                }
-                pass(&mut rp, &mut ip);
-                let s = 1.0 / (px * pz) as f32;
-                (0..w * d).map(|i| rp[(i / w) * px + i % w] * s).collect()
-            })
-            .collect();
-        out.par_chunks_mut(w * h).enumerate().for_each(|(z, slab)| {
-            for (k, plane) in planes.iter().enumerate() {
-                let y = y0 + k;
-                for x in 0..w {
-                    slab[y * w + x] += plane[z * w + x];
-                }
-            }
-        });
-        out.trim();
-    }
-    out
-}
-
-/// Closed-form Abrahams–Leslie `γ(r)`-debiased 2×2 Terwilliger data-consistency
-/// recombination (`02_Terwilliger-2020` Eqs. 2–9 + `06_Abrahams-Leslie-1996` Sec. 3.3).
-/// Operates on independent half-maps `(raw_a, raw_b)` and network outputs `(net_a, net_b)`
-/// over overlapping 64³ tiles, strictly preserving half-map independence while anchoring
-/// clean measured frequencies and never re-injecting shot noise where raw `FSC < 0.08`.
-pub fn terwilliger_dc_debiased(raw_a: &[f32], raw_b: &[f32], net_a: &[f32], net_b: &[f32], dims: [usize; 3], tilts: &[f32]) -> [Vec<f32>; 2] {
-    let n = if dims.iter().all(|&d| d >= 64) { 64usize } else { 32usize };
-    let n3 = n * n * n;
-    let fft = Fft::new(n);
-    let win1 = crate::fft::hann(n);
-    let win3: Vec<f32> = (0..n3).map(|i| win1[i % n] * win1[(i / n) % n] * win1[i / (n * n)]).collect();
-    let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
-    let g = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
-    let keep = g.mask(n);
-    let max_r = ((n as f32 * 0.5) * 3.0_f32.sqrt()).ceil() as usize + 1;
-    let sf = |i: usize| if i <= n / 2 { i as f32 } else { i as f32 - n as f32 };
-    let r_map: Vec<usize> = (0..n3)
-        .map(|i| {
-            let (kx, ky, kz) = (sf(i % n), sf((i / n) % n), sf(i / (n * n)));
-            ((kx * kx + ky * ky + kz * kz).sqrt().round() as usize).min(max_r - 1)
-        })
-        .collect();
-    let crop = |v: &[f32], o: [isize; 3]| -> Vec<f32> {
-        let mut buf = vec![0.0f32; n3];
-        for z in 0..n {
-            let zz = reflect(o[2] + z as isize, dims[2]);
-            for y in 0..n {
-                let yy = reflect(o[1] + y as isize, dims[1]);
-                let src = (zz * dims[1] + yy) * dims[0];
-                let dst = (z * n + y) * n;
-                for x in 0..n {
-                    let xx = reflect(o[0] + x as isize, dims[0]);
-                    let val = v[src + xx];
-                    buf[dst + x] = if val.is_finite() { val } else { 0.0 };
-                }
-            }
-        }
-        buf
-    };
-    // Pass 1: select up to 48 specimen-rich cubes (skip empty ice and fiducial outliers) for radial cross-spectra.
-    let step_m = (n / 2).max(16);
-    let mut cands: Vec<([isize; 3], f64)> = Vec::new();
-    for z in (0..dims[2].saturating_sub(n) + 1).step_by(step_m) {
-        for y in (0..dims[1].saturating_sub(n) + 1).step_by(step_m) {
-            for x in (0..dims[0].saturating_sub(n) + 1).step_by(step_m) {
-                let (mut s1, mut s2, mut cnt) = (0.0f64, 0.0f64, 0usize);
-                for dz in (0..n.min(dims[2].saturating_sub(z))).step_by(4) {
-                    let zz = z + dz;
-                    for dy in (0..n.min(dims[1].saturating_sub(y))).step_by(4) {
-                        let row = (zz * dims[1] + y + dy) * dims[0] + x;
-                        for dx in (0..n.min(dims[0].saturating_sub(x))).step_by(4) {
-                            let v = 0.5 * (net_a[row + dx] + net_b[row + dx]);
-                            if v.is_finite() {
-                                let vf = v as f64;
-                                s1 += vf;
-                                s2 += vf * vf;
-                                cnt += 1;
-                            }
-                        }
-                    }
-                }
-                let var = if cnt > 1 { (s2 / cnt as f64 - (s1 / cnt as f64).powi(2)).max(0.0) } else { 0.0 };
-                cands.push(([x as isize, y as isize, z as isize], var));
-            }
-        }
-    }
-    if cands.is_empty() {
-        cands.push(([0, 0, 0], 1.0));
-    }
-    cands.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let p90 = cands[(cands.len() * 9 / 10).min(cands.len() - 1)].1;
-    let hi_cap = if p90 > 0.0 { 6.0 * p90 } else { f64::INFINITY };
-    let mut clean: Vec<([isize; 3], f64)> = cands.into_iter().filter(|c| c.1 <= hi_cap).collect();
-    if clean.is_empty() {
-        clean.push(([0, 0, 0], 1.0));
-    }
-    clean.reverse(); // descending specimen signal energy
-    let picks: Vec<[isize; 3]> = clean.into_iter().take(48).map(|c| c.0).collect();
-    let per_cube: Vec<_> = picks
-        .par_iter()
-        .map(|&o| {
-            let do_fft = |src: &[f32]| -> (Vec<f32>, Vec<f32>) {
-                let mut re = crop(src, o);
-                let mean = re.iter().sum::<f32>() / n3 as f32;
-                for (v, &w) in re.iter_mut().zip(&win3) {
-                    *v = (*v - mean) * w;
-                }
-                let mut im = vec![0.0f32; n3];
-                fft3(&fft, n, &mut re, &mut im, false);
-                (re, im)
-            };
-            let (r1a, i1a) = do_fft(raw_a);
-            let (r1b, i1b) = do_fft(raw_b);
-            let (r2a, i2a) = do_fft(net_a);
-            let (r2b, i2b) = do_fft(net_b);
-            let (mut p11, mut p22, mut r12s, mut r12c, mut ps1, mut ps2) = (
-                vec![0.0f64; max_r],
-                vec![0.0f64; max_r],
-                vec![0.0f64; max_r],
-                vec![0.0f64; max_r],
-                vec![0.0f64; max_r],
-                vec![0.0f64; max_r],
-            );
-            for i in 0..n3 {
-                if keep[i] <= 0.5 {
-                    continue;
-                }
-                let r = r_map[i];
-                let (a1r, a1i) = (r1a[i] as f64, i1a[i] as f64);
-                let (b1r, b1i) = (r1b[i] as f64, i1b[i] as f64);
-                let (a2r, a2i) = (r2a[i] as f64, i2a[i] as f64);
-                let (b2r, b2i) = (r2b[i] as f64, i2b[i] as f64);
-                p11[r] += 0.5 * (a1r * a1r + a1i * a1i + b1r * b1r + b1i * b1i);
-                p22[r] += 0.5 * (a2r * a2r + a2i * a2i + b2r * b2r + b2i * b2i);
-                r12s[r] += 0.5 * (a1r * a2r + a1i * a2i + b1r * b2r + b1i * b2i);
-                r12c[r] += 0.5 * (a1r * b2r + a1i * b2i + b1r * a2r + b1i * a2i);
-                ps1[r] += a1r * b1r + a1i * b1i;
-                ps2[r] += a2r * b2r + a2i * b2i;
-            }
-            (p11, p22, r12s, r12c, ps1, ps2)
-        })
-        .collect();
-    let (mut p11, mut p22, mut r12s, mut r12c, mut ps1, mut ps2) = (
-        vec![0.0f64; max_r],
-        vec![0.0f64; max_r],
-        vec![0.0f64; max_r],
-        vec![0.0f64; max_r],
-        vec![0.0f64; max_r],
-        vec![0.0f64; max_r],
-    );
-    for (a, b, c, d, e, f) in per_cube {
-        for r in 0..max_r {
-            p11[r] += a[r];
-            p22[r] += b[r];
-            r12s[r] += c[r];
-            r12c[r] += d[r];
-            ps1[r] += e[r];
-            ps2[r] += f[r];
-        }
-    }
-    let smooth3 = |v: &[f64]| -> Vec<f64> {
-        let mut o = v.to_vec();
-        for r in 1..v.len().saturating_sub(1) {
-            o[r] = 0.25 * v[r - 1] + 0.5 * v[r] + 0.25 * v[r + 1];
-        }
-        o
-    };
-    let (p11, p22, r12s, r12c, ps1, ps2) = (smooth3(&p11), smooth3(&p22), smooth3(&r12s), smooth3(&r12c), smooth3(&ps1), smooth3(&ps2));
-    let mut w1 = vec![0.0f32; max_r];
-    let mut w2 = vec![1.0f32; max_r];
-    let mut gamma_v = vec![0.0f32; max_r];
-    let mut a_err_v = vec![0.0f32; max_r];
-    let mut fsc1_v = vec![0.0f32; max_r];
-    w1[0] = 1.0;
-    w2[0] = 0.0;
-    for r in 1..max_r {
-        let fsc1 = if p11[r] > 1e-12 { (ps1[r] / p11[r]).clamp(0.0, 1.0) } else { 0.0 };
-        fsc1_v[r] = fsc1 as f32;
-        let noise1 = (p11[r] - ps1[r]).max(1e-12);
-        gamma_v[r] = ((r12s[r] - r12c[r]) / noise1).clamp(-1.0, 2.0) as f32;
-        let a_err = if r12c[r] > 1e-12 && ps1[r] > 0.0 && ps2[r] > 0.0 {
-            ((ps1[r] * ps2[r]) / (r12c[r] * r12c[r]) - 1.0).clamp(-1.0, 5.0)
-        } else {
-            0.0
-        };
-        a_err_v[r] = a_err as f32;
-        if fsc1 < 0.20 || ps1[r] <= 0.0 || p22[r] <= 1e-12 {
-            w1[r] = 0.0;
-            w2[r] = 1.0;
-            continue;
-        }
-        // Strict convex Abrahams–Leslie γ(r)-debiased Terwilliger Eq. 7a (`w1 + w2 == 1.0`):
-        // minimizes E[|w * raw + (1 - w) * net - S|^2] = w^2*E1 + (1-w)^2*E2 + 2*w*(1-w)*C12
-        // while preserving exact unit gain across the measured-cone / missing-wedge boundary.
-        let e1 = (p11[r] - ps1[r]).max(0.0);
-        let e2 = (p22[r] + ps1[r] - 2.0 * r12c[r]).max(0.0);
-        let c12 = r12s[r] - r12c[r];
-        let denom = e1 + e2 - 2.0 * c12;
-        let w_opt = if denom > 1e-12 * p11[r].max(p22[r]) {
-            ((e2 - c12) / denom).clamp(0.0, 0.85)
-        } else {
-            0.0
-        };
-        let fade = ((fsc1 - 0.20) / 0.20).clamp(0.0, 1.0);
-        let w = (fade * w_opt) as f32;
-        w1[r] = w;
-        w2[r] = 1.0 - w;
-    }
-    let at_r = |arr: &[f32], f: f32| arr[((f * n as f32).round() as usize).min(max_r - 1)];
-    eprintln!(
-        "terwilliger_dc: fsc1[0.05/0.10/0.20]=[{:.3},{:.3},{:.3}] gamma=[{:.2},{:.2},{:.2}] w1=[{:.2},{:.2},{:.2}] w2=[{:.2},{:.2},{:.2}] A_err=[{:.2},{:.2},{:.2}]",
-        at_r(&fsc1_v, 0.05), at_r(&fsc1_v, 0.10), at_r(&fsc1_v, 0.20),
-        at_r(&gamma_v, 0.05), at_r(&gamma_v, 0.10), at_r(&gamma_v, 0.20),
-        at_r(&w1, 0.05), at_r(&w1, 0.10), at_r(&w1, 0.20),
-        at_r(&w2, 0.05), at_r(&w2, 0.10), at_r(&w2, 0.20),
-        at_r(&a_err_v, 0.05), at_r(&a_err_v, 0.10), at_r(&a_err_v, 0.20),
-    );
-    // Pass 2: apply identical scalar (w1, w2) separately to half A and half B over overlapping n³ tiles.
-    let margin = (n / 6).max(4);
-    let blend = (margin / 2).clamp(2, 8);
-    let step = n.saturating_sub(2 * margin).max(1);
-    let pad = margin - blend;
-    let starts: [Vec<usize>; 3] = std::array::from_fn(|ax| (0..dims[ax]).step_by(step).collect());
-    let mut tiles: Vec<([usize; 3], [usize; 3], [usize; 3], [isize; 3])> = Vec::new();
-    for &z0 in &starts[2] {
-        for &y0 in &starts[1] {
-            for &x0 in &starts[0] {
-                let o = [x0, y0, z0];
-                let lo: [usize; 3] = std::array::from_fn(|a| o[a].saturating_sub(blend));
-                let hi: [usize; 3] = std::array::from_fn(|a| (o[a] + step + blend).min(dims[a]));
-                let corner: [isize; 3] = std::array::from_fn(|a| lo[a] as isize - pad as isize);
-                tiles.push((o, lo, hi, corner));
-            }
-        }
-    }
-    let apply_half = |raw: &[f32], net: &[f32]| -> Vec<f32> {
-        let len = dims[0] * dims[1] * dims[2];
-        let (mut acc, mut wsum) = (vec![0.0f32; len], vec![0.0f32; len]);
-        let chunk_sz = (rayon::current_num_threads() * 4).max(8);
-        for chunk in tiles.chunks(chunk_sz) {
-            let results: Vec<Vec<f32>> = chunk
-                .par_iter()
-                .map(|&(_, _, _, corner)| {
-                    let mut r1 = crop(raw, corner);
-                    let mut r2 = crop(net, corner);
-                    let (mut i1, mut i2) = (vec![0.0f32; n3], vec![0.0f32; n3]);
-                    fft3(&fft, n, &mut r1, &mut i1, false);
-                    fft3(&fft, n, &mut r2, &mut i2, false);
-                    for i in 0..n3 {
-                        if keep[i] > 0.5 {
-                            let r = r_map[i];
-                            let a1 = w1[r];
-                            let a2 = w2[r];
-                            r2[i] = a1 * r1[i] + a2 * r2[i];
-                            i2[i] = a1 * i1[i] + a2 * i2[i];
-                        }
-                    }
-                    fft3(&fft, n, &mut r2, &mut i2, true);
-                    r2
-                })
-                .collect();
-            for (&(o, lo, hi, _), r) in chunk.iter().zip(&results) {
-                let ramp = |a: usize, i: usize| -> f32 {
-                    let rise = if o[a] == 0 { 1.0 } else { ((i + 1) as f32 / (2 * blend + 1) as f32).min(1.0) };
-                    let left = hi[a] - lo[a] - 1 - i;
-                    let fall = if hi[a] == dims[a] { 1.0 } else { ((left + 1) as f32 / (2 * blend + 1) as f32).min(1.0) };
-                    rise.min(fall)
-                };
-                for z in 0..hi[2] - lo[2] {
-                    let wz = ramp(2, z);
-                    for y in 0..hi[1] - lo[1] {
-                        let wzy = wz * ramp(1, y);
-                        let src = ((z + pad) * n + y + pad) * n + pad;
-                        let dst = ((lo[2] + z) * dims[1] + lo[1] + y) * dims[0] + lo[0];
-                        for x in 0..hi[0] - lo[0] {
-                            let w = wzy * ramp(0, x);
-                            acc[dst + x] += w * r[src + x];
-                            wsum[dst + x] += w;
-                        }
-                    }
-                }
-            }
-        }
-        acc.par_iter_mut().zip(&wsum).for_each(|(a, &w)| *a /= w.max(1e-12));
-        acc
-    };
-    [apply_half(raw_a, net_a), apply_half(raw_b, net_b)]
-}
-
 /// Fills the lowest frequencies of a tomogram's missing wedge (below about
 /// `half` cycles per voxel, a Gaussian roll-off) from `prior`, the
 /// corrected result of the same data at a coarser scale brought to this
@@ -4312,6 +3929,137 @@ pub struct Check<'a> {
     pub score: &'a mut dyn FnMut([&[f32]; 2], usize) -> Result<bool>,
 }
 
+/// Downsamples a volume by 2×2×2 box averaging into a scratch-backed `Buf`.
+fn bin2_buf(v: &[f32], dims: [usize; 3]) -> (crate::bigbuf::Buf, [usize; 3]) {
+    let [w, h, d] = dims;
+    let small = [w / 2, h / 2, d / 2];
+    let [sw, sh, sd] = small;
+    let out = crate::bigbuf::Buf::from_fn(sw * sh * sd, |i| {
+        let (x, y, z) = (2 * (i % sw), 2 * ((i / sw) % sh), 2 * (i / (sw * sh)));
+        let mut s = 0f32;
+        for dz in 0..2 {
+            for dy in 0..2 {
+                let row = ((z + dz) * h + y + dy) * w + x;
+                s += v[row] + v[row + 1];
+            }
+        }
+        s * 0.125
+    });
+    (out, small)
+}
+
+/// Trilinearly upsamples a `small` coarse volume back to `dims` in a scratch-backed `Buf`.
+fn upsample_trilinear_buf(v: &[f32], small: [usize; 3], dims: [usize; 3]) -> crate::bigbuf::Buf {
+    let [w, h, d] = dims;
+    let [sw, sh, sd] = small;
+    let at = |x: usize, y: usize, z: usize| v[(z.min(sd - 1) * sh + y.min(sh - 1)) * sw + x.min(sw - 1)];
+    crate::bigbuf::Buf::from_fn(w * h * d, |i| {
+        let p = [i % w, (i / w) % h, i / (w * h)].map(|c| ((c as f32 + 0.5) * 0.5 - 0.5).max(0.0));
+        let f = p.map(|c| c.floor());
+        let t = [p[0] - f[0], p[1] - f[1], p[2] - f[2]];
+        let [x, y, z] = f.map(|c| c as usize);
+        let mut s = 0f32;
+        for corner in 0..8 {
+            let (a, b, c) = (corner & 1, (corner >> 1) & 1, (corner >> 2) & 1);
+            let wgt = (if a == 1 { t[0] } else { 1.0 - t[0] }) * (if b == 1 { t[1] } else { 1.0 - t[1] }) * (if c == 1 { t[2] } else { 1.0 - t[2] });
+            s += wgt * at(x + a, y + b, z + c);
+        }
+        s
+    })
+}
+
+/// Measures the coarse missing-wedge cross-half FSC on the top-24 specimen-rich cubes
+/// to pick an adaptive cutoff `f_cut` in `[0.08, 0.125]` cycles/fine-voxel.
+fn measure_pyramid_fcut(a: &[f32], b: &[f32], small: [usize; 3], tilts: &[f32], cube: usize) -> f32 {
+    let nc = cube.min(64).min(small[0]).min(small[1]).min(small[2]);
+    if nc < 16 {
+        return 0.12;
+    }
+    let fft = Fft::new(nc);
+    let win1 = crate::fft::hann(nc);
+    let nc3 = nc * nc * nc;
+    let win3: Vec<f32> = (0..nc3).map(|i| win1[i % nc] * win1[(i / nc) % nc] * win1[i / (nc * nc)]).collect();
+    let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+    let gc = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
+    let keep_c = gc.mask(nc);
+    let max_r = nc / 2 + 1;
+    let sf = |i: usize| if i <= nc / 2 { i as f32 } else { i as f32 - nc as f32 };
+    let (mut cross, mut pa, mut pb) = (vec![0.0f64; max_r], vec![0.0f64; max_r], vec![0.0f64; max_r]);
+    let mut pts: Vec<([usize; 3], f64)> = Vec::new();
+    let st = (nc / 2).max(16);
+    for z in (0..small[2].saturating_sub(nc) + 1).step_by(st) {
+        for y in (0..small[1].saturating_sub(nc) + 1).step_by(st) {
+            for x in (0..small[0].saturating_sub(nc) + 1).step_by(st) {
+                let (mut s1, mut s2, mut cnt) = (0.0f64, 0.0f64, 0usize);
+                for dz in (0..nc).step_by(4) {
+                    for dy in (0..nc).step_by(4) {
+                        let row = ((z + dz) * small[1] + y + dy) * small[0] + x;
+                        for dx in (0..nc).step_by(4) {
+                            let v = 0.5 * (a[row + dx] + b[row + dx]) as f64;
+                            if v.is_finite() {
+                                s1 += v;
+                                s2 += v * v;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                }
+                let var = if cnt > 1 { (s2 / cnt as f64 - (s1 / cnt as f64).powi(2)).max(0.0) } else { 0.0 };
+                pts.push(([x, y, z], var));
+            }
+        }
+    }
+    pts.sort_by(|x, y| y.1.total_cmp(&x.1));
+    for &([ox, oy, oz], _) in pts.iter().take(24) {
+        let run_c = |src: &[f32]| -> (Vec<f32>, Vec<f32>) {
+            let mut re = vec![0.0f32; nc3];
+            for z in 0..nc {
+                for y in 0..nc {
+                    let s0 = ((oz + z) * small[1] + (oy + y)) * small[0] + ox;
+                    let d0 = (z * nc + y) * nc;
+                    re[d0..d0 + nc].copy_from_slice(&src[s0..s0 + nc]);
+                }
+            }
+            let mean = re.iter().sum::<f32>() / nc3 as f32;
+            for (v, &w) in re.iter_mut().zip(&win3) {
+                *v = (*v - mean) * w;
+            }
+            let mut im = vec![0.0f32; nc3];
+            fft3(&fft, nc, &mut re, &mut im, false);
+            (re, im)
+        };
+        let (ra, ia) = run_c(a);
+        let (rb, ib) = run_c(b);
+        for i in 0..nc3 {
+            if keep_c[i] > 0.5 {
+                continue;
+            }
+            let r = (sf(i % nc).powi(2) + sf((i / nc) % nc).powi(2) + sf(i / (nc * nc)).powi(2)).sqrt().round() as usize;
+            if r < max_r {
+                let (ar, ai, br, bi) = (ra[i] as f64, ia[i] as f64, rb[i] as f64, ib[i] as f64);
+                cross[r] += ar * br + ai * bi;
+                pa[r] += ar * ar + ai * ai;
+                pb[r] += br * br + bi * bi;
+            }
+        }
+    }
+    let mut f_cut = 0.08f32;
+    for r in 2..max_r {
+        let f_fine = (r as f32 / nc as f32) * 0.5;
+        if f_fine > 0.125 {
+            break;
+        }
+        let den = (pa[r] * pb[r]).sqrt();
+        let fsc = if den > 1e-12 { (cross[r] / den) as f32 } else { 0.0 };
+        if fsc >= 0.45 && f_fine >= 0.08 {
+            f_cut = f_fine;
+        } else if f_fine >= 0.10 && fsc < 0.40 {
+            break;
+        }
+    }
+    f_cut.clamp(0.08, 0.125)
+}
+
 /// As `train_halves_and_apply`, with what the training reported; with
 /// `all_cards` the result is computed on every free card (`multi_gpu`),
 /// taken only once the training is done.
@@ -4334,6 +4082,58 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
     let std_vol = |v: &[f32]| Vol { n: dims, v: crate::bigbuf::Buf::from_fn(v.len(), |i| { let x = v[i]; if x.is_finite() { (x - mean) / std } else { 0.0 } }) };
     let g = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
     let total = cfg.iterations * cfg.steps;
+    // Automatic two-scale smooth-Gaussian Pyramid (`bin2 → bin1`) for giant full-res
+    // tomograms (`min_dim >= 256` and `voxels >= 128M`): recovers broad missing-wedge
+    // context at 2× binned scale without leaking held-out `Check` views.
+    let use_pyramid = cfg.pyramid && cfg.refill && dims.iter().all(|&d| d >= 256) && len >= 128_000_000;
+    let mut coarse_state: Option<(Net, [usize; 3], f32, Option<[crate::bigbuf::Buf; 2]>)> = None;
+    let mut fine_cfg = cfg.clone();
+    if use_pyramid {
+        let (src_a, src_b, src_tilts) = match &check {
+            Some(c) => (c.even, c.odd, c.tilts),
+            None => (even, odd, tilts),
+        };
+        let (clo, chi) = src_tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+        let gc = Geometry { beam: 2, tilt: 1, max_tilt: chi, min_tilt: Some(clo) };
+        let (ba, small) = bin2_buf(src_a, dims);
+        let (bb, _) = bin2_buf(src_b, dims);
+        let (cm0, cs0) = stats(&ba);
+        let (cm1, cs1) = stats(&bb);
+        let (cmean, cstd) = (0.5 * (cm0 + cm1), 0.5 * (cs0 + cs1));
+        let ca_in = Vol { n: small, v: crate::bigbuf::Buf::from_fn(ba.len(), |i| { let x = ba[i]; if x.is_finite() { (x - cmean) / cstd } else { 0.0 } }) };
+        let cb_in = Vol { n: small, v: crate::bigbuf::Buf::from_fn(bb.len(), |i| { let x = bb[i]; if x.is_finite() { (x - cmean) / cstd } else { 0.0 } }) };
+        drop(ba);
+        drop(bb);
+        let coarse_cfg = TrainConfig { pyramid: false, known_low: 0.0, coarse_wiener_skip: true, ssdu_p: 0.0, validate: false, patience: 0, ..cfg.clone() };
+        let coarse_fit = halves_stretch(&[dev.clone()], &ca_in, &cb_in, &gc, src_tilts, &coarse_cfg, None, 0..total, &mut progress)?.1;
+        let apply_coarse = |v: &Vol| -> Result<crate::bigbuf::Buf> {
+            let mut r = apply_buf_tta(&[dev.clone()], &coarse_fit.net, v, [0; 3], small, cfg.tta, src_tilts, &mut |_, _| {
+                if CANCEL.load(Ordering::SeqCst) {
+                    bail!("已取消");
+                }
+                Ok(())
+            })?;
+            r.par_iter_mut().for_each(|x| *x = (*x * cstd + cmean - mean) / std);
+            r.trim();
+            Ok(r)
+        };
+        let ca_out = apply_coarse(&ca_in)?;
+        drop(ca_in);
+        let cb_out = apply_coarse(&cb_in)?;
+        drop(cb_in);
+        let eff_known = measure_pyramid_fcut(&ca_out, &cb_out, small, src_tilts, cfg.cube);
+        fine_cfg.known_low = eff_known;
+        fine_cfg.pyramid = false;
+        fine_cfg.ssdu_p = 0.0;
+        coarse_state = Some((coarse_fit.net, small, eff_known, Some([ca_out, cb_out])));
+    }
+    let fill_with_prior = |raw: &[f32], prior_small: &crate::bigbuf::Buf, small: [usize; 3], t_use: &[f32], f_cut: f32| -> Vol {
+        let base = std_vol(raw);
+        let up = upsample_trilinear_buf(prior_small, small, dims);
+        let filled = fill_wedge_low(base.v, &up, dims, t_use, f_cut);
+        drop(up);
+        Vol { n: dims, v: filled }
+    };
     // The lowest frequencies from the data, unless the check finds the
     // result better without (TMV_WEDGE_RESTORE_LOW=0 or 1 decides instead,
     // to measure one against the other).
@@ -4346,10 +4146,19 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
         let (lo, hi) = check.tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
         let gv = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
         let first = ((total as f64 * CHECK_PART) as usize).clamp(1.min(total), total);
-        let (va, vb) = (std_vol(check.even), std_vol(check.odd));
+        let (va, vb) = if let Some((_, small, f_cut, cached)) = coarse_state.as_mut() {
+            let [pa, pb] = cached.take().unwrap();
+            let va = fill_with_prior(check.even, &pa, *small, check.tilts, *f_cut);
+            drop(pa);
+            let vb = fill_with_prior(check.odd, &pb, *small, check.tilts, *f_cut);
+            drop(pb);
+            (va, vb)
+        } else {
+            (std_vol(check.even), std_vol(check.odd))
+        };
         // No early stop and no pick of the best in this part: it hands on
         // the network and optimiser state as they are.
-        let part = TrainConfig { validate: false, patience: 0, ..cfg.clone() };
+        let part = TrainConfig { validate: false, patience: 0, ..fine_cfg.clone() };
         let (state, fit) = halves_stretch(&[dev.clone()], &va, &vb, &gv, check.tilts, &part, None, 0..first, &mut progress)?;
         let mut results = vec![];
         for vol in [va, vb] {
@@ -4371,7 +4180,40 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
         Ok("1") => restore = true,
         _ => {}
     }
-    let (a, b) = (std_vol(even), std_vol(odd));
+    let (a, b) = if let Some((coarse_net, small, f_cut, cached)) = coarse_state.take() {
+        let [pa, pb] = match cached {
+            Some(pair) => pair,
+            None => {
+                let (ba, _) = bin2_buf(even, dims);
+                let (bb, _) = bin2_buf(odd, dims);
+                let (cm0, cs0) = stats(&ba);
+                let (cm1, cs1) = stats(&bb);
+                let (cmean, cstd) = (0.5 * (cm0 + cm1), 0.5 * (cs0 + cs1));
+                let run_h = |raw_b: crate::bigbuf::Buf| -> Result<crate::bigbuf::Buf> {
+                    let v = Vol { n: small, v: crate::bigbuf::Buf::from_fn(raw_b.len(), |i| { let x = raw_b[i]; if x.is_finite() { (x - cmean) / cstd } else { 0.0 } }) };
+                    drop(raw_b);
+                    let mut r = apply_buf_tta(&[dev.clone()], &coarse_net, &v, [0; 3], small, cfg.tta, tilts, &mut |_, _| {
+                        if CANCEL.load(Ordering::SeqCst) {
+                            bail!("已取消");
+                        }
+                        Ok(())
+                    })?;
+                    r.par_iter_mut().for_each(|x| *x = (*x * cstd + cmean - mean) / std);
+                    r.trim();
+                    Ok(r)
+                };
+                [run_h(ba)?, run_h(bb)?]
+            }
+        };
+        drop(coarse_net);
+        let a = fill_with_prior(even, &pa, small, tilts, f_cut);
+        drop(pa);
+        let b = fill_with_prior(odd, &pb, small, tilts, f_cut);
+        drop(pb);
+        (a, b)
+    } else {
+        (std_vol(even), std_vol(odd))
+    };
     // Trained on one card, applied on all: splitting each step's batch over
     // two RTX 3090s made the training no faster (amax, cube 48: 0.9 h
     // projected on two cards, 0.8 h on one) and the second card's memory
@@ -4382,7 +4224,7 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
         Some((net, at)) => (Some(net), at),
         None => (None, 0),
     };
-    let mut fit = halves_stretch(&gpus.devs, &a, &b, &g, tilts, cfg, start, from..total, &mut progress)?.1;
+    let mut fit = halves_stretch(&gpus.devs, &a, &b, &g, tilts, &fine_cfg, start, from..total, &mut progress)?.1;
     // Too small a tomogram for one box, or a cancelled map: the result
     // goes on without it.
     fit.map = trust_map(&gpus.devs[0], &fit.net, &a, &b, &g, tilts, cfg.cube, &fit.origins).ok().flatten();
@@ -5295,6 +5137,7 @@ mod tests {
         assert_eq!(legacy.tta, 1);
         assert_eq!(legacy.skip, SkipKind::On);
         assert!(!legacy.oct && !legacy.color_noise && !legacy.cut_refill);
+        assert!(legacy.ssdu_p == 0.0 && !legacy.stratified && !legacy.pyramid);
 
         let dev = Device::flex();
         let truth = phantom(24, 4);
@@ -5327,6 +5170,9 @@ mod tests {
             cut_refill: true,
             freq_weight: -1.0,
             skip: SkipKind::Auto,
+            ssdu_p: 0.25,
+            stratified: true,
+            pyramid: true,
             specimen_mask: true,
             auto_cont_crop: true,
             ..Default::default()

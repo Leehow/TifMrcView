@@ -579,15 +579,20 @@ impl std::error::Error for NoGpu {}
 
 /// Even/odd halves: trained across the halves with each input's wedge
 /// refilled (`TrainConfig::refill`), using our proven multi-dataset Grand-Slam
-/// configuration: fused NDHWC `BatchNorm` + AdamW (`wd=0.01`), 3-conv U-Net
+/// v2 configuration: fused NDHWC `BatchNorm` + AdamW (`wd=0.01`), 3-conv U-Net
 /// (`base=16, levels=3`, 2.4M params), 40 zero-interpolation octahedral
-/// symmetries `O_h` (`free_turns=0.0` avoids trilinear high-frequency blur and
-/// saves 512 MiB VRAM), EMA teacher (`0.995`) with inference-distribution BN
-/// recalibration, empirical colored refill noise from `even - odd`,
+/// symmetries `O_h` (`free_turns=0.0`), EMA teacher (`0.995`) with inference-
+/// distribution BN recalibration, empirical colored refill noise from `even - odd`,
 /// `cut_refill`, pure Wiener half-map `FSC(r)` corner-noise damping
-/// (`freq_weight=-1.0`), physics-based `SkipKind::Auto` (`FSC(0.20) >= 0.55`),
-/// adaptive large-volume coarse 3D specimen mask + continuous best-of-6
-/// cropping (`V > 40 * cube³`), and exact 4-fold Friedel-invariant TTA.
+/// (`freq_weight=-1.0`), three-regime physics `SkipKind::Auto`
+/// (`FSC(0.20) >= 0.55 → On`, `0.25..0.55 → 7³ Wiener FIR`, `< 0.25 → Off`),
+/// native-orientation `SSDU-tilt v2` (`ssdu_p=0.25`, 20 Edge+Sector masks with
+/// Millard-Chiew global unbiased weights), 70/20/10 stratified cube bank with
+/// `p90` outlier filtering on compact volumes (`stratified=true`, keeping
+/// `RadialSpectrum` strictly on strong specimen cubes), large-volume coarse 3D
+/// specimen mask + continuous best-of-6 cropping (`V > 40 * cube³`), automatic
+/// two-scale smooth-Gaussian Pyramid (`bin2 → bin1`) for giant full-res volumes
+/// (`min_dim >= 256 && voxels >= 128M`), and exact 4-fold Friedel-invariant TTA.
 pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
     let base = crate::wedge::TrainConfig {
         refill: true,
@@ -611,6 +616,9 @@ pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
         skip: crate::wedge::SkipKind::Auto,
         specimen_mask: true,
         auto_cont_crop: true,
+        ssdu_p: 0.25,
+        stratified: true,
+        pyramid: true,
         ..Default::default()
     };
     match card_mb {

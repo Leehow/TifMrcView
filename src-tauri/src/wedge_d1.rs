@@ -247,10 +247,8 @@ pub struct Config {
     pub ssdu_v2: bool,
     /// Leak-free `2n`-context Fourier cut on SSDU-tilt steps (eliminates finite-window boundary leakage; Claude S2).
     pub ssdu_ctx: bool,
-    /// Upgraded Direction B pyramid (provenance-separated `phys_keep`, deconvolved flat-top Tukey `fill_wedge_low_v2`, adaptive `C_ref` `f_cut`, 55% coarse budget).
+    /// Upgraded Direction B pyramid (provenance-separated `phys_keep`, smooth Gaussian `fill_wedge_low`, adaptive `C_ref` `f_cut`, 100% coarse budget).
     pub pyramid_v2: bool,
-    /// Post-inference Abrahams–Leslie `γ(r)`-debiased 2×2 Terwilliger closed-form data-consistency recombination (`<1 s`, preserves half-map independence).
-    pub terwilliger_dc: bool,
 }
 
 impl Default for Config {
@@ -305,7 +303,6 @@ impl Default for Config {
             ssdu_v2: false,
             ssdu_ctx: false,
             pyramid_v2: false,
-            terwilliger_dc: false,
         }
     }
 }
@@ -625,13 +622,13 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         mask_cubes_host = mch;
     }
 
-    // Self-supervised 1D/3D radial+angular spectrum from `(a, b)` for spectral weighting, colored refill noise, SkipKind::Auto/Wiener/WienerSep, and/or physics DC unrolling.
+    // Self-supervised 1D/3D radial+angular spectrum from `(a, b)` for spectral weighting, colored refill noise, SkipKind::Auto/Wiener, and/or physics DC unrolling.
     let phys_keep = if cfg.pyramid_v2 && cfg.known_low > 0.0 {
         build_keep_mask(n, g, tilts, cfg.mask, 0.0)
     } else {
         keep.clone()
     };
-    let rad_spec: Option<wedge::RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener || cfg.skip == SkipKind::WienerSep || cfg.unroll >= 2 || cfg.ang_weight {
+    let rad_spec: Option<wedge::RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener || cfg.unroll >= 2 || cfg.ang_weight {
         let rs = wedge::RadialSpectrum::measure(dev, a, b, &spec_origins, n, &phys_keep, &taper, &c, &s);
         let (_, w_shell) = rs.spectral_weight_cube(cfg.freq_weight);
         let at_w = |f: f32| w_shell[((f * n as f32).round() as usize).min(w_shell.len() - 1)];
@@ -922,7 +919,13 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
     let resolved_skip = match cfg.skip {
         SkipKind::Auto => {
             let fsc20 = rad_spec.as_ref().map_or(0.0, |rs| rs.fsc_at(0.20));
-            let s = if fsc20 >= 0.25 { SkipKind::Wiener } else { SkipKind::Off };
+            let s = if fsc20 >= 0.55 {
+                SkipKind::On
+            } else if fsc20 >= 0.25 {
+                SkipKind::Wiener
+            } else {
+                SkipKind::Off
+            };
             eprintln!("skip_auto: fsc(0.20)={fsc20:.3} -> {s:?}");
             s
         }
@@ -946,18 +949,6 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         let center = k_vec[3 * 49 + 3 * 7 + 3];
         eprintln!("wiener_skip: 7x7x7 FIR kernel center={center:.4} sum={:.4}", k_vec.iter().sum::<f32>());
         net.set_wiener_skip(&k_vec, 7, &ad);
-    } else if resolved_skip == SkipKind::WienerSep {
-        let (c0, terms, diag) = rad_spec.as_ref().unwrap().wiener_skip_separable();
-        eprintln!(
-            "wiener_sep: c0={c0:.3} terms={} H[0.05/0.10/0.20/0.30/0.40]=[{:.3},{:.3},{:.3},{:.3},{:.3}]",
-            terms.len(),
-            diag[0],
-            diag[1],
-            diag[2],
-            diag[3],
-            diag[4]
-        );
-        net.set_wiener_skip_sep(c0, &terms, &ad);
     }
     let mut ema_net: Option<Net> = (cfg.ema > 0.0).then(|| net.valid());
     let mut opt = crate::conv_grad::adamw(cfg.weight_decay);
@@ -1362,11 +1353,6 @@ pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f
         Ok(acc.into_par_iter().map(|x| (x * inv) * std + mean).collect())
     };
     let halves = [apply(&a)?, apply(&b)?];
-    let halves = if cfg.terwilliger_dc {
-        wedge::terwilliger_dc_debiased(even, odd, &halves[0], &halves[1], dims, tilts)
-    } else {
-        halves
-    };
     let mean = halves[0].par_iter().zip(&halves[1]).map(|(x, y)| 0.5 * (x + y)).collect();
     Ok(Output { fit, halves, mean })
 }
@@ -1582,7 +1568,7 @@ pub fn run_pyramid(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], ti
             .collect()
     };
     let coarse_steps = cfg.steps;
-    let coarse_cfg = Config { cube: coarse_cube, steps: coarse_steps, known_low: 0.0, terwilliger_dc: false, ..cfg.clone() };
+    let coarse_cfg = Config { cube: coarse_cube, steps: coarse_steps, known_low: 0.0, ..cfg.clone() };
     let coarse = run(dev, &bin(even), &bin(odd), small, tilts, &coarse_cfg, |a, _b, l| progress(a, coarse_steps + cfg.steps, l))?;
     // In Pyramid v2, measure coarse missing-wedge cross-half FSC on specimen-rich cubes to pick an objective C_ref cutoff `f_cut`.
     let eff_known = if cfg.pyramid_v2 {
@@ -1703,12 +1689,8 @@ pub fn run_pyramid(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], ti
         .map(|(v, c)| wedge::fill_wedge_low(v.to_vec(), c, dims, tilts, eff_known))
         .collect();
     let steps = cfg.steps;
-    let fine_cfg = Config { known_low: eff_known, terwilliger_dc: false, ..cfg.clone() };
-    let mut fine = run(dev, &filled[0], &filled[1], dims, tilts, &fine_cfg, |a, _, l| progress(coarse_steps + a, coarse_steps + steps, l))?;
-    if cfg.terwilliger_dc {
-        fine.halves = wedge::terwilliger_dc_debiased(even, odd, &fine.halves[0], &fine.halves[1], dims, tilts);
-        fine.mean = fine.halves[0].par_iter().zip(&fine.halves[1]).map(|(x, y)| 0.5 * (x + y)).collect();
-    }
+    let fine_cfg = Config { known_low: eff_known, ..cfg.clone() };
+    let fine = run(dev, &filled[0], &filled[1], dims, tilts, &fine_cfg, |a, _, l| progress(coarse_steps + a, coarse_steps + steps, l))?;
     Ok((prior, fine))
 }
 
@@ -2651,20 +2633,19 @@ mod tests {
             cut_refill: true,
             oct: true,
             tta: 4,
-            skip: SkipKind::WienerSep,
+            skip: SkipKind::Auto,
             ssdu_p: 0.5,
             ssdu_v2: true,
             ssdu_ctx: true,
             stratified: true,
-            terwilliger_dc: true,
             ..Default::default()
         };
         let out = run(&dev, &halves[0], &halves[1], [16; 3], &tilts, &cfg, |_, _, _| {}).unwrap();
         assert_eq!(out.mean.len(), 16 * 16 * 16);
         assert!(out.mean.iter().all(|v| v.is_finite()));
         assert!(out.fit.loss.is_finite());
-        // Verify fill_wedge_low_v2 produces finite output of exact size.
-        let filled = wedge::fill_wedge_low_v2(halves[0].clone(), &out.halves[0], [16; 3], &tilts, 0.12);
+        // Verify smooth Gaussian fill_wedge_low produces finite output of exact size.
+        let filled = wedge::fill_wedge_low(halves[0].clone(), &out.halves[0], [16; 3], &tilts, 0.12);
         assert_eq!(filled.len(), 16 * 16 * 16);
         assert!(filled.iter().all(|v| v.is_finite()));
     }
