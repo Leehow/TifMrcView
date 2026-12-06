@@ -976,6 +976,32 @@ impl RadialSpectrum {
         self.fsc[r]
     }
 
+    /// Builds a physics-constrained Fourier data-consistency anchor mask
+    /// `W_dc(k) = lambda * keep(k) * fsc(|k|)` in `[0, 1]`.
+    /// Anchors ONLY measured frequencies carrying real half-map signal (`fsc > 0`),
+    /// leaving the missing wedge (`keep == 0`) and high-frequency shot noise untouched.
+    pub(crate) fn dc_anchor_mask(&self, keep: &[f32], lambda: f32) -> Vec<f32> {
+        let n = self.n;
+        let max_r = self.fsc.len().saturating_sub(1);
+        let f = |i: usize| if i <= n / 2 { i as f32 } else { i as f32 - n as f32 };
+        let lam = lambda.clamp(0.0, 1.0);
+        let mut out = vec![0.0f32; n * n * n];
+        for z in 0..n {
+            let fz = f(z);
+            for y in 0..n {
+                let fy = f(y);
+                let row = (z * n + y) * n;
+                for x in 0..n {
+                    let fx = f(x);
+                    let r = (fx * fx + fy * fy + fz * fz).sqrt().round() as usize;
+                    let fsc = if r == 0 { 1.0 } else { self.fsc[r.min(max_r)].clamp(0.0, 1.0) };
+                    out[row + x] = (lam * keep[row + x] * fsc).clamp(0.0, 1.0);
+                }
+            }
+        }
+        out
+    }
+
     /// Builds an isotropic 3D Fourier spectral weight cube `W(r)` for
     /// `spectral_error`:
     /// - `gamma == 0.0`: flat `1.0` everywhere.
@@ -1615,11 +1641,13 @@ pub struct NetArch {
     pub resblock: bool,
     /// Global input skip mode (`On` = legacy `input + head(x)`, `Off` = `head(x)`, `Auto` = learnable gate).
     pub skip: SkipKind,
+    /// Optional channel cap (`0` = uncapped `base << l`; e.g. `128` decouples deeper `levels` from parameter blowup).
+    pub max_ch: usize,
 }
 
 impl Default for NetArch {
     fn default() -> Self {
-        Self { norm: NormKind::None, n_conv: 2, slope: 0.1, resblock: false, skip: SkipKind::On }
+        Self { norm: NormKind::None, n_conv: 2, slope: 0.1, resblock: false, skip: SkipKind::On, max_ch: 0 }
     }
 }
 
@@ -1800,7 +1828,10 @@ impl Net {
     }
 
     pub fn new_with_arch(base: usize, levels: usize, arch: NetArch, dev: &Device) -> Net {
-        let w = |l: usize| base << l;
+        let w = |l: usize| {
+            let c = base << l;
+            if arch.max_ch > 0 { c.min(arch.max_ch) } else { c }
+        };
         let down = (0..levels).map(|l| Block::new(if l == 0 { 1 } else { w(l - 1) }, w(l), arch, dev)).collect();
         let pool = (0..levels).map(|l| Conv3dConfig::new([w(l), w(l)], [2, 2, 2]).with_stride([2, 2, 2]).init(dev)).collect();
         let pool_norm = (0..levels).map(|l| NormLayer::new(arch.norm, w(l), dev)).collect();
@@ -2600,7 +2631,7 @@ fn halves_stretch(
         Some(state) => state,
         None => {
             ads[0].seed(cfg.seed);
-            let arch = NetArch { norm: cfg.norm, n_conv: cfg.n_conv.max(2), slope: cfg.slope, resblock: false, skip: resolved_skip };
+            let arch = NetArch { norm: cfg.norm, n_conv: cfg.n_conv.max(2), slope: cfg.slope, resblock: false, skip: resolved_skip, max_ch: 0 };
             let net = Net::new_with_arch(cfg.base, cfg.levels, arch, &ads[0]);
             let ema_net = (cfg.ema > 0.0).then(|| net.valid());
             let opt = if cfg.weight_decay > 0.0 { crate::conv_grad::adamw(cfg.weight_decay) } else { adam() };
@@ -3588,13 +3619,31 @@ pub fn apply_buf_tta(devs: &[Device], net: &Net, vol: &Vol, origin: [usize; 3], 
                 return Ok((o, nets[k].forward(x).into_data().convert::<f32>().try_into_vec::<f32>().unwrap()));
             }
             let mut sum = vec![0.0f32; tile.len()];
-            for &fl in flips_ref {
-                let inp = if fl == [false; 3] { tile.clone() } else { flip_vec(&tile, side, fl) };
-                let x = Tensor::<5>::from_data(TensorData::new(inp, [1, 1, side[2], side[1], side[0]]), &devs[k]);
+            let stride = tile.len();
+            for chunk in flips_ref.chunks(4) {
+                let b = chunk.len();
+                let mut batch_in = Vec::with_capacity(b * stride);
+                for &fl in chunk {
+                    if fl == [false; 3] {
+                        batch_in.extend_from_slice(&tile);
+                    } else {
+                        batch_in.extend_from_slice(&flip_vec(&tile, side, fl));
+                    }
+                }
+                let x = Tensor::<5>::from_data(TensorData::new(batch_in, [b, 1, side[2], side[1], side[0]]), &devs[k]);
                 let raw = nets[k].forward(x).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
-                let out = if fl == [false; 3] { raw } else { flip_vec(&raw, side, fl) };
-                for (a, &v) in sum.iter_mut().zip(&out) {
-                    *a += v;
+                for (bi, &fl) in chunk.iter().enumerate() {
+                    let slice = &raw[bi * stride..(bi + 1) * stride];
+                    if fl == [false; 3] {
+                        for (a, &v) in sum.iter_mut().zip(slice) {
+                            *a += v;
+                        }
+                    } else {
+                        let out = flip_vec(slice, side, fl);
+                        for (a, &v) in sum.iter_mut().zip(&out) {
+                            *a += v;
+                        }
+                    }
                 }
             }
             let inv = 1.0 / flips_ref.len() as f32;
@@ -4791,7 +4840,7 @@ mod bench {
     fn net_resblock_and_ema_update_work() {
         let dev = Device::flex();
         let ad = dev.clone().autodiff();
-        let arch = NetArch { norm: NormKind::Batch, n_conv: 2, slope: 0.01, resblock: true, skip: SkipKind::Auto };
+        let arch = NetArch { norm: NormKind::Batch, n_conv: 2, slope: 0.01, resblock: true, skip: SkipKind::Auto, max_ch: 0 };
         ad.seed(11);
         let net1 = Net::new_with_arch(4, 2, arch, &ad);
         ad.seed(22);
@@ -4810,5 +4859,39 @@ mod bench {
             let want = 0.8 * b + 0.2 * t;
             assert!((a - want).abs() < 1e-5, "ema mismatch: got {a}, want {want}");
         }
+    }
+
+    #[test]
+    fn max_ch_and_batched_tta_match() {
+        let dev = Device::flex();
+        let ad = dev.clone().autodiff();
+        let arch = NetArch { norm: NormKind::Group, n_conv: 2, slope: 0.01, resblock: false, skip: SkipKind::On, max_ch: 8 };
+        ad.seed(31);
+        let net = Net::new_with_arch(4, 3, arch, &ad).valid();
+        // Level channels should be capped at 8: [4, 8, 8] and bottom 8.
+        assert_eq!(net.down[0].c1.weight.dims()[0], 4);
+        assert_eq!(net.down[1].c1.weight.dims()[0], 8);
+        assert_eq!(net.down[2].c1.weight.dims()[0], 8);
+        assert_eq!(net.bottom.c1.weight.dims()[0], 8);
+        // Batched apply_buf_tta (tta=4) must match manual average of 4 single-flip runs.
+        let mut rng = Rng(77);
+        let dims = [20, 18, 16];
+        let raw: Vec<f32> = (0..dims[0] * dims[1] * dims[2]).map(|_| rng.gauss()).collect();
+        let vol = Vol { n: dims, v: crate::bigbuf::Buf::from(raw.clone()) };
+        let tilts: Vec<f32> = (-10..=10).map(|i| i as f32 * 5.0).collect();
+        let batched = apply_buf_tta(&[dev.clone()], &net, &vol, [0; 3], dims, 4, &tilts, &mut |_, _| Ok(())).unwrap();
+        let flips = [[false, false, false], [false, true, false], [true, false, true], [true, true, true]];
+        let mut manual = vec![0.0f32; raw.len()];
+        for &fl in &flips {
+            let fv = if fl == [false; 3] { raw.clone() } else { flip_vec(&raw, dims, fl) };
+            let vfl = Vol { n: dims, v: crate::bigbuf::Buf::from(fv) };
+            let out = apply_buf_tta(&[dev.clone()], &net, &vfl, [0; 3], dims, 1, &tilts, &mut |_, _| Ok(())).unwrap();
+            let back = if fl == [false; 3] { out.into_vec() } else { flip_vec(&out, dims, fl) };
+            for (a, &b) in manual.iter_mut().zip(&back) {
+                *a += b / flips.len() as f32;
+            }
+        }
+        let max_diff = batched.iter().zip(&manual).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "batched TTA mismatch: {max_diff}");
     }
 }

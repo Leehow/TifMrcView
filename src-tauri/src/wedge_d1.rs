@@ -229,6 +229,12 @@ pub struct Config {
     pub skip: SkipKind,
     /// Blend of complex Fourier Charbonnier loss (`0.0` = pure L2, `0.5` = hybrid, `1.0` = pure Charbonnier).
     pub spec_l1: f32,
+    /// Optional channel cap (`0` = uncapped `base << l`; e.g. `128` decouples deeper `levels` from parameter blowup).
+    pub max_ch: usize,
+    /// Number of end-to-end physics data-consistency unrolling steps (`1` = standard single pass, `2` = 2-step DC refinement).
+    pub unroll: usize,
+    /// Fourier data-consistency anchor strength `lambda` in `[0, 1]` for `unroll >= 2` (modulated by `keep * FSC(r)`).
+    pub dc_lambda: f32,
 }
 
 impl Default for Config {
@@ -273,6 +279,9 @@ impl Default for Config {
             resblock: false,
             skip: SkipKind::On,
             spec_l1: 0.0,
+            max_ch: 0,
+            unroll: 1,
+            dc_lambda: 0.7,
         }
     }
 }
@@ -295,6 +304,8 @@ pub struct Fit {
     pub wedge_share: Vec<(usize, f32)>,
     /// Optional full-resolution 3D specimen mask built during training (`[0, 1]`).
     pub specimen_mask: Option<Vec<f32>>,
+    /// Physics data-consistency anchor mask `lambda * keep * FSC(r)` used when `unroll >= 2`.
+    pub dc_mask: Option<Vec<f32>>,
 }
 
 /// Most bytes in one projector matrix (GPU APIs limit one buffer's size).
@@ -577,8 +588,8 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         mask_cubes_host = mch;
     }
 
-    // Self-supervised 1D radial spectrum from `(a, b)` for spectral weighting, colored refill noise, and/or physics-based SkipKind::Auto.
-    let rad_spec: Option<wedge::RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto {
+    // Self-supervised 1D radial spectrum from `(a, b)` for spectral weighting, colored refill noise, SkipKind::Auto, and/or physics DC unrolling.
+    let rad_spec: Option<wedge::RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.unroll >= 2 {
         let rs = wedge::RadialSpectrum::measure(dev, a, b, &origins, n, &keep, &taper, &c, &s);
         let (_, w_shell) = rs.spectral_weight_cube(cfg.freq_weight);
         let at_w = |f: f32| w_shell[((f * n as f32).round() as usize).min(w_shell.len() - 1)];
@@ -707,9 +718,18 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         }
         other => other,
     };
+    let dc_mask_vec: Option<Vec<f32>> = if cfg.unroll >= 2 {
+        let mask = rad_spec.as_ref().unwrap().dc_anchor_mask(&keep, cfg.dc_lambda);
+        eprintln!("unroll: steps={} dc_lambda={:.2} mean_anchor={:.4}", cfg.unroll, cfg.dc_lambda, mask.iter().sum::<f32>() / n3 as f32);
+        Some(mask)
+    } else {
+        None
+    };
+    let w_dc_t: Option<Tensor<4>> = dc_mask_vec.as_ref().map(|v| Tensor::<4>::from_data(TensorData::new(v.clone(), [1, n, n, n]), dev));
+    let w_dc_ad: Option<Tensor<4>> = w_dc_t.as_ref().map(|t| t.clone().autodiff());
     let ad = dev.clone().autodiff();
     ad.seed(cfg.seed);
-    let arch = NetArch { norm: cfg.norm, n_conv: cfg.n_conv, slope: cfg.slope, resblock: cfg.resblock, skip: resolved_skip };
+    let arch = NetArch { norm: cfg.norm, n_conv: cfg.n_conv, slope: cfg.slope, resblock: cfg.resblock, skip: resolved_skip, max_ch: cfg.max_ch };
     let mut net = Net::new_with_arch(cfg.base, cfg.levels, arch, &ad);
     let mut ema_net: Option<Net> = (cfg.ema > 0.0).then(|| net.valid());
     let mut opt = crate::conv_grad::adamw(cfg.weight_decay);
@@ -805,9 +825,18 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
             } else {
                 x_work.clone()
             };
+            let run_teacher = |m_net: &Net, inp: Tensor<5>| -> Tensor<5> {
+                let mut u = m_net.forward(inp.clone());
+                if let Some(wdc) = &w_dc_t {
+                    for _ in 1..cfg.unroll {
+                        u = unroll_step(m_net, &inp, u, &c, &s, wdc);
+                    }
+                }
+                u
+            };
             let p = match &ema_net {
-                Some(ema) => ema.forward(x_refill),
-                None => net.valid().forward(x_refill),
+                Some(ema) => run_teacher(ema, x_refill),
+                None => run_teacher(&net.valid(), x_refill),
             };
             // Noise of one half: what the halves disagree on; the guess
             // has less, and is topped up to the data's level.
@@ -839,7 +868,15 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         } else {
             input
         };
-        let v = net.forward(input.autodiff());
+        let inp_ad = input.autodiff();
+        let mut v = net.forward(inp_ad.clone());
+        let mut v_first: Option<Tensor<5>> = None;
+        if let Some(wdc) = &w_dc_ad {
+            v_first = Some(v.clone());
+            for _ in 1..cfg.unroll {
+                v = unroll_step(&net, &inp_ad, v, &c_ad, &s_ad, wdc);
+            }
+        }
         // A zero added to the result: its gradient is the loss's on the result.
         let leaf = (cfg.probe > 0 && step % cfg.probe == 0).then(|| Tensor::<5>::zeros([mm, 1, n, n, n], &ad).require_grad());
         let v = match &leaf {
@@ -872,24 +909,33 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
             let w_soft = m_rot * 0.85 + 0.15;
             Some(w_soft.clone() / w_soft.mean().clamp_min(1e-6).unsqueeze::<5>())
         };
-        let l = match &loss {
-            Loss::Tomogram(_) if cfg.full => {
-                let err = apply_taper(v - swap(turned).autodiff());
-                if let Some(w_norm) = mask_weight() {
-                    (err.clone() * err * w_norm.autodiff()).sum() / (mm * n3) as f32
-                } else {
-                    (err.clone() * err).sum() / (mm * n3) as f32
+        let target_t = swap(turned).autodiff();
+        let w_norm_opt = mask_weight().map(|w| w.autodiff());
+        let w_norm_sqrt_opt = w_norm_opt.as_ref().map(|w| w.clone().sqrt());
+        let eval_pred = |pred: Tensor<5>| -> Tensor<1> {
+            match &loss {
+                Loss::Tomogram(_) if cfg.full => {
+                    let err = apply_taper(pred - target_t.clone());
+                    if let Some(w_norm) = &w_norm_opt {
+                        (err.clone() * err * w_norm.clone()).sum() / (mm * n3) as f32
+                    } else {
+                        (err.clone() * err).sum() / (mm * n3) as f32
+                    }
                 }
-            }
-            Loss::Tomogram(w) => {
-                let mut err = apply_taper(v - swap(turned).autodiff());
-                if let Some(w_norm) = mask_weight() {
-                    err = err * w_norm.sqrt().autodiff();
+                Loss::Tomogram(w) => {
+                    let mut err = apply_taper(pred - target_t.clone());
+                    if let Some(w_sq) = &w_norm_sqrt_opt {
+                        err = err * w_sq.clone();
+                    }
+                    wedge::spectral_error_charb(err, &c_ad, &s_ad, weights(w), cfg.spec_l1) / (mm as f32 * n3 as f32 * (1.0 + cfg.omega))
                 }
-                wedge::spectral_error_charb(err, &c_ad, &s_ad, weights(w), cfg.spec_l1) / (mm as f32 * n3 as f32 * (1.0 + cfg.omega))
+                Loss::Slices(w) => wedge::spectral_error(apply_taper(pred - swap(turn_all(&x, false)).autodiff()), &c_ad, &s_ad, weights(w)) / (mm * n3) as f32,
+                Loss::Projection(p) => p.energy(apply_taper(turn_all(&pred, true) - swap(x.clone()).autodiff())) / (mm * n * p.views * p.wd) as f32,
             }
-            Loss::Slices(w) => wedge::spectral_error(apply_taper(v - swap(turn_all(&x, false)).autodiff()), &c_ad, &s_ad, weights(w)) / (mm * n3) as f32,
-            Loss::Projection(p) => p.energy(apply_taper(turn_all(&v, true) - swap(x).autodiff())) / (mm * n * p.views * p.wd) as f32,
+        };
+        let l = match v_first {
+            Some(u1) => eval_pred(u1) * 0.25 + eval_pred(v) * 0.75,
+            None => eval_pred(v),
         };
         pending.push(l.clone().inner());
         let scaled = scaler.scale(l);
@@ -955,7 +1001,13 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
                     } else {
                         x
                     };
-                    let _ = ema_ad.forward(inp.autodiff());
+                    let inp_r = inp.autodiff();
+                    let mut u = ema_ad.forward(inp_r.clone());
+                    if let Some(wdc) = &w_dc_ad {
+                        for _ in 1..cfg.unroll {
+                            u = unroll_step(&ema_ad, &inp_r, u, &c_ad, &s_ad, wdc);
+                        }
+                    }
                 }
                 ema = ema_ad.valid();
             }
@@ -976,6 +1028,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         view_weights,
         wedge_share,
         specimen_mask: spec_mask.map(|v| v.v[..].to_vec()),
+        dc_mask: dc_mask_vec,
     })
 }
 
@@ -1018,13 +1071,20 @@ pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f
         }
     }
     let apply_one = |v: &Vol| -> Result<Vec<f32>> {
-        if let Some(keep) = &keep_apply {
+        if let Some(dc) = &fit.dc_mask {
+            Ok(apply_cubic_unroll(dev, &fit.net, v, cfg.cube, keep_apply.as_deref(), dc, cfg.unroll, dims))
+        } else if let Some(keep) = &keep_apply {
             Ok(apply_cubic_masked(dev, &fit.net, v, cfg.cube, keep, dims))
         } else {
             wedge::apply(dev, &fit.net, v, [0; 3], dims, &mut |_, _| Ok(()))
         }
     };
     let apply = |v: &Vol| -> Result<Vec<f32>> {
+        if fit.dc_mask.is_none() && keep_apply.is_none() {
+            let mut buf = wedge::apply_buf_tta(&[dev.clone()], &fit.net, v, [0; 3], dims, cfg.tta, tilts, &mut |_, _| Ok(()))?;
+            buf.par_iter_mut().for_each(|x| *x = *x * std + mean);
+            return Ok(buf.into_vec());
+        }
         let mut acc = vec![0.0f32; len];
         for &fl in &flips {
             let raw = if fl == [false; 3] {
@@ -1101,6 +1161,103 @@ fn apply_cubic_masked(dev: &Device, net: &Net, vol: &Vol, cube: usize, keep: &[f
         let x = Tensor::<4>::from_data(TensorData::new(flat, [b, cube, cube, cube]), dev);
         let x = wedge::spectral_cut(x, &c, &s, &keep_t).reshape([b, 1, cube, cube, cube]);
         let r_all = net.forward(x).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        for (bi, &(o, lo, hi, _)) in chunk.iter().enumerate() {
+            let r = &r_all[bi * cube3..(bi + 1) * cube3];
+            let ramp = |a: usize, i: usize| -> f32 {
+                let rise = if o[a] == 0 { 1.0 } else { ((i + 1) as f32 / (2 * blend + 1) as f32).min(1.0) };
+                let left = hi[a] - lo[a] - 1 - i;
+                let fall = if hi[a] == dims[a] { 1.0 } else { ((left + 1) as f32 / (2 * blend + 1) as f32).min(1.0) };
+                rise.min(fall)
+            };
+            for z in 0..hi[2] - lo[2] {
+                let wz = ramp(2, z);
+                for y in 0..hi[1] - lo[1] {
+                    let wzy = wz * ramp(1, y);
+                    let src = ((z + pad) * cube + y + pad) * cube + pad;
+                    let dst = ((lo[2] + z) * dims[1] + lo[1] + y) * dims[0] + lo[0];
+                    for x in 0..hi[0] - lo[0] {
+                        let w = wzy * ramp(0, x);
+                        acc[dst + x] += w * r[src + x];
+                        wsum[dst + x] += w;
+                    }
+                }
+            }
+        }
+    }
+    acc.par_iter_mut().zip(&wsum).for_each(|(a, &w)| *a /= w.max(1e-12));
+    acc
+}
+
+/// One physics data-consistency refinement step:
+/// `z = u + IFFT(W_dc * FFT(inp - u))`, followed by affine scale matching
+/// `(mean, std)` of `z` to `inp` (stop-gradient) so shared BatchNorm statistics
+/// stay calibrated across iterations even at ultra-low SNR, then `net(z_in)`
+/// mapped back to `z`'s exact physical amplitude.
+fn unroll_step(net: &Net, inp: &Tensor<5>, u: Tensor<5>, c: &Tensor<2>, s: &Tensor<2>, w_dc: &Tensor<4>) -> Tensor<5> {
+    let [b, _, n, _, _] = inp.dims();
+    let n3 = n * n * n;
+    let diff = (inp.clone() - u.clone()).reshape([b, n, n, n]);
+    let z = u + wedge::spectral_cut(diff, c, s, w_dc).reshape([b, 1, n, n, n]);
+    let stats = |t: &Tensor<5>| -> (Tensor<5>, Tensor<5>) {
+        let flat = t.clone().detach().reshape([b, n3]);
+        let mean = flat.clone().mean_dim(1);
+        let d = flat - mean.clone();
+        let std = (d.clone() * d).mean_dim(1).clamp_min(1e-12).sqrt();
+        (mean.reshape([b, 1, 1, 1, 1]), std.reshape([b, 1, 1, 1, 1]))
+    };
+    let (m_in, s_in) = stats(inp);
+    let (m_z, s_z) = stats(&z);
+    let scale = (s_z / s_in.clamp_min(1e-4)).clamp(1e-2, 4.0);
+    let z_in = (z - m_z.clone()) / scale.clone() + m_in.clone();
+    (net.forward(z_in) - m_in) * scale + m_z
+}
+
+/// Applies `net` with `unroll >= 2` physics data-consistency iterations per
+/// `cube³` tile: `u_{k+1} = net(u_k + IFFT(W_dc * FFT(x - u_k)))`,
+/// matching the exact training-time Fourier data-consistency anchor.
+#[allow(clippy::too_many_arguments)]
+fn apply_cubic_unroll(dev: &Device, net: &Net, vol: &Vol, cube: usize, keep: Option<&[f32]>, w_dc: &[f32], unroll: usize, dims: [usize; 3]) -> Vec<f32> {
+    let (c, s) = wedge::dft(cube, dev);
+    let keep_t = keep.map(|k| Tensor::<4>::from_data(TensorData::new(k.to_vec(), [1, cube, cube, cube]), dev));
+    let w_dc_t = Tensor::<4>::from_data(TensorData::new(w_dc.to_vec(), [1, cube, cube, cube]), dev);
+    let net = net.clone().to_device(dev);
+    let margin = (cube / 6).max(4);
+    let blend = (margin / 2).clamp(2, 8);
+    let step = cube.saturating_sub(2 * margin).max(1);
+    let pad = margin - blend;
+    let starts: [Vec<usize>; 3] = std::array::from_fn(|a| (0..dims[a]).step_by(step).collect());
+    let len = dims[0] * dims[1] * dims[2];
+    let cube3 = cube * cube * cube;
+    let (mut acc, mut wsum) = (vec![0f32; len], vec![0f32; len]);
+    let mut tiles: Vec<([usize; 3], [usize; 3], [usize; 3], [isize; 3])> = Vec::new();
+    for &z0 in &starts[2] {
+        for &y0 in &starts[1] {
+            for &x0 in &starts[0] {
+                let o = [x0, y0, z0];
+                let lo: [usize; 3] = std::array::from_fn(|a| o[a].saturating_sub(blend));
+                let hi: [usize; 3] = std::array::from_fn(|a| (o[a] + step + blend).min(dims[a]));
+                let corner: [isize; 3] = std::array::from_fn(|a| lo[a] as isize - pad as isize);
+                tiles.push((o, lo, hi, corner));
+            }
+        }
+    }
+    let batch_sz = if cube >= 96 { 2 } else { 4 };
+    for chunk in tiles.chunks(batch_sz) {
+        let b = chunk.len();
+        let mut flat = Vec::with_capacity(b * cube3);
+        for &(_, _, _, corner) in chunk {
+            flat.extend_from_slice(&vol.cube(corner, [cube; 3]));
+        }
+        let x4 = Tensor::<4>::from_data(TensorData::new(flat, [b, cube, cube, cube]), dev);
+        let inp = match &keep_t {
+            Some(kt) => wedge::spectral_cut(x4, &c, &s, kt).reshape([b, 1, cube, cube, cube]),
+            None => x4.reshape([b, 1, cube, cube, cube]),
+        };
+        let mut u = net.forward(inp.clone());
+        for _ in 1..unroll {
+            u = unroll_step(&net, &inp, u, &c, &s, &w_dc_t);
+        }
+        let r_all = u.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
         for (bi, &(o, lo, hi, _)) in chunk.iter().enumerate() {
             let r = &r_all[bi * cube3..(bi + 1) * cube3];
             let ramp = |a: usize, i: usize| -> f32 {
@@ -2018,6 +2175,46 @@ mod tests {
             ..Default::default()
         };
         let out = run(&dev, &halves[0], &halves[1], [16; 3], &tilts, &cfg, |_, _, _| {}).unwrap();
+        assert_eq!(out.mean.len(), 16 * 16 * 16);
+        assert!(out.mean.iter().all(|v| v.is_finite()));
+        assert!(out.fit.loss.is_finite());
+    }
+
+    #[test]
+    fn unroll_2_and_max_ch_end_to_end_smoke() {
+        let dev = Device::flex();
+        let (ph, kept, _, halves) = small();
+        let tilts: Vec<f32> = kept.iter().map(|&v| ph.angles[v] as f32).collect();
+        let cfg = Config {
+            mode: Mode::Tomogram,
+            steps: 4,
+            cube: 16,
+            count: 4,
+            batch: 2,
+            base: 4,
+            levels: 3,
+            max_ch: 8,
+            unroll: 2,
+            dc_lambda: 0.7,
+            seed: 13,
+            omega: 2.0,
+            mask: MaskKind::Envelope,
+            taper: true,
+            norm: NormKind::Batch,
+            n_conv: 2,
+            slope: 0.01,
+            freq_weight: -1.0,
+            color_noise: true,
+            cont_crop: true,
+            ema: 0.95,
+            cut_refill: true,
+            oct: true,
+            tta: 4,
+            skip: SkipKind::Auto,
+            ..Default::default()
+        };
+        let out = run(&dev, &halves[0], &halves[1], [16; 3], &tilts, &cfg, |_, _, _| {}).unwrap();
+        assert!(out.fit.dc_mask.is_some());
         assert_eq!(out.mean.len(), 16 * 16 * 16);
         assert!(out.mean.iter().all(|v| v.is_finite()));
         assert!(out.fit.loss.is_finite());

@@ -46,6 +46,10 @@
 //!   TMV_D1_RESBLOCK 0     1 = variance-preserving intra-block residual skip (h_last + h1) / sqrt(2)
 //!   TMV_D1_SKIP 1         1/on = input + head(x); 0/off = head(x); 2/auto = learnable sigmoid gate
 //!   TMV_D1_SPEC_L1 0.0    complex Fourier Charbonnier blend (0.0 = L2, 0.5 = hybrid, 1.0 = Charbonnier)
+//!   TMV_D1_MAX_CH 0       optional U-Net channel cap (0 = uncapped base<<l; e.g. 128 for deeper levels)
+//!   TMV_D1_UNROLL 1       end-to-end physics data-consistency unrolling steps (1 = off, 2 = 2-step DC)
+//!   TMV_D1_DC_LAMBDA 0.7  Fourier data-consistency anchor strength lambda in [0, 1] (× keep × FSC(r))
+//!   TMV_D1_SAVE_HALVES 0  1 = also write `{data}_{mode}_s{seed}_{even,odd}.mrc` for 3DFSC / 6D eval
 //!   TMV_D1_PYRAMID 0 above 0: two scales (`wedge_d1::run_pyramid`): the
 //!                    halves binned by 2 first (cube TMV_D1_COARSE_CUBE 48),
 //!                    that result fills the wedge below this many cycles per
@@ -333,8 +337,12 @@ fn main() -> Result<()> {
         resblock: env("TMV_D1_RESBLOCK", 0) != 0,
         skip,
         spec_l1: env("TMV_D1_SPEC_L1", 0.0),
+        max_ch: env("TMV_D1_MAX_CH", 0),
+        unroll: env("TMV_D1_UNROLL", 1),
+        dc_lambda: env("TMV_D1_DC_LAMBDA", 0.7),
         ..Default::default()
     };
+    let save_halves = env("TMV_D1_SAVE_HALVES", 0) != 0;
     if d.dims.iter().any(|&k| k < base.cube) {
         bail!("cube {} does not fit the volume {:?}", base.cube, d.dims);
     }
@@ -439,7 +447,8 @@ fn main() -> Result<()> {
                 "data": d.name, "mode": mode.name(), "seed": seed, "backend": backend, "refill": cfg.refill, "steps": cfg.steps, "cube": cfg.cube,
                 "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "lr": cfg.lr, "omega": cfg.omega, "signal": cfg.signal, "ramp": cfg.ramp, "full": cfg.full, "free": cfg.free, "precut": cfg.precut,
                 "mask": cfg.mask.name(), "taper": cfg.taper, "stdMatch": cfg.std_match, "applyMask": cfg.apply_mask, "freshNoise": cfg.fresh_noise,
-                "norm": cfg.norm.name(), "nConv": cfg.n_conv, "slope": cfg.slope, "weightDecay": cfg.weight_decay, "lrMinRatio": cfg.lr_min_ratio, "specimenMask": cfg.specimen_mask.name(), "wedgeShare": r.fit.wedge_share,
+                "norm": cfg.norm.name(), "nConv": cfg.n_conv, "slope": cfg.slope, "weightDecay": cfg.weight_decay, "lrMinRatio": cfg.lr_min_ratio, "specimenMask": cfg.specimen_mask.name(),
+                "maxCh": cfg.max_ch, "unroll": cfg.unroll, "dcLambda": cfg.dc_lambda, "wedgeShare": r.fit.wedge_share,
                 "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights, "heldPerView": per_view(&score),
             }))?;
             if let (Some(dir), Some(sm)) = (&out_dir, &r.fit.specimen_mask) {
@@ -447,6 +456,12 @@ fn main() -> Result<()> {
                 save_yz_01(&format!("{dir}/{}_{}_s{seed}_mask.yz.png", d.name, mode.name()), sm, d.dims)?;
             }
             save(&format!("{}_s{seed}", mode.name()), &r.mean)?;
+            if save_halves {
+                if let Some(dir) = &out_dir {
+                    output::write_mrc(&format!("{dir}/{}_{}_s{seed}_even.mrc", d.name, mode.name()), &r.halves[0], d.dims, d.pixel_a, false)?;
+                    output::write_mrc(&format!("{dir}/{}_{}_s{seed}_odd.mrc", d.name, mode.name()), &r.halves[1], d.dims, d.pixel_a, false)?;
+                }
+            }
             rows.push((mode, seed, m));
         }
     }
