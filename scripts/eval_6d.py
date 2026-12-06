@@ -387,6 +387,137 @@ def dim_hf_preservation(vol: np.ndarray, px_a: float,
     return out
 
 
+def dim_ground_truth(vol: np.ndarray, truth: np.ndarray, px_a: float,
+                     class_mask: np.ndarray | None = None,
+                     max_tilt_deg: float = 60.0) -> dict:
+    """Authoritative Ground-Truth Suite matching DeepDeWedge (Nat Commun 2024 Fig. 6)
+    and CryoGEN (ICLR 2025 Table 1):
+      - Normalized CC: overall, missing-wedge-only, known-wedge-only
+      - Scale-matched PSNR (dB) and 3D SSIM
+      - Shell-by-shell FSC vs Ground Truth + resolution at 0.5 / 0.143 + missing-wedge GT-FSC
+      - Optional per-class CC when SHREC class_mask is provided (proteins vs membranes vs background)
+    """
+    v = truth.astype(np.float64)
+    p = vol.astype(np.float64)
+    vm, pm = v - v.mean(), p - p.mean()
+    cc_all = float(np.sum(vm * pm) / math.sqrt(max(float(np.sum(vm * vm)) * float(np.sum(pm * pm)), 1e-30)))
+
+    # Optimal affine fit p_fit = a * p + b minimizing ||p_fit - v||^2 (fair across different normalizations)
+    a = float(np.sum(vm * pm) / max(float(np.sum(pm * pm)), 1e-30))
+    b = float(v.mean() - a * p.mean())
+    p_fit = a * p + b
+    mse = float(np.mean((p_fit - v) ** 2))
+    dr_full = float(v.max() - v.min())
+    dr_rob = float(np.percentile(v, 99.9) - np.percentile(v, 0.1))
+    psnr_minmax = 10.0 * math.log10(max(dr_full ** 2, 1e-12) / max(mse, 1e-15))
+    psnr_rob = 10.0 * math.log10(max(dr_rob ** 2, 1e-12) / max(mse, 1e-15))
+
+    # 3D SSIM (Wang et al. 2004, separable Gaussian sigma=1.5)
+    ssim_val = 0.0
+    try:
+        from scipy.ndimage import gaussian_filter
+        c1 = (0.01 * dr_rob) ** 2
+        c2 = (0.03 * dr_rob) ** 2
+        mu_v = gaussian_filter(v, sigma=1.5)
+        mu_p = gaussian_filter(p_fit, sigma=1.5)
+        sig_v2 = np.maximum(gaussian_filter(v * v, sigma=1.5) - mu_v * mu_v, 0.0)
+        sig_p2 = np.maximum(gaussian_filter(p_fit * p_fit, sigma=1.5) - mu_p * mu_p, 0.0)
+        sig_vp = gaussian_filter(v * p_fit, sigma=1.5) - mu_v * mu_p
+        ssim_map = ((2.0 * mu_v * mu_p + c1) * (2.0 * sig_vp + c2)) / (
+            (mu_v * mu_v + mu_p * mu_p + c1) * (sig_v2 + sig_p2 + c2) + 1e-15
+        )
+        ssim_val = float(ssim_map.mean())
+    except Exception:
+        pass
+
+    # Fourier wedge decomposition: missing-wedge CC, known-wedge CC, and GT-FSC
+    nz, ny, nx = v.shape
+    kz = np.fft.fftfreq(nz)[:, None, None]
+    ky = np.fft.fftfreq(ny)[None, :, None]
+    kx = np.fft.rfftfreq(nx)[None, None, :]
+    R = np.sqrt(kx ** 2 + ky ** 2 + kz ** 2)
+    ang_xz = np.degrees(np.arctan2(np.abs(kz), np.abs(kx) + 1e-12))
+    in_wedge = ang_xz > max_tilt_deg
+    in_known = ~in_wedge
+
+    Fv = np.fft.rfftn(vm)
+    Fp = np.fft.rfftn(pm)
+    # Parseval weights (rfft interior kx counted twice, kx=0 and Nyquist counted once)
+    pw = np.full(kx.shape, 2.0, dtype=np.float64)
+    pw[..., 0] = 1.0
+    if nx % 2 == 0:
+        pw[..., -1] = 1.0
+
+    def fourier_cc(mask):
+        if not mask.any():
+            return 0.0
+        num = float(np.sum(((Fp * np.conj(Fv)).real * pw)[mask]))
+        dv = float(np.sum(((Fv.real ** 2 + Fv.imag ** 2) * pw)[mask]))
+        dp = float(np.sum(((Fp.real ** 2 + Fp.imag ** 2) * pw)[mask]))
+        return num / math.sqrt(max(dv * dp, 1e-30))
+
+    cc_miss = fourier_cc(in_wedge & (R > 0))
+    cc_known = fourier_cc(in_known & (R > 0))
+    gt_fsc_miss_mid = fourier_cc(in_wedge & (R >= 0.05) & (R < 0.25))
+
+    gt_fsc_bands = {}
+    for bname, r0, r1 in [("0.02-0.05", 0.02, 0.05), ("0.05-0.10", 0.05, 0.10),
+                          ("0.10-0.20", 0.10, 0.20), ("0.20-0.35", 0.20, 0.35),
+                          ("0.35-0.45", 0.35, 0.45)]:
+        gt_fsc_bands[bname] = round(fourier_cc((R >= r0) & (R < r1)), 4)
+
+    # GT-FSC curve for 0.5 and 0.143 resolution
+    shell_edges = np.linspace(0.02, 0.49, 48)
+    curve = []
+    for s0, s1 in zip(shell_edges[:-1], shell_edges[1:]):
+        m = (R >= s0) & (R < s1)
+        curve.append((0.5 * (s0 + s1), fourier_cc(m) if m.sum() >= 16 else 1.0))
+
+    def cutoff(thr):
+        for i, (rf, val) in enumerate(curve):
+            if val < thr:
+                if i == 0:
+                    return rf
+                rf0, v0 = curve[i - 1]
+                return rf0 + (v0 - thr) / max(v0 - val, 1e-12) * (rf - rf0)
+        return curve[-1][0]
+
+    f05, f0143 = cutoff(0.5), cutoff(0.143)
+    out = {
+        "gt_cc_overall": round(cc_all, 4),
+        "gt_cc_missing_wedge": round(cc_miss, 4),
+        "gt_cc_known_wedge": round(cc_known, 4),
+        "gt_psnr_db": round(psnr_rob, 2),
+        "gt_psnr_minmax_db": round(psnr_minmax, 2),
+        "gt_ssim": round(ssim_val, 4),
+        "gt_fsc_missing_0.05_0.25": round(gt_fsc_miss_mid, 4),
+        "gt_fsc_bands": gt_fsc_bands,
+        "gt_fsc05_freq": round(f05, 4),
+        "gt_fsc0143_freq": round(f0143, 4),
+    }
+    if px_a > 0:
+        out["gt_res_fsc05_a"] = round(px_a / max(f05, 1e-4), 2)
+        out["gt_res_fsc0143_a"] = round(px_a / max(f0143, 1e-4), 2)
+
+    # Optional SHREC class_mask breakdown (0=bg, 1..12=proteins, 13=vesicles/membranes, 14=gold fiducials)
+    if class_mask is not None and class_mask.shape == v.shape:
+        cm = class_mask.astype(np.int32)
+        regions = {
+            "proteins_only": (cm >= 1) & (cm <= 12),
+            "membranes_vesicles": (cm == 13),
+            "gold_fiducials": (cm == 14),
+            "all_bio_no_gold": (cm >= 1) & (cm <= 13),
+        }
+        reg_cc = {}
+        for rname, rmask in regions.items():
+            if rmask.sum() > 100:
+                vr = v[rmask] - v[rmask].mean()
+                pr = p[rmask] - p[rmask].mean()
+                reg_cc[rname] = round(float(np.sum(vr * pr) / math.sqrt(max(float(np.sum(vr * vr)) * float(np.sum(pr * pr)), 1e-30))), 4)
+        out["gt_region_cc"] = reg_cc
+    return out
+
+
 def dim4_realspace_contrast(vol: np.ndarray, even: np.ndarray | None, odd: np.ndarray | None) -> dict:
     """Dim 4: Automatic specimen CNR, background smoothness (ENL), and unbiased cross-half SNR."""
     nz, ny, nx = vol.shape
@@ -514,6 +645,8 @@ def main():
     ap.add_argument("--odd", default=None, help="Restored odd-half .mrc (optional, for 3DFSC & unbiased SNR)")
     ap.add_argument("--raw-even", default=None, help="Raw input even-half WBP .mrc (optional, for unbiased signal PSD, HF retention & beta(r))")
     ap.add_argument("--raw-odd", default=None, help="Raw input odd-half WBP .mrc (optional, for unbiased signal PSD, HF retention & beta(r))")
+    ap.add_argument("--truth", default=None, help="Noiseless ground-truth .mrc (optional, for DeepDeWedge/CryoGEN CC, PSNR, SSIM & GT-FSC)")
+    ap.add_argument("--class-mask", default=None, help="SHREC class_mask.mrc (optional, for per-morphology protein/membrane CC)")
     ap.add_argument("--max-tilt", type=float, default=60.0)
     ap.add_argument("--pixel-a", type=float, default=0.0)
     ap.add_argument("--name", default="model")
@@ -528,6 +661,8 @@ def main():
     odd = load_mrc(args.odd)[0] if args.odd else None
     raw_even = load_mrc(args.raw_even)[0] if args.raw_even else None
     raw_odd = load_mrc(args.raw_odd)[0] if args.raw_odd else None
+    truth = load_mrc(args.truth)[0] if args.truth else None
+    class_mask = load_mrc(args.class_mask)[0] if args.class_mask else None
 
     d56 = dim5_and_dim6_structure(vol, px)
     report = {
@@ -543,6 +678,8 @@ def main():
             max_tilt_deg=args.max_tilt,
         ),
     }
+    if truth is not None:
+        report["dim_ground_truth"] = dim_ground_truth(vol, truth, px, class_mask=class_mask, max_tilt_deg=args.max_tilt)
     txt = json.dumps(report, indent=2, default=float)
     print(txt)
     if args.out_json:
