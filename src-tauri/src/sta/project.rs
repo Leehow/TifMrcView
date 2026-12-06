@@ -220,6 +220,10 @@ pub struct Report {
     /// Multi-seed pose-consistency consensus summary (present when `--seeds >= 2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consensus: Option<super::consensus::ConsensusSummary>,
+    /// Non-fatal English warnings emitted during STA (e.g. VRAM waits, smaller GPU blocks,
+    /// CPU/tomogram fallback, inter-half co-alignment > 1 deg, subset fallback).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Any particle caps that truncated candidates or kept particles.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub truncations: Vec<Truncation>,
@@ -687,6 +691,7 @@ pub fn run(sources: &[Source], diameter_a: Option<f64>, out_dir: &str, progress:
         align_box_choice: None,
         align_per_tomogram: None,
         consensus: None,
+        warnings: vec![],
         truncations: vec![],
         pattern: None,
         map: None,
@@ -2073,6 +2078,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
         align_box_choice: None,
         align_per_tomogram: None,
         consensus: None,
+        warnings: vec![],
         truncations: vec![],
         pattern,
         map: None,
@@ -2349,6 +2355,7 @@ pub fn keep_kinds(sources: &[Source], dir: &str, keep: &[usize], progress: Progr
         align_box_choice: None,
         align_per_tomogram: None,
         consensus: None,
+        warnings: vec![],
         truncations: vec![],
         pattern: None,
         map: None,
@@ -3625,6 +3632,7 @@ pub fn run_places(
     let mut align_box_choice_used: Option<super::tilt_align::BoxChoice> = None;
     let mut align_per_tomo_used: Option<Vec<super::tilt_align::SourceMetrics>> = None;
     let mut consensus_used: Option<super::consensus::ConsensusSummary> = None;
+    let mut sta_warnings: Vec<String> = vec![];
     if fine && !by_cubes && sources.iter().all(|s| s.series.is_some()) {
         type TiltOutcome = (
             super::refine::Aligned,
@@ -3637,6 +3645,7 @@ pub fn run_places(
             Option<super::tilt_align::BoxChoice>,
             Option<Vec<super::tilt_align::SourceMetrics>>,
             Option<super::consensus::ConsensusSummary>,
+            Vec<String>,
         );
         let made = (|| -> Result<TiltOutcome> {
             let (start, de_novo) = match (start_map(voxel)?, found.frames.is_empty()) {
@@ -3661,7 +3670,15 @@ pub fn run_places(
                 let (found_poses, outcome) = tilt_aligned(sources, &cuts, &start, BOX, voxel, de_novo, &opts.align, diameter_a, &sym, oriented_arg, None, None, Some(&watch), progress, live)?;
                 let _ = std::fs::write(
                     Path::new(out_dir).join("align_rounds.json"),
-                    serde_json::to_vec_pretty(&serde_json::json!({ "settings": opts.align, "device": outcome.device, "kept": outcome.kept, "boxChoice": outcome.box_choice, "rounds": outcome.rounds })).unwrap_or_default(),
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "settings": opts.align,
+                        "device": outcome.device,
+                        "kept": outcome.kept,
+                        "boxChoice": outcome.box_choice,
+                        "warnings": outcome.warnings,
+                        "rounds": outcome.rounds
+                    }))
+                    .unwrap_or_default(),
                 );
                 let kept_round = outcome.rounds.get(outcome.kept).or_else(|| outcome.rounds.last());
                 let low_res_a = kept_round.map(|r| r.low_res_a);
@@ -3670,7 +3687,7 @@ pub fn run_places(
                 let box_choice = Some(outcome.box_choice.clone());
                 let per_tomo = kept_round.map(|r| r.per_tomogram.clone());
                 let aligned = from_tilts(sources, &cuts, &found_poses, 2 * BOX, fine_voxel, diameter_a, &sym, None, false, align_gate, progress)?;
-                Ok((aligned, None, fine_voxel, views, low_res_a, device_name, box_used, box_choice, per_tomo, None))
+                Ok((aligned, None, fine_voxel, views, low_res_a, device_name, box_used, box_choice, per_tomo, None, outcome.warnings))
             } else {
                 // Multi-seed consensus path (`--seeds N`, default 4).
                 let source_names: Vec<String> = sources
@@ -3687,6 +3704,7 @@ pub fn run_places(
                     de_novo,
                     &opts.align,
                     opts.seeds,
+                    opts.resume,
                     diameter_a,
                     &sym,
                     oriented_arg,
@@ -3732,6 +3750,7 @@ pub fn run_places(
                 let box_used = box_choice.as_ref().and_then(|b| b.local_box_px.or(Some(b.global_box_px)));
                 let low_res_a = multi.seed_rounds.first().and_then(|rs| rs.last()).map(|r| r.low_res_a);
                 let per_tomo = first_seed.map(|s| s.per_tomogram.clone());
+                let warns = multi.summary.warnings.clone();
                 Ok((
                     multi.primary_aligned,
                     Some(multi.primary_cuts),
@@ -3743,11 +3762,12 @@ pub fn run_places(
                     box_choice,
                     per_tomo,
                     Some(multi.summary),
+                    warns,
                 ))
             }
         })();
         match made {
-            Ok((out, primary_cuts, fine_voxel, views, low_res_a, device_name, box_used, box_choice, per_tomo, cons)) => {
+            Ok((out, primary_cuts, fine_voxel, views, low_res_a, device_name, box_used, box_choice, per_tomo, cons, warns)) => {
                 if let Some(sub_cuts) = primary_cuts {
                     cuts = sub_cuts;
                 }
@@ -3760,10 +3780,14 @@ pub fn run_places(
                 align_box_choice_used = box_choice;
                 align_per_tomo_used = per_tomo;
                 consensus_used = cons;
+                sta_warnings.extend(warns);
             }
             Err(e) => {
                 check_cancel()?;
-                eprintln!("sta: the particles could not be aligned on the tilt images ({e:#}); aligning on the tomogram instead");
+                let w = tomogram_fallback_warning(&e);
+                eprintln!("sta: warning: {w}");
+                crate::jobs::note_here("align_fallback", &w, &serde_json::json!({ "warning": w }));
+                sta_warnings.push(w);
             }
         }
     }
@@ -3934,6 +3958,7 @@ pub fn run_places(
         align_box_choice: None,
         align_per_tomogram: None,
         consensus: None,
+        warnings: vec![],
         truncations: vec![],
         pattern: None,
         map: None,
@@ -3950,6 +3975,7 @@ pub fn run_places(
     report.align_box_choice = align_box_choice_used;
     report.align_per_tomogram = align_per_tomo_used;
     report.consensus = consensus_used;
+    report.warnings = sta_warnings;
     report.truncations = truncations;
     // The same particles, where they now are, from the tilt images.
     let mut spare: Option<super::refine::Aligned> = None;
@@ -4250,6 +4276,131 @@ fn clone_cut_meta(c: &Cut) -> Cut {
     }
 }
 
+/// Formats an explicit English warning when tilt-image alignment falls back to
+/// tomogram alignment so fallback paths are never silent in result JSON.
+fn tomogram_fallback_warning(err: &anyhow::Error) -> String {
+    let detail = format!("{err:#}");
+    if detail.to_ascii_lowercase().contains("local") {
+        format!("local stage: tilt-image alignment fell back to tomogram alignment because {detail}")
+    } else {
+        format!("tilt-image alignment fell back to tomogram alignment because {detail}")
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedSeedPose {
+    r: Mat,
+    t: [f64; 3],
+    score: f32,
+    aligned: bool,
+    half: u8,
+    source: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeedCheckpoint {
+    version: u32,
+    seed: u64,
+    n_particles: usize,
+    avg_n: usize,
+    avg_voxel: f64,
+    record: super::consensus::SeedRecord,
+    rounds: Vec<super::tilt_align::Metrics>,
+    poses: Vec<SavedSeedPose>,
+}
+
+const SEED_CHECKPOINT_VERSION: u32 = 1;
+
+fn seed_checkpoint_path(out_dir: &Path, seed: u64) -> std::path::PathBuf {
+    out_dir.join(format!("seed_{seed}_checkpoint.json"))
+}
+
+fn seed_anchor_h0_path(out_dir: &Path, seed: u64) -> std::path::PathBuf {
+    out_dir.join(format!("seed_{seed}_h0.mrc"))
+}
+
+fn write_seed_checkpoint(
+    out_dir: &Path,
+    seed: u64,
+    avg_n: usize,
+    avg_voxel: f64,
+    record: &super::consensus::SeedRecord,
+    rounds: &[super::tilt_align::Metrics],
+    poses: &[Pose],
+    aligned: &[bool],
+    halves: &[u8],
+    source_of: &[usize],
+    anchor_h0: Option<&[f32]>,
+) -> Result<()> {
+    let ckpt = SeedCheckpoint {
+        version: SEED_CHECKPOINT_VERSION,
+        seed,
+        n_particles: poses.len(),
+        avg_n,
+        avg_voxel,
+        record: record.clone(),
+        rounds: rounds.to_vec(),
+        poses: (0..poses.len())
+            .map(|i| SavedSeedPose {
+                r: poses[i].r,
+                t: poses[i].t,
+                score: poses[i].score,
+                aligned: aligned[i],
+                half: halves[i] & 1,
+                source: source_of[i],
+            })
+            .collect(),
+    };
+    let path = seed_checkpoint_path(out_dir, seed);
+    let tmp = out_dir.join(format!("seed_{seed}_checkpoint.json.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&ckpt)?)?;
+    std::fs::rename(&tmp, &path)?;
+    if let Some(h0) = anchor_h0 {
+        let h0_path = seed_anchor_h0_path(out_dir, seed);
+        output::write_mrc(&h0_path.to_string_lossy(), h0, [avg_n, avg_n, avg_n], avg_voxel, false)?;
+    }
+    Ok(())
+}
+
+fn try_load_seed_checkpoint(
+    out_dir: &Path,
+    seed: u64,
+    avg_n: usize,
+    avg_voxel: f64,
+    halves: &[u8],
+    source_of: &[usize],
+) -> Result<Option<SeedCheckpoint>> {
+    let path = seed_checkpoint_path(out_dir, seed);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(&path)?;
+    let ckpt: SeedCheckpoint = serde_json::from_slice(&bytes)?;
+    if ckpt.version != SEED_CHECKPOINT_VERSION {
+        bail!("checkpoint version {} != {SEED_CHECKPOINT_VERSION}", ckpt.version);
+    }
+    if ckpt.seed != seed {
+        bail!("checkpoint seed {} != requested {seed}", ckpt.seed);
+    }
+    if ckpt.n_particles != halves.len() || ckpt.poses.len() != halves.len() {
+        bail!("checkpoint particle count {} != current {}", ckpt.n_particles, halves.len());
+    }
+    if ckpt.avg_n != avg_n || (ckpt.avg_voxel - avg_voxel).abs() > 1e-4 {
+        bail!("checkpoint grid ({} @ {:.4} Å) != current ({avg_n} @ {avg_voxel:.4} Å)", ckpt.avg_n, ckpt.avg_voxel);
+    }
+    for i in 0..halves.len() {
+        if (ckpt.poses[i].half & 1) != (halves[i] & 1) {
+            bail!("checkpoint half-set mismatch at particle {i}");
+        }
+        if ckpt.poses[i].source != source_of[i] {
+            bail!("checkpoint source mismatch at particle {i}");
+        }
+    }
+    Ok(Some(ckpt))
+}
+
 pub(super) struct MultiSeedOutcome {
     pub(super) primary_cuts: Vec<Cut>,
     pub(super) primary_aligned: super::refine::Aligned,
@@ -4257,6 +4408,8 @@ pub(super) struct MultiSeedOutcome {
     pub(super) per_particle: Vec<super::consensus::ParticleConsensus>,
     pub(super) seed_poses: Vec<super::consensus::SeedPoses>,
     pub(super) seed_rounds: Vec<Vec<super::tilt_align::Metrics>>,
+    #[allow(dead_code)]
+    pub(super) resumed_seeds: Vec<u64>,
     pub(super) summary: super::consensus::ConsensusSummary,
 }
 
@@ -4279,6 +4432,7 @@ pub(super) fn write_consensus_outputs(
         "subsetMap": summary.subset_map,
         "fullMap": summary.full_map,
         "consensusPosesCsv": summary.consensus_poses_csv,
+        "warnings": summary.warnings,
         "rounds": seed_rounds.first().cloned().unwrap_or_default(),
         "perSeedRounds": seed_rounds,
     });
@@ -4292,6 +4446,10 @@ pub(super) fn write_consensus_outputs(
 /// `< 20°` maximal-clique consensus poses and the `>= ceil(3N/4)` consistent subset,
 /// and reconstructs both the full-set consensus average and consistent-subset average
 /// via `from_tilts` while strictly preserving and asserting identical half-set labels.
+///
+/// Saves a per-seed checkpoint (`seed_<seed>_checkpoint.json` and anchor `seed_<seed>_h0.mrc`)
+/// immediately after each seed finishes; when `resume` is true, completed seeds with valid
+/// checkpoints in `out_dir` are loaded and skipped.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_multi_seed_tilt_align(
     sources: &[Source],
@@ -4303,6 +4461,7 @@ pub(super) fn run_multi_seed_tilt_align(
     de_novo: bool,
     settings: &super::tilt_align::Settings,
     n_seeds: usize,
+    resume: bool,
     diameter_a: f64,
     sym: &[Mat],
     oriented: Option<&[Pose]>,
@@ -4314,7 +4473,7 @@ pub(super) fn run_multi_seed_tilt_align(
     live: Live,
 ) -> Result<MultiSeedOutcome> {
     use super::consensus::{
-        apply_rigid_frame_to_poses, compute_consensus, fsc_mid_shell_mean, rigid_map_offset, screen_seeds, ConsensusSummary, MapMetrics, SeedGuards, SeedPoses, SeedRecord, CONSENSUS_ANGLE_DEG, CONSENSUS_FRACTION,
+        apply_inter_half_guard_warning, apply_rigid_frame_to_poses, compute_consensus, fsc_mid_shell_mean, rigid_map_offset, screen_seeds, ConsensusSummary, MapMetrics, SeedGuards, SeedPoses, SeedRecord, CONSENSUS_ANGLE_DEG, CONSENSUS_FRACTION,
     };
     if n_seeds < 2 {
         bail!("run_multi_seed_tilt_align requires n_seeds >= 2 (got {n_seeds})");
@@ -4348,12 +4507,59 @@ pub(super) fn run_multi_seed_tilt_align(
     let mut per_seed: Vec<SeedRecord> = Vec::with_capacity(n_seeds);
     let mut seed_poses: Vec<SeedPoses> = Vec::with_capacity(n_seeds);
     let mut seed_rounds: Vec<Vec<super::tilt_align::Metrics>> = Vec::with_capacity(n_seeds);
+    let mut resumed_seeds: Vec<u64> = Vec::new();
     // Reference half-1 (`H0`) map from seed 0 for inter-seed rigid frame co-alignment.
     let mut anchor_h0: Option<Vec<f32>> = None;
 
     for k in 0..n_seeds {
         check_cancel()?;
         let seed = settings.seed + k as u64;
+        if resume {
+            match try_load_seed_checkpoint(out_dir, seed, avg_n, avg_voxel, &base_halves, &source_of) {
+                Ok(Some(mut ckpt)) => {
+                    let seed_progress = |stage: &str, a: usize, b: usize| {
+                        progress(&format!("seed {}/{n_seeds} · {stage}", k + 1), a, b);
+                    };
+                    let poses: Vec<Pose> = ckpt.poses.iter().map(|p| Pose { r: p.r, t: p.t, score: p.score }).collect();
+                    let aligned: Vec<bool> = ckpt.poses.iter().map(|p| p.aligned).collect();
+                    if anchor_h0.is_none() {
+                        let h0_path = seed_anchor_h0_path(out_dir, seed);
+                        if let Ok(m) = super::own_map::read(&h0_path.to_string_lossy()) {
+                            if m.n == [avg_n, avg_n, avg_n] && m.v.len() == avg_n * avg_n * avg_n {
+                                anchor_h0 = Some(m.v);
+                            }
+                        }
+                        if anchor_h0.is_none() {
+                            let rebuilt = from_tilts(sources, cuts, &poses, avg_n, avg_voxel, diameter_a, sym, None, false, align_gate, &seed_progress)?;
+                            let [h0, _] = rebuilt.halves;
+                            let _ = output::write_mrc(&h0_path.to_string_lossy(), &h0, [avg_n, avg_n, avg_n], avg_voxel, false);
+                            anchor_h0 = Some(h0);
+                        }
+                    }
+                    let _ = apply_inter_half_guard_warning(&mut ckpt.record);
+                    eprintln!(
+                        "sta: multi-seed consensus: resuming seed {seed} ({}/{n_seeds}) from saved checkpoint {} (skipping alignment)",
+                        k + 1,
+                        seed_checkpoint_path(out_dir, seed).display()
+                    );
+                    resumed_seeds.push(seed);
+                    per_seed.push(ckpt.record);
+                    seed_rounds.push(ckpt.rounds);
+                    seed_poses.push(SeedPoses {
+                        seed,
+                        poses,
+                        aligned,
+                        halves: base_halves.clone(),
+                        source_of: source_of.clone(),
+                    });
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("sta: checkpoint for seed {seed} could not be reused ({e:#}); recomputing seed {seed}");
+                }
+            }
+        }
         let mut s_set = settings.clone();
         s_set.seed = seed;
         eprintln!("sta: multi-seed consensus: starting seed {seed} ({}/{n_seeds}, box policy {})", k + 1, s_set.box_px);
@@ -4441,14 +4647,21 @@ pub(super) fn run_multi_seed_tilt_align(
         let wall_seconds = t_seed.elapsed().as_secs_f64();
 
         let kept_round = outcome.rounds.get(outcome.kept).or_else(|| outcome.rounds.last());
-        let total_warnings: usize = outcome.rounds.iter().map(|r| r.warnings.len()).sum();
+        let mut guard_warnings: Vec<String> = kept_round.map_or_else(Vec::new, |rk| rk.warnings.clone());
+        for w in &outcome.warnings {
+            if !guard_warnings.iter().any(|x| x == w) {
+                guard_warnings.push(w.clone());
+            }
+        }
+        let round_warnings_sum: usize = outcome.rounds.iter().map(|r| r.warnings.len()).sum();
+        let total_warnings: usize = round_warnings_sum.max(guard_warnings.len());
         let guards = match kept_round {
             Some(rk) => SeedGuards {
                 scatter: rk.scatter,
                 lambda_max: rk.lambda_max,
                 orientation_lambda_max: rk.orientation_lambda_max,
                 lopsided_px: rk.lopsided_px,
-                warnings: rk.warnings.clone(),
+                warnings: guard_warnings,
                 total_warnings,
             },
             None => SeedGuards {
@@ -4456,7 +4669,7 @@ pub(super) fn run_multi_seed_tilt_align(
                 lambda_max: 0.0,
                 orientation_lambda_max: [0.0; 3],
                 lopsided_px: 0.0,
-                warnings: vec![],
+                warnings: guard_warnings,
                 total_warnings,
             },
         };
@@ -4464,22 +4677,8 @@ pub(super) fn run_multi_seed_tilt_align(
         let kept_fit = kept_round.map_or(0.0, |r| r.held_out_fit);
         let fsc_internal = kept_round.map_or(0.0, |r| r.resolution_a);
         let per_tomo = kept_round.map_or_else(Vec::new, |r| r.per_tomogram.clone());
-        eprintln!(
-            "sta: seed {seed} ({}/{n_seeds}) done in {:.1}s (align {:.1}s, avg {:.1}s): kept R{}/{}, gain {:.3} (c/n {:.3}), {avg_n}^3 FSC 0.143={fsc64_0143_a:.2} Å (sh {:.2}, dip={}) / 0.5={fsc64_05_a:.2} Å (mid {fsc64_mid:.3}), H1-H2={ih_rot:.2}°/{ih_shift:.2} Å (coalign half {applied_half_rot:.2}°, seed {applied_seed_rot:.2}°), box={:?}, warns={total_warnings}",
-            k + 1,
-            wall_seconds,
-            align_seconds,
-            avg_seconds,
-            outcome.kept + 1,
-            outcome.rounds.len(),
-            kept_gain,
-            kept_fit,
-            s64.limit,
-            s64.dip,
-            outcome.box_choice.local_box_px.unwrap_or(outcome.box_choice.global_box_px)
-        );
-
-        per_seed.push(SeedRecord {
+        let box_used = outcome.box_choice.local_box_px.unwrap_or(outcome.box_choice.global_box_px);
+        let mut rec = SeedRecord {
             seed,
             kept_round: outcome.kept + 1,
             total_rounds: outcome.rounds.len(),
@@ -4500,6 +4699,7 @@ pub(super) fn run_multi_seed_tilt_align(
             coalign_seed_applied_shift_a: Some(applied_seed_shift),
             fsc64_coaligned_0143_a,
             fsc64_coaligned_05_a,
+            inter_half_coalign: None,
             guards,
             per_tomogram: per_tomo,
             device: outcome.device,
@@ -4511,7 +4711,41 @@ pub(super) fn run_multi_seed_tilt_align(
             agreement_with_others_consensus_pct: None,
             screening_flags: vec![],
             excluded: false,
-        });
+        };
+        if let Some(w) = apply_inter_half_guard_warning(&mut rec) {
+            eprintln!("sta: warning: seed {seed}: {w}");
+        }
+        let warns_out = rec.guards.total_warnings;
+        eprintln!(
+            "sta: seed {seed} ({}/{n_seeds}) done in {:.1}s (align {:.1}s, avg {:.1}s): kept R{}/{}, gain {:.3} (c/n {:.3}), {avg_n}^3 FSC 0.143={fsc64_0143_a:.2} Å (sh {:.2}, dip={}) / 0.5={fsc64_05_a:.2} Å (mid {fsc64_mid:.3}), H1-H2={ih_rot:.2}°/{ih_shift:.2} Å (coalign half {applied_half_rot:.2}°, seed {applied_seed_rot:.2}°), box={box_used:?}, warns={warns_out}",
+            k + 1,
+            wall_seconds,
+            align_seconds,
+            avg_seconds,
+            outcome.kept + 1,
+            outcome.rounds.len(),
+            kept_gain,
+            kept_fit,
+            s64.limit,
+            s64.dip
+        );
+        let anchor_to_save = (k == 0).then(|| anchor_h0.as_deref()).flatten();
+        if let Err(e) = write_seed_checkpoint(
+            out_dir,
+            seed,
+            avg_n,
+            avg_voxel,
+            &rec,
+            &outcome.rounds,
+            &poses,
+            &outcome.aligned,
+            &base_halves,
+            &source_of,
+            anchor_to_save,
+        ) {
+            eprintln!("sta: warning: could not save checkpoint for seed {seed} ({e:#})");
+        }
+        per_seed.push(rec);
         seed_rounds.push(outcome.rounds);
         seed_poses.push(SeedPoses {
             seed,
@@ -4622,6 +4856,21 @@ pub(super) fn run_multi_seed_tilt_align(
     };
 
     let box_choices: Vec<super::tilt_align::BoxChoice> = per_seed.iter().map(|s| s.box_choice.clone()).collect();
+    let mut summary_warnings: Vec<String> = Vec::new();
+    for s in &per_seed {
+        for w in &s.guards.warnings {
+            let entry = format!("seed {}: {w}", s.seed);
+            if !summary_warnings.iter().any(|x| x == &entry) {
+                summary_warnings.push(entry);
+            }
+        }
+    }
+    if subset_fallback {
+        summary_warnings.push(format!(
+            "consensus subset had only {} particles (h0={h0_sub}, h1={h1_sub}); fell back to full-set consensus average",
+            analysis.subset_particles
+        ));
+    }
     let summary = ConsensusSummary {
         n_seeds,
         angle_threshold_deg: CONSENSUS_ANGLE_DEG,
@@ -4648,6 +4897,7 @@ pub(super) fn run_multi_seed_tilt_align(
         full_map: Some(full_map),
         subset_fallback,
         consensus_poses_csv: None,
+        warnings: summary_warnings,
     };
 
     Ok(MultiSeedOutcome {
@@ -4657,6 +4907,7 @@ pub(super) fn run_multi_seed_tilt_align(
         per_particle: analysis.per_particle,
         seed_poses,
         seed_rounds,
+        resumed_seeds,
         summary,
     })
 }
@@ -5567,5 +5818,135 @@ mod around_tests {
         let (kept, total) = super::super::search::peaks_with_total(&found, 3.0, 2);
         assert_eq!(kept.len(), 2);
         assert_eq!(total, 5);
+    }
+
+    #[test]
+    fn tomogram_fallback_records_explicit_english_warning_in_report_json() {
+        let local_err = anyhow::anyhow!("STA GPU local box budget failed: STA GPU memory guard triggered: 6.21 GiB > budget 4.30 GiB (cap 12.00 GiB)");
+        let w_local = tomogram_fallback_warning(&local_err);
+        assert!(w_local.starts_with("local stage: tilt-image alignment fell back to tomogram alignment because "), "w={w_local}");
+        assert!(w_local.contains("6.21 GiB"), "w={w_local}");
+
+        let gen_err = anyhow::anyhow!("missing tilt-series metadata");
+        let w_gen = tomogram_fallback_warning(&gen_err);
+        assert!(w_gen.starts_with("tilt-image alignment fell back to tomogram alignment because "), "w={w_gen}");
+
+        let report = Report {
+            kinds: vec![],
+            diameter_a: Some(260.0),
+            particles: 100,
+            candidates: 100,
+            distinct: None,
+            voxel_a: 6.74,
+            searched: None,
+            search_voxel_a: None,
+            resolution_a: Some(25.0),
+            signal_a: None,
+            sharpen_b: None,
+            ctf_limited: false,
+            fsc: vec![1.0, 0.5],
+            averaged_from: Some("tomogram".into()),
+            fsc_other: None,
+            views_refined: None,
+            align_views: None,
+            align_low_res_a: None,
+            align_device: None,
+            align_box: None,
+            align_box_choice: None,
+            align_per_tomogram: None,
+            consensus: None,
+            warnings: vec![w_local.clone()],
+            truncations: vec![],
+            pattern: None,
+            map: None,
+            halves: None,
+            table: None,
+            ms: 1,
+        };
+        let v = serde_json::to_value(&report).unwrap();
+        let ws = v["warnings"].as_array().expect("result JSON must carry warnings array on fallback");
+        assert_eq!(ws.len(), 1);
+        assert_eq!(ws[0].as_str().unwrap(), w_local);
+    }
+
+    #[test]
+    fn seed_checkpoint_round_trips_and_validates_compatibility() {
+        use super::super::consensus::{SeedGuards, SeedRecord};
+        use super::super::tilt_align::{AlignBox, BoxChoice};
+        let dir = tempfile::tempdir().unwrap();
+        let rec = SeedRecord {
+            seed: 1,
+            kept_round: 6,
+            total_rounds: 8,
+            kept_held_out_gain: 2.5,
+            kept_held_out_fit: 0.8,
+            fsc_internal_0143_a: 21.0,
+            fsc64_0143_a: 16.5,
+            fsc64_0143_shell: 26.0,
+            fsc64_05_a: 23.5,
+            fsc64_mid_shell_mean: 0.63,
+            fsc64_dip: false,
+            fsc64: vec![1.0, 0.9, 0.5, 0.1],
+            inter_half_rot_deg: Some(0.45),
+            inter_half_shift_a: Some(0.12),
+            coalign_half_applied_rot_deg: Some(0.45),
+            coalign_half_applied_shift_a: Some(0.12),
+            coalign_seed_applied_rot_deg: Some(0.0),
+            coalign_seed_applied_shift_a: Some(0.0),
+            fsc64_coaligned_0143_a: None,
+            fsc64_coaligned_05_a: None,
+            inter_half_coalign: None,
+            guards: SeedGuards {
+                scatter: 1.2,
+                lambda_max: 0.36,
+                orientation_lambda_max: [0.35, 0.36, 0.34],
+                lopsided_px: 0.4,
+                warnings: vec!["local stage (box 64): switched to smaller GPU blocks".into()],
+                total_warnings: 1,
+            },
+            per_tomogram: vec![],
+            device: "CUDA".into(),
+            box_choice: BoxChoice {
+                policy: AlignBox::Auto,
+                global_box_px: 32,
+                local_box_px: Some(64),
+                fsc_res_a: Some(29.0),
+                band_cap_a: Some(33.18),
+                fsc_shell: Some(14.8),
+                band_cap_shell: Some(13.0),
+                reason: "auto -> 64 px".into(),
+            },
+            align_seconds: 100.0,
+            avg_seconds: 10.0,
+            wall_seconds: 110.0,
+            mean_pairwise_lt20_pct: 0.0,
+            agreement_with_others_consensus_pct: None,
+            screening_flags: vec![],
+            excluded: false,
+        };
+        let poses = vec![
+            Pose { r: crate::sta::IDENTITY, t: [0.25, -0.5, 0.75], score: 12.3 },
+            Pose { r: crate::sta::IDENTITY, t: [-0.1, 0.2, -0.3], score: 9.8 },
+        ];
+        let aligned = vec![true, true];
+        let halves = vec![0u8, 1u8];
+        let source_of = vec![0usize, 1usize];
+        let h0 = vec![0.5f32; 8 * 8 * 8];
+        write_seed_checkpoint(dir.path(), 1, 8, 6.7404, &rec, &[], &poses, &aligned, &halves, &source_of, Some(&h0)).unwrap();
+        assert!(seed_checkpoint_path(dir.path(), 1).is_file());
+        assert!(seed_anchor_h0_path(dir.path(), 1).is_file());
+
+        let loaded = try_load_seed_checkpoint(dir.path(), 1, 8, 6.7404, &halves, &source_of).unwrap().expect("must load matching checkpoint");
+        assert_eq!(loaded.seed, 1);
+        assert_eq!(loaded.poses.len(), 2);
+        assert_eq!(loaded.record.guards.warnings.len(), 1);
+        assert!((loaded.poses[0].t[0] - 0.25).abs() < 1e-12);
+
+        // Missing seed returns Ok(None).
+        assert!(try_load_seed_checkpoint(dir.path(), 2, 8, 6.7404, &halves, &source_of).unwrap().is_none());
+        // Mismatched half-sets or particle counts or grid MUST be rejected so stale checkpoints never silently corrupt a run.
+        assert!(try_load_seed_checkpoint(dir.path(), 1, 8, 6.7404, &[1, 0], &source_of).is_err());
+        assert!(try_load_seed_checkpoint(dir.path(), 1, 8, 6.7404, &[0], &[0]).is_err());
+        assert!(try_load_seed_checkpoint(dir.path(), 1, 16, 6.7404, &halves, &source_of).is_err());
     }
 }

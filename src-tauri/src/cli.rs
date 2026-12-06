@@ -1391,6 +1391,16 @@ fn sta(o: &Opts) -> Result<Value> {
         opts.seeds = n;
         crate::sta::options::save(&out, &opts)?;
     }
+    // `--resume`: reuse already-saved per-seed checkpoints in the output folder
+    // (per-invocation flag for CLI and MCP `resume: true`).
+    let want_resume = o.flag("resume");
+    {
+        let mut opts = crate::sta::options::load(&out);
+        if opts.resume != want_resume {
+            opts.resume = want_resume;
+            crate::sta::options::save(&out, &opts)?;
+        }
+    }
     // `--align-<name> V`: the settings of the alignment on the tilt images
     // (`tmv params sta`; for agents), kept the same way.
     const ALIGN: [&str; 19] = ["align-mask", "align-shift-sigma", "align-global-step", "align-local-steps", "align-global-rounds", "align-start-res", "align-model-res", "align-extra-shells", "align-top", "align-mass", "align-keep", "align-patience", "align-held-out", "align-seed", "align-max-tilt", "align-max-dose", "align-low-res", "align-device", "align-box"];
@@ -2129,6 +2139,7 @@ mod tests {
             align_box_choice: None,
             align_per_tomogram: None,
             consensus: None,
+            warnings: vec![],
             truncations: vec![],
             pattern: None,
             map: Some("o/average.mrc".into()),

@@ -38,6 +38,10 @@ pub const CONSENSUS_ANGLE_DEG: f64 = 20.0;
 /// Fraction of seeds required in a mutual `< 20°` clique for subset inclusion (`ceil(3N/4)`).
 pub const CONSENSUS_FRACTION: f64 = 0.75;
 
+/// Pre-coalignment inter-half rigid rotation threshold (degrees) above which a
+/// seed records an explicit English warning in `guards.warnings`.
+pub const INTER_HALF_ROT_WARN_DEG: f64 = 1.0;
+
 /// Minimum mutual `< 20°` clique size for `n_seeds` independent runs: `ceil(3N / 4)`.
 /// For `N = 4` this is `3` (`≥ 3/4`); for `N = 2` -> `2`, `N = 3` -> `3`, `N = 5` -> `4`,
 /// `N = 6` -> `5`, `N = 8` -> `6`.
@@ -180,6 +184,21 @@ pub struct TomogramConsensus {
     pub pairwise_aligned: PairwiseSummary,
 }
 
+/// Structured before/after telemetry for downstream rigid half-map co-alignment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterHalfCoalign {
+    pub rot_deg: f64,
+    pub shift_a: f64,
+    pub applied: bool,
+    pub fsc_0143_before_a: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fsc_0143_after_a: Option<f64>,
+    pub fsc_05_before_a: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fsc_05_after_a: Option<f64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeedGuards {
@@ -237,6 +256,10 @@ pub struct SeedRecord {
     pub fsc64_coaligned_0143_a: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fsc64_coaligned_05_a: Option<f64>,
+    /// Structured before/after record of rigid half co-alignment when applied or
+    /// when `inter_half_rot_deg > INTER_HALF_ROT_WARN_DEG`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inter_half_coalign: Option<InterHalfCoalign>,
     pub guards: SeedGuards,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_tomogram: Vec<SourceMetrics>,
@@ -330,6 +353,10 @@ pub struct ConsensusSummary {
     pub subset_fallback: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consensus_poses_csv: Option<String>,
+    /// Aggregated English warnings across all seeds and consensus stages
+    /// (VRAM waits, smaller GPU blocks, CPU/tomogram fallback, inter-half co-alignment > 1 deg, subset fallback).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Intermediate output of `compute_consensus` (pure CPU, deterministic).
@@ -840,12 +867,72 @@ pub fn fsc_mid_shell_mean(fsc: &[f64]) -> f64 {
 /// scoring in `settled()`, reducing all 4 seeds to `0.13°–0.22°`, and further
 /// guarded by the downstream rigid co-alignment safety net). With `n = 0` observed
 /// pose-basin collapses, no automatic exclusion cutoff is fitted.
+/// Records structured before/after half co-alignment telemetry on `rec` and,
+/// when `inter_half_rot_deg > INTER_HALF_ROT_WARN_DEG` (`1.0°`), appends an
+/// English warning to `rec.guards.warnings` (and increments `total_warnings`).
+/// Idempotent: calling again on a record that already carries the warning does
+/// not duplicate it.
+pub fn apply_inter_half_guard_warning(rec: &mut SeedRecord) -> Option<String> {
+    let rot = rec.inter_half_rot_deg?;
+    let shift_a = rec.inter_half_shift_a.unwrap_or(0.0);
+    let applied = rec.coalign_half_applied_rot_deg.is_some_and(|r| r > 0.0)
+        || rec.coalign_half_applied_shift_a.is_some_and(|s| s > 0.0);
+    if applied || rec.fsc64_coaligned_0143_a.is_some() || rot > INTER_HALF_ROT_WARN_DEG {
+        rec.inter_half_coalign = Some(InterHalfCoalign {
+            rot_deg: rot,
+            shift_a,
+            applied,
+            fsc_0143_before_a: rec.fsc64_0143_a,
+            fsc_0143_after_a: rec.fsc64_coaligned_0143_a,
+            fsc_05_before_a: rec.fsc64_05_a,
+            fsc_05_after_a: rec.fsc64_coaligned_05_a,
+        });
+    }
+    if rot <= INTER_HALF_ROT_WARN_DEG {
+        return None;
+    }
+    const PREFIX: &str = "inter-half rotation ";
+    if rec.guards.warnings.iter().any(|w| w.starts_with(PREFIX)) {
+        return None;
+    }
+    let action = if applied {
+        "applied rigid co-alignment"
+    } else {
+        "rigid co-alignment not applied"
+    };
+    let fsc_part = match (rec.fsc64_coaligned_0143_a, rec.fsc64_coaligned_05_a) {
+        (Some(after_143), Some(after_05)) => format!(
+            "FSC 0.143 {:.2} -> {:.2} A, FSC 0.5 {:.2} -> {:.2} A",
+            rec.fsc64_0143_a, after_143, rec.fsc64_05_a, after_05
+        ),
+        (Some(after_143), None) => format!(
+            "FSC 0.143 {:.2} -> {:.2} A",
+            rec.fsc64_0143_a, after_143
+        ),
+        (None, Some(after_05)) => format!(
+            "FSC 0.143 {:.2} A, FSC 0.5 {:.2} -> {:.2} A",
+            rec.fsc64_0143_a, rec.fsc64_05_a, after_05
+        ),
+        (None, None) => format!(
+            "FSC 0.143 {:.2} A, FSC 0.5 {:.2} A",
+            rec.fsc64_0143_a, rec.fsc64_05_a
+        ),
+    };
+    let msg = format!(
+        "inter-half rotation {rot:.2} deg > {INTER_HALF_ROT_WARN_DEG:.0} deg, {action}; {fsc_part}"
+    );
+    rec.guards.warnings.push(msg.clone());
+    rec.guards.total_warnings += 1;
+    Some(msg)
+}
+
 pub fn screen_seeds(per_seed: &mut [SeedRecord], seed_agreement: &[(f64, Option<f64>)]) -> SeedScreening {
     for (rec, &(mean_pw, loo)) in per_seed.iter_mut().zip(seed_agreement) {
         rec.mean_pairwise_lt20_pct = mean_pw;
         rec.agreement_with_others_consensus_pct = loo;
         rec.excluded = false;
         rec.screening_flags.clear();
+        apply_inter_half_guard_warning(rec);
     }
     let med_gain = median_f64(per_seed.iter().map(|s| s.kept_held_out_gain).collect());
     let med_0143 = median_f64(per_seed.iter().map(|s| s.fsc64_0143_a).collect());
@@ -1127,6 +1214,7 @@ mod tests {
                 coalign_seed_applied_shift_a: Some(0.0),
                 fsc64_coaligned_0143_a: None,
                 fsc64_coaligned_05_a: None,
+                inter_half_coalign: None,
                 guards: SeedGuards { scatter: 1.5, lambda_max: 0.38, orientation_lambda_max: [0.35, 0.36, 0.38], lopsided_px: 1.0, warnings: vec![], total_warnings: 0 },
                 per_tomogram: vec![],
                 device: "CPU".into(),
@@ -1144,10 +1232,15 @@ mod tests {
         assert_eq!(screening.policy, "report_only");
         assert!(screening.excluded_seeds.is_empty());
         assert!(per_seed.iter().all(|s| !s.excluded));
-        // Seed 2 (k=1) gets purely informational inter_half_frame_offset flag (never excluded);
-        // seeds 3 & 4 (k=2,3) have 100% LOO agreement and normal 0.7 deg inter-half rotation -> no flags.
+        // Seed 2 (k=1) gets purely informational inter_half_frame_offset flag (never excluded)
+        // AND an explicit English guard warning because its inter-half rotation (2.7 deg) > 1 deg;
+        // seeds 3 & 4 (k=2,3) have 100% LOO agreement and normal 0.7 deg inter-half rotation -> no flags or warnings.
         assert!(per_seed[1].screening_flags.iter().any(|f| f.starts_with("inter_half_frame_offset")));
+        assert_eq!(per_seed[1].guards.total_warnings, 1);
+        assert!(per_seed[1].guards.warnings.iter().any(|w| w.contains("inter-half rotation 2.70 deg > 1 deg")));
+        assert!(per_seed[2].guards.warnings.is_empty());
         assert!(per_seed[2].screening_flags.is_empty(), "unexpected flags on clean seed 3: {:?}", per_seed[2].screening_flags);
+        assert!(per_seed[3].guards.warnings.is_empty());
         assert!(per_seed[3].screening_flags.is_empty(), "unexpected flags on clean seed 4: {:?}", per_seed[3].screening_flags);
 
         let summary = ConsensusSummary {
@@ -1176,6 +1269,7 @@ mod tests {
             full_map: None,
             subset_fallback: false,
             consensus_poses_csv: Some("consensus_poses.csv".into()),
+            warnings: vec![],
         };
         let v = serde_json::to_value(&summary).unwrap();
         assert_eq!(v["per_seed"].as_array().unwrap().len(), 4);
@@ -1374,5 +1468,87 @@ mod tests {
             }
         }
         assert!(shared >= 10 && agree == shared, "CPU/GPU consensus poses diverged: {agree}/{shared}");
+    }
+
+    /// Product requirement: when inter-half rotation exceeds 1 deg, `guards.warnings`
+    /// must carry an English warning with before/after FSC values and structured
+    /// `interHalfCoalign` telemetry; rotations <= 1 deg must stay warning-free.
+    #[test]
+    fn inter_half_rotation_warning_and_before_after_recorded() {
+        let dummy_box = BoxChoice {
+            policy: AlignBox::Auto,
+            global_box_px: 32,
+            local_box_px: Some(64),
+            fsc_res_a: Some(29.94),
+            band_cap_a: Some(33.18),
+            fsc_shell: Some(14.41),
+            band_cap_shell: Some(13.0),
+            reason: "auto -> 64 px".into(),
+        };
+        let make_rec = |seed: u64, rot: f64, shift: f64, b143: f64, a143: Option<f64>, b05: f64, a05: Option<f64>| SeedRecord {
+            seed,
+            kept_round: 10,
+            total_rounds: 12,
+            kept_held_out_gain: 3.30,
+            kept_held_out_fit: 0.78,
+            fsc_internal_0143_a: 20.97,
+            fsc64_0143_a: b143,
+            fsc64_0143_shell: 19.80,
+            fsc64_05_a: b05,
+            fsc64_mid_shell_mean: 0.45,
+            fsc64_dip: false,
+            fsc64: vec![1.0, 0.8, 0.5, 0.1],
+            inter_half_rot_deg: Some(rot),
+            inter_half_shift_a: Some(shift),
+            coalign_half_applied_rot_deg: Some(rot),
+            coalign_half_applied_shift_a: Some(shift),
+            coalign_seed_applied_rot_deg: Some(0.44),
+            coalign_seed_applied_shift_a: Some(0.14),
+            fsc64_coaligned_0143_a: a143,
+            fsc64_coaligned_05_a: a05,
+            inter_half_coalign: None,
+            guards: SeedGuards { scatter: 1.52, lambda_max: 0.38, orientation_lambda_max: [0.37, 0.38, 0.35], lopsided_px: 1.22, warnings: vec![], total_warnings: 0 },
+            per_tomogram: vec![],
+            device: "CUDA".into(),
+            box_choice: dummy_box.clone(),
+            align_seconds: 221.5,
+            avg_seconds: 56.4,
+            wall_seconds: 278.3,
+            mean_pairwise_lt20_pct: 49.64,
+            agreement_with_others_consensus_pct: Some(84.91),
+            screening_flags: vec![],
+            excluded: false,
+        };
+
+        let mut recs = vec![
+            make_rec(1, 0.67, 0.21, 21.11, Some(21.09), 24.77, Some(24.81)),
+            make_rec(2, 1.00, 0.15, 21.35, Some(21.34), 25.24, Some(25.22)),
+            make_rec(3, 2.27, 0.26, 21.79, Some(21.56), 26.13, Some(25.17)),
+        ];
+        // Direct call + subsequent screen_seeds() must be idempotent (no duplicate warnings).
+        assert!(apply_inter_half_guard_warning(&mut recs[0]).is_none());
+        assert!(apply_inter_half_guard_warning(&mut recs[1]).is_none());
+        let w = apply_inter_half_guard_warning(&mut recs[2]).expect("expected warning for 2.27 deg > 1 deg");
+        assert!(w.contains("inter-half rotation 2.27 deg > 1 deg"), "unexpected warning text: {w}");
+        assert!(w.contains("applied rigid co-alignment"), "unexpected warning text: {w}");
+        assert!(w.contains("FSC 0.143 21.79 -> 21.56 A"), "missing 0.143 before/after: {w}");
+        assert!(w.contains("FSC 0.5 26.13 -> 25.17 A"), "missing 0.5 before/after: {w}");
+
+        let agr = vec![(50.7, Some(86.6)), (50.1, Some(86.0)), (49.6, Some(84.9))];
+        let _ = screen_seeds(&mut recs, &agr);
+        // Below and at boundary (0.67 deg, 1.00 deg): zero warnings.
+        assert!(recs[0].guards.warnings.is_empty() && recs[0].guards.total_warnings == 0);
+        assert!(recs[1].guards.warnings.is_empty() && recs[1].guards.total_warnings == 0);
+        // Above threshold (2.27 deg): exactly one warning (idempotent), structured before/after in JSON.
+        assert_eq!(recs[2].guards.warnings.len(), 1);
+        assert_eq!(recs[2].guards.total_warnings, 1);
+        let jv = serde_json::to_value(&recs[2]).unwrap();
+        assert_eq!(jv["guards"]["warnings"].as_array().unwrap().len(), 1);
+        assert_eq!(jv["guards"]["totalWarnings"], 1);
+        assert_eq!(jv["interHalfCoalign"]["applied"], true);
+        assert!((jv["interHalfCoalign"]["fsc0143BeforeA"].as_f64().unwrap() - 21.79).abs() < 1e-6);
+        assert!((jv["interHalfCoalign"]["fsc0143AfterA"].as_f64().unwrap() - 21.56).abs() < 1e-6);
+        assert!((jv["interHalfCoalign"]["fsc05BeforeA"].as_f64().unwrap() - 26.13).abs() < 1e-6);
+        assert!((jv["interHalfCoalign"]["fsc05AfterA"].as_f64().unwrap() - 25.17).abs() < 1e-6);
     }
 }

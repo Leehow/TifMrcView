@@ -43,6 +43,10 @@ pub struct Options {
     /// (`tmv sta --seeds N`, default 4; 1 runs a single seed with no consensus).
     #[serde(default = "default_seeds")]
     pub seeds: usize,
+    /// When true (`tmv sta --resume` / MCP `resume: true`), reuse already-saved
+    /// per-seed checkpoints in the output folder and skip completed seeds.
+    #[serde(default)]
+    pub resume: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_size_a: Option<f64>,
     #[serde(default = "default_true")]
@@ -64,6 +68,7 @@ impl Default for Options {
             symmetry: default_symmetry(),
             max_particles: DEFAULT_MAX_PARTICLES,
             seeds: DEFAULT_SEEDS,
+            resume: false,
             custom_size_a: None,
             refine_2d_poses: true,
             start_map: None,
@@ -123,6 +128,7 @@ pub fn save(out: &Path, opts: &Options) -> Result<Options> {
         symmetry: sym,
         max_particles: opts.max_particles,
         seeds: opts.seeds,
+        resume: opts.resume,
         custom_size_a,
         refine_2d_poses: opts.refine_2d_poses,
         start_map: opts.start_map.clone(),
@@ -149,9 +155,10 @@ mod tests {
     #[test]
     fn options_round_trip_and_inherit_from_parent() {
         let dir = tempfile::tempdir().unwrap();
-        let saved = save(dir.path(), &Options { symmetry: "c6".into(), max_particles: 8000, seeds: 4, custom_size_a: Some(180.0), refine_2d_poses: true, start_map: None, align: Default::default() }).unwrap();
+        let saved = save(dir.path(), &Options { symmetry: "c6".into(), max_particles: 8000, seeds: 4, resume: true, custom_size_a: Some(180.0), refine_2d_poses: true, start_map: None, align: Default::default() }).unwrap();
         assert_eq!(saved.symmetry, "C6");
         assert_eq!(saved.seeds, 4);
+        assert!(saved.resume);
         let sub = dir.path().join("drawn");
         std::fs::create_dir_all(&sub).unwrap();
         let got = load(&sub);

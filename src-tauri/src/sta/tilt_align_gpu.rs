@@ -204,15 +204,257 @@ fn effective_vram_budget(client: &Client) -> u64 {
     MAX_GPU_BYTES.min(soft)
 }
 
+/// Default interval (seconds) between VRAM availability checks while waiting
+/// for shared GPU memory to free up (bounded timeout = `VRAM_WAIT_MAX_INTERVALS * VRAM_WAIT_INTERVAL_SECS`).
+pub(super) const VRAM_WAIT_INTERVAL_SECS: u64 = 30;
+/// Maximum number of wait intervals before moving to smaller GPU blocks / CPU fallback (30 min default).
+pub(super) const VRAM_WAIT_MAX_INTERVALS: usize = 60;
+
+/// Bounded wait policy when GPU VRAM budget is temporarily short due to shared jobs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VramWaitPolicy {
+    pub max_waits: usize,
+    pub interval: std::time::Duration,
+    pub max_gpu_bytes: u64,
+}
+
+impl Default for VramWaitPolicy {
+    fn default() -> Self {
+        Self {
+            max_waits: VRAM_WAIT_MAX_INTERVALS,
+            interval: std::time::Duration::from_secs(VRAM_WAIT_INTERVAL_SECS),
+            max_gpu_bytes: MAX_GPU_BYTES,
+        }
+    }
+}
+
+impl VramWaitPolicy {
+    /// Reads optional environment overrides (`TMV_STA_VRAM_WAIT_MAX_SECS`,
+    /// `TMV_STA_VRAM_WAIT_INTERVAL_SECS`) on top of the 30 min / 30 s default.
+    pub(super) fn from_env() -> Self {
+        let mut p = Self::default();
+        if let Ok(v) = std::env::var("TMV_STA_VRAM_WAIT_INTERVAL_SECS") {
+            if let Ok(secs) = v.trim().parse::<u64>() {
+                p.interval = std::time::Duration::from_secs(secs.max(1));
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_STA_VRAM_WAIT_MAX_SECS") {
+            if let Ok(total_secs) = v.trim().parse::<u64>() {
+                let step = p.interval.as_secs().max(1);
+                p.max_waits = (total_secs / step) as usize;
+            }
+        }
+        p
+    }
+}
+
+/// Outcome of waiting for GPU VRAM budget to fit a requested residency.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VramWaitOutcome {
+    Ready { budget_bytes: u64, waited_intervals: usize },
+    TimedOut { needed_bytes: u64, budget_bytes: u64, waited_intervals: usize },
+    ExceedsHardCap { needed_bytes: u64, hard_cap_bytes: u64, budget_bytes: u64 },
+}
+
+/// Execution plan for tilt-image stacks under the current GPU VRAM budget:
+/// 1) Wait for VRAM -> full resident GPU;
+/// 2) Process particle stacks in smaller GPU blocks;
+/// 3) Last resort -> CPU tilt-image alignment (never panic / never silent).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StackPlan {
+    FullResident { budget_bytes: u64, waited_intervals: usize, warning: Option<String> },
+    ChunkedGpu { block_particles: usize, budget_bytes: u64, waited_intervals: usize, warning: String },
+    FallbackCpu { budget_bytes: u64, waited_intervals: usize, warning: String },
+}
+
+/// Returns true when an error message indicates GPU VRAM / memory-budget exhaustion
+/// (reusing `search_gpu::out_of_memory` plus STA memory-guard diagnostics).
+pub(super) fn is_vram_shortage(msg: &str) -> bool {
+    if super::search_gpu::out_of_memory(msg) {
+        return true;
+    }
+    let m = msg.to_ascii_lowercase();
+    m.contains("memory guard") || m.contains("memory budget") || m.contains("gpu residency") || m.contains("vram")
+}
+
+/// Sleeps for `dur` in <= 1s slices while checking `sta::check_cancel()`.
+pub(super) fn sleep_with_cancel(dur: std::time::Duration) -> Result<()> {
+    let end = std::time::Instant::now() + dur;
+    while std::time::Instant::now() < end {
+        super::check_cancel()?;
+        let rem = end.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(rem.min(std::time::Duration::from_secs(1)));
+    }
+    super::check_cancel()?;
+    Ok(())
+}
+
+/// Waits up to `policy.max_waits` intervals for `query_budget()` to reach `needed_bytes`,
+/// emitting English progress messages on every wait interval.
+pub(super) fn wait_for_vram_budget_with(
+    needed_bytes: u64,
+    stage: &str,
+    policy: &VramWaitPolicy,
+    mut query_budget: impl FnMut() -> u64,
+    mut on_sleep: impl FnMut(std::time::Duration) -> Result<()>,
+    mut on_msg: impl FnMut(&str),
+) -> Result<VramWaitOutcome> {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let mut budget = query_budget().min(policy.max_gpu_bytes);
+    if needed_bytes > policy.max_gpu_bytes {
+        return Ok(VramWaitOutcome::ExceedsHardCap {
+            needed_bytes,
+            hard_cap_bytes: policy.max_gpu_bytes,
+            budget_bytes: budget,
+        });
+    }
+    if needed_bytes <= budget {
+        return Ok(VramWaitOutcome::Ready { budget_bytes: budget, waited_intervals: 0 });
+    }
+    let mut waited = 0usize;
+    while waited < policy.max_waits {
+        waited += 1;
+        let msg = format!(
+            "sta: {stage}: GPU memory budget is short ({:.2} GiB needed > {:.2} GiB available, cap {:.2} GiB); waiting {}s for VRAM to free up ({waited}/{})",
+            needed_bytes as f64 / GIB,
+            budget as f64 / GIB,
+            policy.max_gpu_bytes as f64 / GIB,
+            policy.interval.as_secs().max(1),
+            policy.max_waits
+        );
+        on_msg(&msg);
+        on_sleep(policy.interval)?;
+        budget = query_budget().min(policy.max_gpu_bytes);
+        if needed_bytes <= budget {
+            let ok_msg = format!(
+                "sta: {stage}: GPU memory became available after {waited} wait interval(s) ({:.2} GiB >= {:.2} GiB); continuing on GPU",
+                budget as f64 / GIB,
+                needed_bytes as f64 / GIB
+            );
+            on_msg(&ok_msg);
+            return Ok(VramWaitOutcome::Ready { budget_bytes: budget, waited_intervals: waited });
+        }
+    }
+    Ok(VramWaitOutcome::TimedOut { needed_bytes, budget_bytes: budget, waited_intervals: waited })
+}
+
+/// Non-stack GPU memory required by band refs / projectors / fold accumulators plus working headroom.
+pub(super) fn fixed_op_bytes(b: usize, pad: usize) -> u64 {
+    let ref_vol = (2 * b as u64).pow(3);
+    let proj_vol = (pad as u64 * b as u64).pow(3);
+    let refs_b = 8u64.saturating_mul(ref_vol.saturating_add(proj_vol)).saturating_mul(8);
+    let accum_b = 8u64.saturating_mul(proj_vol).saturating_mul(12);
+    refs_b.max(accum_b).saturating_add(256 << 20)
+}
+
+/// Device bytes required to hold one particle's tilt stacks (`y_re`, `y_im`, `w`, view metadata).
+pub(super) fn per_particle_stack_bytes(v_max: usize, k: usize) -> u64 {
+    (v_max.max(1) as u64).saturating_mul((k as u64).saturating_mul(12).saturating_add(8))
+}
+
 /// Estimates resident GPU memory (stacks + 8 band refs + 8 projectors) in bytes.
 pub(super) fn estimate_gpu_bytes(n_particles: usize, v_max: usize, k: usize, b: usize, pad: usize) -> u64 {
-    let stacks_b = (n_particles as u64)
-        .saturating_mul(v_max.max(1) as u64)
-        .saturating_mul((k as u64).saturating_mul(12).saturating_add(8));
+    let stacks_b = (n_particles as u64).saturating_mul(per_particle_stack_bytes(v_max, k));
     let ref_vol = (2 * b as u64).pow(3);
     let proj_vol = (pad as u64 * b as u64).pow(3);
     let refs_b = 8u64.saturating_mul(ref_vol.saturating_add(proj_vol)).saturating_mul(8);
     stacks_b.saturating_add(refs_b)
+}
+
+/// Chooses the largest particle block size `1..=n_particles` whose stack slice plus
+/// fixed workspace fits in `budget_bytes.min(MAX_GPU_BYTES)`, or `None` if even 1
+/// particle cannot fit safely on GPU.
+pub(super) fn choose_stack_block_size(n_particles: usize, v_max: usize, k: usize, b: usize, pad: usize, budget_bytes: u64) -> Option<usize> {
+    if n_particles == 0 {
+        return Some(1);
+    }
+    let cap = budget_bytes.min(MAX_GPU_BYTES);
+    let fixed = fixed_op_bytes(b, pad);
+    if cap <= fixed {
+        return None;
+    }
+    let avail = cap - fixed;
+    let per_p = per_particle_stack_bytes(v_max, k).max(1);
+    let max_blk = (avail / per_p) as usize;
+    if max_blk == 0 {
+        None
+    } else {
+        Some(max_blk.min(n_particles))
+    }
+}
+
+/// Runs the VRAM recovery ladder for a stage's tilt stacks:
+/// 1. Wait for VRAM (bounded timeout, English progress messages) when below the 12 GiB hard cap;
+/// 2. If still over budget (or above the 12 GiB hard cap), process in smaller GPU particle blocks;
+/// 3. If even a 1-particle GPU block cannot fit, fall back to CPU tilt-image alignment.
+/// Every non-trivial action produces an English warning string for JSON `guards/warnings`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_stack_residency_with(
+    stage: &str,
+    n_particles: usize,
+    v_max: usize,
+    k: usize,
+    b: usize,
+    pad: usize,
+    policy: &VramWaitPolicy,
+    query_budget: impl FnMut() -> u64,
+    on_sleep: impl FnMut(std::time::Duration) -> Result<()>,
+    on_msg: impl FnMut(&str),
+) -> Result<StackPlan> {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let needed = estimate_gpu_bytes(n_particles, v_max, k, b, pad).saturating_add(256 << 20);
+    match wait_for_vram_budget_with(needed, stage, policy, query_budget, on_sleep, on_msg)? {
+        VramWaitOutcome::Ready { budget_bytes, waited_intervals } => {
+            let warning = (waited_intervals > 0).then(|| {
+                format!(
+                    "{stage}: waited {}s ({waited_intervals} wait interval(s)) for GPU VRAM ({:.2} GiB needed <= {:.2} GiB available); continued on GPU",
+                    waited_intervals as u64 * policy.interval.as_secs().max(1),
+                    needed as f64 / GIB,
+                    budget_bytes as f64 / GIB
+                )
+            });
+            Ok(StackPlan::FullResident { budget_bytes, waited_intervals, warning })
+        }
+        VramWaitOutcome::TimedOut { needed_bytes, budget_bytes, waited_intervals } => {
+            let wait_note = format!(" after waiting {}s", waited_intervals as u64 * policy.interval.as_secs().max(1));
+            if let Some(blk) = choose_stack_block_size(n_particles, v_max, k, b, pad, budget_bytes) {
+                let blk = blk.min(n_particles.saturating_sub(1).max(1));
+                let warning = format!(
+                    "{stage}: GPU memory budget short ({:.2} GiB needed > {:.2} GiB available{wait_note}); processing tilt stacks in smaller GPU blocks ({blk}/{n_particles} particles per block)",
+                    needed_bytes as f64 / GIB,
+                    budget_bytes as f64 / GIB
+                );
+                Ok(StackPlan::ChunkedGpu { block_particles: blk, budget_bytes, waited_intervals, warning })
+            } else {
+                let warning = format!(
+                    "{stage}: GPU memory budget too small even for smaller blocks ({:.2} GiB needed, {:.2} GiB available{wait_note}); falling back to CPU tilt-image alignment",
+                    needed_bytes as f64 / GIB,
+                    budget_bytes as f64 / GIB
+                );
+                Ok(StackPlan::FallbackCpu { budget_bytes, waited_intervals, warning })
+            }
+        }
+        VramWaitOutcome::ExceedsHardCap { needed_bytes, hard_cap_bytes, budget_bytes } => {
+            if let Some(blk) = choose_stack_block_size(n_particles, v_max, k, b, pad, budget_bytes) {
+                let blk = blk.min(n_particles.saturating_sub(1).max(1));
+                let warning = format!(
+                    "{stage}: full-resident GPU stacks ({:.2} GiB) exceed the {:.2} GiB safety cap (budget {:.2} GiB); processing tilt stacks in smaller GPU blocks ({blk}/{n_particles} particles per block)",
+                    needed_bytes as f64 / GIB,
+                    hard_cap_bytes as f64 / GIB,
+                    budget_bytes as f64 / GIB
+                );
+                Ok(StackPlan::ChunkedGpu { block_particles: blk, budget_bytes, waited_intervals: 0, warning })
+            } else {
+                let warning = format!(
+                    "{stage}: full-resident GPU stacks ({:.2} GiB) exceed the {:.2} GiB safety cap and budget ({:.2} GiB) is too small for smaller GPU blocks; falling back to CPU tilt-image alignment",
+                    needed_bytes as f64 / GIB,
+                    hard_cap_bytes as f64 / GIB,
+                    budget_bytes as f64 / GIB
+                );
+                Ok(StackPlan::FallbackCpu { budget_bytes, waited_intervals: 0, warning })
+            }
+        }
+    }
 }
 
 /// Available GPU backends and device selection for tilt-image alignment.
@@ -224,8 +466,11 @@ pub struct GpuCtx {
     pub supports_f32_atomic_add: bool,
     pub budget_bytes: u64,
     pub peak_estimated_bytes: u64,
-    /// Resident stacks state (uploaded once per `cut()`).
+    /// Resident stacks state (uploaded once per `cut()` in full-resident mode, or per block in chunked mode).
     stacks: Option<ResidentStacks>,
+    /// When `Some(blk)`, tilt stacks stay in host RAM and are streamed to GPU in
+    /// particle blocks of at most `blk` particles to stay within the VRAM budget.
+    stack_block_size: Option<usize>,
 }
 
 impl Drop for GpuCtx {
@@ -317,7 +562,170 @@ impl GpuCtx {
             budget_bytes: budget,
             peak_estimated_bytes: est_resident_bytes,
             stacks: None,
+            stack_block_size: None,
         }))
+    }
+
+    /// Selects GPU for tilt-image alignment using the full VRAM recovery ladder
+    /// (Wait for VRAM -> smaller GPU particle blocks -> CPU tilt-image fallback)
+    /// so shared-GPU VRAM pressure never panics or aborts alignment.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_for_alignment(
+        pref: AlignDevice,
+        stage: &str,
+        n_particles: usize,
+        v_max: usize,
+        k: usize,
+        b: usize,
+        pad: usize,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<GpuCtx>> {
+        match pref {
+            AlignDevice::Cpu => {
+                crate::compute::cpu_stage("STA tilt alignment", "CPU explicitly requested (--align-device cpu)");
+                return Ok(None);
+            }
+            AlignDevice::Auto | AlignDevice::Gpu => {}
+        }
+        let no_hw = |reason: String, warnings: &mut Vec<String>| -> Result<Option<GpuCtx>> {
+            if pref == AlignDevice::Gpu {
+                bail!("STA tilt alignment requires GPU (--align-device gpu), but: {reason}");
+            }
+            let w = format!("{stage}: GPU tilt alignment unavailable ({reason}); fell back to CPU tilt-image alignment");
+            eprintln!("sta: warning: {w}");
+            warnings.push(w);
+            crate::compute::report("STA tilt alignment", "CPU", Some(reason));
+            Ok(None)
+        };
+        let Some((dev, name)) = crate::ctf_gpu::device() else {
+            return no_hw(crate::compute::no_gpu(), warnings);
+        };
+        let prim = match crate::ctf_gpu::guarded(|| BurnTensor::<1>::zeros([1], dev).try_into_primitive::<CubeBackend>()) {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) => return no_hw(format!("{name} does not expose CubeCL custom compute"), warnings),
+            Err(e) => return no_hw(format!("{name} CubeCL probe failed: {e:#}"), warnings),
+        };
+        let client = prim.client;
+        let cube_dev = prim.device;
+        let policy = VramWaitPolicy::from_env();
+        let plan = plan_stack_residency_with(
+            stage,
+            n_particles,
+            v_max,
+            k,
+            b,
+            pad,
+            &policy,
+            || effective_vram_budget(&client),
+            sleep_with_cancel,
+            |m| eprintln!("{m}"),
+        )?;
+        let (budget, stack_block_size, est_peak) = match plan {
+            StackPlan::FullResident { budget_bytes, warning, .. } => {
+                if let Some(w) = warning {
+                    eprintln!("sta: warning: {w}");
+                    warnings.push(w);
+                }
+                (budget_bytes, None, estimate_gpu_bytes(n_particles, v_max, k, b, pad))
+            }
+            StackPlan::ChunkedGpu { block_particles, budget_bytes, warning, .. } => {
+                eprintln!("sta: warning: {warning}");
+                warnings.push(warning);
+                (budget_bytes, Some(block_particles), estimate_gpu_bytes(block_particles, v_max, k, b, pad))
+            }
+            StackPlan::FallbackCpu { warning, .. } => {
+                eprintln!("sta: warning: {warning}");
+                warnings.push(warning.clone());
+                crate::compute::report("STA tilt alignment", "CPU", Some(warning));
+                return Ok(None);
+            }
+        };
+        let supports_f32_atomic_add = client
+            .properties()
+            .atomic_type_usage(Type::atomic(FloatKind::F32))
+            .contains(AtomicUsage::Add);
+        crate::compute::report("STA tilt alignment", name, None);
+        Ok(Some(GpuCtx {
+            dev,
+            backend_name: name,
+            client,
+            cube_dev,
+            supports_f32_atomic_add,
+            budget_bytes: budget,
+            peak_estimated_bytes: est_peak,
+            stacks: None,
+            stack_block_size,
+        }))
+    }
+
+    pub(super) fn stack_block_size(&self) -> Option<usize> {
+        self.stack_block_size
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_stack_block_size(&mut self, blk: Option<usize>) {
+        self.stack_block_size = blk;
+    }
+
+    pub(super) fn available_extra_bytes(&self) -> u64 {
+        let cur = self.stacks.as_ref().map_or(0, |s| s.resident_bytes);
+        self.budget_bytes.min(MAX_GPU_BYTES).saturating_sub(cur)
+    }
+
+    /// Re-evaluates GPU VRAM residency at a box switch (e.g. global box 32 -> local box 64)
+    /// using the full recovery ladder (Wait -> smaller GPU blocks -> CPU fallback).
+    /// Returns `Ok(true)` to continue on GPU (full or block-chunked), or `Ok(false)` to fall back to CPU.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn reconfigure_for_box(
+        &mut self,
+        stage: &str,
+        n_particles: usize,
+        v_max: usize,
+        k: usize,
+        b: usize,
+        pad: usize,
+        warnings: &mut Vec<String>,
+    ) -> Result<bool> {
+        self.drop_stacks();
+        self.stack_block_size = None;
+        let policy = VramWaitPolicy::from_env();
+        let client = self.client.clone();
+        let plan = plan_stack_residency_with(
+            stage,
+            n_particles,
+            v_max,
+            k,
+            b,
+            pad,
+            &policy,
+            || effective_vram_budget(&client),
+            sleep_with_cancel,
+            |m| eprintln!("{m}"),
+        )?;
+        match plan {
+            StackPlan::FullResident { budget_bytes, warning, .. } => {
+                self.budget_bytes = budget_bytes;
+                self.stack_block_size = None;
+                if let Some(w) = warning {
+                    eprintln!("sta: warning: {w}");
+                    warnings.push(w);
+                }
+                Ok(true)
+            }
+            StackPlan::ChunkedGpu { block_particles, budget_bytes, warning, .. } => {
+                self.budget_bytes = budget_bytes;
+                self.stack_block_size = Some(block_particles);
+                eprintln!("sta: warning: {warning}");
+                warnings.push(warning);
+                Ok(true)
+            }
+            StackPlan::FallbackCpu { budget_bytes, warning, .. } => {
+                self.budget_bytes = budget_bytes;
+                eprintln!("sta: warning: {warning}");
+                warnings.push(warning);
+                Ok(false)
+            }
+        }
     }
 
     pub fn drop_stacks(&mut self) {
@@ -328,6 +736,25 @@ impl GpuCtx {
     pub fn check_budget(&mut self, extra_bytes: u64) -> Result<()> {
         let cur = self.stacks.as_ref().map_or(0, |s| s.resident_bytes);
         let total = cur.saturating_add(extra_bytes);
+        if total > self.budget_bytes && total <= MAX_GPU_BYTES {
+            let policy = VramWaitPolicy::from_env();
+            let client = self.client.clone();
+            match wait_for_vram_budget_with(
+                total,
+                "GPU workspace",
+                &policy,
+                || effective_vram_budget(&client),
+                sleep_with_cancel,
+                |m| eprintln!("{m}"),
+            )? {
+                VramWaitOutcome::Ready { budget_bytes, .. } => {
+                    self.budget_bytes = budget_bytes;
+                }
+                VramWaitOutcome::TimedOut { budget_bytes, .. } | VramWaitOutcome::ExceedsHardCap { budget_bytes, .. } => {
+                    self.budget_bytes = budget_bytes;
+                }
+            }
+        }
         if total > MAX_GPU_BYTES || total > self.budget_bytes {
             bail!(
                 "STA GPU memory guard triggered: {:.2} GiB > budget {:.2} GiB (cap 12.00 GiB)",
@@ -1212,7 +1639,8 @@ impl GpuCtx {
         let h_w = upload_f32(&self.client, &w_h);
         let h_delta = upload_f32(&self.client, &delta_h);
 
-        let p_chunk_max = (PLACE_SCRATCH_TARGET / (n_rots * shifts_cube * 4).max(1)).clamp(1, 64);
+        let place_target = PLACE_SCRATCH_TARGET.min((self.available_extra_bytes() as usize / 2).max(16 << 20));
+        let p_chunk_max = (place_target / (n_rots * shifts_cube * 4).max(1)).clamp(1, 64);
         let extra_est = (n_sets * vol * 8 + p_total * m * 12 + n_rots * m * 8 + p_chunk_max * n_rots * shifts_cube * 4) as u64;
         self.check_budget(extra_est)?;
 
@@ -1355,7 +1783,8 @@ impl GpuCtx {
 
         // Chunk particles so `prepared` GPU buffers stay within `LOCAL_PREPARED_TARGET`
         // (essential for `b = 64` at large `P` and high `low_pass`).
-        let p_chunk_max = (LOCAL_PREPARED_TARGET / (m * 12).max(1)).clamp(1, p_total);
+        let local_target = LOCAL_PREPARED_TARGET.min((self.available_extra_bytes() as usize / 2).max(16 << 20));
+        let p_chunk_max = (local_target / (m * 12).max(1)).clamp(1, p_total);
         let n_chunks = p_total.div_ceil(p_chunk_max);
         let mut chunk_items: Vec<Vec<(usize, usize, Mat)>> = vec![Vec::new(); n_chunks];
         for (orig_idx, &(pi, r)) in items.iter().enumerate() {
@@ -1490,7 +1919,8 @@ impl GpuCtx {
         let lim = sub.half.k.iter().map(|q| q[0].abs().max(q[1].abs())).fold(0f32, f32::max) as u32;
         anyhow::ensure!(lim <= 62, "exact_rescore GPU shared wave table supports lim <= 62 (got {lim})");
 
-        let b_items = (EXACT_SCRATCH_TARGET / (v_max * ks * 8).max(1)).clamp(64, 4096).min(n_items);
+        let exact_target = EXACT_SCRATCH_TARGET.min((self.available_extra_bytes() as usize / 2).max(16 << 20));
+        let b_items = (exact_target / (v_max * ks * 8).max(1)).clamp(1, 4096).min(n_items);
         let extra_est = (n_proj * pvol * 8 + b_items * v_max * ks * 8 + n_items * 96) as u64;
         self.check_budget(extra_est)?;
 
@@ -4978,5 +5408,221 @@ mod tests {
         // Without reusable pool (all 9.35 GiB genuinely held by another process), budget stays ~2.65 GiB < 3.80 GiB.
         let b_other_only = compute_vram_budget(total, free, 0);
         assert!(b_other_only < 3 * gib, "must still cap against genuine external VRAM pressure: {b_other_only}");
+    }
+
+    #[test]
+    fn vram_wait_recovers_when_budget_frees_up() {
+        let gib = 1024u64 * 1024 * 1024;
+        let policy = VramWaitPolicy {
+            max_waits: 5,
+            interval: std::time::Duration::from_secs(10),
+            max_gpu_bytes: MAX_GPU_BYTES,
+        };
+        // Simulate 4-source box-64 needing ~3.80 GiB while another job holds VRAM
+        // (budget starts at 2.65 GiB, then frees up to 8.0 GiB on wait interval 2).
+        let k64 = Half::new(64, 30.0).len();
+        let budgets = [2_845_000_000u64, 2_845_000_000u64, 8 * gib];
+        let mut idx = 0usize;
+        let mut sleeps = 0usize;
+        let mut msgs = Vec::<String>::new();
+        let plan = plan_stack_residency_with(
+            "local stage (box 64)",
+            9974,
+            21,
+            k64,
+            64,
+            pad_for(64),
+            &policy,
+            || {
+                let v = budgets[idx.min(budgets.len() - 1)];
+                idx += 1;
+                v
+            },
+            |_| {
+                sleeps += 1;
+                Ok(())
+            },
+            |m| msgs.push(m.to_string()),
+        )
+        .unwrap();
+        match plan {
+            StackPlan::FullResident { budget_bytes, waited_intervals, warning } => {
+                assert_eq!(budget_bytes, 8 * gib);
+                assert_eq!(waited_intervals, 2);
+                assert_eq!(sleeps, 2);
+                assert!(msgs.iter().any(|m| m.contains("waiting 10s for VRAM to free up (1/5)")), "msgs={msgs:?}");
+                assert!(msgs.iter().any(|m| m.contains("GPU memory became available after 2 wait interval")), "msgs={msgs:?}");
+                let w = warning.expect("waiting for VRAM must emit an English warning/note");
+                assert!(w.contains("local stage (box 64)") && w.contains("waited 20s"), "w={w}");
+            }
+            other => panic!("expected FullResident after VRAM freed up, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vram_shortage_uses_smaller_blocks_then_cpu_fallback_with_warnings() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let k64 = Half::new(64, 30.0).len();
+        let policy = VramWaitPolicy {
+            max_waits: 3,
+            interval: std::time::Duration::from_secs(5),
+            max_gpu_bytes: MAX_GPU_BYTES,
+        };
+        // Case 1: exact 10164 / 4-source shared-GPU shortage (needed ~3.8-6.2 GiB, budget stuck at 2.65 GiB).
+        // Must wait 3 intervals, then switch to smaller GPU blocks with an English warning (no panic!).
+        let mut sleeps = 0usize;
+        let mut msgs = Vec::<String>::new();
+        let plan_blk = plan_stack_residency_with(
+            "local stage (box 64)",
+            9974,
+            21,
+            k64,
+            64,
+            pad_for(64),
+            &policy,
+            || 2_845_000_000u64, // ~2.65 GiB
+            |_| {
+                sleeps += 1;
+                Ok(())
+            },
+            |m| msgs.push(m.to_string()),
+        )
+        .unwrap();
+        assert_eq!(sleeps, 3);
+        assert_eq!(msgs.len(), 3);
+        match plan_blk {
+            StackPlan::ChunkedGpu { block_particles, waited_intervals, warning, .. } => {
+                assert_eq!(waited_intervals, 3);
+                assert!(block_particles >= 100 && block_particles < 9974, "unexpected block size: {block_particles}");
+                assert!(warning.contains("smaller GPU blocks") && warning.contains("local stage (box 64)"), "warning={warning}");
+            }
+            other => panic!("expected ChunkedGpu when 2.65 GiB budget stays tight, got {other:?}"),
+        }
+
+        // Case 2: budget too small even for fixed refs/accumulators (128 MiB) -> last-resort CPU fallback with warning.
+        let plan_cpu = plan_stack_residency_with(
+            "local stage (box 64)",
+            9974,
+            21,
+            k64,
+            64,
+            pad_for(64),
+            &policy,
+            || 128 * mib,
+            |_| Ok(()),
+            |_| {},
+        )
+        .unwrap();
+        match plan_cpu {
+            StackPlan::FallbackCpu { waited_intervals, warning, .. } => {
+                assert_eq!(waited_intervals, 3);
+                assert!(warning.contains("falling back to CPU tilt-image alignment"), "warning={warning}");
+            }
+            other => panic!("expected FallbackCpu under extreme 128 MiB budget, got {other:?}"),
+        }
+
+        // Case 3: huge dataset exceeding the 12 GiB hard cap -> zero pointless waits, directly enters smaller GPU blocks.
+        let mut cap_sleeps = 0usize;
+        let plan_cap = plan_stack_residency_with(
+            "local stage (box 64)",
+            40_000,
+            21,
+            k64,
+            64,
+            pad_for(64),
+            &policy,
+            || 8 * gib,
+            |_| {
+                cap_sleeps += 1;
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(cap_sleeps, 0, "must not waste wait intervals when full residency exceeds 12 GiB hard cap");
+        match plan_cap {
+            StackPlan::ChunkedGpu { block_particles, waited_intervals, warning, .. } => {
+                assert_eq!(waited_intervals, 0);
+                assert!(block_particles >= 1000 && block_particles < 40_000, "unexpected block size: {block_particles}");
+                assert!(warning.contains("exceed the 12.00 GiB safety cap") && warning.contains("smaller GPU blocks"), "warning={warning}");
+            }
+            other => panic!("expected ChunkedGpu above 12 GiB hard cap, got {other:?}"),
+        }
+
+        assert!(is_vram_shortage("STA GPU memory guard triggered: 6.21 GiB > budget 4.30 GiB (cap 12.00 GiB)"));
+        assert!(is_vram_shortage("CUDA error: out of device memory"));
+        assert!(!is_vram_shortage("corrupted tilt series header"));
+    }
+
+    #[test]
+    fn chunked_gpu_stacks_matches_full_resident_parity() {
+        let Some(mut gpu) = require_gpu_or_skip() else { return };
+        let b = N;
+        let n_particles = 12usize;
+        let (whole, stacks, groups, source_of, set_of, skip, model) = make_synthetic(n_particles, 15);
+        let k = whole.len();
+        let ball = cc::ball(b, 11.0, 3.0);
+        let masked: Vec<f32> = model.iter().zip(&ball).map(|(a, m)| a * m).collect();
+        let projs: Vec<Projector> = (0..8).map(|_| Projector::new(&masked, b, pad_for(b))).collect();
+        let sub = Sub::new(&whole, 9.5, 1.0);
+        let mut rng = Rng(41);
+        let rots: Vec<Mat> = (0..n_particles).map(|_| random_rotation(&mut rng)).collect();
+        let state: Vec<State> = (0..n_particles)
+            .map(|i| State {
+                at: [0.0; 3],
+                pick: [0.0; 3],
+                hyps: vec![Hyp { r: rots[i], t: [0.1, -0.15, 0.05], llr: 0.0, w: 1.0 }],
+                scatter: 1.0,
+            })
+            .collect();
+        let items: Vec<(usize, usize, Mat, [f64; 3], Prior)> = (0..n_particles)
+            .map(|i| (i, set_of[i], rots[i], [0.1, -0.1, 0.05], Prior { centre: [0.0; 3], fall: 0.25 }))
+            .collect();
+        let pv_items: Vec<(usize, usize, Mat, [f64; 3])> = (0..n_particles).map(|i| (i, set_of[i], rots[i], [0.1, -0.1, 0.05])).collect();
+
+        // Full-resident baseline
+        gpu.set_stack_block_size(None);
+        gpu.upload_stacks(&stacks, &groups, &source_of, &skip, k).unwrap();
+        let full_exact = gpu.exact_rescore_batch(&projs, &whole, &sub, &items, false).unwrap();
+        let full_pv = gpu.per_view_batch(&projs, &whole, &sub, &pv_items).unwrap();
+        let full_sums = gpu.sums(b, pad_for(b), 8, &whole, &state, &set_of, &[IDENTITY]).unwrap();
+
+        // Chunked block size = 4 (3 blocks)
+        let blk = 4usize;
+        let mut blk_exact = vec![(0.0, [0.0; 3], 0.0, 0.0); items.len()];
+        let mut blk_pv = vec![vec![]; pv_items.len()];
+        let mut blk_sums: Vec<Accum> = (0..8).map(|_| Accum::new(b, pad_for(b))).collect();
+        for p0 in (0..n_particles).step_by(blk) {
+            let p1 = (p0 + blk).min(n_particles);
+            gpu.upload_stacks(&stacks[p0..p1], &groups, &source_of[p0..p1], &skip[p0..p1], k).unwrap();
+            let ex_local: Vec<_> = items[p0..p1].iter().map(|&(pi, si, r, t, pr)| (pi - p0, si, r, t, pr)).collect();
+            let ex_res = gpu.exact_rescore_batch(&projs, &whole, &sub, &ex_local, false).unwrap();
+            blk_exact[p0..p1].copy_from_slice(&ex_res);
+            let pv_local: Vec<_> = pv_items[p0..p1].iter().map(|&(pi, si, r, t)| (pi - p0, si, r, t)).collect();
+            let pv_res = gpu.per_view_batch(&projs, &whole, &sub, &pv_local).unwrap();
+            for (o, v) in (p0..p1).zip(pv_res) {
+                blk_pv[o] = v;
+            }
+            let part = gpu.sums(b, pad_for(b), 8, &whole, &state[p0..p1], &set_of[p0..p1], &[IDENTITY]).unwrap();
+            for f in 0..8 {
+                for (a, x) in blk_sums[f].re.iter_mut().zip(&part[f].re) { *a += *x; }
+                for (a, x) in blk_sums[f].im.iter_mut().zip(&part[f].im) { *a += *x; }
+                for (a, x) in blk_sums[f].den.iter_mut().zip(&part[f].den) { *a += *x; }
+            }
+            gpu.drop_stacks();
+        }
+
+        for i in 0..n_particles {
+            assert!((full_exact[i].0 - blk_exact[i].0).abs() < 1e-4, "exact llr mismatch at {i}: {:?} vs {:?}", full_exact[i], blk_exact[i]);
+            assert_eq!(full_pv[i].len(), blk_pv[i].len());
+            for (a, c) in full_pv[i].iter().zip(&blk_pv[i]) {
+                assert!((a.0 - c.0).abs() < 1e-4 && (a.1 - c.1).abs() < 1e-4);
+            }
+        }
+        for f in 0..8 {
+            let max_diff = full_sums[f].re.iter().zip(&blk_sums[f].re).map(|(a, c)| (a - c).abs()).fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-4, "sums fold {f} re max_diff={max_diff}");
+        }
     }
 }

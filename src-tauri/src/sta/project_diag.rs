@@ -727,6 +727,7 @@ fn tilt_align_from_picks() {
             settings.box_px,
             settings.device
         );
+        let diag_resume = std::env::var("DIAG_RESUME").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let mut multi = run_multi_seed_tilt_align(
             &sources,
             &source_names,
@@ -737,6 +738,7 @@ fn tilt_align_from_picks() {
             de_novo,
             &settings,
             n_seeds,
+            diag_resume,
             260.0,
             &[IDENTITY],
             None,
@@ -946,7 +948,9 @@ fn average_poses_subset() {
         let got = from_tilts(&sources, &sub_cuts, &sub_poses, n, voxel, 260.0, &[], None, false, gate, &|_, _, _| {}).unwrap();
         let s = resolution(&got.fsc);
         let res_a = if s.limit > 0.0 { n as f64 * voxel / s.limit } else { 0.0 };
-        eprintln!("DIAG subset {tag}: n={} (h0={h0}, h1={h1})", indices.len());
+        let res_05_a = crate::spa::post::resolution(&got.fsc, n, voxel, 0.5);
+        let mid_mean = crate::sta::consensus::fsc_mid_shell_mean(&got.fsc);
+        eprintln!("DIAG subset {tag}: n={} (h0={h0}, h1={h1}) 0.143={res_a:.2} A (sh {:.2}, dip={}) 0.5={res_05_a:.2} A mid={mid_mean:.4}", indices.len(), s.limit, s.dip);
         say_fsc(tag, &got.fsc, n, voxel);
         if write_mrc {
             let shape = [n, n, n];
@@ -961,6 +965,8 @@ fn average_poses_subset() {
             "h0": h0,
             "h1": h1,
             "resolutionA": res_a,
+            "fsc05A": res_05_a,
+            "fscMidShellMean": mid_mean,
             "limitShell": s.limit,
             "dip": s.dip,
             "fsc": got.fsc,
@@ -993,4 +999,104 @@ fn multi_source_manifest_loads_and_balances_halves() {
     assert_eq!(cuts.iter().filter(|c| c.source == 0 && c.half == 1).count(), 1);
     assert_eq!(cuts.iter().filter(|c| c.source == 1 && c.half == 0).count(), 2);
     assert_eq!(cuts.iter().filter(|c| c.source == 1 && c.half == 1).count(), 2);
+}
+
+/// Planted-rotation probe for `tilt_align::settled()` on real half-maps (and
+/// optional start anchor): reads `DIAG_H1`, `DIAG_H2`, optional `DIAG_ANCHOR`
+/// (as fitted by `own_map::cube_fit`), plants known rotations `0, 1, 2, 3, 4 deg`
+/// (with zero and fractional shifts) and reports recovered vs planted rotation
+/// and shift at both 64³ (`lp=12.0` and `lp=7.19`) and 32³ (`lp=7.19`).
+#[test]
+#[ignore]
+fn settled_planted_rotation_probe() {
+    use crate::spa::geom::{axis_angle, distance, transpose};
+    use crate::sta::tilt_align::settled;
+
+    let h1_map = crate::sta::own_map::read(&env("DIAG_H1")).unwrap();
+    let h2_map = crate::sta::own_map::read(&env("DIAG_H2")).unwrap();
+    let n64 = h1_map.n[0];
+    assert_eq!(h1_map.n, [n64, n64, n64]);
+    assert_eq!(h2_map.n, [n64, n64, n64]);
+    let vox64 = h1_map.voxel_a.unwrap_or(6.7404);
+    let diam_a = 260.0;
+    let rad64 = (0.5 * diam_a / vox64 + 2.0).min(n64 as f64 / 2.0 - 3.0);
+    let vox32 = vox64 * 2.0;
+    let rad32 = (0.5 * diam_a / vox32 + 2.0).min(13.0);
+    let h1_32 = rescale_cube(&h1_map.v, n64, vox64, 32, vox32);
+    let h2_32 = rescale_cube(&h2_map.v, n64, vox64, 32, vox32);
+
+    let anchor_opt = std::env::var("DIAG_ANCHOR").ok().filter(|s| !s.trim().is_empty()).map(|p| {
+        let m = crate::sta::own_map::read(&p).unwrap();
+        let fit = crate::sta::own_map::cube_fit(&m.v, m.n, m.voxel_a.unwrap(), vox64, Some(3.0 * vox64)).unwrap();
+        let a32 = rescale_cube(&fit.cube, BOX, fit.voxel_a, 32, vox32);
+        let a64 = rescale_cube(&a32, 32, vox32, n64, vox64);
+        (a32, a64)
+    });
+
+    // Baseline offsets before planting.
+    let (r_base64, t_base64) = settled(&h1_map.v, &h2_map.v, n64, 12.0, rad64);
+    eprintln!(
+        "BASELINE H1 vs H2 (64^3, lp=12.0): rot={:.3} deg, shift=({:+.3},{:+.3},{:+.3}) px ({:.3} A)",
+        distance(&r_base64, &IDENTITY),
+        t_base64[0], t_base64[1], t_base64[2],
+        (t_base64[0].powi(2) + t_base64[1].powi(2) + t_base64[2].powi(2)).sqrt() * vox64
+    );
+
+    let axes: [(&str, [f64; 3]); 2] = [
+        ("ab_axis", [0.62, 0.56, -0.52]),
+        ("alt_axis", [0.30, -0.80, 0.52]),
+    ];
+    let degs = [0.0f64, 1.0, 2.0, 3.0, 4.0];
+
+    let run_suite = |label: &str, first: &[f32], second: &[f32], n: usize, vox: f64, lp: f64, rad: f64, shift_in: [f64; 3]| {
+        eprintln!("=== SUITE {label} (box={n}, lp={lp:.2}, rad={rad:.2}, shift_in={shift_in:?} px) ===");
+        for (ax_name, ax) in axes {
+            for &deg in &degs {
+                let r_plant = if deg == 0.0 { IDENTITY } else { axis_angle(ax, deg) };
+                // cc::transform(v, n, R^T, -t) => obs(p) = v(R^T (p - c) + c - t), so obs is v rotated by R and shifted by +R*t;
+                // match settled's convention: transform(v, n, R, shift) rotates by R^T (so settled recovers R^T^T = R, see consensus.rs:1209).
+                let mov = cc::transform(second, n, &r_plant, shift_in);
+                let (r_rec, t_rec) = settled(first, &mov, n, lp, rad);
+                let rec_deg = distance(&r_rec, &IDENTITY);
+                // Distance between recovered rotation and planted rotation (check both R and R^T to report exact residual).
+                let err_r = distance(&r_rec, &r_plant);
+                let err_rt = distance(&r_rec, &transpose(&r_plant));
+                let rec_sh = (t_rec[0].powi(2) + t_rec[1].powi(2) + t_rec[2].powi(2)).sqrt();
+                let plant_sh = (shift_in[0].powi(2) + shift_in[1].powi(2) + shift_in[2].powi(2)).sqrt();
+                eprintln!(
+                    "  {ax_name:8} planted={deg:4.1} deg ({plant_sh:.2} px) -> recovered={rec_deg:5.2} deg ({rec_sh:.2} px = {:.2} A) | err_vs_R={err_r:5.2} deg (vs_RT={err_rt:5.2} deg)",
+                    rec_sh * vox
+                );
+            }
+        }
+    };
+
+    // 1. Self H1 vs planted-rotated H1 (64^3 lp=12 & 32^3 lp=7.19)
+    run_suite("H1_vs_H1_64_lp12_sh0", &h1_map.v, &h1_map.v, n64, vox64, 12.0, rad64, [0.0; 3]);
+    run_suite("H1_vs_H1_64_lp12_shFrac", &h1_map.v, &h1_map.v, n64, vox64, 12.0, rad64, [0.45, -0.35, 0.55]);
+    // 2. Real independent halves H1 vs planted-rotated H2 (64^3 lp=12 & 32^3 lp=7.19)
+    run_suite("H1_vs_H2_64_lp12_sh0", &h1_map.v, &h2_map.v, n64, vox64, 12.0, rad64, [0.0; 3]);
+    run_suite("H1_vs_H2_64_lp12_shFrac", &h1_map.v, &h2_map.v, n64, vox64, 12.0, rad64, [0.45, -0.35, 0.55]);
+    run_suite("H1_vs_H2_32_lp7.19_sh0", &h1_32, &h2_32, 32, vox32, 7.19, rad32, [0.0; 3]);
+    // 3. Real anchor (start map) vs real H1 (exact align() settled call at lp=7.19, 32^3 and 64^3)
+    if let Some((a32, a64)) = anchor_opt {
+        let (ra32, ta32) = settled(&a32, &h1_32, 32, 7.19, rad32);
+        let (ra64, ta64) = settled(&a64, &h1_map.v, n64, 7.19, rad64);
+        eprintln!(
+            "ANCHOR vs H1 baseline: 32^3 lp=7.19 -> {:.3} deg / {:.3} px; 64^3 lp=7.19 -> {:.3} deg / {:.3} px",
+            distance(&ra32, &IDENTITY), (ta32[0].powi(2)+ta32[1].powi(2)+ta32[2].powi(2)).sqrt(),
+            distance(&ra64, &IDENTITY), (ta64[0].powi(2)+ta64[1].powi(2)+ta64[2].powi(2)).sqrt()
+        );
+        // Apply the returned correction once and call settled() a second time!
+        let h1_32_corr = cc::transform(&h1_32, 32, &transpose(&ra32), ta32);
+        let (ra32_2, ta32_2) = settled(&a32, &h1_32_corr, 32, 7.19, rad32);
+        let h1_32_corr2 = cc::transform(&h1_32, 32, &ra32, ta32);
+        let (ra32_2b, ta32_2b) = settled(&a32, &h1_32_corr2, 32, 7.19, rad32);
+        eprintln!(
+            "ANCHOR vs H1(after 1 settled step, 32^3 lp=7.19): with R^T -> {:.3} deg / {:.3} px | with R -> {:.3} deg / {:.3} px",
+            distance(&ra32_2, &IDENTITY), (ta32_2[0].powi(2)+ta32_2[1].powi(2)+ta32_2[2].powi(2)).sqrt(),
+            distance(&ra32_2b, &IDENTITY), (ta32_2b[0].powi(2)+ta32_2b[1].powi(2)+ta32_2b[2].powi(2)).sqrt()
+        );
+        run_suite("ANCHOR_vs_H1_32_lp7.19_sh0", &a32, &h1_32, 32, vox32, 7.19, rad32, [0.0; 3]);
+    }
 }

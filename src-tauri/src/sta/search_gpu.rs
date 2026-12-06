@@ -169,7 +169,7 @@ pub fn search(
 /// How many minutes a search waits for GPU memory before it gives up.
 const OOM_WAITS: usize = 240;
 
-fn out_of_memory(msg: &str) -> bool {
+pub(super) fn out_of_memory(msg: &str) -> bool {
     let m = msg.to_ascii_lowercase();
     m.contains("out of memory") || m.contains("out of device memory") || m.contains("outofmemory")
 }

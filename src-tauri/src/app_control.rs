@@ -836,6 +836,12 @@ mod tests {
         let (cmd, argv) = run_args(&json!({"command": "tomo", "input": "/d/ts.mrc", "options": {"for": "sta", "pixel": 1.35, "fresh": true, "only": false}})).unwrap();
         assert_eq!(cmd, "tomo");
         assert_eq!(argv, ["tomo", "/d/ts.mrc", "--for", "sta", "--fresh", "--pixel", "1.35"]);
+        let (cmd2, argv2) = run_args(&json!({"command": "sta", "input": "/d/t1.mrc", "options": {"seeds": 4, "resume": true, "out": "/d/out"}})).unwrap();
+        assert_eq!(cmd2, "sta");
+        assert_eq!(argv2, ["sta", "/d/t1.mrc", "--out", "/d/out", "--resume", "--seeds", "4"]);
+        let sta_params = crate::params::json_for(Some("sta"), false);
+        assert!(sta_params["params"].as_array().unwrap().iter().any(|p| p["name"] == "resume"));
+        assert!(sta_params["params"].as_array().unwrap().iter().any(|p| p["name"] == "seeds"));
         assert!(run_args(&json!({"command": "rm"})).is_err());
         assert!(run_args(&json!({"command": "tomo", "options": {"a b": 1}})).is_err());
     }

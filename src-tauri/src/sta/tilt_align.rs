@@ -630,7 +630,7 @@ pub fn balance_halves_per_source(source_of: &[usize], particles: &mut [Particle]
 }
 
 /// What a round found, for whoever follows the run (`tmv jobs`, an agent).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Metrics {
     pub round: String,
@@ -691,6 +691,13 @@ pub struct Metrics {
     /// Non-fatal internal-signal warnings raised on this round.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Rigid rotation (degrees) between this round's independent half-1 and half-2
+    /// maps (`settled()` at low-to-mid shells already reconstructed on this round).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inter_half_rot_deg: Option<f64>,
+    /// Rigid translation (Å) between this round's independent half-1 and half-2 maps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inter_half_shift_a: Option<f64>,
     /// The round in one sentence.
     pub summary: String,
 }
@@ -700,7 +707,7 @@ pub struct Metrics {
 /// and the local grids (turning the references and one small shift cube
 /// per particle and orientation), the exact rescoring on the views, and the
 /// new averages (weighted insertion, reconstruction, FSC).
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct Seconds {
     pub place: f64,
     pub global: f64,
@@ -732,6 +739,8 @@ pub struct Outcome {
     pub device: String,
     /// Patch box chosen per stage (global vs local) and the reason.
     pub box_choice: BoxChoice,
+    /// Non-fatal run-level warnings (e.g. GPU VRAM waits, smaller-block mode, CPU fallback).
+    pub warnings: Vec<String>,
 }
 
 /// One particle's patches: for each view it is in, C·X/σ² on the half plane
@@ -1408,6 +1417,10 @@ struct Job<'a> {
     seed: u64,
     sym: &'a [Mat],
     set: &'a Settings,
+    /// Non-fatal warnings waiting to be attached to the next round's `Metrics.warnings`.
+    pending_warnings: std::sync::Mutex<Vec<String>>,
+    /// All non-fatal run-level warnings emitted during this alignment (propagated into `Outcome.warnings`).
+    all_warnings: std::sync::Mutex<Vec<String>>,
 }
 
 /// The patches of every particle and the references on the band of one
@@ -1509,11 +1522,31 @@ impl Job<'_> {
         }
     }
 
+    fn push_warning(&self, w: String) {
+        let mut all = self.all_warnings.lock().unwrap();
+        if !all.iter().any(|x| x == &w) {
+            all.push(w.clone());
+            self.pending_warnings.lock().unwrap().push(w);
+        }
+    }
+
+    fn drain_pending_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pending_warnings.lock().unwrap())
+    }
+
+    fn take_all_warnings(&self) -> Vec<String> {
+        self.all_warnings.lock().unwrap().clone()
+    }
+
     fn handle_gpu_err(&self, gpu: &mut Option<super::tilt_align_gpu::GpuCtx>, what: &str, err: anyhow::Error) -> Result<()> {
-        if self.set.device == AlignDevice::Gpu {
+        let msg = format!("{err:#}");
+        let vram = super::tilt_align_gpu::is_vram_shortage(&msg);
+        if self.set.device == AlignDevice::Gpu && !vram {
             return Err(err.context(format!("STA GPU {what} failed")));
         }
-        eprintln!("sta: GPU tilt alignment failed during {what} ({err:#}); falling back to CPU");
+        let w = format!("box {} ({what}): GPU tilt-image alignment fell back to CPU because {msg}", self.b);
+        eprintln!("sta: warning: {w}");
+        self.push_warning(w);
         crate::compute::report("STA tilt alignment", "CPU", Some(format!("GPU {what} failed")));
         *gpu = None;
         Ok(())
@@ -1521,12 +1554,139 @@ impl Job<'_> {
 
     fn sync_gpu_stacks(&self, gpu: &mut Option<super::tilt_align_gpu::GpuCtx>) -> Result<()> {
         if let Some(g) = gpu.as_mut() {
+            if g.stack_block_size().is_some() {
+                // Chunked GPU mode: stacks remain in host RAM and are streamed per block.
+                g.drop_stacks();
+                return Ok(());
+            }
             match crate::ctf_gpu::guarded(|| g.upload_stacks(&self.stacks, &self.groups, self.source_of, &self.skip, self.whole.len())) {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) | Err(e) => self.handle_gpu_err(gpu, "stack upload", e)?,
+                Ok(Err(e)) | Err(e) => {
+                    let msg = format!("{e:#}");
+                    if super::tilt_align_gpu::is_vram_shortage(&msg) {
+                        let v_max = self.stacks.iter().map(|s| s.views.len()).max().unwrap_or(1);
+                        let stage = format!("box {} (stack upload)", self.b);
+                        let mut ws = Vec::new();
+                        let keep_gpu = g.reconfigure_for_box(&stage, self.stacks.len(), v_max, self.whole.len(), self.b, pad_for(self.b), &mut ws)?;
+                        for w in ws {
+                            self.push_warning(w);
+                        }
+                        if !keep_gpu {
+                            crate::compute::report("STA tilt alignment", "CPU", Some(format!("{stage}: VRAM budget short")));
+                            *gpu = None;
+                        } else if g.stack_block_size().is_none() {
+                            match crate::ctf_gpu::guarded(|| g.upload_stacks(&self.stacks, &self.groups, self.source_of, &self.skip, self.whole.len())) {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e2)) | Err(e2) => self.handle_gpu_err(gpu, "stack upload", e2)?,
+                            }
+                        }
+                    } else {
+                        self.handle_gpu_err(gpu, "stack upload", e)?;
+                    }
+                }
             }
         }
         Ok(())
+    }
+
+    fn gpu_per_view(
+        &self,
+        g: &mut super::tilt_align_gpu::GpuCtx,
+        projectors: &[Projector],
+        sub: &Sub,
+        items: &[(usize, usize, Mat, [f64; 3])],
+    ) -> Result<Vec<Vec<(f64, f64)>>> {
+        let Some(blk) = g.stack_block_size() else {
+            return g.per_view_batch(projectors, &self.whole, sub, items);
+        };
+        let n_parts = self.stacks.len();
+        let n_blocks = n_parts.div_ceil(blk.max(1));
+        let mut by_block: Vec<Vec<(usize, usize, usize, Mat, [f64; 3])>> = vec![Vec::new(); n_blocks];
+        for (orig_idx, &(pi, si, r, t)) in items.iter().enumerate() {
+            by_block[pi / blk].push((orig_idx, pi, si, r, t));
+        }
+        let mut out = vec![vec![]; items.len()];
+        for (bidx, b_items) in by_block.into_iter().enumerate() {
+            if b_items.is_empty() {
+                continue;
+            }
+            let p0 = bidx * blk;
+            let p1 = (p0 + blk).min(n_parts);
+            g.upload_stacks(&self.stacks[p0..p1], &self.groups, &self.source_of[p0..p1], &self.skip[p0..p1], self.whole.len())?;
+            let local_items: Vec<(usize, usize, Mat, [f64; 3])> = b_items.iter().map(|&(_, pi, si, r, t)| (pi - p0, si, r, t)).collect();
+            let res = g.per_view_batch(projectors, &self.whole, sub, &local_items);
+            g.drop_stacks();
+            let res = res?;
+            for ((orig_idx, ..), vals) in b_items.into_iter().zip(res) {
+                out[orig_idx] = vals;
+            }
+        }
+        Ok(out)
+    }
+
+    fn gpu_exact_rescore(
+        &self,
+        g: &mut super::tilt_align_gpu::GpuCtx,
+        projectors: &[Projector],
+        sub: &Sub,
+        items: &[(usize, usize, Mat, [f64; 3], Prior)],
+        free: bool,
+    ) -> Result<Vec<(f64, [f64; 3], f64, f64)>> {
+        let Some(blk) = g.stack_block_size() else {
+            return g.exact_rescore_batch(projectors, &self.whole, sub, items, free);
+        };
+        let n_parts = self.stacks.len();
+        let n_blocks = n_parts.div_ceil(blk.max(1));
+        let mut by_block: Vec<Vec<(usize, usize, usize, Mat, [f64; 3], Prior)>> = vec![Vec::new(); n_blocks];
+        for (orig_idx, &(pi, si, r, t0, pr)) in items.iter().enumerate() {
+            by_block[pi / blk].push((orig_idx, pi, si, r, t0, pr));
+        }
+        let mut out = vec![(0.0, [0.0; 3], 0.0, 0.0); items.len()];
+        for (bidx, b_items) in by_block.into_iter().enumerate() {
+            if b_items.is_empty() {
+                continue;
+            }
+            let p0 = bidx * blk;
+            let p1 = (p0 + blk).min(n_parts);
+            g.upload_stacks(&self.stacks[p0..p1], &self.groups, &self.source_of[p0..p1], &self.skip[p0..p1], self.whole.len())?;
+            let local_items: Vec<(usize, usize, Mat, [f64; 3], Prior)> = b_items.iter().map(|&(_, pi, si, r, t0, pr)| (pi - p0, si, r, t0, pr)).collect();
+            let res = g.exact_rescore_batch(projectors, &self.whole, sub, &local_items, free);
+            g.drop_stacks();
+            let res = res?;
+            for ((orig_idx, ..), vals) in b_items.into_iter().zip(res) {
+                out[orig_idx] = vals;
+            }
+        }
+        Ok(out)
+    }
+
+    fn gpu_sums(&self, g: &mut super::tilt_align_gpu::GpuCtx, state: &[State]) -> Result<Vec<Accum>> {
+        let Some(blk) = g.stack_block_size() else {
+            return g.sums(self.b, pad_for(self.b), 2 * FOLDS, &self.whole, state, &self.set_of, self.sym);
+        };
+        let n_parts = state.len();
+        let pad = pad_for(self.b);
+        let mut total: Vec<Accum> = (0..2 * FOLDS).map(|_| Accum::new(self.b, pad)).collect();
+        for p0 in (0..n_parts).step_by(blk.max(1)) {
+            check_cancel()?;
+            let p1 = (p0 + blk.max(1)).min(n_parts);
+            g.upload_stacks(&self.stacks[p0..p1], &self.groups, &self.source_of[p0..p1], &self.skip[p0..p1], self.whole.len())?;
+            let res = g.sums(self.b, pad, 2 * FOLDS, &self.whole, &state[p0..p1], &self.set_of[p0..p1], self.sym);
+            g.drop_stacks();
+            let part = res?;
+            for f in 0..2 * FOLDS {
+                for (a, x) in total[f].re.iter_mut().zip(&part[f].re) {
+                    *a += *x;
+                }
+                for (a, x) in total[f].im.iter_mut().zip(&part[f].im) {
+                    *a += *x;
+                }
+                for (a, x) in total[f].den.iter_mut().zip(&part[f].den) {
+                    *a += *x;
+                }
+            }
+        }
+        Ok(total)
     }
 
     /// Evaluates held-out views `(cross, power)` (pooled and per source/view) at
@@ -1555,7 +1715,7 @@ impl Job<'_> {
                     }
                 }
             }
-            match crate::ctf_gpu::guarded(|| g.per_view_batch(&projectors, &self.whole, &sub, &pv_items)) {
+            match crate::ctf_gpu::guarded(|| self.gpu_per_view(g, &projectors, &sub, &pv_items)) {
                 Ok(Ok(pv_res)) => {
                     let mut all = vec![vec![]; m];
                     for (pi, vals) in pv_pids.into_iter().zip(pv_res) {
@@ -1620,9 +1780,11 @@ impl Job<'_> {
             .collect();
         self.scale(&factors);
         if let Some(g) = gpu.as_ref() {
-            match crate::ctf_gpu::guarded(|| g.scale_stacks(&factors)) {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) | Err(e) => self.handle_gpu_err(gpu, "stack scaling", e)?,
+            if g.stack_block_size().is_none() {
+                match crate::ctf_gpu::guarded(|| g.scale_stacks(&factors)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) | Err(e) => self.handle_gpu_err(gpu, "stack scaling", e)?,
+                }
             }
         }
         Ok(())
@@ -2036,7 +2198,7 @@ impl Job<'_> {
                 }
                 ranges.push((start, ex_items.len()));
             }
-            match crate::ctf_gpu::guarded(|| g.exact_rescore_batch(&projectors, &self.whole, &sub, &ex_items, stage.free)) {
+            match crate::ctf_gpu::guarded(|| self.gpu_exact_rescore(g, &projectors, &sub, &ex_items, stage.free)) {
                 Ok(Ok(scores)) => {
                     check_cancel()?;
                     let mut out_all = Vec::with_capacity(m);
@@ -2093,7 +2255,7 @@ impl Job<'_> {
                     }
                 }
             }
-            match crate::ctf_gpu::guarded(|| g.per_view_batch(&projectors, &self.whole, &sub, &pv_items)) {
+            match crate::ctf_gpu::guarded(|| self.gpu_per_view(g, &projectors, &sub, &pv_items)) {
                 Ok(Ok(pv_res)) => {
                     let mut all = vec![vec![]; m];
                     for (pi, vals) in pv_pids.into_iter().zip(pv_res) {
@@ -2234,7 +2396,7 @@ impl Job<'_> {
     /// The sums of every set (`Job::set_of`) from its particles' weighted poses.
     fn sums(&self, gpu: &mut Option<super::tilt_align_gpu::GpuCtx>, state: &[State]) -> Result<Vec<Accum>> {
         if let Some(g) = gpu.as_mut() {
-            match crate::ctf_gpu::guarded(|| g.sums(self.b, pad_for(self.b), 2 * FOLDS, &self.whole, state, &self.set_of, self.sym)) {
+            match crate::ctf_gpu::guarded(|| self.gpu_sums(g, state)) {
                 Ok(Ok(acc)) => {
                     check_cancel()?;
                     return Ok(acc);
@@ -2413,11 +2575,33 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
     let coarse = shell_of(set.global_step.to_radians() * params.diameter_a, b, pixel, top);
     let mut floor = shell_of(set.start_res_a, b, pixel, top);
     let high_pass = set.low_res_a.map_or(1.0, |r| (b as f64 * pixel / r).max(1.0)).min((floor - 1.0).max(1.0));
-    let mut job = Job { b, whole, stacks, groups, source_of: input.source_of, set_of, skip: vec![], radius, prior_fall: 0.5 / (sigma * sigma), turn, coarse, high_pass, seed: params.seed, sym, set };
+    let mut job = Job {
+        b,
+        whole,
+        stacks,
+        groups,
+        source_of: input.source_of,
+        set_of,
+        skip: vec![],
+        radius,
+        prior_fall: 0.5 / (sigma * sigma),
+        turn,
+        coarse,
+        high_pass,
+        seed: params.seed,
+        sym,
+        set,
+        pending_warnings: std::sync::Mutex::new(vec![]),
+        all_warnings: std::sync::Mutex::new(vec![]),
+    };
     job.hold();
     let v_max = job.stacks.iter().map(|s| s.views.len()).max().unwrap_or(1);
-    let est_gpu = super::tilt_align_gpu::estimate_gpu_bytes(m, v_max, job.whole.len(), b, pad_for(b));
-    let mut gpu = super::tilt_align_gpu::GpuCtx::select(set.device, est_gpu)?;
+    let mut init_warnings = Vec::new();
+    let init_stage = format!("global stage (box {b})");
+    let mut gpu = super::tilt_align_gpu::GpuCtx::select_for_alignment(set.device, &init_stage, m, v_max, job.whole.len(), b, pad_for(b), &mut init_warnings)?;
+    for w in init_warnings {
+        job.push_warning(w);
+    }
     job.sync_gpu_stacks(&mut gpu)?;
     let known = |i: usize, p: &Particle| {
         if params.oriented && !job.stacks[i].views.is_empty() {
@@ -2498,7 +2682,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         let (c, n) = found.held;
         if n <= 0.0 { f64::NAN } else if free { c * c.abs() / n / m as f64 } else { (2.0 * c - n) / m as f64 }
     };
-    let said = |label: &str, of: &str, fsc: &[f64], next: f64, state: &[State], job: &Job, pixel: f64, before: &Was, prior: f64, seconds: Seconds, found: &Found, free: bool, guard_base: Option<(f64, f64)>| -> Metrics {
+    let said = |label: &str, of: &str, fsc: &[f64], next: f64, state: &[State], job: &Job, pixel: f64, before: &Was, prior: f64, seconds: Seconds, found: &Found, free: bool, guard_base: Option<(f64, f64)>, inter_half: Option<(f64, f64)>| -> Metrics {
         let b = job.b;
         let median = |mut v: Vec<f64>| {
             v.sort_by(f64::total_cmp);
@@ -2515,7 +2699,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         let scatter = median(state.iter().map(|s| s.scatter).collect());
         let held_out_gain = gain_of(found, free);
         let particles_n = now.iter().flatten().count();
-        let mut warnings: Vec<String> = vec![];
+        let mut warnings: Vec<String> = job.drain_pending_warnings();
         if let Some((base_lambda, base_scatter)) = guard_base {
             if particles_n >= 50 {
                 if lambda_max >= 0.42 && (lambda_max - base_lambda) >= 0.04 && base_scatter > 0.0 && scatter >= 1.25 * base_scatter && scatter >= 1.8 {
@@ -2594,6 +2778,8 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             seconds,
             per_tomogram,
             warnings,
+            inter_half_rot_deg: inter_half.map(|(r, _)| r),
+            inter_half_shift_a: inter_half.map(|(_, s)| s),
             summary: String::new(),
         };
         m.summary = format!(
@@ -2609,8 +2795,12 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             100.0 * m.best_weight,
             m.effective_poses
         );
+        let ih_note = match (m.inter_half_rot_deg, m.inter_half_shift_a) {
+            (Some(rot), Some(sh)) => format!(", H1-H2 {rot:.2}°/{sh:.2} Å"),
+            _ => String::new(),
+        };
         eprintln!(
-            "sta: {}; scatter over the noise's {:.2}, orient λ_max {:.3} ({:.3}/{:.3}/{:.3}), lopsided {:.2} px, low_res {:.1} Å, places {:.1} Å about their picks; seconds: places {:.0}, all orientations {:.0}, finer and local {:.0}, exact {:.0}, averages {:.0}; FSC {}; views count by {}",
+            "sta: {}; scatter over the noise's {:.2}, orient λ_max {:.3} ({:.3}/{:.3}/{:.3}), lopsided {:.2} px, low_res {:.1} Å, places {:.1} Å about their picks{ih_note}; seconds: places {:.0}, all orientations {:.0}, finer and local {:.0}, exact {:.0}, averages {:.0}; FSC {}; views count by {}",
             m.summary,
             m.scatter,
             m.lambda_max,
@@ -2689,7 +2879,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             best_of(&state, particles, &job);
             let next = shell_of(*model_res.get(round + 1).unwrap_or(&set.start_res_a), b, pixel, top);
             spent.average = clock.elapsed().as_secs_f64();
-            rounds.push(said(&label, "the two parts of each half (not independent)", &fsc, next, &state, &job, pixel, &before, s, spent, &found, stage.free, None));
+            rounds.push(said(&label, "the two parts of each half (not independent)", &fsc, next, &state, &job, pixel, &before, s, spent, &found, stage.free, None, None));
             if let Some(watch) = params.watch {
                 watch(&Round { metrics: rounds.last().unwrap(), particles });
             }
@@ -2861,6 +3051,16 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
         let half = |h: usize| without(&parts, &|j| j / FOLDS != h);
         let halves = [half(0).reconstruct(None), half(1).reconstruct(None)];
         let fsc = post::fsc(&halves[0], &halves[1], b, radius + 2.0);
+        // Cheap per-round inter-half rigid offset diagnostic at the box's own
+        // low-to-mid shells (<= 12, matching `consensus::rigid_map_offset`),
+        // read-only (does not alter poses, references, or RNG).
+        let ih_top = (b as f64 / 2.0 - 3.0).min(12.0).max(4.0);
+        let ih_lp = super::refine::cut(&fsc).clamp(4.0, ih_top);
+        let (ih_turn, ih_shift_px) = settled(&halves[0], &halves[1], b, ih_lp, radius);
+        let inter_half = Some((
+            distance(&ih_turn, &IDENTITY),
+            ih_shift_px.iter().map(|v| v * v).sum::<f64>().sqrt() * pixel,
+        ));
         let weight = trusted(&fsc, set.extra_shells);
         // Each set's reference: its half without the set itself.
         refs = (0..2 * FOLDS).map(|k| without(&parts, &|j| j / FOLDS != k / FOLDS || j == k).reconstruct(Some(&weight))).collect();
@@ -2877,7 +3077,7 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
                 spent.average, t_scale, t_sums1, t_settled, t_sums2, t_rec
             );
         }
-        let metrics = said(&label, "the halves", &fsc, low_pass, &state, &job, pixel, &before, s, spent, &found, stage.free, guard_base);
+        let metrics = said(&label, "the halves", &fsc, low_pass, &state, &job, pixel, &before, s, spent, &found, stage.free, guard_base, inter_half);
         if guard_base.is_none() {
             guard_base = Some((metrics.lambda_max, metrics.scatter));
         }
@@ -2982,10 +3182,15 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
                 job.hold();
                 if let Some(g) = gpu.as_mut() {
                     let v_max = job.stacks.iter().map(|s| s.views.len()).max().unwrap_or(1);
-                    let est_local = super::tilt_align_gpu::estimate_gpu_bytes(m, v_max, job.whole.len(), b, pad_for(b));
-                    g.drop_stacks();
-                    if let Err(e) = g.check_budget(est_local.saturating_add(256 << 20)) {
-                        job.handle_gpu_err(&mut gpu, "local box budget", e)?;
+                    let stage = format!("local stage (box {b})");
+                    let mut box_warnings = Vec::new();
+                    let keep_gpu = g.reconfigure_for_box(&stage, m, v_max, job.whole.len(), b, pad_for(b), &mut box_warnings)?;
+                    for w in box_warnings {
+                        job.push_warning(w);
+                    }
+                    if !keep_gpu {
+                        crate::compute::report("STA tilt alignment", "CPU", Some(format!("{stage}: VRAM budget short")));
+                        gpu = None;
                     }
                 }
                 job.sync_gpu_stacks(&mut gpu)?;
@@ -3088,8 +3293,16 @@ pub fn align(input: &Input, particles: &mut [Particle], start: &[f32], sym: &[Ma
             g.peak_estimated_bytes as f64 / (1024.0 * 1024.0)
         );
     }
+    let mut all_warnings = job.take_all_warnings();
+    for r in &rounds {
+        for w in &r.warnings {
+            if !all_warnings.iter().any(|x| x == w) {
+                all_warnings.push(w.clone());
+            }
+        }
+    }
     eprintln!("sta: tilt-image alignment: the poses of round {} of {} are kept (the views held out of the search are predicted best there)", round + 1, rounds.len() - if params.de_novo { set.model_res_a.len() } else { 0 });
-    Ok(Outcome { pixel_a: pixel, halves, fsc, scores, aligned, rounds, kept, device, box_choice })
+    Ok(Outcome { pixel_a: pixel, halves, fsc, scores, aligned, rounds, kept, device, box_choice, warnings: all_warnings })
 }
 
 #[cfg(test)]
@@ -3267,7 +3480,7 @@ mod tests {
         let low_pass = 8.0;
         let engine = Engine::new(N, low_pass, 1.0, 11.0);
         let lat = Lattice::new(&engine);
-        let job = Job { b: N, whole: whole.clone(), stacks, groups, source_of: &source_of, set_of: vec![0; 4], skip: vec![vec![]; 4], radius: 11.0, prior_fall: 0.0, turn: IDENTITY, coarse: 8.0, high_pass: 1.0, seed: 1, sym: &[IDENTITY], set: &Settings::default() };
+        let job = Job { b: N, whole: whole.clone(), stacks, groups, source_of: &source_of, set_of: vec![0; 4], skip: vec![vec![]; 4], radius: 11.0, prior_fall: 0.0, turn: IDENTITY, coarse: 8.0, high_pass: 1.0, seed: 1, sym: &[IDENTITY], set: &Settings::default(), pending_warnings: std::sync::Mutex::new(vec![]), all_warnings: std::sync::Mutex::new(vec![]) };
         let model = phantom();
         let on_band = engine.reference(&job.sharpened(&model));
         let ball = cc::ball(N, 11.0, 3.0);
@@ -3387,7 +3600,7 @@ mod tests {
         let radius = 11.0;
         let low_pass = 6.0;
         let set_of: Vec<usize> = (0..truth.len()).map(|i| i % FOLDS).collect();
-        let job = Job { b: N, whole, stacks, groups, source_of: &source_of, set_of, skip: vec![vec![]; truth.len()], radius, prior_fall: 0.0, turn: IDENTITY, coarse: low_pass, high_pass: 1.0, seed: 1, sym: &[IDENTITY], set: &Settings::default() };
+        let job = Job { b: N, whole, stacks, groups, source_of: &source_of, set_of, skip: vec![vec![]; truth.len()], radius, prior_fall: 0.0, turn: IDENTITY, coarse: low_pass, high_pass: 1.0, seed: 1, sym: &[IDENTITY], set: &Settings::default(), pending_warnings: std::sync::Mutex::new(vec![]), all_warnings: std::sync::Mutex::new(vec![]) };
         let anchor = phantom();
         let drift_r = axis_angle([0.4, -0.7, 0.5], 5.0);
         let drift_t = [0.6, -0.4, 0.5];
@@ -3758,6 +3971,8 @@ mod tests {
             seed: 1,
             sym: &[IDENTITY],
             set: &Settings::default(),
+            pending_warnings: std::sync::Mutex::new(vec![]),
+            all_warnings: std::sync::Mutex::new(vec![]),
         };
         let state: Vec<State> = truth
             .iter()
@@ -3939,5 +4154,13 @@ mod tests {
         assert_eq!(opened64.load(Ordering::SeqCst), 0, "64-px opener must not be called when auto stays at 32");
         assert!(out.rounds.iter().all(|r| r.box_px == 32));
         assert_eq!(out.pixel_a, 8.0);
+        // Verify per-round inter-half rigid offset diagnostic serializes as camelCase JSON.
+        for r in &out.rounds {
+            assert!(r.inter_half_rot_deg.is_some_and(|v| v.is_finite() && v >= 0.0), "missing inter_half_rot_deg: {r:?}");
+            assert!(r.inter_half_shift_a.is_some_and(|v| v.is_finite() && v >= 0.0), "missing inter_half_shift_a: {r:?}");
+            let jv = serde_json::to_value(r).unwrap();
+            assert!(jv["interHalfRotDeg"].is_number(), "expected interHalfRotDeg in JSON: {jv}");
+            assert!(jv["interHalfShiftA"].is_number(), "expected interHalfShiftA in JSON: {jv}");
+        }
     }
 }
