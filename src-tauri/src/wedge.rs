@@ -879,11 +879,29 @@ pub(crate) struct RadialSpectrum {
     pub(crate) power: Vec<f32>,
     /// Smoothed half-map FSC per integer radius bin in `[0, 1]`.
     pub(crate) fsc: Vec<f32>,
+    /// Angle-resolved smoothed half-map FSC `[r * ANG_BINS + a]` across `[-90°, +90°)` in the `(kx, kz)` tilt plane,
+    /// empirical-Bayes shrunk toward radial `fsc[r]`.
+    pub(crate) ang_fsc: Vec<f32>,
 }
 
+const ANG_BINS: usize = 12;
+
 impl RadialSpectrum {
-    /// Measures radial `signal`, `noise`, `power`, and `fsc` from up to 32
-    /// tapered cubes of `(a, b)` on `dev` using the exact same 3D DFT as the loss.
+    fn ang_bin(kx: f32, kz: f32) -> usize {
+        // Fold angle of Fourier plane normal into [-pi/2, pi/2) (15 deg per bin).
+        let mut a = kz.atan2(kx);
+        let half_pi = std::f32::consts::FRAC_PI_2;
+        if a >= half_pi {
+            a -= std::f32::consts::PI;
+        } else if a < -half_pi {
+            a += std::f32::consts::PI;
+        }
+        let u = ((a + half_pi) / std::f32::consts::PI).clamp(0.0, 0.999999);
+        (u * ANG_BINS as f32) as usize
+    }
+
+    /// Measures radial `signal`, `noise`, `power`, `fsc`, and angle-resolved `ang_fsc`
+    /// from up to 32 tapered cubes of `(a, b)` on `dev` using the exact same 3D DFT as the loss.
     pub(crate) fn measure(dev: &Device, a: &Vol, b: &Vol, origins: &[[isize; 3]], n: usize, keep: &[f32], taper: &Tensor<5>, c: &Tensor<2>, s: &Tensor<2>) -> RadialSpectrum {
         let n3 = n * n * n;
         let max_r = ((n as f32 * 0.5) * 3.0_f32.sqrt()).ceil() as usize + 1;
@@ -918,6 +936,12 @@ impl RadialSpectrum {
         let to_vec = |t: Tensor<3>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
         let (v_cross, v_diff2, v_pa, v_pb) = (to_vec(acc_cross), to_vec(acc_diff2), to_vec(acc_pa), to_vec(acc_pb));
         let (mut s_sum, mut n_sum, mut pa_sum, mut pb_sum, mut cnt) = (vec![0.0f64; max_r], vec![0.0f64; max_r], vec![0.0f64; max_r], vec![0.0f64; max_r], vec![0usize; max_r]);
+        let (mut as_sum, mut apa_sum, mut apb_sum, mut acnt) = (
+            vec![0.0f64; max_r * ANG_BINS],
+            vec![0.0f64; max_r * ANG_BINS],
+            vec![0.0f64; max_r * ANG_BINS],
+            vec![0usize; max_r * ANG_BINS],
+        );
         let sf = |i: usize| if i <= n / 2 { i as f32 } else { i as f32 - n as f32 };
         for z in 0..n {
             let kz = sf(z);
@@ -931,11 +955,22 @@ impl RadialSpectrum {
                     let kx = sf(x);
                     let r = (kx * kx + ky * ky + kz * kz).sqrt().round() as usize;
                     if r < max_r {
-                        s_sum[r] += v_cross[i] as f64 * scale;
+                        let c_val = v_cross[i] as f64 * scale;
+                        let pa_val = v_pa[i] as f64 * scale;
+                        let pb_val = v_pb[i] as f64 * scale;
+                        s_sum[r] += c_val;
                         n_sum[r] += v_diff2[i] as f64 * scale;
-                        pa_sum[r] += v_pa[i] as f64 * scale;
-                        pb_sum[r] += v_pb[i] as f64 * scale;
+                        pa_sum[r] += pa_val;
+                        pb_sum[r] += pb_val;
                         cnt[r] += 1;
+                        if kx * kx + kz * kz > 1e-6 {
+                            let ab = Self::ang_bin(kx, kz);
+                            let idx = r * ANG_BINS + ab;
+                            as_sum[idx] += c_val;
+                            apa_sum[idx] += pa_val;
+                            apb_sum[idx] += pb_val;
+                            acnt[idx] += 1;
+                        }
                     }
                 }
             }
@@ -967,7 +1002,149 @@ impl RadialSpectrum {
         for r in 1..max_r.saturating_sub(1) {
             fsc[r] = 0.25 * fsc_raw[r - 1] + 0.5 * fsc_raw[r] + 0.25 * fsc_raw[r + 1];
         }
-        RadialSpectrum { n, signal, noise, power, fsc }
+        // Angle-resolved FSC empirical-Bayes shrunk toward radial fsc[r], then smoothed in (r, angle).
+        let mut ang_raw = vec![0.0f32; max_r * ANG_BINS];
+        for r in 0..max_r {
+            for ab in 0..ANG_BINS {
+                let idx = r * ANG_BINS + ab;
+                let c = acnt[idx];
+                if c > 0 {
+                    let pa_m = (apa_sum[idx] / c as f64).max(0.0);
+                    let pb_m = (apb_sum[idx] / c as f64).max(0.0);
+                    let den = (pa_m * pb_m).sqrt();
+                    let raw = if den > 1e-20 { (as_sum[idx] / c as f64 / den).clamp(0.0, 1.0) as f32 } else { fsc[r] };
+                    let alpha = c as f32 / (c as f32 + 24.0);
+                    ang_raw[idx] = alpha * raw + (1.0 - alpha) * fsc[r];
+                } else {
+                    ang_raw[idx] = fsc[r];
+                }
+            }
+        }
+        let mut ang_fsc = ang_raw.clone();
+        for r in 1..max_r.saturating_sub(1) {
+            for ab in 0..ANG_BINS {
+                let prev_a = (ab + ANG_BINS - 1) % ANG_BINS;
+                let next_a = (ab + 1) % ANG_BINS;
+                let c_r = 0.5 * ang_raw[r * ANG_BINS + ab]
+                    + 0.25 * ang_raw[r * ANG_BINS + prev_a]
+                    + 0.25 * ang_raw[r * ANG_BINS + next_a];
+                let lo_r = ang_raw[(r - 1) * ANG_BINS + ab];
+                let hi_r = ang_raw[(r + 1) * ANG_BINS + ab];
+                ang_fsc[r * ANG_BINS + ab] = (0.5 * c_r + 0.25 * lo_r + 0.25 * hi_r).clamp(0.0, 1.0);
+            }
+        }
+        RadialSpectrum { n, signal, noise, power, fsc, ang_fsc }
+    }
+
+    /// Angle-resolved 3D Fourier reliability weight cube `W_3D(r, theta)` (Claude #2 / Codex #4):
+    /// distinguishes crisp low-tilt slices (`~0°`) from thick/dosed high-tilt slices (`~55°`).
+    /// Also returns diagnostic `ang_fsc(0.20)` at `[0°, ±30°, ±55°]`.
+    pub(crate) fn angular_weight_cube(&self, gamma: f32) -> (Vec<f32>, [f32; 3]) {
+        let n = self.n;
+        let max_r = self.fsc.len();
+        let nyq = n / 2;
+        let beta = if gamma < 0.0 { -gamma } else { 1.0 };
+        let r20 = ((0.20 * n as f32).round() as usize).min(max_r - 1);
+        let at_deg = |deg: f32| -> f32 {
+            let rad = deg.to_radians();
+            let b1 = Self::ang_bin(rad.cos(), rad.sin());
+            let b2 = Self::ang_bin(rad.cos(), -rad.sin());
+            0.5 * (self.ang_fsc[r20 * ANG_BINS + b1] + self.ang_fsc[r20 * ANG_BINS + b2])
+        };
+        let diag = [at_deg(0.0), at_deg(30.0), at_deg(55.0)];
+        let f = |i: usize| if i <= n / 2 { i as f32 } else { i as f32 - n as f32 };
+        let mut out = vec![1.0f32; n * n * n];
+        for z in 0..n {
+            let fz = f(z);
+            for y in 0..n {
+                let fy = f(y);
+                let row = (z * n + y) * n;
+                for x in 0..n {
+                    let fx = f(x);
+                    let r = (fx * fx + fy * fy + fz * fz).sqrt().round() as usize;
+                    if r == 0 {
+                        out[row + x] = 1.0;
+                    } else if r <= nyq {
+                        let fsc_v = if fx * fx + fz * fz > 1e-6 {
+                            self.ang_fsc[r.min(max_r - 1) * ANG_BINS + Self::ang_bin(fx, fz)]
+                        } else {
+                            self.fsc[r.min(max_r - 1)]
+                        };
+                        out[row + x] = fsc_v.max(0.05).powf(beta).clamp(0.10, 1.0);
+                    } else {
+                        out[row + x] = (self.fsc[nyq.min(max_r - 1)] * 0.5).max(0.05).powf(beta).clamp(0.05, 0.50);
+                    }
+                }
+            }
+        }
+        (out, diag)
+    }
+
+    /// Designs a frozen isotropic `ksize³` (odd, e.g. 7) 3D FIR Wiener skip kernel `h_G`
+    /// from radial `G(r) = FSC(r)` via 3D inverse DFT + 3D Hann window, normalized to unit DC gain.
+    /// Completely symmetric under all 48 octahedral symmetries and TTA flips.
+    pub(crate) fn wiener_skip_kernel(&self, ksize: usize) -> Vec<f32> {
+        let m = 32usize;
+        let max_r = self.fsc.len().saturating_sub(1);
+        let sf = |i: usize| if i <= m / 2 { i as f32 } else { i as f32 - m as f32 };
+        let mut g_grid = vec![0.0f32; m * m * m];
+        for z in 0..m {
+            let kz = sf(z) / m as f32;
+            for y in 0..m {
+                let ky = sf(y) / m as f32;
+                for x in 0..m {
+                    let kx = sf(x) / m as f32;
+                    let f = (kx * kx + ky * ky + kz * kz).sqrt();
+                    let r_idx = (f * self.n as f32).round() as usize;
+                    g_grid[(z * m + y) * m + x] = if r_idx == 0 { 1.0 } else if f <= 0.5 { self.fsc[r_idx.min(max_r)].clamp(0.0, 1.0) } else { 0.0 };
+                }
+            }
+        }
+        // Direct 3D inverse DFT evaluated only at the small `ksize³` offsets `d in -half..=half`.
+        let half = (ksize / 2) as isize;
+        let two_pi = 2.0 * std::f32::consts::PI / m as f32;
+        let cos_tbl: Vec<Vec<f32>> = (-half..=half).map(|d| (0..m).map(|k| (two_pi * (d as f32) * (k as f32)).cos()).collect()).collect();
+        let hann = |d: isize| -> f32 {
+            let u = d as f32 / (half as f32 + 1.0);
+            0.5 * (1.0 + (std::f32::consts::PI * u).cos())
+        };
+        let mut ker = vec![0.0f32; ksize * ksize * ksize];
+        let inv_m3 = 1.0 / (m * m * m) as f32;
+        for (iz, dz) in (-half..=half).enumerate() {
+            let wz = hann(dz);
+            let cz = &cos_tbl[iz];
+            for (iy, dy) in (-half..=half).enumerate() {
+                let wzy = wz * hann(dy);
+                let cy = &cos_tbl[iy];
+                for (ix, dx) in (-half..=half).enumerate() {
+                    let w = wzy * hann(dx);
+                    let cx = &cos_tbl[ix];
+                    let mut acc = 0.0f64;
+                    for kz in 0..m {
+                        let czk = cz[kz] as f64;
+                        let z_off = kz * m * m;
+                        for ky in 0..m {
+                            let czy = czk * cy[ky] as f64;
+                            let zy_off = z_off + ky * m;
+                            for kx in 0..m {
+                                acc += czy * cx[kx] as f64 * g_grid[zy_off + kx] as f64;
+                            }
+                        }
+                    }
+                    ker[(iz * ksize + iy) * ksize + ix] = (acc as f32 * inv_m3) * w;
+                }
+            }
+        }
+        let sum: f32 = ker.iter().sum();
+        if sum.abs() > 1e-6 {
+            for v in &mut ker {
+                *v /= sum;
+            }
+        } else {
+            let mid = (ksize / 2) * ksize * ksize + (ksize / 2) * ksize + (ksize / 2);
+            ker[mid] = 1.0;
+        }
+        ker
     }
 
     /// Evaluates the radial FSC at normalized frequency `f` (cycles/voxel).
@@ -1613,6 +1790,9 @@ pub enum SkipKind {
     /// Adaptive skip: resolved from measured half-map `FSC(0.20) >= 0.55` in training
     /// (or a learnable scalar gate `sigmoid(4 * logit) * input + head(x)` when constructed directly on `Net`).
     Auto,
+    /// Frequency-resolved frozen isotropic Wiener skip `h_G ⊛ input + head(x)` (Claude #4):
+    /// passes clean low frequencies straight through while blocking high-frequency shot noise.
+    Wiener,
 }
 
 impl SkipKind {
@@ -1621,7 +1801,8 @@ impl SkipKind {
             "0" | "off" | "false" | "none" => SkipKind::Off,
             "1" | "on" | "true" => SkipKind::On,
             "2" | "auto" | "learn" | "gate" => SkipKind::Auto,
-            other => bail!("TMV_D1_SKIP: 0/off, 1/on or 2/auto, not {other:?}"),
+            "3" | "wiener" | "fir" => SkipKind::Wiener,
+            other => bail!("TMV_D1_SKIP: 0/off, 1/on, 2/auto or 3/wiener, not {other:?}"),
         })
     }
 }
@@ -1818,6 +1999,7 @@ pub struct Net {
     up: Vec<Block>,
     head: Conv3d,
     skip_logit: Option<Param<Tensor<1>>>,
+    wiener_skip: Option<Tensor<5>>,
     slope: f32,
     global_skip: bool,
 }
@@ -1840,7 +2022,7 @@ impl Net {
         // which transposed convolutions leave.
         let raise = (0..levels).rev().map(|l| Conv3dConfig::new([w(l + 1), w(l)], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(dev)).collect();
         let up = (0..levels).rev().map(|l| Block::new(2 * w(l), w(l), arch, dev)).collect();
-        let head = if arch.skip == SkipKind::On {
+        let head = if arch.skip == SkipKind::On || arch.skip == SkipKind::Wiener {
             Conv3dConfig::new([base, 1], [1, 1, 1]).with_initializer(burn::nn::Initializer::Zeros).init(dev)
         } else {
             Conv3dConfig::new([base, 1], [1, 1, 1]).init(dev)
@@ -1848,7 +2030,12 @@ impl Net {
         let skip_logit = (arch.skip == SkipKind::Auto).then(|| {
             Param::from_tensor(Tensor::<1>::zeros([1], dev).require_grad())
         });
-        Net { down, pool, pool_norm, bottom, raise, up, head, skip_logit, slope: arch.slope, global_skip: arch.skip == SkipKind::On }
+        Net { down, pool, pool_norm, bottom, raise, up, head, skip_logit, wiener_skip: None, slope: arch.slope, global_skip: arch.skip == SkipKind::On }
+    }
+
+    /// Attaches a frozen isotropic `ksize³` (odd) Wiener FIR kernel to the global skip path.
+    pub(crate) fn set_wiener_skip(&mut self, kernel: &[f32], ksize: usize, dev: &Device) {
+        self.wiener_skip = Some(Tensor::<5>::from_data(TensorData::new(kernel.to_vec(), [1, 1, ksize, ksize, ksize]), dev));
     }
 
     /// Learned global skip weight `sigmoid(4 * skip_logit)` when `SkipKind::Auto` is active.
@@ -1883,7 +2070,16 @@ impl Net {
             x = b.forward_cat(x, skips.pop().unwrap());
         }
         let out = from_amp(conv3d(&self.head, x));
-        if let Some(logit) = &self.skip_logit {
+        if let Some(wk) = &self.wiener_skip {
+            let pad = wk.dims()[2] / 2;
+            let filt = burn::tensor::module::conv3d(
+                input,
+                wk.clone(),
+                None,
+                burn::tensor::ops::ConvOptions::new([1, 1, 1], [pad, pad, pad], [1, 1, 1], 1),
+            );
+            filt + out
+        } else if let Some(logit) = &self.skip_logit {
             let alpha = burn::tensor::activation::sigmoid(logit.val() * 4.0).reshape([1, 1, 1, 1, 1]);
             input * alpha + out
         } else if self.global_skip {

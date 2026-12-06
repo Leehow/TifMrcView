@@ -44,11 +44,14 @@
 //!   TMV_D1_OCT 0          1 = all 40/44 zero-interpolation octahedral symmetries O_h (ICECREAM)
 //!   TMV_D1_TTA 1          exact wedge-preserving inference TTA folds (1 = off, 4 = universal, 8 = sym)
 //!   TMV_D1_RESBLOCK 0     1 = variance-preserving intra-block residual skip (h_last + h1) / sqrt(2)
-//!   TMV_D1_SKIP 1         1/on = input + head(x); 0/off = head(x); 2/auto = learnable sigmoid gate
+//!   TMV_D1_SKIP 1         1/on = input + head(x); 0/off = head(x); 2/auto = FSC gate; 3/wiener = frozen 7³ Wiener FIR skip
 //!   TMV_D1_SPEC_L1 0.0    complex Fourier Charbonnier blend (0.0 = L2, 0.5 = hybrid, 1.0 = Charbonnier)
 //!   TMV_D1_MAX_CH 0       optional U-Net channel cap (0 = uncapped base<<l; e.g. 128 for deeper levels)
 //!   TMV_D1_UNROLL 1       end-to-end physics data-consistency unrolling steps (1 = off, 2 = 2-step DC)
 //!   TMV_D1_DC_LAMBDA 0.7  Fourier data-consistency anchor strength lambda in [0, 1] (× keep × FSC(r))
+//!   TMV_D1_REFILL_SCALE 0 1 = rescale refill noise by 1/sqrt(f_keep) to match measured-region noise density
+//!   TMV_D1_ANG_WEIGHT 0   1 = angle-resolved 3D cross-half reliability W_3D(r, theta) instead of radial W(r)
+//!   TMV_D1_SSDU_P 0.0     probability of native-orientation tilt-holdout step (SSDU-tilt, e.g. 0.25)
 //!   TMV_D1_SAVE_HALVES 0  1 = also write `{data}_{mode}_s{seed}_{even,odd}.mrc` for 3DFSC / 6D eval
 //!   TMV_D1_PYRAMID 0 above 0: two scales (`wedge_d1::run_pyramid`): the
 //!                    halves binned by 2 first (cube TMV_D1_COARSE_CUBE 48),
@@ -340,6 +343,9 @@ fn main() -> Result<()> {
         max_ch: env("TMV_D1_MAX_CH", 0),
         unroll: env("TMV_D1_UNROLL", 1),
         dc_lambda: env("TMV_D1_DC_LAMBDA", 0.7),
+        refill_scale: env("TMV_D1_REFILL_SCALE", 0) != 0,
+        ang_weight: env("TMV_D1_ANG_WEIGHT", 0) != 0,
+        ssdu_p: env("TMV_D1_SSDU_P", 0.0),
         ..Default::default()
     };
     let save_halves = env("TMV_D1_SAVE_HALVES", 0) != 0;
@@ -448,7 +454,7 @@ fn main() -> Result<()> {
                 "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "lr": cfg.lr, "omega": cfg.omega, "signal": cfg.signal, "ramp": cfg.ramp, "full": cfg.full, "free": cfg.free, "precut": cfg.precut,
                 "mask": cfg.mask.name(), "taper": cfg.taper, "stdMatch": cfg.std_match, "applyMask": cfg.apply_mask, "freshNoise": cfg.fresh_noise,
                 "norm": cfg.norm.name(), "nConv": cfg.n_conv, "slope": cfg.slope, "weightDecay": cfg.weight_decay, "lrMinRatio": cfg.lr_min_ratio, "specimenMask": cfg.specimen_mask.name(),
-                "maxCh": cfg.max_ch, "unroll": cfg.unroll, "dcLambda": cfg.dc_lambda, "wedgeShare": r.fit.wedge_share,
+                "maxCh": cfg.max_ch, "unroll": cfg.unroll, "dcLambda": cfg.dc_lambda, "refillScale": cfg.refill_scale, "angWeight": cfg.ang_weight, "ssduP": cfg.ssdu_p, "wedgeShare": r.fit.wedge_share,
                 "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights, "heldPerView": per_view(&score),
             }))?;
             if let (Some(dir), Some(sm)) = (&out_dir, &r.fit.specimen_mask) {
