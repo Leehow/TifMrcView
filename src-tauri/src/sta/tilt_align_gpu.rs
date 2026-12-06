@@ -25,6 +25,7 @@ use burn_cubecl::{
         ir::{features::AtomicUsage, FloatKind, Type},
         prelude::{BufferArg, CubeCount, CubeDim, CubeElement},
         server::Handle,
+        MemoryScope,
     },
     kernel::into_contiguous,
     tensor::CubeTensor,
@@ -151,7 +152,36 @@ fn unwrap_contiguous_f32(t: BurnTensor<2>) -> Result<Handle> {
     Ok(prim.handle)
 }
 
-fn effective_vram_budget() -> u64 {
+/// Idle bytes currently held by this process's CubeCL allocator pools that can
+/// be immediately reused by subsequent allocations without asking the GPU
+/// driver for additional VRAM.
+fn reusable_pool_bytes(client: &Client) -> u64 {
+    let u = client.memory_report(MemoryScope::Device).usage();
+    u.bytes_reserved.saturating_sub(u.bytes_in_use.saturating_add(u.bytes_padding))
+}
+
+/// Computes the VRAM budget available to a new `GpuCtx`, keeping total VRAM
+/// (`other_processes + ours`) <= `MAX_GPU_BYTES` (12 GiB) on <= 18 GiB cards
+/// while not double-counting idle pooled slabs already reserved by this
+/// process's CubeCL allocator (e.g. from an earlier seed in `--seeds N`).
+fn compute_vram_budget(total: u64, free: u64, reusable_pool: u64) -> u64 {
+    let used = total.saturating_sub(free);
+    let used_other = used.saturating_sub(reusable_pool);
+    let eff_free = free.saturating_add(reusable_pool).min(total);
+    let soft = eff_free.saturating_mul(85) / 100;
+    // On <= 16 GiB consumer cards (e.g. RTX 5080), keep total VRAM (other processes + ours) <= 12 GiB.
+    let cap = if total > 0 && total <= 18 * 1024 * 1024 * 1024 {
+        MAX_GPU_BYTES.saturating_sub(used_other)
+    } else {
+        MAX_GPU_BYTES
+    };
+    cap.min(soft)
+}
+
+fn effective_vram_budget(client: &Client) -> u64 {
+    // Return idle pooled blocks to the driver before querying device free memory.
+    let _ = client.memory_cleanup();
+    let reusable = reusable_pool_bytes(client);
     #[cfg(not(target_os = "macos"))]
     {
         let devices = crate::resources::discover();
@@ -166,18 +196,10 @@ fn effective_vram_budget() -> u64 {
         if let Some(g) = selected {
             let total = g.total_mb.saturating_mul(1024 * 1024);
             let free = g.free_mb.saturating_mul(1024 * 1024);
-            let used = total.saturating_sub(free);
-            let soft = free.saturating_mul(85) / 100;
-            // On <= 16 GiB consumer cards (e.g. RTX 5080), keep total VRAM (existing + ours) <= 12 GiB.
-            let cap = if total > 0 && total <= 18 * 1024 * 1024 * 1024 {
-                MAX_GPU_BYTES.saturating_sub(used)
-            } else {
-                MAX_GPU_BYTES
-            };
-            return cap.min(soft);
+            return compute_vram_budget(total, free, reusable);
         }
     }
-    let avail = crate::resources::gpu_available_bytes();
+    let avail = crate::resources::gpu_available_bytes().saturating_add(reusable);
     let soft = if avail > 0 { avail.saturating_mul(85) / 100 } else { MAX_GPU_BYTES };
     MAX_GPU_BYTES.min(soft)
 }
@@ -204,6 +226,13 @@ pub struct GpuCtx {
     pub peak_estimated_bytes: u64,
     /// Resident stacks state (uploaded once per `cut()`).
     stacks: Option<ResidentStacks>,
+}
+
+impl Drop for GpuCtx {
+    fn drop(&mut self) {
+        self.stacks = None;
+        let _ = self.client.memory_cleanup();
+    }
 }
 
 struct ResidentStacks {
@@ -259,7 +288,7 @@ impl GpuCtx {
         };
         let client = prim.client;
         let cube_dev = prim.device;
-        let budget = effective_vram_budget();
+        let budget = effective_vram_budget(&client);
         let min_needed = est_resident_bytes.saturating_add(256 << 20);
         if min_needed > MAX_GPU_BYTES {
             return fail(format!(
@@ -293,6 +322,7 @@ impl GpuCtx {
 
     pub fn drop_stacks(&mut self) {
         self.stacks = None;
+        let _ = self.client.memory_cleanup();
     }
 
     pub fn check_budget(&mut self, extra_bytes: u64) -> Result<()> {
@@ -4932,5 +4962,21 @@ mod tests {
         }
 
         eprintln!("=== G0 PEAK ESTIMATED VRAM: {:.2} MiB ===", gpu.peak_estimated_bytes as f64 / (1024.0 * 1024.0));
+    }
+
+    #[test]
+    fn multi_seed_vram_budget_does_not_double_count_reusable_pool() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        // 16 GiB RTX 5080 with 3.24 GiB used by another process + 6.11 GiB idle in our own CubeCL pool.
+        let total = 16_303 * mib;
+        let free = 6_724 * mib;
+        let reusable = 6_110 * mib;
+        let b_with_pool = compute_vram_budget(total, free, reusable);
+        // Should keep total <= 12 GiB -> ~8.61 GiB available (>= 3.80 GiB needed for 4-source box-64).
+        assert!(b_with_pool >= 8 * gib && b_with_pool <= 10 * gib, "unexpected pooled budget: {b_with_pool}");
+        // Without reusable pool (all 9.35 GiB genuinely held by another process), budget stays ~2.65 GiB < 3.80 GiB.
+        let b_other_only = compute_vram_budget(total, free, 0);
+        assert!(b_other_only < 3 * gib, "must still cap against genuine external VRAM pressure: {b_other_only}");
     }
 }
