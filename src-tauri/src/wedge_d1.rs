@@ -249,7 +249,9 @@ pub struct Config {
     pub ssdu_ctx: bool,
     /// Upgraded Direction B pyramid (provenance-separated `phys_keep`, smooth Gaussian `fill_wedge_low`, adaptive `C_ref` `f_cut`, 100% coarse budget).
     pub pyramid_v2: bool,
-    /// Zero-parameter self-supervised cross-half Wiener filter (`H(r) = FSC_out(r)^2 * nyq(r)`) applied identically to both predicted halves.
+    /// Optional zero-parameter self-supervised full-map Wiener filter
+    /// (`H(r) = 2·FSC_out(r)/(1+FSC_out(r)) · nyq(r)`) applied identically to
+    /// both predicted halves. Off by default for downstream quantitative analysis.
     pub self_wiener: bool,
 }
 

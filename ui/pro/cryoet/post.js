@@ -14,6 +14,11 @@
     </div>
     <div class="al-row"><button id="pp-n2n" class="small primary">Noise2Noise 去噪并打开</button></div>
     <p class="dim">缺失楔补偿：补回倾转角之外缺失的信息，减轻沿电子束方向的拉长。参数自动选择。</p>
+    <div class="al-opts">
+      <label class="al-check al-wide" title="用奇偶两半输出的实测交错相关做全图维纳滤波（2F/(1+F)）：去除高频雪花更干净，适合可视化展示与出图；若需继续做子断层平均（STA）或模板匹配等后续分析，请保持默认不勾选以完整保留原始高频幅度。">
+        <input id="pp-wedge-wiener" type="checkbox">展示去噪滤波（Self-Wiener，仅建议用于视觉展示；后续分析请默认不勾）
+      </label>
+    </div>
     <p id="pp-wedge-note" class="dim"></p>
     <div class="al-row"><button id="pp-wedge" class="small primary">缺失楔补偿并打开</button></div>`;
 
@@ -44,6 +49,9 @@
     // check on tilt views kept back); else what the step will do.
     $("pp-wedge-note").textContent = t?.trust?.line
       || (t?.halves ? "有奇偶两半：补楔同时去噪，不需要另做 Noise2Noise。需要 GPU（没有时可通过 SSH 在服务器上运行）。" : "");
+    const hasHalves = !!t?.halves;
+    $("pp-wedge-wiener").disabled = !hasHalves;
+    if (!hasHalves) $("pp-wedge-wiener").checked = false;
   }
   $("pp-source").onchange = note;
 
@@ -55,7 +63,10 @@
   };
 
   $("pp-wedge").onclick = async () => {
-    const r = await W.step("缺失楔补偿", "tomo_wedge", { source: $("pp-source").value });
+    const r = await W.step("缺失楔补偿", "tomo_wedge", {
+      source: $("pp-source").value,
+      selfWiener: $("pp-wedge-wiener").checked,
+    });
     if (!r) return;
     // The check on tilt views kept back, when the step made one.
     W.status(`缺失楔补偿完成 · ${(r.ms / 1000).toFixed(1)} s${r.note ? ` · ${r.note.replace(/^缺失楔补偿：/, "")}` : ""}`);

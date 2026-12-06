@@ -453,7 +453,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
             check_cancel()?;
             k += 1;
             let (source, paired) = display_wedge_source(d, &raw, &path);
-            let step = pipeline::WedgeStep { source: Some(source.to_owned()), cfg: None, single: false, budget_s: None };
+            let step = pipeline::WedgeStep { source: Some(source.to_owned()), cfg: None, single: false, budget_s: None, self_wiener: false };
             match pipeline::wedge(dev, d, &step, &stage(k)) {
                 Ok(mut m) => {
                     // The network's result as it is: no deconvolution

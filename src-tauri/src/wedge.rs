@@ -2445,9 +2445,11 @@ pub struct TrainConfig {
     /// full-resolution tomograms (`min(w, h, d) >= 256` and `voxels >= 128M`).
     #[serde(default)]
     pub pyramid: bool,
-    /// Zero-parameter self-supervised cross-half Wiener denoising (`H(r) = FSC_out(r)^2 * nyq(r)`)
-    /// measured from the two independent predicted halves (`pred_even`, `pred_odd`) to eliminate
-    /// irreproducible high-frequency shot-noise speckles without altering true signal phase.
+    /// Optional zero-parameter self-supervised full-map Wiener post-filter
+    /// (`H(r) = 2·FSC_out(r)/(1+FSC_out(r)) · nyq(r)`) measured from the two
+    /// independent predicted halves (`pred_even`, `pred_odd`). Off by default so
+    /// downstream analysis (STA / template matching / picking) keeps full raw
+    /// high-frequency amplitudes; enable for cleaner visual presentation.
     #[serde(default)]
     pub self_wiener: bool,
     /// Internal: radius (cycles/voxel) already filled in the missing wedge by a coarse pyramid stage;
@@ -4245,7 +4247,11 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
     // first pass alone matched full ICECREAM.
     // The two results are summed into one volume as they come; each half's
     // standardised copy is let go once it has been through the network.
-    let use_sw = cfg.self_wiener && std::env::var("TMV_WEDGE_SELF_WIENER").map(|v| v != "0").unwrap_or(true);
+    let use_sw = match std::env::var("TMV_WEDGE_SELF_WIENER").as_deref() {
+        Ok("1") | Ok("true") | Ok("yes") => true,
+        Ok("0") | Ok("false") | Ok("no") => false,
+        _ => cfg.self_wiener,
+    };
     let mut out: Option<crate::bigbuf::Buf> = None;
     let mut sw_fsc: Option<Vec<f32>> = None;
     for (h, vol) in [a, b].into_iter().enumerate() {
@@ -4437,6 +4443,10 @@ fn interp_radial(curve: &[f32], r: f32) -> f32 {
     curve[i0] * (1.0 - t) + curve[i1] * t
 }
 
+/// Exact full-map MMSE Wiener transfer function for the average of two
+/// independent half-volumes `(even + odd)/2`: `H(r) = 2·F/(1+F) · nyq(r)`.
+/// Preserves high-frequency biological amplitudes (`~75–80%` at `F=0.6`) while
+/// attenuating uncorrelated shot noise and Nyquist checkerboard corners.
 fn self_wiener_transfer(fsc_curve: &[f32], r: f32) -> f32 {
     if r == 0.0 {
         return 1.0;
@@ -4444,7 +4454,7 @@ fn self_wiener_transfer(fsc_curve: &[f32], r: f32) -> f32 {
     let f = interp_radial(fsc_curve, r).clamp(0.0, 1.0);
     let t = ((0.50 - r) / 0.05).clamp(0.0, 1.0);
     let nyq = t * t * (3.0 - 2.0 * t);
-    f * f * nyq
+    (2.0 * f / (1.0 + f)) * nyq
 }
 
 fn mirror_idx(i: usize, dim: usize) -> usize {

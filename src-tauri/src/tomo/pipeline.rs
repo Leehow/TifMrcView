@@ -547,6 +547,11 @@ pub struct WedgeStep {
     /// (judged after the first half minute); the error is `TooSlow`.
     #[serde(default)]
     pub budget_s: Option<f64>,
+    /// Optional display-oriented full-map Self-Wiener post-filter (`2F/(1+F)`).
+    /// Off by default so downstream analysis (STA / template matching) keeps
+    /// unmodified high-frequency signal amplitudes.
+    #[serde(default)]
+    pub self_wiener: bool,
 }
 
 /// `wedge` stopped because its training would overrun `budget_s`.
@@ -619,7 +624,7 @@ pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
         ssdu_p: 0.25,
         stratified: true,
         pyramid: true,
-        self_wiener: true,
+        self_wiener: false,
         ..Default::default()
     };
     match card_mb {
@@ -848,7 +853,10 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
                 bail!("两半体积与原始重构的尺寸或像素标定不一致，不能训练缺失楔补偿");
             }
             let tilts: Vec<f32> = used.iter().map(|&t| t as f32).collect();
-            let cfg = req.cfg.clone().unwrap_or_else(|| halves_config(card_mb()));
+            let mut cfg = req.cfg.clone().unwrap_or_else(|| halves_config(card_mb()));
+            if req.self_wiener {
+                cfg.self_wiener = true;
+            }
             let method = if cfg.refill { "halves-refill" } else if cfg.equivariant > 0.0 { "icecream" } else { "halves" };
             // The check on views kept back: part of the step, however long
             // the two extra reconstructions take on this computer.
@@ -1005,7 +1013,7 @@ mod wedge_acceptance {
             let mut d = fixture(dir.path(), halves);
             let original = std::fs::read(&d.tomograms[0].path).unwrap();
             let cfg = if method == "halves-refill" { crate::wedge::TrainConfig { refill:true, equivariant:0.0, ..settings() } } else { settings() };
-            let req = WedgeStep { source:None, cfg:Some(cfg), single, budget_s:None };
+            let req = WedgeStep { source:None, cfg:Some(cfg), single, budget_s:None, self_wiener:false };
             let made = wedge(&dev, &mut d, &req, &|_,_,_| {}).unwrap();
             let (values, shape, px) = load(&made.paths[0]).unwrap();
             assert_eq!(shape, [16;3]);
@@ -1094,7 +1102,7 @@ mod wedge_acceptance {
             "tomograms":[{"path":path("source.mrc"),"kind":"full","bin":1,"thickness":z,"method":"wbp","zOffset":0.0,"halves":[path("even.mrc"),path("odd.mrc")]}]
         })).unwrap();
         let cfg = crate::wedge::TrainConfig { cube:16, count:4, iterations:1, steps:10, batch:2, base:4, levels:2, seed:7, refill:true, lr:1e-3, ..Default::default() };
-        let made = wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None }, &|_,_,_| {}).unwrap();
+        let made = wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None, self_wiener:false }, &|_,_,_| {}).unwrap();
         let saved = d.tomograms.last().unwrap();
         assert_eq!((saved.kind.as_str(), saved.method.as_str()), ("wedge", "halves-refill"));
         let t = saved.trust.as_ref().expect("a trust record");
@@ -1121,7 +1129,7 @@ mod wedge_acceptance {
         // Without half stacks the step still runs, and says why it made no check.
         d.even = None;
         let cfg = crate::wedge::TrainConfig { cube:16, count:2, iterations:1, steps:2, batch:2, base:2, levels:2, seed:7, refill:true, ..Default::default() };
-        wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None }, &|_,_,_| {}).unwrap();
+        wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None, self_wiener:false }, &|_,_,_| {}).unwrap();
         let t = d.tomograms.last().unwrap().trust.clone().unwrap();
         assert!(!t.checked && t.reason.is_some() && t.line.contains("未做留出倾转验证"), "{t:?}");
     }
@@ -1139,7 +1147,7 @@ mod wedge_acceptance {
         assert!(d.tomograms.last().unwrap().halves.is_none());
         let (selected, paired) = super::super::auto::display_wedge_source(&d, &raw, &display);
         assert!(paired);
-        let req = WedgeStep { source:Some(selected.to_owned()),cfg:Some(crate::wedge::TrainConfig { refill:true, equivariant:0.0, ..settings() }),single:false,budget_s:None };
+        let req = WedgeStep { source:Some(selected.to_owned()),cfg:Some(crate::wedge::TrainConfig { refill:true, equivariant:0.0, ..settings() }),single:false,budget_s:None,self_wiener:false };
         // The step's result is the display tomogram: nothing deconvolved after it.
         let final_path = wedge(&dev, &mut d, &req, &|_,_,_| {}).unwrap().paths.remove(0);
         assert_eq!(d.tomograms.last().unwrap().method, "halves-refill");
@@ -1161,7 +1169,7 @@ mod wedge_acceptance {
             d.save().unwrap();
             let metadata = super::super::dataset::path_for(&d.stack);
             let before = std::fs::read(&metadata).unwrap();
-            let req = WedgeStep { source:None,cfg:Some(settings()),single:false,budget_s:None };
+            let req = WedgeStep { source:None,cfg:Some(settings()),single:false,budget_s:None,self_wiener:false };
             let err = wedge(&burn::tensor::Device::flex(), &mut d, &req, &|_,_,_| {}).err().expect("incompatible half grid must fail");
             assert!(err.to_string().contains("尺寸或像素标定不一致"),"{err:#}");
             assert_eq!(d.tomograms.len(),1);
@@ -1180,14 +1188,14 @@ mod wedge_acceptance {
         let before = std::fs::read(super::super::dataset::path_for(&d.stack)).unwrap();
         let mut cfg = settings();
         cfg.steps = 1_000_000;
-        let req = WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:Some(0.001) };
+        let req = WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:Some(0.001), self_wiener:false };
         let err = wedge(&burn::tensor::Device::flex(), &mut d, &req, &|_,_,_| {}).err().expect("budget should stop training");
         assert!(err.downcast_ref::<TooSlow>().is_some(), "{err:#}");
         assert_eq!(d.tomograms.len(), 1);
         assert_eq!(std::fs::read(super::super::dataset::path_for(&d.stack)).unwrap(), before);
         assert!(!std::fs::read_dir(dir.path()).unwrap().any(|p| p.unwrap().file_name().to_string_lossy().contains("wedge")));
         assert!(!crate::wedge::CANCEL.load(Ordering::SeqCst));
-        let req = WedgeStep { source:None, cfg:Some(settings()), single:false, budget_s:None };
+        let req = WedgeStep { source:None, cfg:Some(settings()), single:false, budget_s:None, self_wiener:false };
         assert!(wedge(&burn::tensor::Device::flex(), &mut d, &req, &|_,_,_| {}).is_ok());
     }
 }
