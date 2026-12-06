@@ -3111,8 +3111,8 @@ fn halves_stretch(
         let mean = Vol { n: a.n, v: a.v.par_iter().zip(&b.v[..]).map(|(x, y)| 0.5 * (x + y)).collect() };
         busiest(&mean, n, cfg.count.max(1) * 2, cfg.seed).into_iter().filter(|o| !held.iter().any(|h| (0..3).all(|ax| (o[ax] - h[ax]).unsigned_abs() < n))).take(cfg.count.max(1)).collect()
     };
-    // Self-supervised 1D radial spectrum for Wiener FSC weighting, empirical colored refill noise, and/or physics SkipKind::Auto.
-    let rad_spec: Option<RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto {
+    // Self-supervised 1D radial spectrum for Wiener FSC weighting, empirical colored refill noise, and/or physics SkipKind::Auto/Wiener.
+    let rad_spec: Option<RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener {
         let (c0, s0) = dft(n, &devs[0]);
         let taper_t = Tensor::<5>::from_data(TensorData::new(taper.clone(), [1, 1, n, n, n]), &devs[0]);
         Some(RadialSpectrum::measure(&devs[0], a, b, &origins, n, &keep, &taper_t, &c0, &s0))
@@ -3208,7 +3208,7 @@ fn halves_stretch(
     let resolved_skip = match cfg.skip {
         SkipKind::Auto => {
             let fsc20 = rad_spec.as_ref().map_or(0.0, |rs| rs.fsc_at(0.20));
-            if fsc20 >= 0.55 { SkipKind::On } else { SkipKind::Off }
+            if fsc20 >= 0.25 { SkipKind::Wiener } else { SkipKind::Off }
         }
         other => other,
     };
@@ -3217,7 +3217,13 @@ fn halves_stretch(
         None => {
             ads[0].seed(cfg.seed);
             let arch = NetArch { norm: cfg.norm, n_conv: cfg.n_conv.max(2), slope: cfg.slope, resblock: false, skip: resolved_skip, max_ch: 0 };
-            let net = Net::new_with_arch(cfg.base, cfg.levels, arch, &ads[0]);
+            let mut net = Net::new_with_arch(cfg.base, cfg.levels, arch, &ads[0]);
+            if resolved_skip == SkipKind::Wiener {
+                if let Some(rs) = &rad_spec {
+                    let k_vec = rs.wiener_skip_kernel(7);
+                    net.set_wiener_skip(&k_vec, 7, &ads[0]);
+                }
+            }
             let ema_net = (cfg.ema > 0.0).then(|| net.valid());
             let opt = if cfg.weight_decay > 0.0 { crate::conv_grad::adamw(cfg.weight_decay) } else { adam() };
             (net, ema_net, opt, LossScaler::new())
@@ -3755,16 +3761,17 @@ pub fn restore_low<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf:
 }
 
 /// Upgraded low-frequency wedge fill (`Direction B Pyramid v2`):
-/// 1. Compensates `2×2×2` box-binning (`cos(πf)`) + trilinear upsampling (`sinc²(2f)`)
-///    attenuation on `prior` inside the missing wedge (clamped `<= 1.45`);
-/// 2. Replaces Gaussian roll-off (`0.50` at `f_cut`) with a flat-top Tukey window
+/// 1. Replaces Gaussian roll-off (`0.50` at `f_cut`) with a flat-top Tukey window
 ///    (`1.0` up to `0.85 * f_cut`, smooth cosine taper `[0.85, 1.15] * f_cut`, `0.0` beyond)
 ///    so the filled coarse scaffold preserves 100% physical amplitude across `r <= 0.85 * f_cut`.
+/// 2. Gently compensates `2×2×2` box-binning (`cos(πf)`) + trilinear upsampling (`sinc²(2f)`)
+///    attenuation ONLY on `prior` (`comp <= 1.25`), NEVER on `-out`:
+///    `out_new(k) = (1 - w_t) * out(k) + (w_t * comp) * prior(k)`.
 pub fn fill_wedge_low_v2<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf::Trim>(mut out: B, prior: &[f32], dims: [usize; 3], tilts: &[f32], f_cut: f32) -> B {
     let [w, h, d] = dims;
     let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
     let (lo, hi) = (lo as f64 - 1e-6, hi as f64 + 1e-6);
-    let fc = f_cut.clamp(0.04, 0.22) as f64;
+    let fc = f_cut.clamp(0.04, 0.20) as f64;
     let f_flat = 0.85 * fc;
     let f_zero = 1.15 * fc;
     let tukey = |r: f64| -> f64 {
@@ -3776,7 +3783,6 @@ pub fn fill_wedge_low_v2<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::b
             0.5 * (1.0 + (std::f64::consts::PI * (r - f_flat) / (f_zero - f_flat)).cos())
         }
     };
-    // Flat-top windowed-sinc low-pass along Y with 1/(cos(πfy)*sinc²(2fy)) transfer compensation on `prior`.
     let ry = 12isize;
     let mut ky_prior = vec![0.0f32; (2 * ry + 1) as usize];
     let mut ky_out = vec![0.0f32; (2 * ry + 1) as usize];
@@ -3795,7 +3801,7 @@ pub fn fill_wedge_low_v2<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::b
             let fk = (if k <= n_grid / 2 { k as f64 } else { k as f64 - n_grid as f64 }) / n_grid as f64;
             let w_t = tukey(fk.abs());
             let cs = (two_pi * (dy as f64) * (k as f64)).cos();
-            let comp = (1.0 / transfer1d(fk.abs())).min(1.20);
+            let comp = (1.0 / transfer1d(fk.abs())).min(1.15);
             acc_p += w_t * comp * cs;
             acc_o += w_t * cs;
         }
@@ -3814,63 +3820,54 @@ pub fn fill_wedge_low_v2<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::b
             }
         }
     }
-    let along = crate::bigbuf::Buf::from_fn(out.len(), |i| {
-        let (x, y, z) = (i % w, (i / w) % h, i / (w * h));
-        let (mut ap, mut ao) = (0.0f32, 0.0f32);
-        for j in 0..ky_out.len() {
-            let yy = (y as isize + j as isize - ry).clamp(0, h as isize - 1) as usize;
-            let idx = (z * h + yy) * w + x;
-            let p_v = prior[idx];
-            let o_v = out[idx];
-            if p_v.is_finite() {
-                ap += ky_prior[j] * p_v;
-            }
-            if o_v.is_finite() {
-                ao += ky_out[j] * o_v;
-            }
-        }
-        ap - ao
-    });
-    along.trim();
-    out.trim();
     let pad = 16usize;
     let (px, pz) = ((w + pad).next_power_of_two(), (d + pad).next_power_of_two());
     let f = |i: usize, n: usize| (if i <= n / 2 { i as f64 } else { i as f64 - n as f64 }) / n as f64;
-    let filt: Vec<f32> = (0..px * pz)
-        .map(|i| {
-            let (mut a, mut b) = (f(i % px, px), f(i / px, pz));
-            if a < 0.0 || (a == 0.0 && b < 0.0) {
-                (a, b) = (-a, -b);
-            }
-            if a == 0.0 && b == 0.0 {
-                return 0.0;
-            }
-            if (lo..=hi).contains(&b.atan2(a).to_degrees()) {
-                return 0.0;
-            }
-            let r = (a * a + b * b).sqrt();
-            let w_t = tukey(r);
-            if w_t <= 0.0 {
-                return 0.0;
-            }
-            // Compensate bin2 + trilinear attenuation in XZ inside the missing wedge (clamped <= 1.45).
-            let comp = (1.0 / (transfer1d(a.abs()) * transfer1d(b.abs()))).min(1.45);
-            (w_t * comp) as f32
-        })
-        .collect();
+    let (mut filt_p, mut filt_o) = (vec![0.0f32; px * pz], vec![0.0f32; px * pz]);
+    for i in 0..px * pz {
+        let (mut a, mut b) = (f(i % px, px), f(i / px, pz));
+        if a < 0.0 || (a == 0.0 && b < 0.0) {
+            (a, b) = (-a, -b);
+        }
+        if a == 0.0 && b == 0.0 || (lo..=hi).contains(&b.atan2(a).to_degrees()) {
+            continue;
+        }
+        let r = (a * a + b * b).sqrt();
+        let w_t = tukey(r);
+        if w_t <= 0.0 {
+            continue;
+        }
+        let comp = (1.0 / (transfer1d(a.abs()) * transfer1d(b.abs()))).min(1.25);
+        filt_p[i] = (w_t * comp) as f32;
+        filt_o[i] = w_t as f32;
+    }
     let (fx, fz) = (Fft::new(px), Fft::new(pz));
     let band = (rayon::current_num_threads() * 4).max(1);
     for y0 in (0..h).step_by(band) {
         let planes: Vec<Vec<f32>> = (y0..(y0 + band).min(h))
             .into_par_iter()
             .map(|y| {
-                let mut re = vec![0f32; px * pz];
+                let (mut rp, mut ro) = (vec![0.0f32; px * pz], vec![0.0f32; px * pz]);
                 for z in 0..d {
-                    for x in 0..w {
-                        re[z * px + x] = along[(z * h + y) * w + x];
+                    let dst = z * px;
+                    for j in 0..ky_out.len() {
+                        let yy = (y as isize + j as isize - ry).clamp(0, h as isize - 1) as usize;
+                        let src = (z * h + yy) * w;
+                        let kp = ky_prior[j];
+                        let ko = ky_out[j];
+                        for x in 0..w {
+                            let pv = prior[src + x];
+                            let ov = out[src + x];
+                            if pv.is_finite() {
+                                rp[dst + x] += kp * pv;
+                            }
+                            if ov.is_finite() {
+                                ro[dst + x] += ko * ov;
+                            }
+                        }
                     }
                 }
-                let mut im = vec![0f32; px * pz];
+                let (mut ip, mut io) = (vec![0.0f32; px * pz], vec![0.0f32; px * pz]);
                 let pass = |re: &mut Vec<f32>, im: &mut Vec<f32>| {
                     for z in 0..pz {
                         fx.run(&mut re[z * px..(z + 1) * px], &mut im[z * px..(z + 1) * px]);
@@ -3884,14 +3881,18 @@ pub fn fill_wedge_low_v2<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::b
                         }
                     }
                 };
-                pass(&mut re, &mut im);
-                for (i, &m) in filt.iter().enumerate() {
-                    re[i] *= m;
-                    im[i] = -im[i] * m;
+                pass(&mut rp, &mut ip);
+                pass(&mut ro, &mut io);
+                // Inside the missing wedge: delta = w_t * (comp * prior - out) -> strictly convex blend on out!
+                for i in 0..px * pz {
+                    let fp = filt_p[i];
+                    let fo = filt_o[i];
+                    rp[i] = fp * rp[i] - fo * ro[i];
+                    ip[i] = -(fp * ip[i] - fo * io[i]);
                 }
-                pass(&mut re, &mut im);
+                pass(&mut rp, &mut ip);
                 let s = 1.0 / (px * pz) as f32;
-                (0..w * d).map(|i| re[(i / w) * px + i % w] * s).collect()
+                (0..w * d).map(|i| rp[(i / w) * px + i % w] * s).collect()
             })
             .collect();
         out.par_chunks_mut(w * h).enumerate().for_each(|(z, slab)| {
@@ -3903,7 +3904,6 @@ pub fn fill_wedge_low_v2<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::b
             }
         });
         out.trim();
-        along.trim();
     }
     out
 }
@@ -3947,21 +3947,45 @@ pub fn terwilliger_dc_debiased(raw_a: &[f32], raw_b: &[f32], net_a: &[f32], net_
         }
         buf
     };
-    // Pass 1: measure 6 radial cross-spectra on up to 48 evenly distributed cubes.
-    let step_m = (n * 3 / 4).max(16);
-    let mut origins: Vec<[isize; 3]> = Vec::new();
+    // Pass 1: select up to 48 specimen-rich cubes (skip empty ice and fiducial outliers) for radial cross-spectra.
+    let step_m = (n / 2).max(16);
+    let mut cands: Vec<([isize; 3], f64)> = Vec::new();
     for z in (0..dims[2].saturating_sub(n) + 1).step_by(step_m) {
         for y in (0..dims[1].saturating_sub(n) + 1).step_by(step_m) {
             for x in (0..dims[0].saturating_sub(n) + 1).step_by(step_m) {
-                origins.push([x as isize, y as isize, z as isize]);
+                let (mut s1, mut s2, mut cnt) = (0.0f64, 0.0f64, 0usize);
+                for dz in (0..n.min(dims[2].saturating_sub(z))).step_by(4) {
+                    let zz = z + dz;
+                    for dy in (0..n.min(dims[1].saturating_sub(y))).step_by(4) {
+                        let row = (zz * dims[1] + y + dy) * dims[0] + x;
+                        for dx in (0..n.min(dims[0].saturating_sub(x))).step_by(4) {
+                            let v = 0.5 * (net_a[row + dx] + net_b[row + dx]);
+                            if v.is_finite() {
+                                let vf = v as f64;
+                                s1 += vf;
+                                s2 += vf * vf;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                }
+                let var = if cnt > 1 { (s2 / cnt as f64 - (s1 / cnt as f64).powi(2)).max(0.0) } else { 0.0 };
+                cands.push(([x as isize, y as isize, z as isize], var));
             }
         }
     }
-    if origins.is_empty() {
-        origins.push([0, 0, 0]);
+    if cands.is_empty() {
+        cands.push(([0, 0, 0], 1.0));
     }
-    let pick_step = (origins.len() / 48).max(1);
-    let picks: Vec<[isize; 3]> = origins.into_iter().step_by(pick_step).take(48).collect();
+    cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let p90 = cands[(cands.len() * 9 / 10).min(cands.len() - 1)].1;
+    let hi_cap = if p90 > 0.0 { 6.0 * p90 } else { f64::INFINITY };
+    let mut clean: Vec<([isize; 3], f64)> = cands.into_iter().filter(|c| c.1 <= hi_cap).collect();
+    if clean.is_empty() {
+        clean.push(([0, 0, 0], 1.0));
+    }
+    clean.reverse(); // descending specimen signal energy
+    let picks: Vec<[isize; 3]> = clean.into_iter().take(48).map(|c| c.0).collect();
     let per_cube: Vec<_> = picks
         .par_iter()
         .map(|&o| {
@@ -4050,31 +4074,27 @@ pub fn terwilliger_dc_debiased(raw_a: &[f32], raw_b: &[f32], net_a: &[f32], net_
             0.0
         };
         a_err_v[r] = a_err as f32;
-        if fsc1 < 0.08 || ps1[r] <= 0.0 || p22[r] <= 1e-12 {
+        if fsc1 < 0.20 || ps1[r] <= 0.0 || p22[r] <= 1e-12 {
             w1[r] = 0.0;
             w2[r] = 1.0;
             continue;
         }
-        // Abrahams–Leslie γ(r)-debiased 2×2 MMSE Gram system:
-        // off-diagonal uses R12_same (includes C12 same-half noise leak), RHS uses unbiased cross-half signal.
-        let eps = 1e-3 * p11[r].max(p22[r]);
-        let g11 = p11[r] + eps;
-        let g22 = p22[r] + eps;
-        let g12 = r12s[r];
-        let det = g11 * g22 - g12 * g12;
-        let rhs1 = ps1[r].max(0.0);
-        let rhs2 = r12c[r].max(0.0);
-        if det <= 1e-12 * g11 * g22 {
-            w1[r] = 0.0;
-            w2[r] = 1.0;
+        // Strict convex Abrahams–Leslie γ(r)-debiased Terwilliger Eq. 7a (`w1 + w2 == 1.0`):
+        // minimizes E[|w * raw + (1 - w) * net - S|^2] = w^2*E1 + (1-w)^2*E2 + 2*w*(1-w)*C12
+        // while preserving exact unit gain across the measured-cone / missing-wedge boundary.
+        let e1 = (p11[r] - ps1[r]).max(0.0);
+        let e2 = (p22[r] + ps1[r] - 2.0 * r12c[r]).max(0.0);
+        let c12 = r12s[r] - r12c[r];
+        let denom = e1 + e2 - 2.0 * c12;
+        let w_opt = if denom > 1e-12 * p11[r].max(p22[r]) {
+            ((e2 - c12) / denom).clamp(0.0, 0.85)
         } else {
-            let a1 = ((g22 * rhs1 - g12 * rhs2) / det).clamp(0.0, 1.0);
-            let a2 = ((g11 * rhs2 - g12 * rhs1) / det).clamp(0.0, 1.05);
-            // Smooth fade-out below fsc1 = 0.16 so noisy transition shells stay conservative.
-            let fade = ((fsc1 - 0.08) / 0.08).clamp(0.0, 1.0);
-            w1[r] = (fade * a1) as f32;
-            w2[r] = (fade * a2 + (1.0 - fade) * 1.0) as f32;
-        }
+            0.0
+        };
+        let fade = ((fsc1 - 0.20) / 0.20).clamp(0.0, 1.0);
+        let w = (fade * w_opt) as f32;
+        w1[r] = w;
+        w2[r] = 1.0 - w;
     }
     let at_r = |arr: &[f32], f: f32| arr[((f * n as f32).round() as usize).min(max_r - 1)];
     eprintln!(

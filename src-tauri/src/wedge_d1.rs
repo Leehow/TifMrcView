@@ -915,7 +915,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
     let resolved_skip = match cfg.skip {
         SkipKind::Auto => {
             let fsc20 = rad_spec.as_ref().map_or(0.0, |rs| rs.fsc_at(0.20));
-            let s = if fsc20 >= 0.55 { SkipKind::On } else { SkipKind::Off };
+            let s = if fsc20 >= 0.25 { SkipKind::Wiener } else { SkipKind::Off };
             eprintln!("skip_auto: fsc(0.20)={fsc20:.3} -> {s:?}");
             s
         }
@@ -1574,10 +1574,10 @@ pub fn run_pyramid(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], ti
             })
             .collect()
     };
-    let coarse_steps = if cfg.pyramid_v2 { (cfg.steps * 55 / 100).max(1200) } else { cfg.steps };
+    let coarse_steps = cfg.steps;
     let coarse_cfg = Config { cube: coarse_cube, steps: coarse_steps, known_low: 0.0, terwilliger_dc: false, ..cfg.clone() };
     let coarse = run(dev, &bin(even), &bin(odd), small, tilts, &coarse_cfg, |a, _b, l| progress(a, coarse_steps + cfg.steps, l))?;
-    // In Pyramid v2, measure coarse missing-wedge cross-half FSC to pick an objective C_ref cutoff `f_cut`.
+    // In Pyramid v2, measure coarse missing-wedge cross-half FSC on specimen-rich cubes to pick an objective C_ref cutoff `f_cut`.
     let eff_known = if cfg.pyramid_v2 {
         let nc = coarse_cube.min(64);
         let fft = crate::fft::Fft::new(nc);
@@ -1590,17 +1590,32 @@ pub fn run_pyramid(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], ti
         let max_r = nc / 2 + 1;
         let sf = |i: usize| if i <= nc / 2 { i as f32 } else { i as f32 - nc as f32 };
         let (mut cross, mut pa, mut pb) = (vec![0.0f64; max_r], vec![0.0f64; max_r], vec![0.0f64; max_r]);
-        let mut pts = Vec::new();
+        let mut pts: Vec<([usize; 3], f64)> = Vec::new();
         let st = (nc / 2).max(16);
         for z in (0..small[2].saturating_sub(nc) + 1).step_by(st) {
             for y in (0..small[1].saturating_sub(nc) + 1).step_by(st) {
                 for x in (0..small[0].saturating_sub(nc) + 1).step_by(st) {
-                    pts.push([x, y, z]);
+                    let (mut s1, mut s2, mut cnt) = (0.0f64, 0.0f64, 0usize);
+                    for dz in (0..nc).step_by(4) {
+                        for dy in (0..nc).step_by(4) {
+                            let row = ((z + dz) * small[1] + y + dy) * small[0] + x;
+                            for dx in (0..nc).step_by(4) {
+                                let v = 0.5 * (coarse.halves[0][row + dx] + coarse.halves[1][row + dx]) as f64;
+                                if v.is_finite() {
+                                    s1 += v;
+                                    s2 += v * v;
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                    let var = if cnt > 1 { (s2 / cnt as f64 - (s1 / cnt as f64).powi(2)).max(0.0) } else { 0.0 };
+                    pts.push(([x, y, z], var));
                 }
             }
         }
-        let pstep = (pts.len() / 16).max(1);
-        for &[ox, oy, oz] in pts.iter().step_by(pstep).take(16) {
+        pts.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for &([ox, oy, oz], _) in pts.iter().take(24) {
             let run_c = |src: &[f32]| -> (Vec<f32>, Vec<f32>) {
                 let mut re = vec![0.0f32; nc3];
                 for z in 0..nc {
@@ -1638,7 +1653,7 @@ pub fn run_pyramid(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], ti
         let mut f_cut = 0.08f32;
         for r in 2..max_r {
             let f_fine = (r as f32 / nc as f32) * 0.5;
-            if f_fine > 0.16 {
+            if f_fine > 0.125 {
                 break;
             }
             let den = (pa[r] * pb[r]).sqrt();
@@ -1649,7 +1664,7 @@ pub fn run_pyramid(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], ti
                 break;
             }
         }
-        let f_cut = f_cut.clamp(0.08, 0.16);
+        let f_cut = f_cut.clamp(0.08, 0.125);
         eprintln!("pyramid_v2: coarse_steps={coarse_steps} adaptive f_cut={f_cut:.3} (flat_core={:.3})", 0.85 * f_cut);
         f_cut
     } else {
