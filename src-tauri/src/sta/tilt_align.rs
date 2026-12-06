@@ -604,7 +604,7 @@ fn plant(stacks: &mut [Stack], groups: &[Group], source_of: &[usize], whole: &Ha
 }
 
 /// Per-tomogram telemetry recorded on every round of `align`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceMetrics {
     pub source: usize,
@@ -2327,22 +2327,25 @@ fn joined(first: &[f32], second: &[f32], b: usize, low_pass: f64, radius: f64, r
     let mut pose = engine.global(std::slice::from_ref(&x), first, &grid(15.0), reach, &|_, _| {})?[0];
     let reference = engine.reference(first);
     for step in [7.5, 3.75, 1.875] {
-        pose = engine.local(&x, &reference, &pose, &local(2.0 * step, 2), reach);
+        pose = engine.local_subvoxel(&x, &reference, &pose, &local(2.0 * step, 2), reach);
     }
     Ok((pose.r, pose.t, pose.score))
 }
 
 /// The same for a map that lies near `first` already (a few degrees and a
 /// pixel or two): followed from where it is, to a fraction of a degree.
+/// Uses exact continuous sub-voxel shift scoring (`Engine::local_subvoxel`) so
+/// fractional shifts between `first` and `second` cannot bias rotation choice.
 pub(super) fn settled(first: &[f32], second: &[f32], b: usize, low_pass: f64, radius: f64) -> (Mat, [f64; 3]) {
     let engine = Engine::new(b, low_pass, 1.0, radius);
     let ball = cc::ball(b, radius, 3.0);
     let masked: Vec<f32> = second.iter().zip(&ball).map(|(v, m)| v * m).collect();
     let x = engine.prepare(&masked, &vec![1.0; b * b * b]);
     let reference = engine.reference(first);
+    let max_shift = (b / 16).max(2);
     let mut pose = super::Pose { r: IDENTITY, t: [0.0; 3], score: f32::MIN };
-    for step in [3.75, 1.875, 0.9375, 0.47, 0.23] {
-        pose = engine.local(&x, &reference, &pose, &local(2.0 * step, 2), 2);
+    for step in [3.75, 1.875, 0.9375, 0.47, 0.23, 0.115] {
+        pose = engine.local_subvoxel(&x, &reference, &pose, &local(2.0 * step, 2), max_shift);
     }
     (pose.r, pose.t)
 }
@@ -3364,13 +3367,10 @@ mod tests {
     }
 
     /// Applying `(turn, shift)` from `settled(&anchor, &half)` to every
-    /// particle's pose must bring the re-reconstructed half back onto `anchor`.
-    /// Currently fails (known post-settled residual due to integer-voxel shift
-    /// scoring in `cc::Engine::score`, NOT a rotation-sign error: `r*turn`
-    /// reduces drift better than `r*turn^T` and reduces shift 0.96 -> 0.12 px,
-    /// leaving 3.41° rotation residual). Left ignored per task_fix.md scope.
+    /// particle's pose must bring the re-reconstructed half back onto `anchor`
+    /// even when the drift combines a multi-degree rotation with a sub-voxel
+    /// fractional shift.
     #[test]
-    #[ignore = "known settled() post-correction residual (not a sign error); see result_fix.md"]
     fn settled_brings_rotated_half_back_to_anchor() {
         let truth = particles(16);
         let thetas: Vec<f64> = (0..21).map(|i| -60.0 + 6.0 * i as f64).collect();

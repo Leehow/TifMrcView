@@ -446,7 +446,7 @@ fn best_clique_of_size(adj: &[u64], ang_row: &[f64], n_seeds: usize, active_mask
             }
             return;
         }
-        if cur.len() + cand.count_ones() as usize < target_size {
+        if cur.len() + (cand.count_ones() as usize) < target_size {
             return;
         }
         while cand != 0 {
@@ -809,6 +809,7 @@ pub fn screen_seeds(per_seed: &mut [SeedRecord], seed_agreement: &[(f64, Option<
     let rots: Vec<f64> = per_seed.iter().filter_map(|s| s.inter_half_rot_deg).collect();
     let med_rot = (!rots.is_empty()).then(|| median_f64(rots));
 
+    let n_seeds = per_seed.len();
     for rec in per_seed.iter_mut() {
         if rec.guards.total_warnings > 0 {
             rec.screening_flags.push(format!("guard_warnings({})", rec.guards.total_warnings));
@@ -817,7 +818,7 @@ pub fn screen_seeds(per_seed: &mut [SeedRecord], seed_agreement: &[(f64, Option<
             rec.screening_flags.push("fsc64_dip".into());
         }
         if let (Some(rot), Some(m_rot)) = (rec.inter_half_rot_deg, med_rot) {
-            if per_seed.len() >= 3 && rot >= 2.0 && rot >= 2.0 * m_rot.max(0.5) {
+            if n_seeds >= 3 && rot >= 2.0 && rot >= 2.0 * m_rot.max(0.5) {
                 rec.screening_flags.push(format!("inter_half_frame_offset({rot:.2}deg_vs_med_{m_rot:.2}deg)"));
             }
         }
@@ -1175,7 +1176,7 @@ mod tests {
 
         // 1. N=1 bit-for-bit identity check (direct single-seed vs N=1 seed run).
         let (sp_n1, out_n1) = run_seeds(AlignDevice::Cpu, 1);
-        let (sp_n1_b, out_n1_b) = run_seeds(AlignDevice::Cpu, 1);
+        let (_sp_n1_b, out_n1_b) = run_seeds(AlignDevice::Cpu, 1);
         assert_eq!(out_n1[0].halves[0], out_n1_b[0].halves[0]);
         assert_eq!(out_n1[0].scores, out_n1_b[0].scores);
         let cons_n1 = compute_consensus(&sp_n1, &["syn".into()]).unwrap();

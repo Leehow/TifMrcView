@@ -342,6 +342,189 @@ impl Engine {
         Turned { re, im }
     }
 
+    /// Evaluates the exact band-limited cross-correlation `C(t)` at continuous
+    /// shift `t` (voxels) along with its unscaled gradient `g` (`∇C = α·g`) and
+    /// negative Hessian `neg_h` (`-∇²C = α²·neg_h`), where `α = 2π / n`.
+    fn shift_eval_derivs(&self, cr: &[f32], ci: &[f32], t: [f64; 3]) -> (f64, [f64; 3], [[f64; 3]; 3]) {
+        let reach = self.band.reach as i32;
+        let wide = (2 * reach + 1) as usize;
+        let deep = (reach + 1) as usize;
+        let alpha = 2.0 * std::f64::consts::PI / self.n as f64;
+        let mut wx = vec![(0f64, 0f64); wide];
+        let mut wy = vec![(0f64, 0f64); wide];
+        let mut wz = vec![(0f64, 0f64); deep];
+        for k in -reach..=reach {
+            let kf = k as f64;
+            let idx = (k + reach) as usize;
+            let ax = alpha * kf * t[0];
+            wx[idx] = (ax.cos(), ax.sin());
+            let ay = alpha * kf * t[1];
+            wy[idx] = (ay.cos(), ay.sin());
+        }
+        for k in 0..=reach {
+            let az = alpha * (k as f64) * t[2];
+            wz[k as usize] = (az.cos(), az.sin());
+        }
+        let mut val = 0.0f64;
+        let mut g = [0.0f64; 3];
+        let mut nh = [[0.0f64; 3]; 3];
+        for &(ky, kz, first, last) in &self.band.rows {
+            let (cyr, cyi) = wy[(ky as i32 + reach) as usize];
+            let (czr, czi) = wz[kz as usize];
+            let wyz_r = cyr * czr - cyi * czi;
+            let wyz_i = cyr * czi + cyi * czr;
+            let kyf = ky as f64;
+            let kzf = kz as f64;
+            for i in first as usize..last as usize {
+                let r = cr[i] as f64;
+                let j = ci[i] as f64;
+                if r == 0.0 && j == 0.0 {
+                    continue;
+                }
+                let kx = self.band.k[i][0];
+                let kxf = kx as f64;
+                let (cxr, cxi) = wx[(kx as i32 + reach) as usize];
+                let wr = wyz_r * cxr - wyz_i * cxi;
+                let wi = wyz_r * cxi + wyz_i * cxr;
+                let v = r * wr - j * wi;
+                let u = r * wi + j * wr;
+                val += v;
+                g[0] -= kxf * u;
+                g[1] -= kyf * u;
+                g[2] -= kzf * u;
+                nh[0][0] += kxf * kxf * v;
+                nh[0][1] += kxf * kyf * v;
+                nh[0][2] += kxf * kzf * v;
+                nh[1][1] += kyf * kyf * v;
+                nh[1][2] += kyf * kzf * v;
+                nh[2][2] += kzf * kzf * v;
+            }
+        }
+        nh[1][0] = nh[0][1];
+        nh[2][0] = nh[0][2];
+        nh[2][1] = nh[1][2];
+        (val, g, nh)
+    }
+
+    /// Evaluates the exact band-limited cross-correlation `C(t)` at continuous shift `t`.
+    fn shift_eval(&self, cr: &[f32], ci: &[f32], t: [f64; 3]) -> f64 {
+        let reach = self.band.reach as i32;
+        let wide = (2 * reach + 1) as usize;
+        let deep = (reach + 1) as usize;
+        let alpha = 2.0 * std::f64::consts::PI / self.n as f64;
+        let mut wx = vec![(0f64, 0f64); wide];
+        let mut wy = vec![(0f64, 0f64); wide];
+        let mut wz = vec![(0f64, 0f64); deep];
+        for k in -reach..=reach {
+            let kf = k as f64;
+            let idx = (k + reach) as usize;
+            let ax = alpha * kf * t[0];
+            wx[idx] = (ax.cos(), ax.sin());
+            let ay = alpha * kf * t[1];
+            wy[idx] = (ay.cos(), ay.sin());
+        }
+        for k in 0..=reach {
+            let az = alpha * (k as f64) * t[2];
+            wz[k as usize] = (az.cos(), az.sin());
+        }
+        let mut val = 0.0f64;
+        for &(ky, kz, first, last) in &self.band.rows {
+            let (cyr, cyi) = wy[(ky as i32 + reach) as usize];
+            let (czr, czi) = wz[kz as usize];
+            let wyz_r = cyr * czr - cyi * czi;
+            let wyz_i = cyr * czi + cyi * czr;
+            for i in first as usize..last as usize {
+                let r = cr[i] as f64;
+                let j = ci[i] as f64;
+                if r == 0.0 && j == 0.0 {
+                    continue;
+                }
+                let kx = self.band.k[i][0];
+                let (cxr, cxi) = wx[(kx as i32 + reach) as usize];
+                let wr = wyz_r * cxr - wyz_i * cxi;
+                let wi = wyz_r * cxi + wyz_i * cxr;
+                val += r * wr - j * wi;
+            }
+        }
+        val
+    }
+
+    /// Best shift within `max_shift` voxels (per axis) and its **sub-voxel**
+    /// normalized correlation score. Starts from the parabolic `peak()` guess on
+    /// the integer-voxel shift cube and refines `(score, t)` on the exact
+    /// band-limited Fourier correlation `Σ Re(X·conj(P)·e^{2πi k·t/n})` via
+    /// damped 3D Newton steps so fractional shifts do not bias rotation scoring.
+    pub fn score_subvoxel(&self, x: &Prepared, p: &Turned, max_shift: usize) -> (f32, [f64; 3]) {
+        let mut pn = 0f64;
+        let m = p.re.len();
+        let mut cr = Vec::with_capacity(m);
+        let mut ci = Vec::with_capacity(m);
+        for i in 0..m {
+            let (pr, pi) = (p.re[i], p.im[i]);
+            if x.open[i] {
+                pn += (pr * pr + pi * pi) as f64;
+            }
+            cr.push(x.re[i] * pr + x.im[i] * pi);
+            ci.push(x.im[i] * pr - x.re[i] * pi);
+        }
+        let denom = (x.norm * pn).sqrt();
+        if denom <= 0.0 {
+            return (0.0, [0.0; 3]);
+        }
+        let s = max_shift.min(self.n / 2 - 1) as i32;
+        let cube = self.shifts(x, p, max_shift);
+        let (best_int, t_para) = peak(&cube, s);
+        let t_int = [t_para[0].round(), t_para[1].round(), t_para[2].round()];
+        let limit = s as f64;
+        let val_para = self.shift_eval(&cr, &ci, t_para);
+        let (mut val, mut t) = if val_para >= best_int as f64 { (val_para, t_para) } else { (best_int as f64, t_int) };
+        let alpha = 2.0 * std::f64::consts::PI / self.n as f64;
+        for _ in 0..6 {
+            let (cur, g, nh) = self.shift_eval_derivs(&cr, &ci, t);
+            if cur > val {
+                val = cur;
+            }
+            // Solve symmetric positive-definite 3x3 system `nh * d = g` via Cholesky.
+            let step = solve_spd3(&nh, &g).map(|d| [d[0] / alpha, d[1] / alpha, d[2] / alpha]);
+            let Some(mut dt) = step else {
+                break;
+            };
+            let max_step = dt[0].abs().max(dt[1].abs()).max(dt[2].abs());
+            if max_step < 1e-6 {
+                break;
+            }
+            if max_step > 0.5 {
+                let scale = 0.5 / max_step;
+                dt = [dt[0] * scale, dt[1] * scale, dt[2] * scale];
+            }
+            let mut improved = false;
+            let mut scale = 1.0;
+            for _ in 0..5 {
+                let cand = [
+                    (t[0] + scale * dt[0]).clamp(-limit, limit),
+                    (t[1] + scale * dt[1]).clamp(-limit, limit),
+                    (t[2] + scale * dt[2]).clamp(-limit, limit),
+                ];
+                let v = self.shift_eval(&cr, &ci, cand);
+                if v > val {
+                    let delta = (cand[0] - t[0]).abs().max((cand[1] - t[1]).abs()).max((cand[2] - t[2]).abs());
+                    t = cand;
+                    val = v;
+                    improved = true;
+                    if delta < 1e-6 {
+                        return ((val / denom) as f32, t);
+                    }
+                    break;
+                }
+                scale *= 0.5;
+            }
+            if !improved {
+                break;
+            }
+        }
+        ((val / denom) as f32, t)
+    }
+
     /// The best shift within `max_shift` voxels (per axis) and its score.
     pub fn score(&self, x: &Prepared, p: &Turned, max_shift: usize) -> (f32, [f64; 3]) {
         let mut pn = 0f64;
@@ -463,8 +646,56 @@ impl Engine {
         }
         best
     }
+    /// One particle around its previous orientation, scoring every candidate
+    /// rotation at its refined continuous sub-voxel shift (`score_subvoxel`).
+    pub fn local_subvoxel(&self, x: &Prepared, reference: &Reference, from: &Pose, steps: &[Mat], max_shift: usize) -> Pose {
+        let mut best = Pose { score: f32::MIN, ..*from };
+        for d in steps {
+            let r = mul(d, &from.r);
+            let (score, t) = self.score_subvoxel(x, &self.turn(reference, &r), max_shift);
+            if score > best.score {
+                best = Pose { r, t, score };
+            }
+        }
+        best
+    }
 }
 
+/// Solves a 3×3 symmetric positive-definite system `a * x = b` via Cholesky.
+/// Returns `None` if `a` is not strictly positive definite.
+fn solve_spd3(a: &[[f64; 3]; 3], b: &[f64; 3]) -> Option<[f64; 3]> {
+    let l00 = a[0][0];
+    if l00 <= 1e-12 {
+        return None;
+    }
+    let l00 = l00.sqrt();
+    let l10 = a[1][0] / l00;
+    let l20 = a[2][0] / l00;
+    let d11 = a[1][1] - l10 * l10;
+    if d11 <= 1e-12 {
+        return None;
+    }
+    let l11 = d11.sqrt();
+    let l21 = (a[2][1] - l20 * l10) / l11;
+    let d22 = a[2][2] - l20 * l20 - l21 * l21;
+    if d22 <= 1e-12 {
+        return None;
+    }
+    let l22 = d22.sqrt();
+    // Forward substitution L y = b
+    let y0 = b[0] / l00;
+    let y1 = (b[1] - l10 * y0) / l11;
+    let y2 = (b[2] - l20 * y0 - l21 * y1) / l22;
+    // Back substitution L^T x = y
+    let x2 = y2 / l22;
+    let x1 = (y1 - l21 * x2) / l11;
+    let x0 = (y0 - l10 * x1 - l20 * x2) / l00;
+    if x0.is_finite() && x1.is_finite() && x2.is_finite() {
+        Some([x0, x1, x2])
+    } else {
+        None
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,5 +727,65 @@ mod tests {
             assert!((p3[k] - p6[k]).abs() < 1e-6, "shift[{k}] differed: {} vs {}", p3[k], p6[k]);
             assert!((p3[k] - shift[k]).abs() < 0.15, "shift[{k}] off: {} vs {}", p3[k], shift[k]);
         }
+    }
+
+    /// `score_subvoxel` recovers a known half-voxel translation (evaluated analytically
+    /// on a smooth Gaussian sum, free of trilinear interpolation bias) to < 0.02 px
+    /// and scores the true orientation strictly higher than a rotated decoy even
+    /// when the true shift sits right between integer voxels.
+    #[test]
+    fn score_subvoxel_recovers_known_fractional_shift_and_unbiased_rotation() {
+        use crate::spa::geom::{axis_angle, distance, local};
+        let n = 32usize;
+        let c = (n / 2) as f64;
+        // Asymmetric sum of off-center Gaussians evaluated analytically at shifted/rotated coordinates.
+        let eval = |p: [f64; 3]| -> f32 {
+            let g = |q: [f64; 3], s2: f64| {
+                let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2);
+                (-d2 / s2).exp()
+            };
+            (g([3.2, -1.8, 1.1], 4.0) + 0.85 * g([-2.7, 2.4, -1.5], 3.5) + 0.65 * g([0.9, 3.1, -2.6], 3.0) + 0.55 * g([-1.9, -2.5, 2.8], 3.2)) as f32
+        };
+        let shift = [0.53, -0.47, 0.51];
+        let rot_true = axis_angle([0.62, 0.56, -0.52], 3.2);
+        let rt = transpose(&rot_true);
+        let mut ref_vol = vec![0f32; n * n * n];
+        let mut obs_vol = vec![0f32; n * n * n];
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let p = [x as f64 - c, y as f64 - c, z as f64 - c];
+                    let idx = (z * n + y) * n + x;
+                    ref_vol[idx] = eval(p);
+                    // obs(v) = ref(R^T (v - shift)) => CC(R, shift) maximized at (rot_true, shift)
+                    let d = [p[0] - shift[0], p[1] - shift[1], p[2] - shift[2]];
+                    let q = [
+                        rt[0][0] * d[0] + rt[0][1] * d[1] + rt[0][2] * d[2],
+                        rt[1][0] * d[0] + rt[1][1] * d[1] + rt[1][2] * d[2],
+                        rt[2][0] * d[0] + rt[2][1] * d[1] + rt[2][2] * d[2],
+                    ];
+                    obs_vol[idx] = eval(q);
+                }
+            }
+        }
+        let w = vec![1.0f32; n * n * n];
+        let eng = Engine::new(n, 10.0, 1.0, 11.0);
+        let x = eng.prepare(&obs_vol, &w);
+        let reference = eng.reference(&ref_vol);
+        let (sc_int, _) = eng.score(&x, &eng.turn(&reference, &rot_true), 2);
+        let (sc_sub, t_sub) = eng.score_subvoxel(&x, &eng.turn(&reference, &rot_true), 2);
+        assert!(sc_sub > sc_int + 0.05, "expected sub-voxel score ({sc_sub:.4}) to greatly exceed integer-voxel score ({sc_int:.4}) at half-voxel shift");
+        assert!(sc_sub > 0.998, "sub-voxel score at true pose too low: {sc_sub:.5}");
+        for a in 0..3 {
+            assert!((t_sub[a] - shift[a]).abs() < 0.02, "shift[{a}]: got {:.4}, want {:.4}", t_sub[a], shift[a]);
+        }
+        let mut pose = Pose { r: super::super::IDENTITY, t: [0.0; 3], score: f32::MIN };
+        for step in [3.75, 1.875, 0.9375, 0.47, 0.23, 0.115] {
+            pose = eng.local_subvoxel(&x, &reference, &pose, &local(2.0 * step, 2), 2);
+        }
+        let ang_err = distance(&pose.r, &rot_true);
+        let shift_err = (0..3).map(|a| (pose.t[a] - shift[a]).powi(2)).sum::<f64>().sqrt();
+        assert!(ang_err < 0.25, "local_subvoxel rotation error too large: {ang_err:.3}°");
+        assert!(shift_err < 0.05, "local_subvoxel shift error too large: {shift_err:.4} px");
     }
 }
