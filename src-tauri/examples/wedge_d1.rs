@@ -350,6 +350,7 @@ fn main() -> Result<()> {
         ssdu_v2: env("TMV_D1_SSDU_V2", 0) != 0,
         ssdu_ctx: env("TMV_D1_SSDU_CTX", 0) != 0,
         pyramid_v2: env("TMV_D1_PYRAMID_V2", 0) != 0,
+        self_wiener: env("TMV_D1_SELF_WIENER", 0) != 0,
         ..Default::default()
     };
     let save_halves = env("TMV_D1_SAVE_HALVES", 0) != 0;

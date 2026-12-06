@@ -249,6 +249,8 @@ pub struct Config {
     pub ssdu_ctx: bool,
     /// Upgraded Direction B pyramid (provenance-separated `phys_keep`, smooth Gaussian `fill_wedge_low`, adaptive `C_ref` `f_cut`, 100% coarse budget).
     pub pyramid_v2: bool,
+    /// Zero-parameter self-supervised cross-half Wiener filter (`H(r) = FSC_out(r)^2 * nyq(r)`) applied identically to both predicted halves.
+    pub self_wiener: bool,
 }
 
 impl Default for Config {
@@ -303,6 +305,7 @@ impl Default for Config {
             ssdu_v2: false,
             ssdu_ctx: false,
             pyramid_v2: false,
+            self_wiener: false,
         }
     }
 }
@@ -1352,7 +1355,16 @@ pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f
         let inv = 1.0 / flips.len() as f32;
         Ok(acc.into_par_iter().map(|x| (x * inv) * std + mean).collect())
     };
-    let halves = [apply(&a)?, apply(&b)?];
+    let mut halves = [apply(&a)?, apply(&b)?];
+    if cfg.self_wiener {
+        let fsc = wedge::measure_cross_half_fsc(&halves[0], &halves[1], dims);
+        if !fsc.is_empty() {
+            halves = [
+                wedge::apply_self_wiener_vec(&halves[0], dims, &fsc),
+                wedge::apply_self_wiener_vec(&halves[1], dims, &fsc),
+            ];
+        }
+    }
     let mean = halves[0].par_iter().zip(&halves[1]).map(|(x, y)| 0.5 * (x + y)).collect();
     Ok(Output { fit, halves, mean })
 }

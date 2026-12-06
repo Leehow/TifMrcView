@@ -2445,6 +2445,11 @@ pub struct TrainConfig {
     /// full-resolution tomograms (`min(w, h, d) >= 256` and `voxels >= 128M`).
     #[serde(default)]
     pub pyramid: bool,
+    /// Zero-parameter self-supervised cross-half Wiener denoising (`H(r) = FSC_out(r)^2 * nyq(r)`)
+    /// measured from the two independent predicted halves (`pred_even`, `pred_odd`) to eliminate
+    /// irreproducible high-frequency shot-noise speckles without altering true signal phase.
+    #[serde(default)]
+    pub self_wiener: bool,
     /// Internal: radius (cycles/voxel) already filled in the missing wedge by a coarse pyramid stage;
     /// kept separate from `phys_keep` so `RadialSpectrum` and `SSDU-tilt v2` only trust physical tilts.
     #[serde(skip)]
@@ -2505,6 +2510,7 @@ impl Default for TrainConfig {
             ssdu_p: 0.0,
             stratified: false,
             pyramid: false,
+            self_wiener: false,
             known_low: 0.0,
             coarse_wiener_skip: false,
             legacy_step: false,
@@ -4239,7 +4245,9 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
     // first pass alone matched full ICECREAM.
     // The two results are summed into one volume as they come; each half's
     // standardised copy is let go once it has been through the network.
+    let use_sw = cfg.self_wiener && std::env::var("TMV_WEDGE_SELF_WIENER").map(|v| v != "0").unwrap_or(true);
     let mut out: Option<crate::bigbuf::Buf> = None;
+    let mut sw_fsc: Option<Vec<f32>> = None;
     for (h, vol) in [a, b].into_iter().enumerate() {
         let r = apply_buf_tta(devs, net, &vol, [0; 3], dims, cfg.tta, tilts, &mut |done, total| {
             if CANCEL.load(Ordering::SeqCst) {
@@ -4252,18 +4260,346 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
         match out.as_mut() {
             None => out = Some(r),
             Some(o) => {
+                if use_sw {
+                    sw_fsc = Some(measure_cross_half_fsc(o, &r, dims));
+                }
                 o.par_iter_mut().zip(&r[..]).for_each(|(x, y)| *x = 0.5 * (*x + y) * std + mean);
                 o.trim();
             }
         }
     }
-    let out = out.expect("two halves");
+    let mut out = out.expect("two halves");
+    if let Some(fsc) = &sw_fsc {
+        if !fsc.is_empty() {
+            let filtered = apply_self_wiener_buf(&out, dims, fsc);
+            drop(out);
+            out = filtered;
+        }
+    }
     Ok((if restore { restore_low(out, even, odd, dims, tilts, LOW_HALF) } else { out }, fit))
 }
 
 /// Half power (cycles/voxel) of the measured low frequencies taken from the
 /// data after the halves network ([`restore_low`]).
 pub const LOW_HALF: f32 = 0.04;
+
+const SELF_WIENER_BINS: usize = 40;
+const SELF_WIENER_RMAX: f32 = 0.52;
+
+/// Measures the isotropic radial cross-half Fourier shell correlation `FSC_out(r)` between
+/// two strictly independent predicted half-volumes (`a`, `b`) using up to 32 evenly-spaced
+/// interior cubes (`64³`, or smaller power of two if the volume is smaller).
+///
+/// Uses `< 4 MB` working memory regardless of total volume size (safe for `1.7 GB bin1`).
+pub fn measure_cross_half_fsc(a: &[f32], b: &[f32], dims: [usize; 3]) -> Vec<f32> {
+    let [w, h, d] = dims;
+    let min_d = w.min(h).min(d);
+    let n = if min_d >= 64 {
+        64
+    } else if min_d >= 32 {
+        32
+    } else if min_d >= 16 {
+        16
+    } else {
+        return vec![];
+    };
+    let grid = |len: usize, max_g: usize| -> Vec<usize> {
+        if len <= n {
+            return vec![0];
+        }
+        let span = len - n;
+        let k = ((span / n) + 1).clamp(1, max_g);
+        if k == 1 {
+            vec![span / 2]
+        } else {
+            (0..k).map(|i| (i * span) / (k - 1)).collect()
+        }
+    };
+    let xs = grid(w, 4);
+    let ys = grid(h, 4);
+    let zs = grid(d, 2);
+    let mut origins = Vec::with_capacity(xs.len() * ys.len() * zs.len());
+    for &z0 in &zs {
+        for &y0 in &ys {
+            for &x0 in &xs {
+                origins.push([x0, y0, z0]);
+            }
+        }
+    }
+    let hann: Vec<f32> = (0..n).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n - 1).max(1) as f32).cos()).collect();
+    let fft = Fft::new(n);
+    let freq = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
+    let n3 = n * n * n;
+    let mut bin_of = vec![0usize; n3];
+    for z in 0..n {
+        let fz = freq(z);
+        for y in 0..n {
+            let fy = freq(y);
+            for x in 0..n {
+                let fx = freq(x);
+                let r = (fx * fx + fy * fy + fz * fz).sqrt();
+                let b_idx = ((r / SELF_WIENER_RMAX) * SELF_WIENER_BINS as f32).floor() as usize;
+                bin_of[(z * n + y) * n + x] = b_idx.min(SELF_WIENER_BINS);
+            }
+        }
+    }
+    let mut cross = vec![0.0f64; SELF_WIENER_BINS];
+    let mut pa = vec![0.0f64; SELF_WIENER_BINS];
+    let mut pb = vec![0.0f64; SELF_WIENER_BINS];
+    let mut ra = vec![0.0f32; n3];
+    let mut ia = vec![0.0f32; n3];
+    let mut rb = vec![0.0f32; n3];
+    let mut ib = vec![0.0f32; n3];
+    for &[x0, y0, z0] in &origins {
+        let (mut ma, mut mb) = (0.0f64, 0.0f64);
+        for z in 0..n {
+            for y in 0..n {
+                let base = ((z0 + z) * h + (y0 + y)) * w + x0;
+                for x in 0..n {
+                    let va = a[base + x];
+                    let vb = b[base + x];
+                    ma += if va.is_finite() { va as f64 } else { 0.0 };
+                    mb += if vb.is_finite() { vb as f64 } else { 0.0 };
+                }
+            }
+        }
+        let (ma, mb) = ((ma / n3 as f64) as f32, (mb / n3 as f64) as f32);
+        for z in 0..n {
+            let wz = hann[z];
+            for y in 0..n {
+                let wyz = wz * hann[y];
+                let base = ((z0 + z) * h + (y0 + y)) * w + x0;
+                let dst = (z * n + y) * n;
+                for x in 0..n {
+                    let wt = wyz * hann[x];
+                    let va = a[base + x];
+                    let vb = b[base + x];
+                    ra[dst + x] = (if va.is_finite() { va - ma } else { 0.0 }) * wt;
+                    rb[dst + x] = (if vb.is_finite() { vb - mb } else { 0.0 }) * wt;
+                    ia[dst + x] = 0.0;
+                    ib[dst + x] = 0.0;
+                }
+            }
+        }
+        fft3(&fft, n, &mut ra, &mut ia, false);
+        fft3(&fft, n, &mut rb, &mut ib, false);
+        for i in 0..n3 {
+            let bi = bin_of[i];
+            if bi < SELF_WIENER_BINS {
+                let (ar, ai, br, bi_im) = (ra[i] as f64, ia[i] as f64, rb[i] as f64, ib[i] as f64);
+                cross[bi] += ar * br + ai * bi_im;
+                pa[bi] += ar * ar + ai * ai;
+                pb[bi] += br * br + bi_im * bi_im;
+            }
+        }
+    }
+    let mut fsc = vec![0.0f32; SELF_WIENER_BINS];
+    for i in 0..SELF_WIENER_BINS {
+        let den = (pa[i] * pb[i]).sqrt();
+        fsc[i] = if den > 1e-24 { (cross[i] / den).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    }
+    fsc[0] = 1.0;
+    // Light 3-bin smooth keeping DC pinned to 1.0
+    let mut sm = fsc.clone();
+    for i in 1..SELF_WIENER_BINS {
+        let l = fsc[i - 1];
+        let c = fsc[i];
+        let r = fsc[(i + 1).min(SELF_WIENER_BINS - 1)];
+        sm[i] = (0.25 * l + 0.5 * c + 0.25 * r).clamp(0.0, 1.0);
+    }
+    sm[0] = 1.0;
+    let at = |r: f32| -> f32 { interp_radial(&sm, r) };
+    eprintln!(
+        "self_wiener: n={n} cubes={} fsc_out[0.05/0.10/0.20/0.30/0.40]=[{:.3}, {:.3}, {:.3}, {:.3}, {:.3}]",
+        origins.len(),
+        at(0.05),
+        at(0.10),
+        at(0.20),
+        at(0.30),
+        at(0.40)
+    );
+    sm
+}
+
+fn interp_radial(curve: &[f32], r: f32) -> f32 {
+    if curve.is_empty() {
+        return 1.0;
+    }
+    let nb = curve.len();
+    let dr = SELF_WIENER_RMAX / nb as f32;
+    let pos = (r / dr) - 0.5;
+    if pos <= 0.0 {
+        return curve[0];
+    }
+    let i0 = (pos.floor() as usize).min(nb - 1);
+    let i1 = (i0 + 1).min(nb - 1);
+    let t = (pos - i0 as f32).clamp(0.0, 1.0);
+    curve[i0] * (1.0 - t) + curve[i1] * t
+}
+
+fn self_wiener_transfer(fsc_curve: &[f32], r: f32) -> f32 {
+    if r == 0.0 {
+        return 1.0;
+    }
+    let f = interp_radial(fsc_curve, r).clamp(0.0, 1.0);
+    let t = ((0.50 - r) / 0.05).clamp(0.0, 1.0);
+    let nyq = t * t * (3.0 - 2.0 * t);
+    f * f * nyq
+}
+
+fn mirror_idx(i: usize, dim: usize) -> usize {
+    if dim <= 1 {
+        return 0;
+    }
+    if i < dim {
+        return i;
+    }
+    let period = 2 * dim - 2;
+    let m = i % period;
+    if m < dim { m } else { period - m }
+}
+
+fn axis_tiles_and_weights(dim: usize, tile: usize, min_ov: usize) -> (Vec<usize>, Vec<Vec<f32>>, Vec<f32>) {
+    if dim <= tile {
+        return (vec![0], vec![vec![1.0; dim]], vec![1.0; dim]);
+    }
+    let step = (tile - min_ov).max(1);
+    let n_tiles = ((dim - min_ov + step - 1) / step).max(2);
+    let starts: Vec<usize> = (0..n_tiles).map(|k| (k * (dim - tile) + (n_tiles - 1) / 2) / (n_tiles - 1)).collect();
+    let mut ws = Vec::with_capacity(n_tiles);
+    let mut norm = vec![0.0f32; dim];
+    for (k, &s) in starts.iter().enumerate() {
+        let mut w = vec![1.0f32; tile];
+        if k > 0 {
+            for t in 0..min_ov.min(tile) {
+                w[t] = 0.5 - 0.5 * (std::f32::consts::PI * (t as f32 + 0.5) / min_ov as f32).cos();
+            }
+        }
+        if k + 1 < n_tiles {
+            for t in 0..min_ov.min(tile) {
+                let idx = tile - 1 - t;
+                let v = 0.5 - 0.5 * (std::f32::consts::PI * (t as f32 + 0.5) / min_ov as f32).cos();
+                w[idx] = w[idx].min(v);
+            }
+        }
+        for t in 0..tile {
+            if s + t < dim {
+                norm[s + t] += w[t];
+            }
+        }
+        ws.push(w);
+    }
+    for v in &mut norm {
+        if *v <= 1e-12 {
+            *v = 1.0;
+        }
+    }
+    (starts, ws, norm)
+}
+
+fn apply_self_wiener_into(src: &[f32], dst: &mut [f32], dims: [usize; 3], fsc_curve: &[f32]) {
+    let [w, h, d] = dims;
+    if fsc_curve.is_empty() || w.min(h).min(d) < 16 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let max_d = w.max(h).max(d);
+    let tile = if max_d >= 96 {
+        128
+    } else if max_d >= 48 {
+        64
+    } else {
+        32
+    };
+    let min_ov = tile / 4;
+    let (xs, wxs, nx) = axis_tiles_and_weights(w, tile, min_ov);
+    let (ys, wys, ny) = axis_tiles_and_weights(h, tile, min_ov);
+    let (zs, wzs, nz) = axis_tiles_and_weights(d, tile, min_ov);
+
+    let fft = Fft::new(tile);
+    let t3 = tile * tile * tile;
+    let freq = |i: usize| (if i <= tile / 2 { i as f32 } else { i as f32 - tile as f32 }) / tile as f32;
+    let mut h_filt = vec![0.0f32; t3];
+    for kz in 0..tile {
+        let fz = freq(kz);
+        for ky in 0..tile {
+            let fy = freq(ky);
+            for kx in 0..tile {
+                let fx = freq(kx);
+                let r = (fx * fx + fy * fy + fz * fz).sqrt();
+                h_filt[(kz * tile + ky) * tile + kx] = self_wiener_transfer(fsc_curve, r);
+            }
+        }
+    }
+
+    let mut re = vec![0.0f32; t3];
+    let mut im = vec![0.0f32; t3];
+    for (iz, &z0) in zs.iter().enumerate() {
+        let z_len = (d - z0).min(tile);
+        for (iy, &y0) in ys.iter().enumerate() {
+            let y_len = (h - y0).min(tile);
+            for (ix, &x0) in xs.iter().enumerate() {
+                let x_len = (w - x0).min(tile);
+                let mut sum = 0.0f64;
+                for tz in 0..tile {
+                    let zz = mirror_idx(z0 + tz, d);
+                    for ty in 0..tile {
+                        let yy = mirror_idx(y0 + ty, h);
+                        let row = (zz * h + yy) * w;
+                        let dst_row = (tz * tile + ty) * tile;
+                        for tx in 0..tile {
+                            let xx = mirror_idx(x0 + tx, w);
+                            let v = src[row + xx];
+                            let vf = if v.is_finite() { v } else { 0.0 };
+                            re[dst_row + tx] = vf;
+                            im[dst_row + tx] = 0.0;
+                            sum += vf as f64;
+                        }
+                    }
+                }
+                let mu = (sum / t3 as f64) as f32;
+                re.par_iter_mut().for_each(|v| *v -= mu);
+                fft3(&fft, tile, &mut re, &mut im, false);
+                re.par_iter_mut().zip(im.par_iter_mut()).zip(&h_filt).for_each(|((r, i), &hf)| {
+                    *r *= hf;
+                    *i *= hf;
+                });
+                fft3(&fft, tile, &mut re, &mut im, true);
+                for tz in 0..z_len {
+                    let z = z0 + tz;
+                    let wz = wzs[iz][tz] / nz[z];
+                    for ty in 0..y_len {
+                        let y = y0 + ty;
+                        let wyz = wz * (wys[iy][ty] / ny[y]);
+                        let out_row = (z * h + y) * w + x0;
+                        let src_row = (tz * tile + ty) * tile;
+                        for tx in 0..x_len {
+                            let x = x0 + tx;
+                            let wt = wyz * (wxs[ix][tx] / nx[x]);
+                            dst[out_row + tx] += (re[src_row + tx] + mu) * wt;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Applies the zero-parameter self-supervised cross-half Wiener filter (`H(r) = FSC_out(r)^2 * nyq(r)`)
+/// to a `bigbuf::Buf` volume using memory-safe overlapped 3D FFT tiles (`< 32 MB` working RAM).
+pub fn apply_self_wiener_buf(vol: &crate::bigbuf::Buf, dims: [usize; 3], fsc_curve: &[f32]) -> crate::bigbuf::Buf {
+    let mut out = crate::bigbuf::Buf::zeros(vol.len());
+    apply_self_wiener_into(vol, &mut out, dims, fsc_curve);
+    out.trim();
+    out
+}
+
+/// Vector variant of [`apply_self_wiener_buf`] for benchmark / in-memory half-volumes.
+pub fn apply_self_wiener_vec(vol: &[f32], dims: [usize; 3], fsc_curve: &[f32]) -> Vec<f32> {
+    let mut out = vec![0.0f32; vol.len()];
+    apply_self_wiener_into(vol, &mut out, dims, fsc_curve);
+    out
+}
 
 // ---- Trust by place ----
 
@@ -5831,5 +6167,54 @@ mod bench {
         // Verify none of the selected bank cubes overlap the gold-bead outlier spike at [86..92, 28..36, 28..36].
         let hits_bead = bank_o.iter().filter(|o| o[0] + 16 > 86 && o[0] < 92 && o[1] + 16 > 28 && o[1] < 36 && o[2] + 16 > 28 && o[2] < 36).count();
         assert_eq!(hits_bead, 0, "stratified bank should reject gold-bead outlier, got {hits_bead} hits");
+    }
+
+    #[test]
+    fn self_wiener_preserves_signal_and_denoises_uncorrelated_noise() {
+        // Non-power-of-two dimensions exercising multi-tile overlapped FFT partition-of-unity.
+        let dims = [137, 95, 73];
+        let [w, h, d] = dims;
+        let len = w * h * d;
+        // 1. Constant volume + flat curve (all 1.0) must round-trip to machine precision.
+        let ones = vec![3.25f32; len];
+        let flat = vec![1.0f32; SELF_WIENER_BINS];
+        let rt = apply_self_wiener_vec(&ones, dims, &flat);
+        let max_const_err = rt.iter().map(|&v| (v - 3.25).abs()).fold(0.0f32, f32::max);
+        assert!(max_const_err < 1e-4, "constant volume partition-of-unity error {max_const_err}");
+
+        // 2. Coherent low-freq 3D sine signal + independent high-freq noise across two halves.
+        let mut rng = Rng(2026);
+        let mut sig = vec![0.0f32; len];
+        let mut ha = vec![0.0f32; len];
+        let mut hb = vec![0.0f32; len];
+        for z in 0..d {
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (z * h + y) * w + x;
+                    let s = (2.0 * std::f32::consts::PI * 0.08 * x as f32).sin()
+                        * (2.0 * std::f32::consts::PI * 0.07 * y as f32).cos()
+                        + 0.6 * (2.0 * std::f32::consts::PI * 0.06 * z as f32).sin();
+                    sig[i] = s;
+                    ha[i] = s + 0.8 * rng.gauss();
+                    hb[i] = s + 0.8 * rng.gauss();
+                }
+            }
+        }
+        let fsc = measure_cross_half_fsc(&ha, &hb, dims);
+        assert_eq!(fsc.len(), SELF_WIENER_BINS);
+        assert!(interp_radial(&fsc, 0.08) > 0.7, "expected high FSC at signal freq, got {}", interp_radial(&fsc, 0.08));
+        assert!(interp_radial(&fsc, 0.40) < 0.15, "expected near-zero FSC at noise freq, got {}", interp_radial(&fsc, 0.40));
+
+        let avg_raw: Vec<f32> = ha.iter().zip(&hb).map(|(a, b)| 0.5 * (a + b)).collect();
+        let avg_sw = apply_self_wiener_vec(&avg_raw, dims, &fsc);
+        let mse = |v: &[f32]| -> f64 {
+            v.iter().zip(&sig).map(|(&x, &s)| ((x - s) as f64).powi(2)).sum::<f64>() / len as f64
+        };
+        let mse_raw = mse(&avg_raw);
+        let mse_sw = mse(&avg_sw);
+        assert!(
+            mse_sw < mse_raw * 0.25,
+            "Self-Wiener should crush uncorrelated noise MSE by >4x: raw={mse_raw:.4} sw={mse_sw:.4}"
+        );
     }
 }

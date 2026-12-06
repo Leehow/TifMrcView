@@ -619,6 +619,7 @@ pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
         ssdu_p: 0.25,
         stratified: true,
         pyramid: true,
+        self_wiener: true,
         ..Default::default()
     };
     match card_mb {
