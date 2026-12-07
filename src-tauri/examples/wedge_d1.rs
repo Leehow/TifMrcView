@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! D1 bench: which target should a wedge-filling network be trained
 //! against? Runs `wedge_d1` in each mode and seed on the same data and
 //! scores every result alike (see `src/wedge_d1.rs` for the losses).
@@ -446,6 +447,7 @@ fn main() -> Result<()> {
             let pyramid: f32 = env("TMV_D1_PYRAMID", 0.0);
             let pyramid_depth: usize = env("TMV_D1_PYRAMID_DEPTH", 2);
             let coarse_steps: usize = env("TMV_D1_COARSE_STEPS", cfg.steps);
+            let t_run = Instant::now();
             let r = if let Some(([ie, io], idims, _)) = &infer_target {
                 wedge_d1::run_with_target(&dev, &d.halves[0], &d.halves[1], d.dims, ie, io, *idims, &d.tilts, &cfg, report)?
             } else if pyramid > 0.0 {
@@ -459,12 +461,17 @@ fn main() -> Result<()> {
             } else {
                 wedge_d1::run(&dev, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &cfg, report)?
             };
+            let run_wall_s = t_run.elapsed().as_secs_f64();
             let (mut m, score) = if infer_target.is_none() {
                 measures(&d, [&r.halves[0], &r.halves[1]], input_score.as_ref())?
             } else {
                 (vec![], None)
             };
-            m.extend([("train_s".to_string(), r.fit.seconds), ("step_s".to_string(), r.fit.step_s), ("loss".to_string(), r.fit.loss as f64)]);
+            m.extend([("train_s".to_string(), r.fit.seconds), ("step_s".to_string(), r.fit.step_s), ("wall_s".to_string(), run_wall_s), ("loss".to_string(), r.fit.loss as f64)]);
+            if !r.pyramid_stages.is_empty() {
+                let total_tr: f64 = r.pyramid_stages.iter().map(|s| s.train_s).sum();
+                m.push(("pyramid_train_s".to_string(), total_tr));
+            }
             if !r.fit.wedge_share.is_empty() {
                 m.push(("wedge_share".to_string(), r.fit.wedge_share.iter().map(|s| s.1 as f64).sum::<f64>() / r.fit.wedge_share.len() as f64));
             }
@@ -483,12 +490,24 @@ fn main() -> Result<()> {
             if score.is_some() {
                 println!("  left-out views (tilt, FRC): {:.3?}", per_view(&score));
             }
+            let stages_json: Vec<serde_json::Value> = r
+                .pyramid_stages
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "depth": s.depth, "dims": s.dims, "cube": s.cube, "steps": s.steps,
+                        "train_s": s.train_s, "step_s": s.step_s, "f_cut_in": s.f_cut_in,
+                        "f_cut_out": s.f_cut_out, "resolved_skip": format!("{:?}", s.resolved_skip),
+                    })
+                })
+                .collect();
             record(serde_json::json!({
                 "data": d.name, "mode": mode.name(), "seed": seed, "backend": backend, "refill": cfg.refill, "steps": cfg.steps, "cube": cfg.cube,
                 "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "lr": cfg.lr, "omega": cfg.omega, "signal": cfg.signal, "ramp": cfg.ramp, "full": cfg.full, "free": cfg.free, "precut": cfg.precut,
                 "mask": cfg.mask.name(), "taper": cfg.taper, "stdMatch": cfg.std_match, "applyMask": cfg.apply_mask, "freshNoise": cfg.fresh_noise,
                 "norm": cfg.norm.name(), "nConv": cfg.n_conv, "slope": cfg.slope, "weightDecay": cfg.weight_decay, "lrMinRatio": cfg.lr_min_ratio, "specimenMask": cfg.specimen_mask.name(),
                 "maxCh": cfg.max_ch, "unroll": cfg.unroll, "dcLambda": cfg.dc_lambda, "refillScale": cfg.refill_scale, "angWeight": cfg.ang_weight, "ssduP": cfg.ssdu_p, "wedgeShare": r.fit.wedge_share,
+                "resolvedSkip": format!("{:?}", r.fit.resolved_skip), "pyramidDepth": pyramid_depth, "pyramidStages": stages_json,
                 "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights, "heldPerView": per_view(&score),
             }))?;
             if let (Some(dir), Some(sm)) = (&out_dir, &r.fit.specimen_mask) {

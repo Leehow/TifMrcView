@@ -316,6 +316,20 @@ impl Default for Config {
     }
 }
 
+/// Per-level timing and handoff provenance for [`run_pyramid_levels`].
+#[derive(Clone, Debug)]
+pub struct PyramidStage {
+    pub depth: usize,
+    pub dims: [usize; 3],
+    pub cube: usize,
+    pub steps: usize,
+    pub train_s: f64,
+    pub step_s: f64,
+    pub f_cut_in: f32,
+    pub f_cut_out: f32,
+    pub resolved_skip: SkipKind,
+}
+
 pub struct Fit {
     pub net: Net,
     /// Running training loss at the end (each mode in its own units).
@@ -336,6 +350,8 @@ pub struct Fit {
     pub specimen_mask: Option<Vec<f32>>,
     /// Physics data-consistency anchor mask `lambda * keep * FSC(r)` used when `unroll >= 2`.
     pub dc_mask: Option<Vec<f32>>,
+    /// Resolved skip mode after `SkipKind::Auto` gating.
+    pub resolved_skip: SkipKind,
 }
 
 /// Most bytes in one projector matrix (GPU APIs limit one buffer's size).
@@ -480,6 +496,12 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
     }
     let n3 = n * n * n;
     let keep = build_keep_mask(n, g, tilts, cfg.mask, cfg.known_low);
+    // Separate true physical measured support from coarse-level `known_low` prior conditioning.
+    let phys_keep = if cfg.pyramid_v2 && cfg.known_low > 0.0 {
+        build_keep_mask(n, g, tilts, cfg.mask, 0.0)
+    } else {
+        keep.clone()
+    };
     let mut rots = if cfg.oct { wedge::octahedral_symmetries(g) } else { wedge::rotations(g) };
     let drop_zkept: u8 = std::env::var("TMV_D1_DROP_ZKEPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     if drop_zkept >= 1 {
@@ -490,7 +512,11 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         eprintln!("drop_zkept={drop_zkept}: retained {} rotations", rots.len());
     }
     let nr = rots.len();
-    let free = if cfg.mode == Mode::Tomogram && cfg.free > 0.0 { wedge::free_turns(n, &keep, wedge::free_turn_count(n, 512 << 20), cfg.seed, dev) } else { vec![] };
+    let free = if cfg.mode == Mode::Tomogram && cfg.free > 0.0 {
+        wedge::free_turns(n, &phys_keep, wedge::free_turn_count(n, 512 << 20), cfg.seed, dev)
+    } else {
+        vec![]
+    };
     let spec_mask: Option<Vol> = match cfg.specimen_mask {
         SpecimenMaskMode::Off => None,
         mode => {
@@ -640,12 +666,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         mask_cubes_host = mch;
     }
 
-    // Self-supervised 1D/3D radial+angular spectrum from `(a, b)` for spectral weighting, colored refill noise, SkipKind::Auto/Wiener, and/or physics DC unrolling.
-    let phys_keep = if cfg.pyramid_v2 && cfg.known_low > 0.0 {
-        build_keep_mask(n, g, tilts, cfg.mask, 0.0)
-    } else {
-        keep.clone()
-    };
+    // Self-supervised 1D/3D radial+angular spectrum from `(a, b)` using true `phys_keep`.
     let rad_spec: Option<wedge::RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener || cfg.unroll >= 2 || cfg.ang_weight {
         let rs = wedge::RadialSpectrum::measure(dev, a, b, &spec_origins, n, &phys_keep, &taper, &c, &s);
         let (_, w_shell) = rs.spectral_weight_cube(cfg.freq_weight);
@@ -769,7 +790,9 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
             let mut weights_host: Vec<Vec<f32>> = rots
                 .iter()
                 .map(|r| {
-                    let target = wedge::turn_mask(&keep, n, r);
+                    // Under pyramid_v2, supervise strictly on rotated true physical tilts (`phys_keep`)
+                    // while retaining `known_low` in input/refill conditioning (`keep`).
+                    let target = wedge::turn_mask(&phys_keep, n, r);
                     let rw = if cfg.ang_weight { wedge::turn_mask(&rad_w, n, r) } else { rad_w.clone() };
                     build_rot_weight(target, &rw)
                 })
@@ -814,6 +837,14 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
     let mut ssdu_ctx_2d: Vec<Tensor<4>> = vec![];
     let ctx_dft: Option<(Tensor<2>, Tensor<2>)> = if cfg.mode == Mode::Tomogram && cfg.ssdu_p > 0.0 && cfg.ssdu_ctx && cfg.cont_crop && !cfg.std_match && n <= 64 {
         Some(wedge::dft(2 * n, dev))
+    } else {
+        None
+    };
+    // Exact 3D low-frequency ball at 2n resolution (avoids 2D cylinder leakage along ky when known_low > 0).
+    let ctx_low_ball_3d: Option<Tensor<4>> = if ctx_dft.is_some() && cfg.known_low > 0.0 {
+        let n2 = 2 * n;
+        let ball = build_low_ball_3d(n2, cfg.known_low);
+        Some(Tensor::<4>::from_data(TensorData::new(ball, [1, n2, n2, n2]), dev))
     } else {
         None
     };
@@ -908,16 +939,19 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
                 let sw_t = Tensor::<4>::from_data(TensorData::new(w_ssdu, [1, n, n, n]), dev).autodiff();
                 built.push((sk_t, sw_t));
                 if ctx_dft.is_some() {
-                    // Compact 2D (kz, kx) mask at 2n resolution (broadcast along ky -> only 64 KB per mask!).
+                    // Compact 2D (kz, kx) physical-angular mask at 2n resolution; combined on device
+                    // with the exact 3D low-frequency ball `ctx_low_ball_3d` (zero ky cylinder leak!).
+                    let phys_2n = (cfg.mask == MaskKind::Tilts).then(|| wedge::tilt_mask(n2, g, tilts));
                     let mut m2d = vec![0.0f32; n2 * n2];
                     for z in 0..n2 {
                         let fz = sf(z, n2);
                         for x in 0..n2 {
                             let fx = sf(x, n2);
-                            let in_phys = angle_kept(Spec::Edge(lo_t, hi_t), fx, fz);
-                            let r2 = (fx * fx + fz * fz).sqrt();
-                            let keep2 = (cfg.known_low > 0.0 && r2 < cfg.known_low) || (in_phys && angle_kept(spec, fx, fz));
-                            m2d[z * n2 + x] = if keep2 { 1.0 } else { 0.0 };
+                            let in_phys = match &phys_2n {
+                                Some(tm) => tm[(z * n2) * n2 + x] > 0.5,
+                                None => angle_kept(Spec::Edge(lo_t, hi_t), fx, fz),
+                            };
+                            m2d[z * n2 + x] = if in_phys && angle_kept(spec, fx, fz) { 1.0 } else { 0.0 };
                         }
                     }
                     ssdu_ctx_2d.push(Tensor::<4>::from_data(TensorData::new(m2d, [1, n2, 1, n2]), dev));
@@ -978,7 +1012,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         other => other,
     };
     let dc_mask_vec: Option<Vec<f32>> = if cfg.unroll >= 2 {
-        let mask = rad_spec.as_ref().unwrap().dc_anchor_mask(&keep, cfg.dc_lambda);
+        let mask = rad_spec.as_ref().unwrap().dc_anchor_mask(&phys_keep, cfg.dc_lambda);
         eprintln!("unroll: steps={} dc_lambda={:.2} mean_anchor={:.4}", cfg.unroll, cfg.dc_lambda, mask.iter().sum::<f32>() / n3 as f32);
         Some(mask)
     } else {
@@ -1099,7 +1133,11 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
                     .flat_map(|h| picks_orig.iter().flat_map(move |&o| vols[h].cube([o[0] as isize - half, o[1] as isize - half, o[2] as isize - half], [n2; 3])))
                     .collect();
                 let x2 = Tensor::<4>::from_data(TensorData::new(flat2, [mm, n2, n2, n2]), dev);
-                let cut2 = wedge::spectral_cut(x2, c2, s2, &m2d.clone().repeat_dim(2, n2));
+                let mut m3d = m2d.clone().repeat_dim(2, n2);
+                if let Some(ball) = &ctx_low_ball_3d {
+                    m3d = (m3d + ball.clone()).clamp_max(1.0);
+                }
+                let cut2 = wedge::spectral_cut(x2, c2, s2, &m3d);
                 cut2.narrow(1, n / 2, n).narrow(2, n / 2, n).narrow(3, n / 2, n).reshape([mm, 1, n, n, n])
             } else {
                 let (ref sub_keep_t, _) = ssdu_masks[si];
@@ -1328,6 +1366,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         wedge_share,
         specimen_mask: spec_mask.map(|v| v.v[..].to_vec()),
         dc_mask: dc_mask_vec,
+        resolved_skip,
     })
 }
 
@@ -1338,6 +1377,8 @@ pub struct Output {
     pub halves: [Vec<f32>; 2],
     /// Their mean: the filled volume.
     pub mean: Vec<f32>,
+    /// Per-level pyramid timing & handoff records (empty for single-scale runs).
+    pub pyramid_stages: Vec<PyramidStage>,
 }
 
 /// Trains on `(even, odd)` at `dims`, then applies the trained network to
@@ -1372,7 +1413,7 @@ pub fn run_with_target(
         v: v.par_iter().map(|&x| if x.is_finite() { (x - mu) / sd } else { 0.0 }).collect(),
     };
     let (mut a, mut b) = (norm_vol(even, dims, mean, std), norm_vol(odd, dims, mean, std));
-    if cfg.precut {
+    if cfg.precut && cfg.known_low <= 0.0 {
         wedge::cut_wedge(&mut a.v, dims, tilts);
         wedge::cut_wedge(&mut b.v, dims, tilts);
     }
@@ -1382,7 +1423,7 @@ pub fn run_with_target(
     let ((tm0, ts0), (tm1, ts1)) = (wedge::stats(target_even), wedge::stats(target_odd));
     let (tmean, tstd) = (0.5 * (tm0 + tm1), 0.5 * (ts0 + ts1));
     let (mut ta, mut tb) = (norm_vol(target_even, target_dims, tmean, tstd), norm_vol(target_odd, target_dims, tmean, tstd));
-    if cfg.precut {
+    if cfg.precut && cfg.known_low <= 0.0 {
         wedge::cut_wedge(&mut ta.v, target_dims, tilts);
         wedge::cut_wedge(&mut tb.v, target_dims, tilts);
     }
@@ -1435,7 +1476,58 @@ pub fn run_with_target(
         }
     }
     let mean = halves[0].par_iter().zip(&halves[1]).map(|(x, y)| 0.5 * (x + y)).collect();
-    Ok(Output { fit, halves, mean })
+    Ok(Output { fit, halves, mean, pyramid_stages: vec![] })
+}
+
+fn build_low_ball_3d(m: usize, known_low: f32) -> Vec<f32> {
+    let sf = |i: usize| (if i <= m / 2 { i as f32 } else { i as f32 - m as f32 }) / m as f32;
+    let r2_lim = known_low * known_low;
+    let mut ball = vec![0.0f32; m * m * m];
+    for z in 0..m {
+        let fz = sf(z);
+        for y in 0..m {
+            let fy = sf(y);
+            let row = (z * m + y) * m;
+            for x in 0..m {
+                let fx = sf(x);
+                if fx * fx + fy * fy + fz * fz < r2_lim {
+                    ball[row + x] = 1.0;
+                }
+            }
+        }
+    }
+    ball
+}
+
+fn pyramid_analysis_fft_size(coarse_cube: usize, small: [usize; 3]) -> usize {
+    let min_dim = small[0].min(small[1]).min(small[2]);
+    let target = coarse_cube.min(min_dim).min(64);
+    let mut p = 1usize;
+    while p * 2 <= target {
+        p *= 2;
+    }
+    p.max(16)
+}
+
+fn select_adaptive_fcut(nc: usize, cross: &[f64], pa: &[f64], pb: &[f64], f_ceil: f32) -> (f32, Vec<(f32, f32)>) {
+    let max_r = cross.len().min(nc / 2 + 1);
+    let mut f_cut = 0.0f32;
+    let mut curve = Vec::new();
+    for r in 2..max_r {
+        let f_fine = (r as f32 / nc as f32) * 0.5;
+        if f_fine > f_ceil + 1e-6 {
+            break;
+        }
+        let den = (pa[r] * pb[r]).sqrt();
+        let fsc = if den > 1e-12 { (cross[r] / den) as f32 } else { 0.0 };
+        curve.push((f_fine, fsc));
+        if fsc >= 0.45 && f_fine >= 0.06 {
+            f_cut = f_fine;
+        } else if f_fine >= 0.08 && fsc < 0.40 {
+            break;
+        }
+    }
+    (f_cut.min(f_ceil), curve)
 }
 
 /// Trains on the even/odd half tomograms (X fastest, then Y, then Z; beam
@@ -1684,20 +1776,34 @@ pub fn run_pyramid_levels(
     let c_steps = if coarse_steps > 0 { coarse_steps } else { cfg.steps };
     let coarse_cfg = Config { cube: coarse_cube, steps: c_steps, known_low: 0.0, ..cfg.clone() };
     let t_coarse = std::time::Instant::now();
+    let mut stages: Vec<PyramidStage> = Vec::new();
     let coarse = if depth > 2 && small.iter().all(|&k| k / 2 >= coarse_cube) {
         eprintln!("pyramid[depth={depth} dims={dims:?}]: recursing into depth={} dims={small:?}", depth - 1);
         let (_, sub_out) = run_pyramid_levels(dev, &ev_s, &od_s, small, tilts, &coarse_cfg, coarse_cube, known, depth - 1, c_steps, progress)?;
+        stages.extend(sub_out.pyramid_stages.clone());
         sub_out
     } else {
         if depth > 2 {
             eprintln!("pyramid[depth={depth} dims={dims:?}]: small/2 < coarse_cube ({coarse_cube}), terminating recursion at {small:?}");
         }
-        run(dev, &ev_s, &od_s, small, tilts, &coarse_cfg, |a, b, l| progress(a, b, l))?
+        let out = run(dev, &ev_s, &od_s, small, tilts, &coarse_cfg, |a, b, l| progress(a, b, l))?;
+        stages.push(PyramidStage {
+            depth: 1,
+            dims: small,
+            cube: coarse_cube,
+            steps: c_steps,
+            train_s: out.fit.seconds,
+            step_s: out.fit.step_s,
+            f_cut_in: 0.0,
+            f_cut_out: 0.0,
+            resolved_skip: out.fit.resolved_skip,
+        });
+        out
     };
     let coarse_wall_s = t_coarse.elapsed().as_secs_f64();
-    // In Pyramid v2, measure coarse missing-wedge cross-half FSC on specimen-rich cubes to pick an objective C_ref cutoff `f_cut`.
+    // In Pyramid v2, measure coarse missing-wedge cross-half FSC on specimen-rich cubes to pick an objective cutoff `f_cut` (able to abstain at 0.0!).
     let eff_known = if cfg.pyramid_v2 {
-        let nc = coarse_cube.min(64);
+        let nc = pyramid_analysis_fft_size(coarse_cube, small);
         let fft = crate::fft::Fft::new(nc);
         let win1 = crate::fft::hann(nc);
         let nc3 = nc * nc * nc;
@@ -1768,26 +1874,19 @@ pub fn run_pyramid_levels(
                 }
             }
         }
-        let mut f_cut = 0.08f32;
-        for r in 2..max_r {
-            let f_fine = (r as f32 / nc as f32) * 0.5;
-            if f_fine > 0.125 {
-                break;
-            }
-            let den = (pa[r] * pb[r]).sqrt();
-            let fsc = if den > 1e-12 { (cross[r] / den) as f32 } else { 0.0 };
-            if fsc >= 0.45 && f_fine >= 0.08 {
-                f_cut = f_fine;
-            } else if f_fine >= 0.10 && fsc < 0.40 {
-                break;
-            }
-        }
-        let f_cut = f_cut.clamp(0.08, 0.125);
-        eprintln!("pyramid_v2[depth={depth} dims={dims:?}]: coarse_steps={c_steps} coarse_wall={coarse_wall_s:.1}s adaptive f_cut={f_cut:.3} (flat_core={:.3})", 0.85 * f_cut);
+        let (f_cut, curve) = select_adaptive_fcut(nc, &cross, &pa, &pb, 0.125);
+        let curve_s: Vec<String> = curve.iter().map(|(f, c)| format!("{f:.3}:{c:.2}")).collect();
+        eprintln!(
+            "pyramid_v2[depth={depth} dims={dims:?}]: nc={nc} coarse_steps={c_steps} coarse_wall={coarse_wall_s:.1}s adaptive f_cut={f_cut:.3} shells=[{}]",
+            curve_s.join(", ")
+        );
         f_cut
     } else {
         known
     };
+    if let Some(last) = stages.last_mut() {
+        last.f_cut_out = eff_known;
+    }
     // Back to this grid, trilinear.
     let up = |v: &[f32]| -> Vec<f32> {
         let at = |x: usize, y: usize, z: usize| v[(z.min(small[2] - 1) * small[1] + y.min(small[1] - 1)) * small[0] + x.min(small[0] - 1)];
@@ -1809,12 +1908,29 @@ pub fn run_pyramid_levels(
             .collect()
     };
     let prior = [up(&coarse.halves[0]), up(&coarse.halves[1])];
-    let filled: Vec<Vec<f32>> = [(even, &prior[0]), (odd, &prior[1])]
-        .into_iter()
-        .map(|(v, c)| wedge::fill_wedge_low(v.to_vec(), c, dims, tilts, eff_known))
-        .collect();
+    let filled: Vec<Vec<f32>> = if eff_known > 0.0 {
+        [(even, &prior[0]), (odd, &prior[1])]
+            .into_iter()
+            .map(|(v, c)| wedge::fill_wedge_low(v.to_vec(), c, dims, tilts, eff_known))
+            .collect()
+    } else {
+        eprintln!("pyramid_v2[depth={depth} dims={dims:?}]: f_cut=0.000 -> abstaining from coarse injection");
+        vec![even.to_vec(), odd.to_vec()]
+    };
     let fine_cfg = Config { known_low: eff_known, ..cfg.clone() };
-    let fine = run(dev, &filled[0], &filled[1], dims, tilts, &fine_cfg, |a, b, l| progress(a, b, l))?;
+    let mut fine = run(dev, &filled[0], &filled[1], dims, tilts, &fine_cfg, |a, b, l| progress(a, b, l))?;
+    stages.push(PyramidStage {
+        depth,
+        dims,
+        cube: cfg.cube,
+        steps: cfg.steps,
+        train_s: fine.fit.seconds,
+        step_s: fine.fit.step_s,
+        f_cut_in: eff_known,
+        f_cut_out: 0.0,
+        resolved_skip: fine.fit.resolved_skip,
+    });
+    fine.pyramid_stages = stages;
     Ok((prior, fine))
 }
 
@@ -2772,5 +2888,32 @@ mod tests {
         let filled = wedge::fill_wedge_low(halves[0].clone(), &out.halves[0], [16; 3], &tilts, 0.12);
         assert_eq!(filled.len(), 16 * 16 * 16);
         assert!(filled.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn pyramid_v2_astra_invariants_ball_nc_abstain() {
+        // 1. 3D low-frequency ball must NOT leak along ky when r_xz < known_low < r_3D (no 2D cylinder bug).
+        let m = 32usize;
+        let known_low = 0.125f32; // radius 4 bins at m=32
+        let ball = build_low_ball_3d(m, known_low);
+        let idx = |z: usize, y: usize, x: usize| (z * m + y) * m + x;
+        // (z=2, y=0, x=0): r_3D = 2/32 = 0.0625 < 0.125 -> inside ball!
+        assert_eq!(ball[idx(2, 0, 0)], 1.0);
+        // (z=2, y=8, x=0): r_xz = 0.0625 < 0.125, BUT r_3D = sqrt(4+64)/32 = 0.2577 > 0.125 -> MUST be 0.0!
+        assert_eq!(ball[idx(2, 8, 0)], 0.0);
+
+        // 2. Analysis FFT size is ALWAYS power-of-two even when coarse_cube=48!
+        assert_eq!(pyramid_analysis_fft_size(48, [120, 120, 96]), 32);
+        assert_eq!(pyramid_analysis_fft_size(64, [231, 239, 120]), 64);
+        assert_eq!(pyramid_analysis_fft_size(64, [48, 48, 48]), 32);
+
+        // 3. Adaptive cutoff MUST abstain (f_cut = 0.0) on zero cross-power.
+        let zeros = vec![0.0f64; 33];
+        let ones = vec![1.0f64; 33];
+        let (fc0, _) = select_adaptive_fcut(64, &zeros, &ones, &ones, 0.125);
+        assert_eq!(fc0, 0.0);
+        // Strong positive cross-power reaches f_ceil = 0.125 cleanly.
+        let (fc1, _) = select_adaptive_fcut(64, &ones, &ones, &ones, 0.125);
+        assert!((fc1 - 0.125).abs() < 1e-6);
     }
 }
