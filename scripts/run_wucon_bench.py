@@ -133,13 +133,14 @@ def fit_chunk(
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optim, lr_lambda=lambda ep: wucon_lr_factor(ep, n_epochs, lr0, lrn)
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and coords.device.type == "cuda"))
+    amp_dev = coords.device.type
     l1 = nn.L1Loss()
 
     model.train()
     for _ in range(n_epochs):
         optim.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", enabled=use_amp):
+        with torch.amp.autocast(amp_dev, enabled=(use_amp and amp_dev == "cuda")):
             out = model({"coords": coords})["model_out"]["output"]  # [1, nz*ny_c*nx, 1]
             vol = out.reshape(nz, ny_c, nx)
             # Project each y-slice: [ny_c, nz*nx] @ [nz*nx, n_views*nx] -> [ny_c, n_views*nx]
@@ -148,13 +149,17 @@ def fit_chunk(
             loss = l1(pred_sino, tgt_sino)
         if lam_tv > 0.0:
             loss = loss + tv_loss_3d(vol, lam_tv)
-        scaler.scale(loss).backward()
-        scaler.step(optim)
-        scaler.update()
+        if use_amp and amp_dev == "cuda":
+            scaler.scale(loss).backward()
+            scaler.step(optim)
+            scaler.update()
+        else:
+            loss.backward()
+            optim.step()
         scheduler.step()
 
     model.eval()
-    with torch.no_grad(), torch.amp.autocast("cuda", enabled=use_amp):
+    with torch.no_grad(), torch.amp.autocast(amp_dev, enabled=(use_amp and amp_dev == "cuda")):
         out = model({"coords": coords})["model_out"]["output"].reshape(nz, ny_c, nx).float()
         if clip_01:
             out = out.clamp(0.0, 1.0)
@@ -184,8 +189,15 @@ def reconstruct_volume_wucon(
 
     torch.manual_seed(seed)
     np.random.seed(seed)
-    device = torch.device("cuda")
-    torch.cuda.reset_peak_memory_stats(device)
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        torch.cuda.reset_peak_memory_stats(device)
+    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
+    if verbose:
+        print(f"  WUCON device: {device}", flush=True)
 
     n_views, ny, nx = sino_vyx.shape
     assert len(tilts_deg) == n_views
@@ -273,7 +285,12 @@ def reconstruct_volume_wucon(
             print(f"  WUCON progress: {done_chunks}/{total_chunks} chunks ({el:.1f}s)", flush=True)
 
     wall_s = time.perf_counter() - t0
-    peak_vram_mib = int(torch.cuda.max_memory_allocated(device) / (1024 * 1024))
+    if device.type == "cuda":
+        peak_vram_mib = int(torch.cuda.max_memory_allocated(device) / (1024 * 1024))
+    elif device.type == "mps":
+        peak_vram_mib = int(torch.mps.current_allocated_memory() / (1024 * 1024))
+    else:
+        peak_vram_mib = 0
     recon *= sino_scale
     meta = {
         "wall_s": round(wall_s, 2),
