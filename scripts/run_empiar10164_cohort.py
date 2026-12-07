@@ -372,7 +372,7 @@ def main():
             "TMV_D1_CONVS": "3",
             "TMV_D1_SLOPE": "0.01",
             "TMV_D1_WD": "0.01",
-            "TMV_D1_SPECIMEN_MASK": "1",
+            "TMV_D1_SPECIMEN_MASK": "0",
             "TMV_D1_FREQ_WEIGHT": "-1.0",
             "TMV_D1_COLOR_NOISE": "1",
             "TMV_D1_CONT_CROP": "1",
