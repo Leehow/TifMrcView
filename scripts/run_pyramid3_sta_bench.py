@@ -232,15 +232,22 @@ def parse_relion5_ts01_star(star_path: str) -> dict:
 
 
 def relion_zyz_to_matrix(rot_deg: float, tilt_deg: float, psi_deg: float) -> np.ndarray:
-    """RELION ZYZ intrinsic Euler matrix R = Rz(psi) @ Ry(tilt) @ Rz(rot) mapping reference -> particle."""
-    return Rotation.from_euler("ZYZ", [psi_deg, tilt_deg, rot_deg], degrees=True).as_matrix()
+    """Exact RELION `src/euler.cpp::Euler_angles2matrix(rot, tilt, psi)` (ZYZ passive convention)."""
+    a, b, g = math.radians(rot_deg), math.radians(tilt_deg), math.radians(psi_deg)
+    ca, sa = math.cos(a), math.sin(a)
+    cb, sb = math.cos(b), math.sin(b)
+    cg, sg = math.cos(g), math.sin(g)
+    cc, cs, sc, ss = cb * ca, cb * sa, sb * ca, sb * sa
+    return np.array([
+        [ cg * cc - sg * sa,  cg * cs + sg * ca, -cg * sb],
+        [-sg * cc - cg * sa, -sg * cs + cg * ca,  sg * sb],
+        [ sc,                 ss,                 cb     ],
+    ], dtype=np.float64)
 
 
 def compose_relion5_pose(srot, stilt, spsi, rot, tilt, psi) -> np.ndarray:
-    """Compose RELION-5 subtomogram pre-orientation with particle alignment Euler angles."""
-    R_sub = relion_zyz_to_matrix(srot, stilt, spsi)
-    R_part = relion_zyz_to_matrix(rot, tilt, psi)
-    return R_sub @ R_part
+    """Compose RELION-5 subtomogram pre-orientation with particle alignment Euler angles: R_sub @ R_part."""
+    return relion_zyz_to_matrix(srot, stilt, spsi) @ relion_zyz_to_matrix(rot, tilt, psi)
 
 
 def c6_so3_error_deg(R_pred: np.ndarray, R_ref: np.ndarray) -> tuple[float, float]:
@@ -299,64 +306,90 @@ def rotate_template_batch_gpu(tmpl_t: torch.Tensor, R_batch: np.ndarray) -> torc
 
 
 def verify_and_calibrate_sta_frame(vol_ref: np.ndarray, apix: float, gt: dict, tmpl_lp: np.ndarray) -> dict:
-    """Empirically verify coordinate center, polarity sign, and axis convention on TS_01 BEFORE scoring!"""
+    """Empirically register global (dz, dy, dx) tomogram offset, polarity sign, and RELION-5 Euler convention BEFORE scoring!"""
     nz, ny, nx = vol_ref.shape
     xyz = gt["xyz_angst"]
-    # Test standard RELION centered coords: px = angst / apix + N/2, and check polarity sign (+/-)
-    # Also check both (x,y,z) and possible axis flips on 120 sample particles!
-    sub_idx = np.linspace(0, len(xyz) - 1, min(120, len(xyz)), dtype=int)
+    # Step 1: 4x coarse 3D point-cloud vs VLP shell energy cross-correlation to locate global (dz, dy, dx) offset
+    v4 = vol_ref[::4, ::4, ::4]
+    sd = float(np.std(v4))
+    v4c = np.clip(v4, -4.0 * sd, 4.0 * sd)
+    eng = gaussian_filter((v4c - gaussian_filter(v4c, 4.0)) ** 2, 2.0)
+    eng -= eng.mean()
+    Feng = np.fft.rfftn(eng)
+    apix4 = apix * 4.0
+    ez, ey, ex = eng.shape
+    pts = np.zeros_like(eng)
+    ix4 = np.round(xyz[:, 0] / apix4 + ex / 2.0).astype(int)
+    iy4 = np.round(xyz[:, 1] / apix4 + ey / 2.0).astype(int)
+    iz4 = np.round(xyz[:, 2] / apix4 + ez / 2.0).astype(int)
+    ok = (ix4 >= 0) & (ix4 < ex) & (iy4 >= 0) & (iy4 < ey) & (iz4 >= 0) & (iz4 < ez)
+    pts[iz4[ok], iy4[ok], ix4[ok]] = 1.0
+    pts = gaussian_filter(pts, 1.5)
+    pts -= pts.mean()
+    cc4 = np.fft.irfftn(Feng * np.conj(np.fft.rfftn(pts)), s=eng.shape, axes=(0, 1, 2))
+    idx4 = np.unravel_index(int(np.argmax(cc4)), eng.shape)
+    sh4 = [int(i if i <= d // 2 else i - d) for i, d in zip(idx4, eng.shape)]
+    c_dz, c_dy, c_dx = sh4[0] * 4, sh4[1] * 4, sh4[2] * 4
+
+    # Step 2: Fine 1-pixel 3D FFT template registration + polarity + Euler check across 200 particles
+    sub_idx = np.linspace(0, len(xyz) - 1, min(200, len(xyz)), dtype=int)
     dev = torch.device("cuda")
     bs = tmpl_lp.shape[0]
     half = bs // 2
-    # Spherical mask around Gag hexamer core (radius ~14 px = 75 A)
     zz, yy, xx = np.ogrid[-half:half, -half:half, -half:half]
     smask = (zz**2 + yy**2 + xx**2 <= (half - 4) ** 2).astype(np.float32)
     t_gpu = torch.from_numpy((tmpl_lp * smask)[None, None]).to(dev)
     m_gpu = torch.from_numpy(smask).to(dev)
 
+    coords = []
+    for idx in sub_idx:
+        ix = int(round(xyz[idx, 0] / apix + nx / 2.0 + c_dx))
+        iy = int(round(xyz[idx, 1] / apix + ny / 2.0 + c_dy))
+        iz = int(round(xyz[idx, 2] / apix + nz / 2.0 + c_dz))
+        if half + 10 <= ix < nx - half - 10 and half + 10 <= iy < ny - half - 10 and half + 10 <= iz < nz - half - 10:
+            coords.append((idx, iz, iy, ix))
+    boxes = np.stack([vol_ref[z-half:z+half, y-half:y+half, x-half:x+half] for (_, z, y, x) in coords], axis=0)
+    bg = torch.from_numpy(boxes).to(dev) * m_gpu[None]
+    bg = bg - bg.mean(dim=(1, 2, 3), keepdim=True)
+    bg = bg / (bg.pow(2).sum(dim=(1, 2, 3), keepdim=True).sqrt() + 1e-8)
+    Fbg = torch.fft.rfftn(bg, dim=(-3, -2, -1))
+
     best = {"cc": -1e9}
-    for flip_z in (1.0, -1.0):
-        for sign_pol in (1.0, -1.0):
-            for compose_mode in ("sub_then_part", "part_only", "part_then_sub"):
-                for rot_trans in (False, True):
-                    Rs = []
-                    coords = []
-                    for idx in sub_idx:
-                        ix = int(round(xyz[idx, 0] / apix + nx / 2.0))
-                        iy = int(round(xyz[idx, 1] / apix + ny / 2.0))
-                        iz = int(round(flip_z * xyz[idx, 2] / apix + nz / 2.0))
-                        if half <= ix < nx - half and half <= iy < ny - half and half <= iz < nz - half:
-                            coords.append((iz, iy, ix))
-                            if compose_mode == "sub_then_part":
-                                R = compose_relion5_pose(*gt["sub_euler_deg"][idx], *gt["ang_euler_deg"][idx])
-                            elif compose_mode == "part_then_sub":
-                                R = relion_zyz_to_matrix(*gt["ang_euler_deg"][idx]) @ relion_zyz_to_matrix(*gt["sub_euler_deg"][idx])
-                            else:
-                                R = relion_zyz_to_matrix(*gt["ang_euler_deg"][idx])
-                            if rot_trans:
-                                R = R.T
-                            Rs.append(R)
-                    if len(coords) < 20:
-                        continue
-                    rot_ts = rotate_template_batch_gpu(t_gpu, np.array(Rs)) * sign_pol
-                    boxes = np.stack([vol_ref[z-half:z+half, y-half:y+half, x-half:x+half] for (z, y, x) in coords], axis=0)
-                    b_gpu = torch.from_numpy(boxes).to(dev) * m_gpu[None]
-                    # Normalized cross correlation per particle
-                    b_zm = b_gpu - b_gpu.mean(dim=(1, 2, 3), keepdim=True)
-                    r_zm = rot_ts - rot_ts.mean(dim=(1, 2, 3), keepdim=True)
-                    b_n = b_zm.pow(2).sum(dim=(1, 2, 3)).sqrt()
-                    r_n = r_zm.pow(2).sum(dim=(1, 2, 3)).sqrt()
-                    cc = (b_zm * r_zm).sum(dim=(1, 2, 3)) / (b_n * r_n + 1e-8)
-                    mcc = float(cc.mean().item())
-                    if mcc > best["cc"]:
-                        best = {
-                            "cc": round(mcc, 4),
-                            "flip_z": flip_z,
-                            "sign_pol": sign_pol,
-                            "compose_mode": compose_mode,
-                            "rot_trans": rot_trans,
-                            "n_in_bounds": len(coords),
-                        }
+    for compose_mode in ("sub_then_part", "part_then_sub", "sub_only", "part_only"):
+        for rot_trans in (False, True):
+            Rs = []
+            for (idx, _, _, _) in coords:
+                Rsub = relion_zyz_to_matrix(*gt["sub_euler_deg"][idx])
+                Rpart = relion_zyz_to_matrix(*gt["ang_euler_deg"][idx])
+                if compose_mode == "sub_then_part":
+                    R = Rsub @ Rpart
+                elif compose_mode == "part_then_sub":
+                    R = Rpart @ Rsub
+                elif compose_mode == "sub_only":
+                    R = Rsub
+                else:
+                    R = Rpart
+                if rot_trans:
+                    R = R.T
+                Rs.append(R)
+            rot_ts = rotate_template_batch_gpu(t_gpu, np.array(Rs))
+            rot_zm = rot_ts - rot_ts.mean(dim=(1, 2, 3), keepdim=True)
+            rot_n = rot_zm / (rot_zm.pow(2).sum(dim=(1, 2, 3), keepdim=True).sqrt() + 1e-8)
+            cc_map = torch.fft.irfftn((Fbg * torch.conj(torch.fft.rfftn(rot_n, dim=(-3, -2, -1)))).mean(dim=0), s=(bs, bs, bs))
+            for sign_pol in (1.0, -1.0):
+                cw = torch.roll(cc_map * sign_pol, shifts=(10, 10, 10), dims=(0, 1, 2))[:21, :21, :21]
+                val = float(cw.max().item())
+                if val > best["cc"]:
+                    mi = np.unravel_index(int(torch.argmax(cw).item()), (21, 21, 21))
+                    best = {
+                        "cc": round(val, 4),
+                        "flip_z": 1.0,
+                        "sign_pol": sign_pol,
+                        "compose_mode": compose_mode,
+                        "rot_trans": rot_trans,
+                        "shift_zyx_px": [int(c_dz + mi[0] - 10), int(c_dy + mi[1] - 10), int(c_dx + mi[2] - 10)],
+                        "n_in_bounds": len(coords),
+                    }
     print(f"[STA FRAME CALIBRATION] Best verified convention: {best}", flush=True)
     return best
 
@@ -387,20 +420,25 @@ def run_sta_benchmark_on_volume(
     sign_pol = frame_cfg["sign_pol"]
     compose_mode = frame_cfg["compose_mode"]
     rot_trans = frame_cfg.get("rot_trans", False)
+    sh_z, sh_y, sh_x = frame_cfg.get("shift_zyx_px", [0, 0, 0])
 
     xyz = gt["xyz_angst"]
     in_particles = []
     for idx in range(len(xyz)):
-        ix = int(round(xyz[idx, 0] / apix + nx / 2.0))
-        iy = int(round(xyz[idx, 1] / apix + ny / 2.0))
-        iz = int(round(flip_z * xyz[idx, 2] / apix + nz / 2.0))
+        ix = int(round(xyz[idx, 0] / apix + nx / 2.0 + sh_x))
+        iy = int(round(xyz[idx, 1] / apix + ny / 2.0 + sh_y))
+        iz = int(round(flip_z * xyz[idx, 2] / apix + nz / 2.0 + sh_z))
         if half + 8 <= ix < nx - half - 8 and half + 8 <= iy < ny - half - 8 and half + 8 <= iz < nz - half - 8:
+            Rsub = relion_zyz_to_matrix(*gt["sub_euler_deg"][idx])
+            Rpart = relion_zyz_to_matrix(*gt["ang_euler_deg"][idx])
             if compose_mode == "sub_then_part":
-                R = compose_relion5_pose(*gt["sub_euler_deg"][idx], *gt["ang_euler_deg"][idx])
+                R = Rsub @ Rpart
             elif compose_mode == "part_then_sub":
-                R = relion_zyz_to_matrix(*gt["ang_euler_deg"][idx]) @ relion_zyz_to_matrix(*gt["sub_euler_deg"][idx])
+                R = Rpart @ Rsub
+            elif compose_mode == "sub_only":
+                R = Rsub
             else:
-                R = relion_zyz_to_matrix(*gt["ang_euler_deg"][idx])
+                R = Rpart
             if rot_trans:
                 R = R.T
             in_particles.append((idx, iz, iy, ix, R, int(gt["subset"][idx])))
@@ -411,19 +449,21 @@ def run_sta_benchmark_on_volume(
     t_gpu = torch.from_numpy((tmpl_lp * smask * sign_pol)[None, None]).to(dev)
     tnull_gpu = torch.from_numpy((tmpl_null * smask * sign_pol)[None, None]).to(dev)
 
-    # --- 1. STA Particle Detection / Picking Discrimination (True Particles vs 600 Negative Sites + Null Template) ---
+    # --- 1. STA Particle Detection / Picking Discrimination (True Particles vs 600 In-Slab Negative Sites + Null Template) ---
     rng = np.random.default_rng(2026)
     pos_coords = np.array([[p[1], p[2], p[3]] for p in in_particles], dtype=np.int32)
-    # Sample 600 negative positions at least 24 px (~130 A) away from any true hexamer!
+    z_lo_slab = max(half + 8, int(np.percentile(pos_coords[:, 0], 5)))
+    z_hi_slab = min(nz - half - 8, int(np.percentile(pos_coords[:, 0], 95)))
+    # Sample 600 hard negative positions inside the specimen Z-slab, >= 20 px (~108 A) from any true hexamer!
     neg_coords = []
     attempts = 0
     while len(neg_coords) < 600 and attempts < 50000:
         attempts += 1
-        cz = int(rng.integers(half + 8, nz - half - 8))
+        cz = int(rng.integers(z_lo_slab, max(z_lo_slab + 1, z_hi_slab)))
         cy = int(rng.integers(half + 8, ny - half - 8))
         cx = int(rng.integers(half + 8, nx - half - 8))
         d2 = ((pos_coords - np.array([cz, cy, cx])) ** 2).sum(axis=1)
-        if d2.min() >= 24 * 24:
+        if d2.min() >= 20 * 20:
             neg_coords.append((cz, cy, cx))
 
     # Build 36 coarse orientation probes on SO(3) (Fibonacci sphere normals x 3 in-plane) for blind picking
@@ -558,7 +598,7 @@ def run_sta_benchmark_on_volume(
                 raw_avg_h2 += al_t
                 n_h2 += 1
 
-    # Compute Unbiased Raw-Data STA Half-Map FSC & External Correlation to 3.4A RELION-5 Reference!
+    # Compute Unbiased Raw-Data STA Half-Map FSC, Gold-Standard FSC=0.143 Resolution (A), & External RefCC!
     raw_avg_h1 /= max(n_h1, 1)
     raw_avg_h2 /= max(n_h2, 1)
     raw_avg_full = 0.5 * (raw_avg_h1 + raw_avg_h2)
@@ -573,6 +613,18 @@ def run_sta_benchmark_on_volume(
     raw_sta_fsc_mid = float(np.real(F1[mid_band] * np.conj(F2[mid_band])).sum() / max(math.sqrt(float((np.abs(F1[mid_band])**2).sum() * (np.abs(F2[mid_band])**2).sum())), 1e-30))
     Fm = np.fft.rfftn((raw_avg_full - raw_avg_full.mean()) * smask)
     raw_sta_ref_cc = float(np.real(Fm[mid_band] * np.conj(Fr[mid_band])).sum() / max(math.sqrt(float((np.abs(Fm[mid_band])**2).sum() * (np.abs(Fr[mid_band])**2).sum())), 1e-30))
+    # Shell-by-shell gold-standard FSC=0.143 resolution in Angstrom
+    fsc_res_a = 99.9
+    r_px = np.round(rr * bs).astype(int)
+    for sh in range(2, bs // 2):
+        sm = r_px == sh
+        if sm.sum() < 10:
+            continue
+        f_sh = float(np.real(F1[sm] * np.conj(F2[sm])).sum() / max(math.sqrt(float((np.abs(F1[sm])**2).sum() * (np.abs(F2[sm])**2).sum())), 1e-30))
+        if f_sh < 0.143:
+            fsc_res_a = round(apix * bs / max(sh - 0.5, 1.0), 2)
+            break
+        fsc_res_a = round(apix * bs / sh, 2)
 
     ang_arr = np.array(ang_errs)
     norm_arr = np.array(norm_errs)
@@ -595,12 +647,13 @@ def run_sta_benchmark_on_volume(
         "align_shift_err_med_a": round(float(np.median(sh_arr)), 2),
         "align_joint_recall_12deg_16A": round(joint_ok, 4),
         "raw_pose_transfer_sta_fsc_mid": round(raw_sta_fsc_mid, 4),
+        "raw_pose_transfer_sta_fsc0143_a": fsc_res_a,
         "raw_pose_transfer_sta_ref_cc": round(raw_sta_ref_cc, 4),
     }
     print(
         f"[STA {name:<22}] Pick AUPRC={res['picking_auprc']} (null={res['picking_null_auprc']}) Z={res['picking_peak_z']} | "
         f"Align C6={res['align_c6_ang_err_med_deg']}deg Norm={res['align_normal_err_med_deg']}deg Shift={res['align_shift_err_med_a']}A "
-        f"JointOK={res['align_joint_recall_12deg_16A']*100:.1f}% | RawSTA_FSC={res['raw_pose_transfer_sta_fsc_mid']} RefCC={res['raw_pose_transfer_sta_ref_cc']}",
+        f"JointOK={res['align_joint_recall_12deg_16A']*100:.1f}% | RawSTA_FSC={res['raw_pose_transfer_sta_fsc_mid']} ({fsc_res_a}A) RefCC={res['raw_pose_transfer_sta_ref_cc']}",
         flush=True,
     )
     return res
@@ -751,10 +804,10 @@ def main():
             audit["runs"][tag] = run_d1_bin1(tag, args.wedge_bin, args.bin1_dir, args.out_root, xenv, args.drive_backup)
             save_audit()
 
-    # Load RELION-5 STA Ground Truth & 25 A low-pass template (+ phase-randomized null control)
+    # Load RELION-5 STA Ground Truth & 20 A low-pass template (+ phase-randomized null control)
     gt = parse_relion5_ts01_star(os.path.join(args.sta_gt_dir, "Relion-5.0/Refine3D/job074/run_data.star"))
     tmpl_raw, tmpl_apix = load_mrc(os.path.join(args.sta_gt_dir, "ref_gag_5p4A.mrc"))
-    tmpl_lp = lowpass_3d(tmpl_raw, tmpl_apix, 25.0)
+    tmpl_lp = lowpass_3d(tmpl_raw, tmpl_apix, 20.0)
     tmpl_null = phase_randomize_3d(tmpl_lp, seed=42)
 
     raw_ev_vol, _ = load_mrc(raw_ev_p)
