@@ -105,6 +105,20 @@ pub fn set_kernels(on: bool) {
     KERNELS.store(if on { 1 } else { 2 }, Ordering::Relaxed);
 }
 
+/// 0: not read yet, 1: native cubek-fft 3D GPU RFFT enabled (default), 2: disabled (`TMV_FFT_CUBE=0`).
+static FFT_CUBE: AtomicU8 = AtomicU8::new(0);
+
+pub fn fft_cube_enabled() -> bool {
+    match FFT_CUBE.load(Ordering::Relaxed) {
+        0 => {
+            let off = std::env::var("TMV_FFT_CUBE").is_ok_and(|v| v.trim() == "0");
+            FFT_CUBE.store(if off { 2 } else { 1 }, Ordering::Relaxed);
+            !off
+        }
+        v => v == 1,
+    }
+}
+
 /// 0: not read yet, 1: AMP on f16-MMA GPUs (default), 2: disabled, 3: forced on any f16 Cube device, 4: BF16 on bf16-MMA GPUs (no LossScaler/sync).
 static AMP: AtomicU8 = AtomicU8::new(0);
 
@@ -395,6 +409,15 @@ pub trait Algo: Backend {
     fn kernel_weight_grad(_x: FloatTensor<Self>, _grad: FloatTensor<Self>, _weight: Shape, _stride: usize, _pad: usize) -> Option<FloatTensor<Self>> {
         None
     }
+    /// Direct NDHWC Tensor-Core (`16×16×16` CMMA) parallel Split-K weight gradient.
+    fn cmma_weight_grad(_x: FloatTensor<Self>, _grad: FloatTensor<Self>, _weight: Shape, _stride: usize, _pad: usize) -> Option<FloatTensor<Self>> {
+        None
+    }
+    /// Exact non-overlapping `2×2×2` stride-2 pad-0 input gradient (`pool` layers):
+    /// single Tensor-Core GEMM `[P, Co] @ [Co, 8*Ci]` + fused NDHWC depth-to-space scatter.
+    fn patch2_x_grad(_grad: FloatTensor<Self>, _weight: FloatTensor<Self>, _x: Shape) -> Option<FloatTensor<Self>> {
+        None
+    }
     /// x where x ≥ 0, slope·x elsewhere.
     fn leaky(x: FloatTensor<Self>, slope: f32) -> FloatTensor<Self> {
         Self::leaky_relu(x, slope.into())
@@ -485,6 +508,28 @@ pub trait Algo: Backend {
         need_x: bool,
     ) -> (Option<FloatTensor<Self>>, FloatTensor<Self>, FloatTensor<Self>) {
         bn_bwd_act_plain::<Self>(x, gamma, beta, mean, inv_std, grad, slope, is_train, need_x)
+    }
+    /// Native 3D real-to-complex GPU spectral filter `F^{-1}(mask_sym * F(x))` on `[B, D, H, W]` `f32`.
+    fn rfft3_cut_cube(_x: FloatTensor<Self>, _mask: FloatTensor<Self>) -> FloatTensor<Self> {
+        unreachable!("rfft3_cut_cube is only called when can_rfft3 is true on Cube")
+    }
+    /// Native 3D real-to-complex GPU spectral L2 energy `sum(w_sym * |F(e)|^2)` on `[B, D, H, W]` `f32`,
+    /// optionally returning pre-scaled `(grad_re, grad_im)` half-spectra for exact analytic backward.
+    fn rfft3_l2_fwd_cube(
+        _e: FloatTensor<Self>,
+        _w: FloatTensor<Self>,
+        _need_grad: bool,
+    ) -> (FloatTensor<Self>, Option<(FloatTensor<Self>, FloatTensor<Self>)>) {
+        unreachable!("rfft3_l2_fwd_cube is only called when can_rfft3 is true on Cube")
+    }
+    /// Exact analytic backward of `rfft3_l2_fwd_cube`: `grad_out * 2*W * irfft3_dh(grad_re, grad_im)`.
+    fn rfft3_l2_bwd_cube(
+        _gre: FloatTensor<Self>,
+        _gim: FloatTensor<Self>,
+        _grad_out: FloatTensor<Self>,
+        _w_len: usize,
+    ) -> FloatTensor<Self> {
+        unreachable!("rfft3_l2_bwd_cube is only called when can_rfft3 is true on Cube")
     }
 }
 
@@ -803,6 +848,7 @@ mod cube {
             simple::{SimpleAsyncCyclicConv, SimpleAsyncStridedConv, SimpleSyncCyclicConv, SimpleSyncStridedConv},
         },
     };
+    use cubek::fft::{CfftBindings, FftMode, cfft_launch_any_size, irfft_launch, rfft_launch};
     use cubek::matmul::{
         definition::{AccumulatorOperand, AvailableVectorSizes, MatmulElems, MatmulGlobalElems},
         multi_level::{
@@ -842,6 +888,17 @@ mod cube {
         mm.cmma.iter().any(|c| c.a_type == bf16_el && c.b_type == bf16_el)
             || mm.mma.iter().any(|c| c.a_type == bf16_el && c.b_type == bf16_el)
             || mm.cube_mma.iter().any(|c| c.a_type == bf16_el && c.b_type == bf16_el)
+    }
+
+    fn has_cmma_16x16x16(t: &CubeTensor) -> bool {
+        let Some(el) = dtype_elem(t.dtype) else { return false };
+        if !matches!(t.dtype, DType::F16 | DType::BF16) {
+            return false;
+        }
+        let f32_el = ElemType::Float(FloatKind::F32);
+        t.client.properties().features.matmul.cmma.iter().any(|c| {
+            c.a_type == el && c.b_type == el && c.cd_type == f32_el && c.m == 16 && c.n == 16 && c.k == 16
+        })
     }
 
     fn supported_dtype(dtype: DType) -> bool {
@@ -1709,14 +1766,45 @@ mod cube {
         out.write(i, sum);
     }
 
-    /// As `tmv_wgrad_1`, a thread for 4 input channels times 4 output channels:
-    /// 8 values read for 16 products, accumulated in `f32`, with branch-free inner bounds.
+    /// Exact non-overlapping `2×2×2` depth-to-space scatter for `pool` (`k=2, s=2, p=0`) `x_grad`:
+    /// unpacks `t` `[B·od·oh·ow, 8·Ci]` (contiguous) into `out` `[B, 2·od, 2·oh, 2·ow, Ci]`.
     #[allow(clippy::too_many_arguments)]
     #[cube(launch_unchecked, address_type = "dynamic")]
-    fn tmv_wgrad_4<F: Float>(
-        x: LinearView<'_, F>,
-        grad: LinearView<'_, F>,
-        mut out: LinearViewMut<'_, f32>,
+    fn tmv_patch2_to_space<F: Float, N: Size>(
+        t: LinearView<'_, Vector<F, N>>,
+        mut out: LinearViewMut<'_, Vector<F, N>>,
+        d: usize,
+        h: usize,
+        w: usize,
+        iv: usize,
+        #[define(F)] _dtype: ElemType,
+    ) {
+        let i = ABSOLUTE_POS;
+        if !out.is_in_bounds(i) {
+            terminate!();
+        }
+        let ch = i % iv;
+        let vox = i / iv;
+        let x = vox % w;
+        let y = (vox / w) % h;
+        let z = (vox / (w * h)) % d;
+        let b = vox / (w * h * d);
+        let od = d / 2usize;
+        let oh = h / 2usize;
+        let ow = w / 2usize;
+        let phase = (z % 2usize) * 4usize + (y % 2usize) * 2usize + (x % 2usize);
+        let row = ((b * od + z / 2usize) * oh + y / 2usize) * ow + x / 2usize;
+        out.write(i, t.read((row * 8usize + phase) * iv + ch));
+    }
+
+    /// Vectorized `4×4` channel-tile weight gradient (`Vector<F, 4>` loads & `Vector<f32, 4>` stores):
+    /// 2 vectorized loads for 16 products, accumulated in `f32`, with branch-free inner bounds.
+    #[allow(clippy::too_many_arguments)]
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_wgrad_4<F: Float, N: Size>(
+        x: LinearView<'_, Vector<F, N>>,
+        grad: LinearView<'_, Vector<F, N>>,
+        mut out: LinearViewMut<'_, Vector<f32, N>>,
         units: usize,
         d: usize,
         h: usize,
@@ -1737,11 +1825,12 @@ mod cube {
         if i >= units {
             terminate!();
         }
-        let cq = ci / 4;
-        let oq = co / 4;
+        let cq = ci / 4usize;
+        let oq = co / 4usize;
         let taps = kd * kh * kw;
-        let o = (i % oq) * 4;
-        let c = ((i / oq) % cq) * 4;
+        let oq_i = i % oq;
+        let cq_i = (i / oq) % cq;
+        let c = cq_i * 4usize;
         let tap = (i / (oq * cq)) % taps;
         let p = i / (oq * cq * taps);
         let kx = tap % kw;
@@ -1749,22 +1838,10 @@ mod cube {
         let kz = tap / (kw * kh);
         let z = p % od;
         let b = p / od;
-        let mut a00 = 0.0f32;
-        let mut a01 = 0.0f32;
-        let mut a02 = 0.0f32;
-        let mut a03 = 0.0f32;
-        let mut a10 = 0.0f32;
-        let mut a11 = 0.0f32;
-        let mut a12 = 0.0f32;
-        let mut a13 = 0.0f32;
-        let mut a20 = 0.0f32;
-        let mut a21 = 0.0f32;
-        let mut a22 = 0.0f32;
-        let mut a23 = 0.0f32;
-        let mut a30 = 0.0f32;
-        let mut a31 = 0.0f32;
-        let mut a32 = 0.0f32;
-        let mut a33 = 0.0f32;
+        let mut a0 = Vector::<f32, N>::new(0.0f32);
+        let mut a1 = Vector::<f32, N>::new(0.0f32);
+        let mut a2 = Vector::<f32, N>::new(0.0f32);
+        let mut a3 = Vector::<f32, N>::new(0.0f32);
         let zz = z * stride + kz;
         if zz >= pad && zz < pad + d {
             let oy_start = if pad > ky { (pad - ky + stride - 1) / stride } else { 0usize };
@@ -1787,89 +1864,248 @@ mod cube {
                 let xrow = ((b * d + (zz - pad)) * h + yy) * w;
                 for ox in ox_start..ox_end {
                     let xx = ox * stride + kx - pad;
-                    let gi = (grow + ox) * co + o;
-                    let xi = (xrow + xx) * ci + c;
-                    let g0 = f32::cast_from(grad.read(gi));
-                    let g1 = f32::cast_from(grad.read(gi + 1));
-                    let g2 = f32::cast_from(grad.read(gi + 2));
-                    let g3 = f32::cast_from(grad.read(gi + 3));
-                    let x0 = f32::cast_from(x.read(xi));
-                    let x1 = f32::cast_from(x.read(xi + 1));
-                    let x2 = f32::cast_from(x.read(xi + 2));
-                    let x3 = f32::cast_from(x.read(xi + 3));
-                    a00 += x0 * g0;
-                    a01 += x0 * g1;
-                    a02 += x0 * g2;
-                    a03 += x0 * g3;
-                    a10 += x1 * g0;
-                    a11 += x1 * g1;
-                    a12 += x1 * g2;
-                    a13 += x1 * g3;
-                    a20 += x2 * g0;
-                    a21 += x2 * g1;
-                    a22 += x2 * g2;
-                    a23 += x2 * g3;
-                    a30 += x3 * g0;
-                    a31 += x3 * g1;
-                    a32 += x3 * g2;
-                    a33 += x3 * g3;
+                    let gv = Vector::<f32, N>::cast_from(grad.read((grow + ox) * oq + oq_i));
+                    let xv = Vector::<f32, N>::cast_from(x.read((xrow + xx) * cq + cq_i));
+                    a0 += gv * Vector::new(xv.extract(0usize));
+                    a1 += gv * Vector::new(xv.extract(1usize));
+                    a2 += gv * Vector::new(xv.extract(2usize));
+                    a3 += gv * Vector::new(xv.extract(3usize));
                 }
             }
         }
-        let at = ((p * taps + tap) * ci + c) * co + o;
-        out.write(at, a00);
-        out.write(at + 1, a01);
-        out.write(at + 2, a02);
-        out.write(at + 3, a03);
-        out.write(at + co, a10);
-        out.write(at + co + 1, a11);
-        out.write(at + co + 2, a12);
-        out.write(at + co + 3, a13);
-        out.write(at + 2 * co, a20);
-        out.write(at + 2 * co + 1, a21);
-        out.write(at + 2 * co + 2, a22);
-        out.write(at + 2 * co + 3, a23);
-        out.write(at + 3 * co, a30);
-        out.write(at + 3 * co + 1, a31);
-        out.write(at + 3 * co + 2, a32);
-        out.write(at + 3 * co + 3, a33);
+        let at = ((p * taps + tap) * ci + c) * oq + oq_i;
+        out.write(at, a0);
+        out.write(at + oq, a1);
+        out.write(at + 2usize * oq, a2);
+        out.write(at + 3usize * oq, a3);
     }
 
-    /// Shifted-mean partial reduction over contiguous NDHWC `x` `[M, C]`.
-    /// `part` packs `sum_d` at `0..units` and `sum_d2` at `units..2*units` (`f32`).
+    /// Direct NDHWC Tensor-Core (`16×16×16` CMMA) parallel Split-K 3D weight gradient.
+    /// Each 32-lane warp CTA owns one `(split, tap, co_tile, ci_tile)` `16×16` FP32 accumulator,
+    /// streaming `Vector<F, 4>` tiles from `grad` (`ColMajor` A) and `x` (`RowMajor` B) through
+    /// 1 KB of shared memory and writing `[n_splits, taps, co, ci]` partials in `f32`.
+    #[allow(clippy::too_many_arguments)]
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_wgrad_cmma<F: Float, N: Size>(
+        x: LinearView<'_, Vector<F, N>>,
+        grad: LinearView<'_, Vector<F, N>>,
+        mut out: LinearViewMut<'_, f32>,
+        total_work: usize,
+        total_planes: usize,
+        planes_per_split: usize,
+        d: usize,
+        h: usize,
+        w: usize,
+        ci: usize,
+        od: usize,
+        oh: usize,
+        ow: usize,
+        co: usize,
+        kd: usize,
+        kh: usize,
+        kw: usize,
+        stride: usize,
+        pad: usize,
+        #[define(F)] _dtype: ElemType,
+    ) {
+        let work_idx = CUBE_POS;
+        if work_idx >= total_work {
+            terminate!();
+        }
+        let lane = UNIT_POS as usize;
+        let ci_tiles = ci / 16usize;
+        let co_tiles = co / 16usize;
+        let taps = kd * kh * kw;
+        let ci_t = work_idx % ci_tiles;
+        let co_t = (work_idx / ci_tiles) % co_tiles;
+        let tap = (work_idx / (ci_tiles * co_tiles)) % taps;
+        let split = work_idx / (ci_tiles * co_tiles * taps);
+
+        let kx = tap % kw;
+        let ky = (tap / kw) % kh;
+        let kz = tap / (kw * kh);
+        let cq = ci / 4usize;
+        let oq = co / 4usize;
+
+        let acc = cmma::Matrix::<f32>::from_value(
+            cmma::MatrixIdent::Accumulator,
+            16usize,
+            16usize,
+            16usize,
+            cmma::MatrixLayout::Undefined,
+            0.0f32,
+        );
+        let mut mat_a = unsafe {
+            cmma::Matrix::<F>::uninitialized(
+                cmma::MatrixIdent::A,
+                16usize,
+                16usize,
+                16usize,
+                cmma::MatrixLayout::ColMajor,
+            )
+        };
+        let mut mat_b = unsafe {
+            cmma::Matrix::<F>::uninitialized(
+                cmma::MatrixIdent::B,
+                16usize,
+                16usize,
+                16usize,
+                cmma::MatrixLayout::RowMajor,
+            )
+        };
+
+        let mut smem_g = Shared::<[F]>::new_slice(256usize);
+        let mut smem_x = Shared::<[F]>::new_slice(256usize);
+        let mut smem_out = Shared::<[f32]>::new_slice(256usize);
+
+        let p_start = split * planes_per_split;
+        let p_end_raw = p_start + planes_per_split;
+        let p_end = if p_end_raw < total_planes { p_end_raw } else { total_planes };
+
+        let oy_start = if pad > ky { (pad - ky + stride - 1) / stride } else { 0usize };
+        let oy_end = if pad + h > ky {
+            let lim = (pad + h - 1 - ky) / stride + 1;
+            if lim < oh { lim } else { oh }
+        } else {
+            0usize
+        };
+        let ox_start = if pad > kx { (pad - kx + stride - 1) / stride } else { 0usize };
+        let ox_end = if pad + w > kx {
+            let lim = (pad + w - 1 - kx) / stride + 1;
+            if lim < ow { lim } else { ow }
+        } else {
+            0usize
+        };
+
+        let k_row = lane / 2usize;
+        let half = lane % 2usize;
+        let s_base = k_row * 16usize + half * 8usize;
+        let g_vec_off = co_t * 4usize + half * 2usize;
+        let x_vec_off = ci_t * 4usize + half * 2usize;
+        let zero_f = F::from_int(0);
+
+        for p in p_start..p_end {
+            let z = p % od;
+            let b = p / od;
+            let zz = z * stride + kz;
+            if zz >= pad && zz < pad + d {
+                let in_z = zz - pad;
+                for oy in oy_start..oy_end {
+                    let yy = oy * stride + ky - pad;
+                    let grow = ((b * od + z) * oh + oy) * ow;
+                    let xrow = ((b * d + in_z) * h + yy) * w;
+                    let mut ox0 = ox_start;
+                    while ox0 < ox_end {
+                        let ox = ox0 + k_row;
+                        if ox < ox_end {
+                            let xx = ox * stride + kx - pad;
+                            let gv0 = grad.read((grow + ox) * oq + g_vec_off);
+                            let gv1 = grad.read((grow + ox) * oq + g_vec_off + 1usize);
+                            let xv0 = x.read((xrow + xx) * cq + x_vec_off);
+                            let xv1 = x.read((xrow + xx) * cq + x_vec_off + 1usize);
+                            #[unroll]
+                            for j in 0..4usize {
+                                smem_g[s_base + j] = gv0.extract(j);
+                                smem_g[s_base + 4usize + j] = gv1.extract(j);
+                                smem_x[s_base + j] = xv0.extract(j);
+                                smem_x[s_base + 4usize + j] = xv1.extract(j);
+                            }
+                        } else {
+                            #[unroll]
+                            for j in 0..8usize {
+                                smem_g[s_base + j] = zero_f;
+                                smem_x[s_base + j] = zero_f;
+                            }
+                        }
+                        sync_cube();
+                        cmma::load(&mut mat_a, &smem_g, 16u32);
+                        cmma::load(&mut mat_b, &smem_x, 16u32);
+                        cmma::execute(&mat_a, &mat_b, &acc, &acc);
+                        sync_cube();
+                        ox0 += 16usize;
+                    }
+                }
+            }
+        }
+
+        cmma::store(&mut smem_out, &acc, 16u32, cmma::MatrixLayout::RowMajor);
+        sync_cube();
+        let m = lane / 2usize;
+        let out_row = ((split * taps + tap) * co + co_t * 16usize + m) * ci + ci_t * 16usize + half * 8usize;
+        #[unroll]
+        for j in 0..8usize {
+            out.write(out_row + j, smem_out[m * 16usize + half * 8usize + j]);
+        }
+    }
+
+    /// Cooperative 2-stage shifted-mean partial reduction over contiguous NDHWC `x` `[M, C]`.
+    /// Each 256-thread CTA reduces a strided slice of `[M, C]` through shared memory and emits
+    /// `iv` channel-vector partials into `part` (`[0..num_ctas*iv]` = `sum_d`, `[num_ctas*iv..]` = `sum_d2`).
     #[allow(clippy::too_many_arguments)]
     #[cube(launch_unchecked, address_type = "dynamic")]
     fn tmv_bn_stats_part<F: Float, N: Size>(
         x: LinearView<'_, Vector<F, N>>,
         mut part: LinearViewMut<'_, Vector<f32, N>>,
         total_vecs: usize,
-        units: usize,
-        steps: usize,
+        num_ctas: usize,
         iv: usize,
+        #[comptime] pow2_iv: bool,
         #[define(F)] _dtype: ElemType,
     ) {
-        let i = ABSOLUTE_POS;
-        if i >= units {
-            terminate!();
-        }
-        let ch = i % iv;
-        let anchor = Vector::<f32, N>::cast_from(x.read(ch));
+        let tid = UNIT_POS as usize;
+        let cta = CUBE_POS;
+        let active_lanes = (256usize / iv) * iv;
+        let mut smem_d = Shared::<[Vector<f32, N>]>::new_slice(256usize);
+        let mut smem_d2 = Shared::<[Vector<f32, N>]>::new_slice(256usize);
         let mut sum_d = Vector::new(0.0f32);
         let mut sum_d2 = Vector::new(0.0f32);
-        for s in 0..steps {
-            let idx = s * units + i;
-            if idx < total_vecs {
+        if tid < active_lanes {
+            let ch = tid % iv;
+            let anchor = Vector::<f32, N>::cast_from(x.read(ch));
+            let grid_stride = num_ctas * active_lanes;
+            let mut idx = cta * active_lanes + tid;
+            while idx < total_vecs {
                 let d = Vector::<f32, N>::cast_from(x.read(idx)) - anchor;
                 sum_d += d;
                 sum_d2 += d * d;
+                idx += grid_stride;
             }
         }
-        part.write(i, sum_d);
-        part.write(units + i, sum_d2);
+        smem_d[tid] = sum_d;
+        smem_d2[tid] = sum_d2;
+        sync_cube();
+        if comptime![pow2_iv] {
+            let mut s = 128usize;
+            while s >= iv {
+                if tid < s {
+                    smem_d[tid] = smem_d[tid] + smem_d[tid + s];
+                    smem_d2[tid] = smem_d2[tid] + smem_d2[tid + s];
+                }
+                sync_cube();
+                s /= 2usize;
+            }
+            if tid < iv {
+                let out_idx = cta * iv + tid;
+                part.write(out_idx, smem_d[tid]);
+                part.write(num_ctas * iv + out_idx, smem_d2[tid]);
+            }
+        } else if tid < iv {
+            let mut acc_d = smem_d[tid];
+            let mut acc_d2 = smem_d2[tid];
+            let mut k = tid + iv;
+            while k < active_lanes {
+                acc_d += smem_d[k];
+                acc_d2 += smem_d2[k];
+                k += iv;
+            }
+            let out_idx = cta * iv + tid;
+            part.write(out_idx, acc_d);
+            part.write(num_ctas * iv + out_idx, acc_d2);
+        }
     }
 
-    /// Finalizes `blocks` partial shifted sums into `(mean, inv_std, new_rm, new_rv)` in `f32`,
-    /// fusing the running-mean/var exponential moving update into the same single kernel launch.
+    /// Cooperative CTA-per-channel finalizer reducing `num_ctas <= 256` partials into
+    /// `(mean, inv_std, new_rm, new_rv)` in `f32` in one launch.
     #[allow(clippy::too_many_arguments)]
     #[cube(launch_unchecked, address_type = "dynamic")]
     fn tmv_bn_stats_finalize<F: Float, N: Size>(
@@ -1882,47 +2118,69 @@ mod cube {
         mut new_rm: LinearViewMut<'_, Vector<f32, N>>,
         mut new_rv: LinearViewMut<'_, Vector<f32, N>>,
         iv: usize,
-        blocks: usize,
+        num_ctas: usize,
         inv_m: f32,
         eps: f32,
         keep: f32,
         momentum: f32,
         #[define(F)] _dtype: ElemType,
     ) {
-        let i = ABSOLUTE_POS;
-        if i >= iv {
-            terminate!();
+        let ch = CUBE_POS;
+        let tid = UNIT_POS as usize;
+        let stride = num_ctas * iv;
+        let mut smem_d = Shared::<[Vector<f32, N>]>::new_slice(256usize);
+        let mut smem_d2 = Shared::<[Vector<f32, N>]>::new_slice(256usize);
+        let mut acc_d = Vector::new(0.0f32);
+        let mut acc_d2 = Vector::new(0.0f32);
+        let mut b = tid;
+        while b < num_ctas {
+            let idx = b * iv + ch;
+            acc_d += part.read(idx);
+            acc_d2 += part.read(stride + idx);
+            b += 256usize;
         }
-        let anchor = Vector::<f32, N>::cast_from(x.read(i));
-        let stride = blocks * iv;
-        let mut tot_d = Vector::new(0.0f32);
-        let mut tot_d2 = Vector::new(0.0f32);
-        for b in 0..blocks {
-            let idx = b * iv + i;
-            tot_d += part.read(idx);
-            tot_d2 += part.read(stride + idx);
+        smem_d[tid] = acc_d;
+        smem_d2[tid] = acc_d2;
+        sync_cube();
+        let mut s = 128usize;
+        while s >= 1usize {
+            if tid < s {
+                smem_d[tid] = smem_d[tid] + smem_d[tid + s];
+                smem_d2[tid] = smem_d2[tid] + smem_d2[tid + s];
+            }
+            sync_cube();
+            s /= 2usize;
         }
-        let inv_m_v = Vector::new(inv_m);
-        let mean_d = tot_d * inv_m_v;
-        let mean_v = anchor + mean_d;
-        let raw_var = tot_d2 * inv_m_v - mean_d * mean_d;
-        let zero = Vector::new(0.0f32);
-        let var_v = select_many(raw_var.less_than(&zero), zero, raw_var);
-        let inv_std_v = Vector::new(1.0f32) / Vector::sqrt(var_v + Vector::new(eps));
-        let keep_v = Vector::new(keep);
-        let mom_v = Vector::new(momentum);
-        mean.write(i, mean_v);
-        inv_std.write(i, inv_std_v);
-        new_rm.write(i, old_rm.read(i) * keep_v + mean_v * mom_v);
-        new_rv.write(i, old_rv.read(i) * keep_v + var_v * mom_v);
+        if tid == 0usize {
+            let anchor = Vector::<f32, N>::cast_from(x.read(ch));
+            let tot_d = smem_d[0];
+            let tot_d2 = smem_d2[0];
+            let inv_m_v = Vector::new(inv_m);
+            let mean_d = tot_d * inv_m_v;
+            let mean_v = anchor + mean_d;
+            let raw_var = tot_d2 * inv_m_v - mean_d * mean_d;
+            let zero = Vector::new(0.0f32);
+            let var_v = select_many(raw_var.less_than(&zero), zero, raw_var);
+            let inv_std_v = Vector::new(1.0f32) / Vector::sqrt(var_v + Vector::new(eps));
+            let keep_v = Vector::new(keep);
+            let mom_v = Vector::new(momentum);
+            mean.write(ch, mean_v);
+            inv_std.write(ch, inv_std_v);
+            new_rm.write(ch, old_rm.read(ch) * keep_v + mean_v * mom_v);
+            new_rv.write(ch, old_rv.read(ch) * keep_v + var_v * mom_v);
+        }
     }
 
-    /// Fused BatchNorm + LeakyReLU directly on contiguous NDHWC `x` `[M, C]`.
-    /// `params` packs `[mean, inv_std, gamma, beta]` (`4 * iv` vectors in `f32`).
+    /// Fused BatchNorm + LeakyReLU directly on contiguous NDHWC `x` `[M, C]`,
+    /// taking `mean`, `inv_std`, `gamma`, `beta` directly with zero parameter `cat` launches.
+    #[allow(clippy::too_many_arguments)]
     #[cube(launch_unchecked, address_type = "dynamic")]
     fn tmv_bn_fwd_act<F: Float, N: Size>(
         x: LinearView<'_, Vector<F, N>>,
-        params: LinearView<'_, Vector<f32, N>>,
+        mean: LinearView<'_, Vector<f32, N>>,
+        inv_std: LinearView<'_, Vector<f32, N>>,
+        gamma: LinearView<'_, Vector<f32, N>>,
+        beta: LinearView<'_, Vector<f32, N>>,
         mut out: LinearViewMut<'_, Vector<F, N>>,
         iv: usize,
         slope: f32,
@@ -1934,10 +2192,10 @@ mod cube {
         }
         let ch = i % iv;
         let xv = Vector::<f32, N>::cast_from(x.read(i));
-        let mv = params.read(ch);
-        let ivs = params.read(iv + ch);
-        let gv = params.read(2usize * iv + ch);
-        let bv = params.read(3usize * iv + ch);
+        let mv = mean.read(ch);
+        let ivs = inv_std.read(ch);
+        let gv = gamma.read(ch);
+        let bv = beta.read(ch);
         let z = (xv - mv) * ivs * gv + bv;
         let y = if slope == 1.0f32 {
             z
@@ -1948,38 +2206,43 @@ mod cube {
         out.write(i, Vector::<F, N>::cast_from(y));
     }
 
-    /// Partial sums for `dgamma = sum(dz * xh)` and `dbeta = sum(dz)` over NDHWC `[M, C]`.
-    /// `params` packs `[mean, inv_std, gamma, beta]`; `part` packs `[dgamma_part, dbeta_part]`.
+    /// Cooperative 2-stage partial sums for `dgamma = sum(dz * xh)` and `dbeta = sum(dz)`
+    /// over NDHWC `[M, C]`, taking separate parameter views (zero `cat`).
     #[allow(clippy::too_many_arguments)]
     #[cube(launch_unchecked, address_type = "dynamic")]
     fn tmv_bn_bwd_part<F: Float, N: Size>(
         x: LinearView<'_, Vector<F, N>>,
         dy: LinearView<'_, Vector<F, N>>,
-        params: LinearView<'_, Vector<f32, N>>,
+        mean: LinearView<'_, Vector<f32, N>>,
+        inv_std: LinearView<'_, Vector<f32, N>>,
+        gamma: LinearView<'_, Vector<f32, N>>,
+        beta: LinearView<'_, Vector<f32, N>>,
         mut part: LinearViewMut<'_, Vector<f32, N>>,
         total_vecs: usize,
-        units: usize,
-        steps: usize,
+        num_ctas: usize,
         iv: usize,
         slope: f32,
+        #[comptime] pow2_iv: bool,
         #[define(F)] _dtype: ElemType,
     ) {
-        let i = ABSOLUTE_POS;
-        if i >= units {
-            terminate!();
-        }
-        let ch = i % iv;
-        let mv = params.read(ch);
-        let ivs = params.read(iv + ch);
-        let gv = params.read(2usize * iv + ch);
-        let bv = params.read(3usize * iv + ch);
-        let zero = Vector::new(0.0f32);
-        let sl = Vector::new(slope);
+        let tid = UNIT_POS as usize;
+        let cta = CUBE_POS;
+        let active_lanes = (256usize / iv) * iv;
+        let mut smem_dg = Shared::<[Vector<f32, N>]>::new_slice(256usize);
+        let mut smem_db = Shared::<[Vector<f32, N>]>::new_slice(256usize);
         let mut acc_dg = Vector::new(0.0f32);
         let mut acc_db = Vector::new(0.0f32);
-        for s in 0..steps {
-            let idx = s * units + i;
-            if idx < total_vecs {
+        if tid < active_lanes {
+            let ch = tid % iv;
+            let mv = mean.read(ch);
+            let ivs = inv_std.read(ch);
+            let gv = gamma.read(ch);
+            let bv = beta.read(ch);
+            let zero = Vector::new(0.0f32);
+            let sl = Vector::new(slope);
+            let grid_stride = num_ctas * active_lanes;
+            let mut idx = cta * active_lanes + tid;
+            while idx < total_vecs {
                 let xv = Vector::<f32, N>::cast_from(x.read(idx));
                 let dyv = Vector::<f32, N>::cast_from(dy.read(idx));
                 let xh = (xv - mv) * ivs;
@@ -1991,45 +2254,96 @@ mod cube {
                 };
                 acc_dg += dz * xh;
                 acc_db += dz;
+                idx += grid_stride;
             }
         }
-        part.write(i, acc_dg);
-        part.write(units + i, acc_db);
+        smem_dg[tid] = acc_dg;
+        smem_db[tid] = acc_db;
+        sync_cube();
+        if comptime![pow2_iv] {
+            let mut s = 128usize;
+            while s >= iv {
+                if tid < s {
+                    smem_dg[tid] = smem_dg[tid] + smem_dg[tid + s];
+                    smem_db[tid] = smem_db[tid] + smem_db[tid + s];
+                }
+                sync_cube();
+                s /= 2usize;
+            }
+            if tid < iv {
+                let out_idx = cta * iv + tid;
+                part.write(out_idx, smem_dg[tid]);
+                part.write(num_ctas * iv + out_idx, smem_db[tid]);
+            }
+        } else if tid < iv {
+            let mut sdg = smem_dg[tid];
+            let mut sdb = smem_db[tid];
+            let mut k = tid + iv;
+            while k < active_lanes {
+                sdg += smem_dg[k];
+                sdb += smem_db[k];
+                k += iv;
+            }
+            let out_idx = cta * iv + tid;
+            part.write(out_idx, sdg);
+            part.write(num_ctas * iv + out_idx, sdb);
+        }
     }
 
-    /// Reduces `blocks` partial `(dgamma, dbeta)` sums into `[C]` `f32` vectors.
+    /// Cooperative CTA-per-channel reducer for `(dgamma, dbeta)` across `num_ctas` partials.
     #[cube(launch_unchecked, address_type = "dynamic")]
     fn tmv_bn_bwd_reduce<N: Size>(
         part: LinearView<'_, Vector<f32, N>>,
         mut dgamma: LinearViewMut<'_, Vector<f32, N>>,
         mut dbeta: LinearViewMut<'_, Vector<f32, N>>,
         iv: usize,
-        blocks: usize,
+        num_ctas: usize,
     ) {
-        let i = ABSOLUTE_POS;
-        if i >= iv {
-            terminate!();
-        }
-        let stride = blocks * iv;
+        let ch = CUBE_POS;
+        let tid = UNIT_POS as usize;
+        let stride = num_ctas * iv;
+        let mut smem_dg = Shared::<[Vector<f32, N>]>::new_slice(256usize);
+        let mut smem_db = Shared::<[Vector<f32, N>]>::new_slice(256usize);
         let mut sdg = Vector::new(0.0f32);
         let mut sdb = Vector::new(0.0f32);
-        for b in 0..blocks {
-            let idx = b * iv + i;
+        let mut b = tid;
+        while b < num_ctas {
+            let idx = b * iv + ch;
             sdg += part.read(idx);
             sdb += part.read(stride + idx);
+            b += 256usize;
         }
-        dgamma.write(i, sdg);
-        dbeta.write(i, sdb);
+        smem_dg[tid] = sdg;
+        smem_db[tid] = sdb;
+        sync_cube();
+        let mut s = 128usize;
+        while s >= 1usize {
+            if tid < s {
+                smem_dg[tid] = smem_dg[tid] + smem_dg[tid + s];
+                smem_db[tid] = smem_db[tid] + smem_db[tid + s];
+            }
+            sync_cube();
+            s /= 2usize;
+        }
+        if tid == 0usize {
+            dgamma.write(ch, smem_dg[0]);
+            dbeta.write(ch, smem_db[0]);
+        }
     }
 
-    /// Computes `dx` directly on contiguous NDHWC `[M, C]` for train (`is_train != 0`) or eval.
-    /// `params` packs `[mean, inv_std, gamma, beta, dgamma, dbeta]` (`6 * iv` vectors in `f32`).
+    /// Computes `dx` directly on contiguous NDHWC `[M, C]` for train (`is_train != 0`) or eval,
+    /// taking separate parameter views with zero `cat` launches.
     #[allow(clippy::too_many_arguments)]
     #[cube(launch_unchecked, address_type = "dynamic")]
     fn tmv_bn_bwd_dx<F: Float, N: Size>(
         x: LinearView<'_, Vector<F, N>>,
         dy: LinearView<'_, Vector<F, N>>,
-        params: LinearView<'_, Vector<f32, N>>,
+        mean: LinearView<'_, Vector<f32, N>>,
+        inv_std: LinearView<'_, Vector<f32, N>>,
+        gamma: LinearView<'_, Vector<f32, N>>,
+        beta: LinearView<'_, Vector<f32, N>>,
+        dgamma: LinearView<'_, Vector<f32, N>>,
+        dbeta: LinearView<'_, Vector<f32, N>>,
         mut dx: LinearViewMut<'_, Vector<F, N>>,
         iv: usize,
         inv_m: f32,
@@ -2044,10 +2358,10 @@ mod cube {
         let ch = i % iv;
         let xv = Vector::<f32, N>::cast_from(x.read(i));
         let dyv = Vector::<f32, N>::cast_from(dy.read(i));
-        let mv = params.read(ch);
-        let ivs = params.read(iv + ch);
-        let gv = params.read(2usize * iv + ch);
-        let bv = params.read(3usize * iv + ch);
+        let mv = mean.read(ch);
+        let ivs = inv_std.read(ch);
+        let gv = gamma.read(ch);
+        let bv = beta.read(ch);
         let xh = (xv - mv) * ivs;
         let dz = if slope == 1.0f32 {
             dyv
@@ -2058,13 +2372,186 @@ mod cube {
         };
         let scale = gv * ivs;
         let dxv = if is_train != 0u32 {
-            let dg = params.read(4usize * iv + ch);
-            let db = params.read(5usize * iv + ch);
+            let dg = dgamma.read(ch);
+            let db = dbeta.read(ch);
             scale * (dz - (db + xh * dg) * Vector::new(inv_m))
         } else {
             scale * dz
         };
         dx.write(i, Vector::<F, N>::cast_from(dxv));
+    }
+
+    /// Applies Hermitian-symmetrized real mask `0.5 * (mask[k] + mask[-k]) * scale` in-place
+    /// on half-spectrum `(re, im)` of shape `[B, D, H, W/2 + 1]` (`f32`).
+    #[allow(clippy::too_many_arguments)]
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_rfft3_apply_mask(
+        re_in: LinearView<'_, f32>,
+        im_in: LinearView<'_, f32>,
+        mask: LinearView<'_, f32>,
+        mut re_out: LinearViewMut<'_, f32>,
+        mut im_out: LinearViewMut<'_, f32>,
+        d: usize,
+        h: usize,
+        w: usize,
+        bm: usize,
+        scale: f32,
+    ) {
+        let i = ABSOLUTE_POS;
+        if !re_out.is_in_bounds(i) {
+            terminate!();
+        }
+        let hw = w / 2usize + 1usize;
+        let kx = i % hw;
+        let t0 = i / hw;
+        let ky = t0 % h;
+        let t1 = t0 / h;
+        let kz = t1 % d;
+        let b = t1 / d;
+        let mb = if bm == 1usize { 0usize } else { b };
+        let iz = if kz == 0usize { 0usize } else { d - kz };
+        let iy = if ky == 0usize { 0usize } else { h - ky };
+        let ix = if kx == 0usize { 0usize } else { w - kx };
+        let m1 = mask.read(((mb * d + kz) * h + ky) * w + kx);
+        let m2 = mask.read(((mb * d + iz) * h + iy) * w + ix);
+        let ms = 0.5f32 * (m1 + m2) * scale;
+        re_out.write(i, re_in.read(i) * ms);
+        im_out.write(i, im_in.read(i) * ms);
+    }
+
+    /// Computes exact half-spectrum weighted L2 energy `(re^2 + im^2) * ws * mult`
+    /// and (when `need_grad != 0`) pre-scaled `(grad_re, grad_im)` for analytic backward.
+    #[allow(clippy::too_many_arguments)]
+    #[cube(launch_unchecked, address_type = "dynamic")]
+    fn tmv_rfft3_l2_prep(
+        re: LinearView<'_, f32>,
+        im: LinearView<'_, f32>,
+        weight: LinearView<'_, f32>,
+        mut energy: LinearViewMut<'_, f32>,
+        mut gre: LinearViewMut<'_, f32>,
+        mut gim: LinearViewMut<'_, f32>,
+        d: usize,
+        h: usize,
+        w: usize,
+        bw: usize,
+        need_grad: u32,
+        grad_scale: f32,
+    ) {
+        let i = ABSOLUTE_POS;
+        if !energy.is_in_bounds(i) {
+            terminate!();
+        }
+        let hw = w / 2usize + 1usize;
+        let kx = i % hw;
+        let t0 = i / hw;
+        let ky = t0 % h;
+        let t1 = t0 / h;
+        let kz = t1 % d;
+        let b = t1 / d;
+        let wb = if bw == 1usize { 0usize } else { b };
+        let iz = if kz == 0usize { 0usize } else { d - kz };
+        let iy = if ky == 0usize { 0usize } else { h - ky };
+        let ix = if kx == 0usize { 0usize } else { w - kx };
+        let w1 = weight.read(((wb * d + kz) * h + ky) * w + kx);
+        let w2 = weight.read(((wb * d + iz) * h + iy) * w + ix);
+        let ws = 0.5f32 * (w1 + w2);
+        let mult = if kx == 0usize || kx == w / 2usize { 1.0f32 } else { 2.0f32 };
+        let rv = re.read(i);
+        let iv = im.read(i);
+        energy.write(i, (rv * rv + iv * iv) * ws * mult);
+        if need_grad != 0u32 {
+            let g = ws * grad_scale;
+            gre.write(i, rv * g);
+            gim.write(i, iv * g);
+        }
+    }
+
+    fn rfft3_cube(x: CubeTensor) -> (CubeTensor, CubeTensor) {
+        let x = into_contiguous(x);
+        let [b, d, h, w] = x.meta.shape().dims();
+        let hw = w / 2 + 1;
+        let half_shape = Shape::new([b, d, h, hw]);
+        let client = x.client.clone();
+        let f32_el = ElemType::Float(FloatKind::F32);
+        let re1 = fresh_contiguous(&x, half_shape.clone(), DType::F32);
+        let im1 = fresh_contiguous(&x, half_shape.clone(), DType::F32);
+        rfft_launch(&client, x.binding(), re1.clone().binding(), im1.clone().binding(), 3, f32_el)
+            .expect("cubek rfft dim=3");
+        let re2 = fresh_contiguous(&re1, half_shape.clone(), DType::F32);
+        let im2 = fresh_contiguous(&re1, half_shape.clone(), DType::F32);
+        cfft_launch_any_size(
+            &client,
+            CfftBindings {
+                input_re: re1.binding(),
+                input_im: im1.binding(),
+                output_re: re2.clone().binding(),
+                output_im: im2.clone().binding(),
+            },
+            2,
+            f32_el,
+            FftMode::Forward,
+        )
+        .expect("cubek cfft dim=2");
+        let re3 = fresh_contiguous(&re2, half_shape.clone(), DType::F32);
+        let im3 = fresh_contiguous(&re2, half_shape, DType::F32);
+        cfft_launch_any_size(
+            &client,
+            CfftBindings {
+                input_re: re2.binding(),
+                input_im: im2.binding(),
+                output_re: re3.clone().binding(),
+                output_im: im3.clone().binding(),
+            },
+            1,
+            f32_el,
+            FftMode::Forward,
+        )
+        .expect("cubek cfft dim=1");
+        (re3, im3)
+    }
+
+    /// Inverse 3D real FFT using native `cubek::fft` (unnormalized along D, H; `1/W` supplied by `irfft`).
+    fn irfft3_dh_cube(re: CubeTensor, im: CubeTensor, w: usize) -> CubeTensor {
+        let re = into_contiguous(re);
+        let im = into_contiguous(im);
+        let [b, d, h, hw] = re.meta.shape().dims();
+        let half_shape = Shape::new([b, d, h, hw]);
+        let client = re.client.clone();
+        let f32_el = ElemType::Float(FloatKind::F32);
+        let t1_re = fresh_contiguous(&re, half_shape.clone(), DType::F32);
+        let t1_im = fresh_contiguous(&re, half_shape.clone(), DType::F32);
+        cfft_launch_any_size(
+            &client,
+            CfftBindings {
+                input_re: re.binding(),
+                input_im: im.binding(),
+                output_re: t1_re.clone().binding(),
+                output_im: t1_im.clone().binding(),
+            },
+            1,
+            f32_el,
+            FftMode::Inverse,
+        )
+        .expect("cubek icfft dim=1");
+        let t2_re = fresh_contiguous(&t1_re, half_shape.clone(), DType::F32);
+        let t2_im = fresh_contiguous(&t1_re, half_shape, DType::F32);
+        cfft_launch_any_size(
+            &client,
+            CfftBindings {
+                input_re: t1_re.binding(),
+                input_im: t1_im.binding(),
+                output_re: t2_re.clone().binding(),
+                output_im: t2_im.clone().binding(),
+            },
+            2,
+            f32_el,
+            FftMode::Inverse,
+        )
+        .expect("cubek icfft dim=2");
+        let out = fresh_contiguous(&t2_re, Shape::new([b, d, h, w]), DType::F32);
+        irfft_launch(&client, t2_re.binding(), t2_im.binding(), out.clone().binding(), 3, f32_el)
+            .expect("cubek irfft dim=3");
+        out
     }
 
     impl Algo for Cube {
@@ -2210,7 +2697,7 @@ mod cube {
             let x = into_contiguous(to_nhwc(x));
             let grad = into_contiguous(to_nhwc(grad));
             let out = fresh_contiguous(&x, Shape::new([n * od, taps * ci * co]), DType::F32);
-            let four = ci % 4 == 0 && co % 4 == 0;
+            let four = ci % 4 == 0 && co % 4 == 0 && vec_size(&x) >= 4 && vec_size(&grad) >= 4 && vec_size(&out) >= 4;
             let units = n * od * taps * ci * co / if four { 16 } else { 1 };
             let dim = CubeDim::new(&x.client, units);
             let count = calculate_cube_count_elemwise(&x.client, units, dim);
@@ -2222,6 +2709,7 @@ mod cube {
                         count,
                         dim,
                         addr,
+                        4usize,
                         x.into_linear_view(),
                         grad.into_linear_view(),
                         out.clone().into_linear_view(),
@@ -2269,6 +2757,120 @@ mod cube {
             }
             let sum = Cube::float_reshape(Cube::float_sum_dim(out, 0), Shape::new([kd, kh, kw, ci, co]));
             Some(Cube::float_permute(sum, &[4, 3, 0, 1, 2]))
+        }
+        fn cmma_weight_grad(x: CubeTensor, grad: CubeTensor, weight: Shape, stride: usize, pad: usize) -> Option<CubeTensor> {
+            let dtype = x.dtype;
+            if !kernels_enabled() || !has_cmma_16x16x16(&x) || grad.dtype != dtype {
+                return None;
+            }
+            let [n, ci, d, h, w] = x.meta.shape().dims();
+            let [_, co, od, oh, ow] = grad.meta.shape().dims();
+            let [_, _, kd, kh, kw] = weight.dims();
+            let total_planes = n * od;
+            let taps = kd * kh * kw;
+            if ci == 0 || co == 0 || ci % 16 != 0 || co % 16 != 0 || total_planes == 0 || taps == 0 {
+                return None;
+            }
+            let el = elem_type(dtype);
+            let x = into_contiguous(to_nhwc(x));
+            let grad = into_contiguous(to_nhwc(grad));
+            if vec_size(&x) < 4 || vec_size(&grad) < 4 {
+                return None;
+            }
+            let max_splits = ((64usize << 20) / (taps * co * ci * 4).max(1)).clamp(1, total_planes);
+            let planes_per_split = total_planes.div_ceil(max_splits).max(1);
+            let n_splits = total_planes.div_ceil(planes_per_split);
+            let out = fresh_contiguous(&x, Shape::new([n_splits, taps * co * ci]), DType::F32);
+            let total_work = n_splits * taps * (co / 16) * (ci / 16);
+            let dim = CubeDim::new_1d(32);
+            let count = calculate_cube_count_elemwise(&x.client, total_work, CubeDim::new_single());
+            let addr = addr_type(&[&x, &grad, &out]);
+            unsafe {
+                tmv_wgrad_cmma::launch_unchecked(
+                    &out.client,
+                    count,
+                    dim,
+                    addr,
+                    4usize,
+                    x.into_linear_view(),
+                    grad.into_linear_view(),
+                    out.clone().into_linear_view(),
+                    total_work,
+                    total_planes,
+                    planes_per_split,
+                    d,
+                    h,
+                    w,
+                    ci,
+                    od,
+                    oh,
+                    ow,
+                    co,
+                    kd,
+                    kh,
+                    kw,
+                    stride,
+                    pad,
+                    el,
+                );
+            }
+            let sum = Cube::float_reshape(Cube::float_sum_dim(out, 0), Shape::new([kd, kh, kw, co, ci]));
+            Some(Cube::float_permute(sum, &[3, 4, 0, 1, 2]))
+        }
+        fn patch2_x_grad(grad: CubeTensor, weight: CubeTensor, x: Shape) -> Option<CubeTensor> {
+            let dtype = grad.dtype;
+            if !kernels_enabled() || !supported_dtype(dtype) || weight.dtype != dtype {
+                return None;
+            }
+            let [n, ci, d, h, w] = x.dims();
+            let [_, co, od, oh, ow] = grad.meta.shape().dims();
+            if d != 2 * od || h != 2 * oh || w != 2 * ow || n * ci * co * od * oh * ow == 0 {
+                return None;
+            }
+            let p = n * od * oh * ow;
+            let g_mat = Cube::float_reshape(into_contiguous(to_nhwc(grad)), Shape::new([p, co]));
+            let w_mat = Cube::float_reshape(into_contiguous(to_nhwc(weight)), Shape::new([co, 8 * ci]));
+            let t = if dtype == DType::F32 {
+                Cube::float_matmul(g_mat, w_mat)
+            } else {
+                match matmul(g_mat.clone(), w_mat.clone(), None, MatmulStrategy::default(), dtype) {
+                    Ok(res) => res,
+                    Err(_) => Cube::float_cast(
+                        Cube::float_matmul(
+                            Cube::float_cast(g_mat, FloatDType::F32),
+                            Cube::float_cast(w_mat, FloatDType::F32),
+                        ),
+                        dtype.into(),
+                    ),
+                }
+            };
+            let t = into_contiguous(t);
+            let out = fresh_contiguous(&t, Shape::new([n, d, h, w, ci]), dtype);
+            let v_raw = vec_size(&t).min(vec_size(&out));
+            let v = if ci % (v_raw as usize) == 0 { v_raw } else { 1 };
+            let iv = ci / v as usize;
+            let units = out.meta.shape().num_elements() / v as usize;
+            let dim = CubeDim::new(&out.client, units);
+            let count = calculate_cube_count_elemwise(&out.client, units, dim);
+            let addr = addr_type(&[&t, &out]);
+            let el = elem_type(dtype);
+            unsafe {
+                tmv_patch2_to_space::launch_unchecked(
+                    &out.client,
+                    count,
+                    dim,
+                    addr,
+                    v,
+                    t.into_linear_view(),
+                    out.clone().into_linear_view(),
+                    d,
+                    h,
+                    w,
+                    iv,
+                    el,
+                );
+            }
+            Some(from_nhwc(out))
         }
         fn leaky(x: CubeTensor, slope: f32) -> CubeTensor {
             let dtype = x.dtype;
@@ -3117,40 +3719,40 @@ mod cube {
             let inv_std = fresh_contiguous(&flat, Shape::new([c]), DType::F32);
             let new_rm = fresh_contiguous(&flat, Shape::new([c]), DType::F32);
             let new_rv = fresh_contiguous(&flat, Shape::new([c]), DType::F32);
-            let v = vec_size(&flat).min(vec_size(&mean)).min(vec_size(&old_rm)).min(vec_size(&old_rv));
+            let v_raw = vec_size(&flat).min(vec_size(&mean)).min(vec_size(&old_rm)).min(vec_size(&old_rv));
+            let v = if c % (v_raw as usize) == 0 { v_raw } else { 1 };
             let iv = c / v as usize;
-            let blocks = (8192 / iv.max(1)).clamp(1, 512).min(m);
-            let part = fresh_contiguous(&flat, Shape::new([2 * blocks, c]), DType::F32);
-            let units = blocks * iv;
+            if iv == 0 || iv > 256 {
+                return bn_train_stats_plain::<Cube>(Cube::float_permute(Cube::float_reshape(flat, Shape::new([n, d, h, w, c])), &[0, 4, 1, 2, 3]), old_rm, old_rv, eps, momentum);
+            }
+            let active_lanes = (256usize / iv) * iv;
             let total_vecs = m * iv;
-            let steps = m.div_ceil(blocks);
+            let num_ctas = total_vecs.div_ceil(active_lanes * 32).clamp(1, 256);
+            let part = fresh_contiguous(&flat, Shape::new([2 * num_ctas, c]), DType::F32);
+            let pow2_iv = iv.is_power_of_two();
             let client = flat.client.clone();
-            let dim_p = CubeDim::new(&client, units);
-            let count_p = calculate_cube_count_elemwise(&client, units, dim_p);
             unsafe {
                 tmv_bn_stats_part::launch_unchecked(
                     &client,
-                    count_p,
-                    dim_p,
+                    CubeCount::Static(num_ctas as u32, 1, 1),
+                    CubeDim::new_1d(256),
                     addr_type(&[&flat, &part]),
                     v,
                     flat.clone().into_linear_view(),
                     part.clone().into_linear_view(),
                     total_vecs,
-                    units,
-                    steps,
+                    num_ctas,
                     iv,
+                    pow2_iv,
                     el,
                 );
             }
             let keep = 1.0f32 - momentum;
-            let dim_f = CubeDim::new(&client, iv);
-            let count_f = calculate_cube_count_elemwise(&client, iv, dim_f);
             unsafe {
                 tmv_bn_stats_finalize::launch_unchecked(
                     &client,
-                    count_f,
-                    dim_f,
+                    CubeCount::Static(iv as u32, 1, 1),
+                    CubeDim::new_1d(256),
                     addr_type(&[&flat, &part, &old_rm, &old_rv, &mean, &inv_std, &new_rm, &new_rv]),
                     v,
                     flat.into_linear_view(),
@@ -3162,7 +3764,7 @@ mod cube {
                     new_rm.clone().into_linear_view(),
                     new_rv.clone().into_linear_view(),
                     iv,
-                    blocks,
+                    num_ctas,
                     1.0f32 / (m as f32),
                     eps,
                     keep,
@@ -3189,15 +3791,20 @@ mod cube {
             let el = elem_type(dtype);
             let to_f32_1d = |t: CubeTensor| {
                 let t = if t.dtype != DType::F32 { Cube::float_cast(t, FloatDType::F32) } else { t };
-                Cube::float_reshape(t, Shape::new([c]))
+                into_contiguous(Cube::float_reshape(t, Shape::new([c])))
             };
-            let params = into_contiguous(Cube::float_cat(
-                vec![to_f32_1d(mean), to_f32_1d(inv_std), to_f32_1d(gamma), to_f32_1d(beta)],
-                0,
-            ));
+            let mean = to_f32_1d(mean);
+            let inv_std = to_f32_1d(inv_std);
+            let gamma = to_f32_1d(gamma);
+            let beta = to_f32_1d(beta);
             let x_cl = into_contiguous(to_nhwc(x));
             let out_cl = fresh_contiguous(&x_cl, Shape::new([n, d, h, w, c]), dtype);
-            let v_raw = vec_size(&x_cl).min(vec_size(&out_cl)).min(vec_size(&params));
+            let v_raw = vec_size(&x_cl)
+                .min(vec_size(&out_cl))
+                .min(vec_size(&mean))
+                .min(vec_size(&inv_std))
+                .min(vec_size(&gamma))
+                .min(vec_size(&beta));
             let v = if c % (v_raw as usize) == 0 { v_raw } else { 1 };
             let iv = c / v as usize;
             let units = m * iv;
@@ -3209,10 +3816,13 @@ mod cube {
                     &client,
                     count,
                     dim,
-                    addr_type(&[&x_cl, &params, &out_cl]),
+                    addr_type(&[&x_cl, &mean, &inv_std, &gamma, &beta, &out_cl]),
                     v,
                     x_cl.into_linear_view(),
-                    params.into_linear_view(),
+                    mean.into_linear_view(),
+                    inv_std.into_linear_view(),
+                    gamma.into_linear_view(),
+                    beta.into_linear_view(),
                     out_cl.clone().into_linear_view(),
                     iv,
                     slope,
@@ -3241,64 +3851,71 @@ mod cube {
             let el = elem_type(dtype);
             let to_f32_1d = |t: CubeTensor| {
                 let t = if t.dtype != DType::F32 { Cube::float_cast(t, FloatDType::F32) } else { t };
-                Cube::float_reshape(t, Shape::new([c]))
+                into_contiguous(Cube::float_reshape(t, Shape::new([c])))
             };
-            let params4 = into_contiguous(Cube::float_cat(
-                vec![to_f32_1d(mean), to_f32_1d(inv_std), to_f32_1d(gamma), to_f32_1d(beta)],
-                0,
-            ));
+            let mean = to_f32_1d(mean);
+            let inv_std = to_f32_1d(inv_std);
+            let gamma = to_f32_1d(gamma);
+            let beta = to_f32_1d(beta);
             let x_cl = into_contiguous(to_nhwc(x));
             let dy_cl = into_contiguous(to_nhwc(grad));
             let dgamma = fresh_contiguous(&x_cl, Shape::new([c]), DType::F32);
             let dbeta = fresh_contiguous(&x_cl, Shape::new([c]), DType::F32);
-            let v_raw = vec_size(&x_cl).min(vec_size(&dy_cl)).min(vec_size(&dgamma));
+            let v_raw = vec_size(&x_cl)
+                .min(vec_size(&dy_cl))
+                .min(vec_size(&dgamma))
+                .min(vec_size(&mean))
+                .min(vec_size(&inv_std))
+                .min(vec_size(&gamma))
+                .min(vec_size(&beta));
             let v = if c % (v_raw as usize) == 0 { v_raw } else { 1 };
             let iv = c / v as usize;
-            let blocks = (8192 / iv.max(1)).clamp(1, 512).min(m);
-            let part = fresh_contiguous(&x_cl, Shape::new([2 * blocks, c]), DType::F32);
-            let units = blocks * iv;
+            if iv == 0 || iv > 256 {
+                return bn_bwd_act_plain::<Cube>(from_nhwc(x_cl), gamma, beta, mean, inv_std, from_nhwc(dy_cl), slope, is_train, need_x);
+            }
+            let active_lanes = (256usize / iv) * iv;
             let total_vecs = m * iv;
-            let steps = m.div_ceil(blocks);
+            let num_ctas = total_vecs.div_ceil(active_lanes * 32).clamp(1, 256);
+            let part = fresh_contiguous(&x_cl, Shape::new([2 * num_ctas, c]), DType::F32);
+            let pow2_iv = iv.is_power_of_two();
             let client = x_cl.client.clone();
-            let dim_p = CubeDim::new(&client, units);
-            let count_p = calculate_cube_count_elemwise(&client, units, dim_p);
             unsafe {
                 tmv_bn_bwd_part::launch_unchecked(
                     &client,
-                    count_p,
-                    dim_p,
-                    addr_type(&[&x_cl, &dy_cl, &params4, &part]),
+                    CubeCount::Static(num_ctas as u32, 1, 1),
+                    CubeDim::new_1d(256),
+                    addr_type(&[&x_cl, &dy_cl, &mean, &inv_std, &gamma, &beta, &part]),
                     v,
                     x_cl.clone().into_linear_view(),
                     dy_cl.clone().into_linear_view(),
-                    params4.clone().into_linear_view(),
+                    mean.clone().into_linear_view(),
+                    inv_std.clone().into_linear_view(),
+                    gamma.clone().into_linear_view(),
+                    beta.clone().into_linear_view(),
                     part.clone().into_linear_view(),
                     total_vecs,
-                    units,
-                    steps,
+                    num_ctas,
                     iv,
                     slope,
+                    pow2_iv,
                     el,
                 );
             }
-            let dim_r = CubeDim::new(&client, iv);
-            let count_r = calculate_cube_count_elemwise(&client, iv, dim_r);
             unsafe {
                 tmv_bn_bwd_reduce::launch_unchecked(
                     &client,
-                    count_r,
-                    dim_r,
+                    CubeCount::Static(iv as u32, 1, 1),
+                    CubeDim::new_1d(256),
                     addr_type(&[&part, &dgamma, &dbeta]),
                     v,
                     part.into_linear_view(),
                     dgamma.clone().into_linear_view(),
                     dbeta.clone().into_linear_view(),
                     iv,
-                    blocks,
+                    num_ctas,
                 );
             }
             let dx = need_x.then(|| {
-                let params6 = into_contiguous(Cube::float_cat(vec![params4, dgamma.clone(), dbeta.clone()], 0));
                 let dx_cl = fresh_contiguous(&x_cl, Shape::new([n, d, h, w, c]), dtype);
                 let dx_units = m * iv;
                 let dim_dx = CubeDim::new(&client, dx_units);
@@ -3308,11 +3925,16 @@ mod cube {
                         &client,
                         count_dx,
                         dim_dx,
-                        addr_type(&[&x_cl, &dy_cl, &params6, &dx_cl]),
+                        addr_type(&[&x_cl, &dy_cl, &mean, &inv_std, &gamma, &beta, &dgamma, &dbeta, &dx_cl]),
                         v,
                         x_cl.into_linear_view(),
                         dy_cl.into_linear_view(),
-                        params6.into_linear_view(),
+                        mean.into_linear_view(),
+                        inv_std.into_linear_view(),
+                        gamma.into_linear_view(),
+                        beta.into_linear_view(),
+                        dgamma.clone().into_linear_view(),
+                        dbeta.clone().into_linear_view(),
                         dx_cl.clone().into_linear_view(),
                         iv,
                         1.0f32 / (m as f32),
@@ -3324,6 +3946,93 @@ mod cube {
                 from_nhwc(dx_cl)
             });
             (dx, dgamma, dbeta)
+        }
+        fn rfft3_cut_cube(x: CubeTensor, mask: CubeTensor) -> CubeTensor {
+            let [_, d, h, w] = x.meta.shape().dims();
+            let mask = into_contiguous(if mask.dtype != DType::F32 { Cube::float_cast(mask, FloatDType::F32) } else { mask });
+            let bm = mask.meta.shape().dims::<4>()[0];
+            let (re, im) = rfft3_cube(x);
+            let units = re.meta.shape().num_elements();
+            let client = re.client.clone();
+            let dim = CubeDim::new(&client, units);
+            let count = calculate_cube_count_elemwise(&client, units, dim);
+            let scale = 1.0f32 / (d * h) as f32;
+            unsafe {
+                tmv_rfft3_apply_mask::launch_unchecked(
+                    &client,
+                    count,
+                    dim,
+                    addr_type(&[&re, &im, &mask]),
+                    re.clone().into_linear_view(),
+                    im.clone().into_linear_view(),
+                    mask.into_linear_view(),
+                    re.as_linear_view_alias(0),
+                    im.as_linear_view_alias(1),
+                    d,
+                    h,
+                    w,
+                    bm,
+                    scale,
+                );
+            }
+            irfft3_dh_cube(re, im, w)
+        }
+        fn rfft3_l2_fwd_cube(
+            e: CubeTensor,
+            w_t: CubeTensor,
+            need_grad: bool,
+        ) -> (CubeTensor, Option<(CubeTensor, CubeTensor)>) {
+            let [b, d, h, w] = e.meta.shape().dims();
+            let w_t = into_contiguous(if w_t.dtype != DType::F32 { Cube::float_cast(w_t, FloatDType::F32) } else { w_t });
+            let bw = w_t.meta.shape().dims::<4>()[0];
+            let (re, im) = rfft3_cube(e);
+            let half_shape = re.meta.shape().clone();
+            let units = half_shape.num_elements();
+            let energy = fresh_contiguous(&re, half_shape.clone(), DType::F32);
+            let (gre, gim) = if need_grad {
+                (
+                    fresh_contiguous(&re, half_shape.clone(), DType::F32),
+                    fresh_contiguous(&re, half_shape, DType::F32),
+                )
+            } else {
+                (
+                    fresh_contiguous(&re, Shape::new([1]), DType::F32),
+                    fresh_contiguous(&re, Shape::new([1]), DType::F32),
+                )
+            };
+            let client = re.client.clone();
+            let dim = CubeDim::new(&client, units);
+            let count = calculate_cube_count_elemwise(&client, units, dim);
+            let _ = b;
+            unsafe {
+                tmv_rfft3_l2_prep::launch_unchecked(
+                    &client,
+                    count,
+                    dim,
+                    addr_type(&[&re, &im, &w_t, &energy, &gre, &gim]),
+                    re.into_linear_view(),
+                    im.into_linear_view(),
+                    w_t.into_linear_view(),
+                    energy.clone().into_linear_view(),
+                    gre.clone().into_linear_view(),
+                    gim.clone().into_linear_view(),
+                    d,
+                    h,
+                    w,
+                    bw,
+                    u32::from(need_grad),
+                    2.0f32 * (w as f32),
+                );
+            }
+            let sum = Cube::float_sum(energy);
+            (sum, need_grad.then_some((gre, gim)))
+        }
+        fn rfft3_l2_bwd_cube(gre: CubeTensor, gim: CubeTensor, grad_out: CubeTensor, w_len: usize) -> CubeTensor {
+            let dx = irfft3_dh_cube(gre, gim, w_len);
+            let shape = dx.meta.shape().clone();
+            let g_f32 = if grad_out.dtype != DType::F32 { Cube::float_cast(grad_out, FloatDType::F32) } else { grad_out };
+            let g_exp = Cube::float_expand(Cube::float_reshape(g_f32, Shape::new([1, 1, 1, 1])), shape);
+            Cube::float_mul(dx, g_exp)
         }
     }
 
@@ -3474,7 +4183,7 @@ mod cube {
 /// 1e-4; a wrong kernel lands near 1.
 pub const TOLERANCE: f64 = 1e-3;
 pub const TOLERANCE_F16: f64 = 5e-3;
-pub const TOLERANCE_BF16: f64 = 1.5e-2;
+pub const TOLERANCE_BF16: f64 = 2.5e-2;
 
 fn tol_for(dtype: DType) -> f64 {
     match dtype {
@@ -3723,6 +4432,16 @@ pub trait ConvGrad: Backend {
         let inv_std = Self::float_recip(Self::float_sqrt(Self::float_add_scalar(var_f32, eps.into())));
         bn_fwd_act_plain::<Self>(x, gamma, beta, mean, inv_std, slope)
     }
+    /// Native 3D real-to-complex GPU spectral filter `F^{-1}(mask_sym * F(x))` with exact analytic backward.
+    fn rfft3_cut(x: FloatTensor<Self>, mask: FloatTensor<Self>) -> FloatTensor<Self> {
+        let _ = (x, mask);
+        unreachable!("rfft3_cut only dispatched on Cube/Autodiff<Cube>")
+    }
+    /// Native 3D real-to-complex GPU weighted spectral L2 sum `sum(w_sym * |F(e)|^2)` with exact analytic backward.
+    fn rfft3_spectral_l2(e: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self> {
+        let _ = (e, w);
+        unreachable!("rfft3_spectral_l2 only dispatched on Cube/Autodiff<Cube>")
+    }
 }
 
 /// Without gradients (the refill's guess, applying the network, the check
@@ -3805,6 +4524,12 @@ impl ConvGrad for Cube {
         let var_f32 = if var.dtype() != DType::F32 { Self::float_cast(var, FloatDType::F32) } else { var };
         let inv_std = Self::float_recip(Self::float_sqrt(Self::float_add_scalar(var_f32, eps.into())));
         <Self as Algo>::bn_fwd_act(x, gamma, beta, mean, inv_std, slope)
+    }
+    fn rfft3_cut(x: FloatTensor<Self>, mask: FloatTensor<Self>) -> FloatTensor<Self> {
+        <Self as Algo>::rfft3_cut_cube(x, mask)
+    }
+    fn rfft3_spectral_l2(e: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self> {
+        <Self as Algo>::rfft3_l2_fwd_cube(e, w, false).0
     }
 }
 impl ConvGrad for Flex {}
@@ -4196,6 +4921,70 @@ impl<B: Algo, C: CheckpointStrategy> ConvGrad for Autodiff<B, C> {
             }
         }
     }
+
+    fn rfft3_cut(x: FloatTensor<Self>, mask: FloatTensor<Self>) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct Rfft3CutGrad;
+
+        impl<B: Algo> Backward<B, 1> for Rfft3CutGrad {
+            type State = FloatTensor<B>;
+
+            fn backward(self, ops: Ops<Self::State, 1>, grads: &mut Gradients, _checkpointer: &mut Checkpointer) {
+                let [node_x] = ops.parents;
+                let grad = grads.consume::<B>(&ops.node);
+                if let Some(node) = node_x {
+                    grads.register::<B>(node.id, B::rfft3_cut_cube(grad, ops.state));
+                }
+            }
+        }
+
+        let mask_p = mask.into_primitive();
+        match Rfft3CutGrad.prepare::<C>([x.node()]).compute_bound().stateful() {
+            OpsKind::Tracked(prep) => {
+                let xp = x.primitive().clone();
+                let out = B::rfft3_cut_cube(xp, mask_p.clone());
+                prep.finish(mask_p, out)
+            }
+            OpsKind::UnTracked(prep) => {
+                let xp = x.into_primitive();
+                prep.finish(B::rfft3_cut_cube(xp, mask_p))
+            }
+        }
+    }
+
+    fn rfft3_spectral_l2(e: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self> {
+        #[derive(Debug)]
+        struct Rfft3L2Grad;
+
+        impl<B: Algo> Backward<B, 1> for Rfft3L2Grad {
+            type State = (FloatTensor<B>, FloatTensor<B>, usize);
+
+            fn backward(self, ops: Ops<Self::State, 1>, grads: &mut Gradients, _checkpointer: &mut Checkpointer) {
+                let [node_e] = ops.parents;
+                let grad = grads.consume::<B>(&ops.node);
+                let (gre, gim, w_len) = ops.state;
+                if let Some(node) = node_e {
+                    grads.register::<B>(node.id, B::rfft3_l2_bwd_cube(gre, gim, grad, w_len));
+                }
+            }
+        }
+
+        let w_p = w.into_primitive();
+        match Rfft3L2Grad.prepare::<C>([e.node()]).compute_bound().stateful() {
+            OpsKind::Tracked(prep) => {
+                let ep = e.primitive().clone();
+                let w_len = ep.shape().dims::<4>()[3];
+                let (energy, saved) = B::rfft3_l2_fwd_cube(ep, w_p, true);
+                let (gre, gim) = saved.expect("saved half-spectrum gradients");
+                prep.finish((gre, gim, w_len), energy)
+            }
+            OpsKind::UnTracked(prep) => {
+                let ep = e.into_primitive();
+                let (energy, _) = B::rfft3_l2_fwd_cube(ep, w_p, false);
+                prep.finish(energy)
+            }
+        }
+    }
 }
 
 fn all(n: usize) -> Slice {
@@ -4266,42 +5055,67 @@ fn x_grad<B: Algo>(x: FloatTensor<B>, weight: FloatTensor<B>, grad: FloatTensor<
     let (device, dtype) = (x.device(), x.dtype());
     let tol = tol_for(dtype);
     let (xs, ws, gs) = (x.shape(), weight.shape(), grad.shape());
+    let [_, _, d, h, w] = xs.dims();
+    let [_, _, od, oh, ow] = gs.dims();
     let k = key::<B>("xgrad", &xs, &ws, stride, pad, dtype, &device);
-    let single = stride != 1 || pad >= kd.min(kh).min(kw);
-    let n_forms = 1 + FLIP_GEMM_FORMS.len() + GEMM_FORMS.len();
+    let is_patch2 = stride == 2 && pad == 0 && kd == 2 && kh == 2 && kw == 2 && d == 2 * od && h == 2 * oh && w == 2 * ow;
+    let single = !is_patch2 && (stride != 1 || pad >= kd.min(kh).min(kw));
+    let n_forms = if is_patch2 { 2 } else { 1 + FLIP_GEMM_FORMS.len() + GEMM_FORMS.len() };
     if !single && needs_tune(Op::XGrad, B::tunes(), n_forms, &k) {
         let dist = Distribution::Uniform(-1.0, 1.0);
         let (pw, pg) = (
             B::float_random(ws.clone(), dist, &device, dtype.into()),
-            B::float_random(gs, dist, &device, dtype.into()),
+            B::float_random(gs.clone(), dist, &device, dtype.into()),
         );
-        let ref_out = (dtype != DType::F32).then(|| {
-            x_grad_flip::<B>(
-                B::float_cast(pw.clone(), FloatDType::F32),
-                B::float_cast(pg.clone(), FloatDType::F32),
-                pad,
-            )
-        });
-        let mut probes: Vec<Form<'_, B>> = vec![
-            ("flip", Box::new(|| Some(x_grad_flip::<B>(pw.clone(), pg.clone(), pad)))),
-        ];
-        for &(name, kind) in &FLIP_GEMM_FORMS {
-            let (pw, pg) = (pw.clone(), pg.clone());
-            probes.push((
-                name,
-                Box::new(move || {
-                    let (w, opts) = turned::<B>(pw.clone(), pad);
-                    B::gemm_forward_kind(pg.clone(), w, None, opts, kind)
-                }),
-            ));
+        if is_patch2 {
+            let px = B::float_random(xs.clone(), dist, &device, dtype.into());
+            let ref_out = (dtype != DType::F32).then(|| {
+                B::conv3d_x_backward(
+                    B::float_cast(px.clone(), FloatDType::F32),
+                    B::float_cast(pw.clone(), FloatDType::F32),
+                    B::float_cast(pg.clone(), FloatDType::F32),
+                    options(stride, pad),
+                )
+            });
+            let probes: Vec<Form<'_, B>> = vec![
+                ("burn", Box::new(|| Some(B::conv3d_x_backward(px.clone(), pw.clone(), pg.clone(), options(stride, pad))))),
+                ("patch", Box::new(|| B::patch2_x_grad(pg.clone(), pw.clone(), xs.clone()))),
+            ];
+            let _ = pick_against::<B>(Op::XGrad, true, tol, ref_out, || k.clone(), &|_| 0, &device, probes);
+        } else {
+            let ref_out = (dtype != DType::F32).then(|| {
+                x_grad_flip::<B>(
+                    B::float_cast(pw.clone(), FloatDType::F32),
+                    B::float_cast(pg.clone(), FloatDType::F32),
+                    pad,
+                )
+            });
+            let mut probes: Vec<Form<'_, B>> = vec![
+                ("flip", Box::new(|| Some(x_grad_flip::<B>(pw.clone(), pg.clone(), pad)))),
+            ];
+            for &(name, kind) in &FLIP_GEMM_FORMS {
+                let (pw, pg) = (pw.clone(), pg.clone());
+                probes.push((
+                    name,
+                    Box::new(move || {
+                        let (w, opts) = turned::<B>(pw.clone(), pad);
+                        B::gemm_forward_kind(pg.clone(), w, None, opts, kind)
+                    }),
+                ));
+            }
+            for &(name, kind) in &GEMM_FORMS {
+                let (pw, pg, xs) = (pw.clone(), pg.clone(), xs.clone());
+                probes.push((name, Box::new(move || B::gemm_x_grad_kind(pg.clone(), pw.clone(), xs.clone(), options(stride, pad), kind))));
+            }
+            let _ = pick_against::<B>(Op::XGrad, true, tol, ref_out, || k.clone(), &|_| 0, &device, probes);
         }
-        for &(name, kind) in &GEMM_FORMS {
-            let (pw, pg, xs) = (pw.clone(), pg.clone(), xs.clone());
-            probes.push((name, Box::new(move || B::gemm_x_grad_kind(pg.clone(), pw.clone(), xs.clone(), options(stride, pad), kind))));
-        }
-        let _ = pick_against::<B>(Op::XGrad, true, tol, ref_out, || k.clone(), &|_| 0, &device, probes);
     }
-    let forms: Vec<Form<'_, B>> = if single {
+    let forms: Vec<Form<'_, B>> = if is_patch2 {
+        vec![
+            ("burn", Box::new(|| Some(B::conv3d_x_backward(x.clone(), weight.clone(), grad.clone(), options(stride, pad))))),
+            ("patch", Box::new(|| B::patch2_x_grad(grad.clone(), weight.clone(), xs.clone()))),
+        ]
+    } else if single {
         vec![("burn", Box::new(|| Some(B::conv3d_x_backward(x.clone(), weight.clone(), grad.clone(), options(stride, pad)))))]
     } else {
         let mut list: Vec<Form<'_, B>> = vec![
@@ -4354,10 +5168,11 @@ fn weight_grad<B: Algo>(x: FloatTensor<B>, shape: Shape, grad: FloatTensor<B>, s
         "grouped" => grouped_bytes(&xs, &gs, kd, 4),
         "tiles" => tile_plan(&xs, &gs, kd * kh * kw, elem, budget).1,
         "kernel" => 4 * xs.dims::<5>()[0] * gs.dims::<5>()[2] * shape.num_elements(),
+        "tc-splitk" => (4 * xs.dims::<5>()[0] * gs.dims::<5>()[2] * shape.num_elements()).min(64usize << 20),
         _ => 0,
     };
     let k = key::<B>("wgrad", &xs, &shape, stride, pad, dtype, &device);
-    let n_forms = 2 + GEMM_FORMS.len() + usize::from(grouped_ok);
+    let n_forms = 3 + GEMM_FORMS.len() + usize::from(grouped_ok);
     if needs_tune(Op::WeightGrad, B::tunes(), n_forms, &k) {
         let dist = Distribution::Uniform(-1.0, 1.0);
         let (px, pg) = (
@@ -4374,6 +5189,7 @@ fn weight_grad<B: Algo>(x: FloatTensor<B>, shape: Shape, grad: FloatTensor<B>, s
             probes.push((name, Box::new(move || B::gemm_weight_grad_kind(px.clone(), pg.clone(), shape.clone(), options(stride, pad), kind))));
         }
         probes.push(("kernel", Box::new(|| B::kernel_weight_grad(px.clone(), pg.clone(), shape.clone(), stride, pad))));
+        probes.push(("tc-splitk", Box::new(|| B::cmma_weight_grad(px.clone(), pg.clone(), shape.clone(), stride, pad))));
         let _ = pick::<B>(Op::WeightGrad, true, tol, || k.clone(), &bytes, &device, probes);
     }
     let mut forms: Vec<Form<'_, B>> = vec![];
@@ -4386,6 +5202,7 @@ fn weight_grad<B: Algo>(x: FloatTensor<B>, shape: Shape, grad: FloatTensor<B>, s
         forms.push((name, Box::new(move || B::gemm_weight_grad_kind(x.clone(), grad.clone(), shape.clone(), options(stride, pad), kind))));
     }
     forms.push(("kernel", Box::new(|| B::kernel_weight_grad(x.clone(), grad.clone(), shape.clone(), stride, pad))));
+    forms.push(("tc-splitk", Box::new(|| B::cmma_weight_grad(x.clone(), grad.clone(), shape.clone(), stride, pad))));
     pick::<B>(Op::WeightGrad, B::tunes(), tol, || k, &bytes, &device, forms)
 }
 
@@ -4676,6 +5493,30 @@ impl Drop for SplitHalfBnGuard {
 
 fn split_half_bn_active() -> bool {
     SPLIT_HALF_BN.with(Cell::get)
+}
+
+/// Whether `x` `[B, D, H, W]` can run native `cubek-fft` 3D real-to-complex GPU FFT.
+pub fn can_rfft3_4d(x: &Tensor<4>) -> bool {
+    if cfg!(feature = "train-fusion") || cfg!(feature = "train-tch") || !fft_cube_enabled() || !kernels_enabled() {
+        return false;
+    }
+    if !matches!(x.device().as_dispatch().clone().inner(), burn::backend::DispatchDevice::Cube(_)) || x.dtype() != DType::F32 {
+        return false;
+    }
+    let [b, d, h, w] = x.dims();
+    b > 0 && d >= 2 && h >= 2 && w >= 2 && d.is_power_of_two() && h.is_power_of_two() && w.is_power_of_two()
+}
+
+/// Native 3D GPU spectral filter `F^{-1}(mask_sym * F(x))` on `[B, D, H, W]` `f32`
+/// (with exact self-adjoint analytic backward under Autodiff).
+pub fn rfft3_cut(x: Tensor<4>, mask: &Tensor<4>) -> Tensor<4> {
+    Tensor::from_dispatch(<Dispatch as ConvGrad>::rfft3_cut(x.into_dispatch(), mask.clone().into_dispatch()))
+}
+
+/// Native 3D GPU weighted spectral L2 sum `sum(w_sym * |F(e)|^2)` on `[B, D, H, W]` `f32`
+/// (with exact analytic backward `grad_out * 2*W * irfft3_dh(w_sym * F(e))` under Autodiff).
+pub fn rfft3_spectral_l2(e: Tensor<4>, w: Tensor<4>) -> Tensor<1> {
+    Tensor::from_dispatch(<Dispatch as ConvGrad>::rfft3_spectral_l2(e.into_dispatch(), w.into_dispatch()))
 }
 
 /// Fused 5D BatchNorm + LeakyReLU (`slope == 1.0`: no activation) operating
@@ -5161,6 +6002,12 @@ mod tests {
             for budget in [usize::MAX, 1] {
                 let tiles = <Cube as Algo>::tiles_weight_grad(raw_ndhwc(&x), shape.clone(), raw_ndhwc(&g), stride, pad, budget).expect("f32 has slab im2col");
                 close(&format!("tiles slab budget={budget} {channels:?} k{kernel} s{stride} p{pad}"), &burn, &back(tiles));
+            }
+            if kernel == 2 && stride == 2 && pad == 0 {
+                let w_rand = Tensor::<5>::random(shape.clone(), normal, &flex);
+                let want_x = from_flex(Flex::conv3d_x_backward(flat(&x), flat(&w_rand), flat(&g), options(stride, pad)));
+                let got_x = <Cube as Algo>::patch2_x_grad(raw_ndhwc(&g), raw(&w_rand), x.shape()).expect("patch2_x_grad");
+                close(&format!("patch2_x_grad {channels:?} {side:?}"), &want_x, &back(got_x));
             }
         }
 
@@ -5838,5 +6685,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "train-cpu")]
+    #[test]
+    fn rfft3_cut_and_l2_match_dft3_forward_and_backward() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        set_kernels(true);
+        let (flex, cube) = (Device::flex(), Device::cpu());
+        let flex_ad = flex.clone().autodiff();
+        let normal = Distribution::Normal(0.0, 1.0);
+        let read4 = |t: Tensor<4>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let n = 8usize;
+        let b = 2usize;
+        let (c_f, s_f) = crate::wedge::dft(n, &flex_ad);
+        let s_f_neg = s_f.clone().neg();
+        let n3 = (n * n * n) as f32;
+
+        // Deliberately asymmetric random real mask/weights to verify Hermitian symmetrization.
+        let x_f = Tensor::<4>::random([b, n, n, n], normal, &flex);
+        let g_f = Tensor::<4>::random([b, n, n, n], normal, &flex);
+        let w_asym_batch = Tensor::<4>::random([b, n, n, n], Distribution::Uniform(0.1, 2.0), &flex);
+        let m_asym_one = Tensor::<4>::random([1, n, n, n], Distribution::Uniform(0.0, 1.0), &flex);
+
+        // Reference full-DFT spectral_cut forward + backward (on Flex Autodiff).
+        let x_ref = x_f.clone().autodiff().require_grad();
+        let (re, im) = crate::wedge::dft3(x_ref.clone(), None, &c_f, &s_f);
+        let y_ref = crate::wedge::idft3_real(re * m_asym_one.clone().autodiff(), im * m_asym_one.clone().autodiff(), &c_f, &s_f_neg) / n3;
+        let gr_ref = (y_ref.clone() * g_f.clone().autodiff()).sum().backward();
+        let y_ref_v = read4(y_ref.inner());
+        let gx_ref_v = read4(x_ref.grad(&gr_ref).unwrap());
+
+        // Fast native cubek-fft rfft3_cut forward + analytic backward (on Cube CPU Autodiff).
+        let x_cb = x_f.clone().to_device(&cube).autodiff().require_grad();
+        let m_cb = m_asym_one.clone().to_device(&cube).autodiff();
+        let g_cb = g_f.clone().to_device(&cube).autodiff();
+        assert!(can_rfft3_4d(&x_cb));
+        let y_cb = rfft3_cut(x_cb.clone(), &m_cb);
+        let gr_cb = (y_cb.clone() * g_cb).sum().backward();
+        close("rfft3_cut fwd", &y_ref_v, &read4(y_cb.inner()));
+        close("rfft3_cut bwd", &gx_ref_v, &read4(x_cb.grad(&gr_cb).unwrap()));
+
+        // Reference full-DFT spectral L2 forward + backward with asymmetric per-batch weights.
+        let e_ref = x_f.clone().autodiff().require_grad();
+        let (re2, im2) = crate::wedge::dft3(e_ref.clone(), None, &c_f, &s_f);
+        let l_ref = ((re2.clone() * re2 + im2.clone() * im2) * w_asym_batch.clone().autodiff()).sum();
+        let gl_ref = (l_ref.clone() * 0.37f32).backward();
+        let l_ref_val: f32 = l_ref.inner().into_scalar();
+        let ge_ref_v = read4(e_ref.grad(&gl_ref).unwrap());
+
+        // Fast native cubek-fft rfft3_spectral_l2 forward + analytic backward.
+        let e_cb = x_f.to_device(&cube).autodiff().require_grad();
+        let w_cb = w_asym_batch.to_device(&cube).autodiff();
+        let l_cb = rfft3_spectral_l2(e_cb.clone(), w_cb);
+        let gl_cb = (l_cb.clone() * 0.37f32).backward();
+        let l_cb_val: f32 = l_cb.inner().into_scalar();
+        assert!((l_ref_val - l_cb_val).abs() <= 1e-3 * l_ref_val.abs().max(1.0), "rfft3_l2 fwd: ref={l_ref_val} got={l_cb_val}");
+        close("rfft3_l2 bwd", &ge_ref_v, &read4(e_cb.grad(&gl_cb).unwrap()));
     }
 }

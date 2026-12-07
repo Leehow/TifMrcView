@@ -783,6 +783,23 @@ impl VolStore {
         let (sz0, _, ref t) = self.slabs[idx];
         t.clone().narrow(0, z0 - sz0, n).narrow(1, y0, n).narrow(2, x0, n).unsqueeze_dims::<5>(&[0, 1])
     }
+
+    /// Extracts `[1, side, side, side]` (dims Z, Y, X) directly from GPU VRAM when `[x0, y0, z0]`
+    /// is strictly interior and lies inside one Z-slab; returns `None` for boundary crops requiring
+    /// mirrored padding so callers fall back cleanly to host `Vol::cube`.
+    pub(crate) fn try_crop_side(&self, origin: [isize; 3], side: usize) -> Option<Tensor<4>> {
+        let [x0, y0, z0] = origin;
+        if x0 < 0 || y0 < 0 || z0 < 0 {
+            return None;
+        }
+        let (x0, y0, z0) = (x0 as usize, y0 as usize, z0 as usize);
+        let (sz0, _, t) = self.slabs.iter().find(|(a, b, _)| z0 >= *a && z0 + side <= *b)?;
+        let [_, h, w] = t.dims();
+        if y0 + side > h || x0 + side > w {
+            return None;
+        }
+        Some(t.clone().narrow(0, z0 - sz0, side).narrow(1, y0, side).narrow(2, x0, side).unsqueeze_dim::<4>(0))
+    }
 }
 
 /// 3D summed-area table over a coarse grid for O(1) box averages.
@@ -2940,7 +2957,11 @@ pub(crate) fn idft3_real(re: Tensor<4>, im: Tensor<4>, c: &Tensor<2>, s_neg: &Te
 /// Σ w·|F e|² for e [B, 1, n, n, n], w [B, n, n, n] (unshifted frequencies).
 pub(crate) fn spectral_error(e: Tensor<5>, c: &Tensor<2>, s: &Tensor<2>, w: Tensor<4>) -> Tensor<1> {
     let [b, _, n, _, _] = e.dims();
-    let (re, im) = dft3(e.reshape([b, n, n, n]), None, c, s);
+    let e4 = e.reshape([b, n, n, n]);
+    if crate::conv_grad::can_rfft3_4d(&e4) {
+        return crate::conv_grad::rfft3_spectral_l2(e4, w);
+    }
+    let (re, im) = dft3(e4, None, c, s);
     ((re.clone() * re + im.clone() * im) * w).sum()
 }
 
@@ -2968,6 +2989,9 @@ pub(crate) fn spectral_error_charb(e: Tensor<5>, c: &Tensor<2>, s: &Tensor<2>, w
 
 /// x [B, n, n, n] with only the Fourier components where `mask` [1, n, n, n] is 1.
 pub(crate) fn spectral_cut(x: Tensor<4>, c: &Tensor<2>, s: &Tensor<2>, mask: &Tensor<4>) -> Tensor<4> {
+    if crate::conv_grad::can_rfft3_4d(&x) {
+        return crate::conv_grad::rfft3_cut(x, mask);
+    }
     let n = x.dims()[1];
     let (re, im) = dft3(x, None, c, s);
     let re = idft3_real(re * mask.clone(), im * mask.clone(), c, &s.clone().neg());

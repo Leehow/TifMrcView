@@ -81,7 +81,7 @@ burn = { version = "0.22.1", optional = true, default-features = false, features
 burn-store = { version = "0.22.1", optional = true, default-features = false, features = ["std", "safetensors", "pytorch"] }
 # Custom NAD stencil kernels share the existing Burn device and runtime.
 burn-cubecl = { version = "=0.22.1", optional = true, default-features = false }
-cubek = { version = "=0.3.1", optional = true, default-features = false, features = ["convolution", "matmul", "matmul-multi-level", "matmul-tiled", "stdlib"] }
+cubek = { version = "=0.3.1", optional = true, default-features = false, features = ["convolution", "fft", "matmul", "matmul-multi-level", "matmul-tiled", "stdlib"] }
 # Imaris LZ4 chunks (HDF5 filter 32004).
 lz4_flex = { version = "0.14.0", default-features = false, features = ["safe-decode"] }
 

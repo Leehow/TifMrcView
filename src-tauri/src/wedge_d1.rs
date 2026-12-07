@@ -1248,10 +1248,24 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
                 let n2 = 2 * n;
                 let half = (n / 2) as isize;
                 let vols = [a, b];
-                let flat2: Vec<f32> = (0..2)
-                    .flat_map(|h| picks_orig.iter().flat_map(move |&o| vols[h].cube([o[0] as isize - half, o[1] as isize - half, o[2] as isize - half], [n2; 3])))
-                    .collect();
-                let x2 = Tensor::<4>::from_data(TensorData::new(flat2, [mm, n2, n2, n2]), dev);
+                let x2 = if let Some(vs) = &vol_stores {
+                    let pieces: Vec<Tensor<4>> = (0..2)
+                        .flat_map(|h| {
+                            picks_orig.iter().map(move |&o| {
+                                let orig = [o[0] as isize - half, o[1] as isize - half, o[2] as isize - half];
+                                vs[h].try_crop_side(orig, n2).unwrap_or_else(|| {
+                                    Tensor::<4>::from_data(TensorData::new(vols[h].cube(orig, [n2; 3]), [1, n2, n2, n2]), dev)
+                                })
+                            })
+                        })
+                        .collect();
+                    Tensor::cat(pieces, 0)
+                } else {
+                    let flat2: Vec<f32> = (0..2)
+                        .flat_map(|h| picks_orig.iter().flat_map(move |&o| vols[h].cube([o[0] as isize - half, o[1] as isize - half, o[2] as isize - half], [n2; 3])))
+                        .collect();
+                    Tensor::<4>::from_data(TensorData::new(flat2, [mm, n2, n2, n2]), dev)
+                };
                 let mut m3d = m2d.clone().repeat_dim(2, n2);
                 if let Some(ball) = &ctx_low_ball_3d {
                     m3d = (m3d + ball.clone()).clamp_max(1.0);
