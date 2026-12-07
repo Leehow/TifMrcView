@@ -444,10 +444,13 @@ fn main() -> Result<()> {
                 }
             };
             let pyramid: f32 = env("TMV_D1_PYRAMID", 0.0);
+            let pyramid_depth: usize = env("TMV_D1_PYRAMID_DEPTH", 2);
+            let coarse_steps: usize = env("TMV_D1_COARSE_STEPS", cfg.steps);
             let r = if let Some(([ie, io], idims, _)) = &infer_target {
                 wedge_d1::run_with_target(&dev, &d.halves[0], &d.halves[1], d.dims, ie, io, *idims, &d.tilts, &cfg, report)?
             } else if pyramid > 0.0 {
-                let (coarse, fine) = wedge_d1::run_pyramid(&dev, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &cfg, env("TMV_D1_COARSE_CUBE", 48), pyramid, report)?;
+                let mut rep = report;
+                let (coarse, fine) = wedge_d1::run_pyramid_levels(&dev, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &cfg, env("TMV_D1_COARSE_CUBE", 48), pyramid, pyramid_depth, coarse_steps, &mut rep)?;
                 // The coarse scale alone, brought back, as a reference.
                 let (mc, _) = measures(&d, [&coarse[0], &coarse[1]], input_score.as_ref())?;
                 println!("  coarse scale alone: {}", show(&mc));

@@ -1633,7 +1633,30 @@ fn apply_cubic_unroll(dev: &Device, net: &Net, vol: &Vol, cube: usize, keep: Opt
 /// `known` cycles per voxel here), and the halves so filled are corrected
 /// with those frequencies counted as measured (`Config::known_low`).
 /// Returns the coarse result on this grid too, to score it alone.
+/// Two-scale convenience wrapper (`bin2 -> bin1`) around [`run_pyramid_levels`].
 pub fn run_pyramid(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &Config, coarse_cube: usize, known: f32, mut progress: impl FnMut(usize, usize, f32)) -> Result<([Vec<f32>; 2], Output)> {
+    run_pyramid_levels(dev, even, odd, dims, tilts, cfg, coarse_cube, known, 2, cfg.steps, &mut progress)
+}
+
+/// Recursive `depth`-level Auto-Pyramid (`depth=2`: `bin2->bin1`; `depth=3`: `bin4->bin2->bin1`).
+/// Each coarse level restores global missing-wedge frequencies, measures its objective
+/// cross-half missing-wedge `C_ref` cutoff `f_cut`, and injects ONLY missing-wedge frequencies
+/// below `f_cut` into the next finer level via smooth Gaussian `fill_wedge_low`, while keeping
+/// `phys_keep` provenance strictly separated (`pyramid_v2`).
+pub fn run_pyramid_levels(
+    dev: &Device,
+    even: &[f32],
+    odd: &[f32],
+    dims: [usize; 3],
+    tilts: &[f32],
+    cfg: &Config,
+    coarse_cube: usize,
+    known: f32,
+    depth: usize,
+    coarse_steps: usize,
+    progress: &mut dyn FnMut(usize, usize, f32),
+) -> Result<([Vec<f32>; 2], Output)> {
+    let depth = depth.max(2);
     let [w, h, d] = dims;
     let small = [w / 2, h / 2, d / 2];
     if small.iter().any(|&k| k < coarse_cube) {
@@ -1656,9 +1679,22 @@ pub fn run_pyramid(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], ti
             })
             .collect()
     };
-    let coarse_steps = cfg.steps;
-    let coarse_cfg = Config { cube: coarse_cube, steps: coarse_steps, known_low: 0.0, ..cfg.clone() };
-    let coarse = run(dev, &bin(even), &bin(odd), small, tilts, &coarse_cfg, |a, _b, l| progress(a, coarse_steps + cfg.steps, l))?;
+    let ev_s = bin(even);
+    let od_s = bin(odd);
+    let c_steps = if coarse_steps > 0 { coarse_steps } else { cfg.steps };
+    let coarse_cfg = Config { cube: coarse_cube, steps: c_steps, known_low: 0.0, ..cfg.clone() };
+    let t_coarse = std::time::Instant::now();
+    let coarse = if depth > 2 && small.iter().all(|&k| k / 2 >= coarse_cube) {
+        eprintln!("pyramid[depth={depth} dims={dims:?}]: recursing into depth={} dims={small:?}", depth - 1);
+        let (_, sub_out) = run_pyramid_levels(dev, &ev_s, &od_s, small, tilts, &coarse_cfg, coarse_cube, known, depth - 1, c_steps, progress)?;
+        sub_out
+    } else {
+        if depth > 2 {
+            eprintln!("pyramid[depth={depth} dims={dims:?}]: small/2 < coarse_cube ({coarse_cube}), terminating recursion at {small:?}");
+        }
+        run(dev, &ev_s, &od_s, small, tilts, &coarse_cfg, |a, b, l| progress(a, b, l))?
+    };
+    let coarse_wall_s = t_coarse.elapsed().as_secs_f64();
     // In Pyramid v2, measure coarse missing-wedge cross-half FSC on specimen-rich cubes to pick an objective C_ref cutoff `f_cut`.
     let eff_known = if cfg.pyramid_v2 {
         let nc = coarse_cube.min(64);
@@ -1747,7 +1783,7 @@ pub fn run_pyramid(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], ti
             }
         }
         let f_cut = f_cut.clamp(0.08, 0.125);
-        eprintln!("pyramid_v2: coarse_steps={coarse_steps} adaptive f_cut={f_cut:.3} (flat_core={:.3})", 0.85 * f_cut);
+        eprintln!("pyramid_v2[depth={depth} dims={dims:?}]: coarse_steps={c_steps} coarse_wall={coarse_wall_s:.1}s adaptive f_cut={f_cut:.3} (flat_core={:.3})", 0.85 * f_cut);
         f_cut
     } else {
         known
@@ -1777,9 +1813,8 @@ pub fn run_pyramid(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], ti
         .into_iter()
         .map(|(v, c)| wedge::fill_wedge_low(v.to_vec(), c, dims, tilts, eff_known))
         .collect();
-    let steps = cfg.steps;
     let fine_cfg = Config { known_low: eff_known, ..cfg.clone() };
-    let fine = run(dev, &filled[0], &filled[1], dims, tilts, &fine_cfg, |a, _, l| progress(coarse_steps + a, coarse_steps + steps, l))?;
+    let fine = run(dev, &filled[0], &filled[1], dims, tilts, &fine_cfg, |a, b, l| progress(a, b, l))?;
     Ok((prior, fine))
 }
 
