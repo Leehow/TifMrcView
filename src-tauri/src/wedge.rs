@@ -755,6 +755,11 @@ pub(crate) struct ContCropper {
     side: usize,
     stride: usize,
     margin_xy: [usize; 2],
+    /// Optional per-tomogram Y height when multiple tomograms are concatenated
+    /// along the tilt axis (Y). `0` means a single tomogram. When `> 0`, every
+    /// sampled cube is strictly confined to a single `[t * s, (t + 1) * s)` slab
+    /// so zero cubes cross a tomogram seam.
+    multi_y_stride: usize,
     sat_a: Sat3,
     sat_b: Sat3,
     sat_ab: Sat3,
@@ -803,6 +808,7 @@ impl ContCropper {
             side,
             stride,
             margin_xy,
+            multi_y_stride: 0,
             sat_a: Sat3::build(cn, &va),
             sat_b: Sat3::build(cn, &vb),
             sat_ab: Sat3::build(cn, &vab),
@@ -810,6 +816,27 @@ impl ContCropper {
             sat_mask: vmask.map(|v| Sat3::build(cn, &v)),
             signal,
         }
+    }
+
+    /// Confines Y-axis crop origins to individual tomogram slabs of height `stride`
+    /// (zero seam crossings when multiple same-type tomograms are stacked along Y).
+    pub(crate) fn with_multi_y_stride(mut self, stride: usize) -> Self {
+        if stride >= self.side && stride < self.dims[1] {
+            self.multi_y_stride = stride;
+        }
+        self
+    }
+
+    fn sample_y(&self, rng: &mut Rng, y_lo: usize, y_cnt: usize) -> usize {
+        let s = self.multi_y_stride;
+        if s == 0 {
+            return y_lo + rng.below(y_cnt);
+        }
+        let n_tomos = (self.dims[1] / s).max(1);
+        let t = rng.below(n_tomos);
+        let m = if s > self.side { (s / 16).min((s - self.side) / 2) } else { 0 };
+        let cnt = (s - self.side).saturating_sub(2 * m) + 1;
+        t * s + m + rng.below(cnt)
     }
 
     /// Samples one continuous integer cube origin `[x0, y0, z0]` inside the volume,
@@ -833,7 +860,7 @@ impl ContCropper {
         let (y_lo, y_cnt) = span(1);
         let (z_lo, z_cnt) = span(2);
         for _ in 0..48 {
-            let o = [x_lo + rng.below(x_cnt), y_lo + rng.below(y_cnt), z_lo + rng.below(z_cnt)];
+            let o = [x_lo + rng.below(x_cnt), self.sample_y(rng, y_lo, y_cnt), z_lo + rng.below(z_cnt)];
             let lo = o.map(|c| c / self.stride);
             let hi = [0, 1, 2].map(|a| ((o[a] + self.side).div_ceil(self.stride)).max(lo[a] + 1).min(self.sat_a.n[a]));
             let vol = ((hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])).max(1) as f64;
@@ -899,10 +926,10 @@ impl ContCropper {
         };
         if tier < 90 {
             // 20%: uniform over all clean positive-covariance structures (no tournament ranking).
-            let mut fallback = [x_lo, y_lo, z_lo];
+            let mut fallback = [x_lo, self.sample_y(rng, y_lo, y_cnt), z_lo];
             let mut best_score = f64::NEG_INFINITY;
             for _ in 0..48 {
-                let o = [x_lo + rng.below(x_cnt), y_lo + rng.below(y_cnt), z_lo + rng.below(z_cnt)];
+                let o = [x_lo + rng.below(x_cnt), self.sample_y(rng, y_lo, y_cnt), z_lo + rng.below(z_cnt)];
                 let (mask_cov, out_frac, cov) = stats_at(o);
                 let mask_ok = self.sat_mask.is_none() || mask_cov >= 0.35;
                 let sig_ok = !self.signal || cov > 0.0;
@@ -919,10 +946,10 @@ impl ContCropper {
             return fallback;
         }
         // 10%: clean empty-ice / lowest-covariance background (outlier-free).
-        let mut quietest = [x_lo, y_lo, z_lo];
+        let mut quietest = [x_lo, self.sample_y(rng, y_lo, y_cnt), z_lo];
         let mut min_cov = f64::INFINITY;
         for _ in 0..24 {
-            let o = [x_lo + rng.below(x_cnt), y_lo + rng.below(y_cnt), z_lo + rng.below(z_cnt)];
+            let o = [x_lo + rng.below(x_cnt), self.sample_y(rng, y_lo, y_cnt), z_lo + rng.below(z_cnt)];
             let (_, out_frac, cov) = stats_at(o);
             if out_frac < 0.005 {
                 if cov <= 0.0 {
@@ -6033,6 +6060,14 @@ mod bench {
         for _ in 0..16 {
             let o = cropper.sample(&mut sr);
             assert!(o[0] + 16 <= dims[0] && o[1] + 16 <= dims[1] && o[2] + 16 <= dims[2], "origin out of bounds: {o:?}");
+        }
+        // Multi-tomogram Y-stride guard: zero cubes may cross any Y seam.
+        let cropper_m = ContCropper::new(&va, &vb, None, 16, true).with_multi_y_stride(24);
+        for _ in 0..64 {
+            let o = cropper_m.sample_stratified(&mut sr);
+            let t0 = o[1] / 24;
+            let t1 = (o[1] + 16 - 1) / 24;
+            assert_eq!(t0, t1, "multi_y_stride cube crossed Y seam: o={o:?}");
         }
     }
 

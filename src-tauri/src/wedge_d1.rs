@@ -253,6 +253,9 @@ pub struct Config {
     /// (`H(r) = 2·FSC_out(r)/(1+FSC_out(r)) · nyq(r)`) applied identically to
     /// both predicted halves. Off by default for downstream quantitative analysis.
     pub self_wiener: bool,
+    /// Optional per-tomogram Y height when multiple same-type tomograms are
+    /// concatenated along Y for joint cohort training (`0` = single volume).
+    pub multi_y_stride: usize,
 }
 
 impl Default for Config {
@@ -308,6 +311,7 @@ impl Default for Config {
             ssdu_ctx: false,
             pyramid_v2: false,
             self_wiener: false,
+            multi_y_stride: 0,
         }
     }
 }
@@ -568,7 +572,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
     let origins: Vec<[isize; 3]>;
     let spec_origins: Vec<[isize; 3]>;
     if cfg.cont_crop {
-        let cropper = wedge::ContCropper::new(a, b, spec_mask.as_ref(), n, cfg.signal);
+        let cropper = wedge::ContCropper::new(a, b, spec_mask.as_ref(), n, cfg.signal).with_multi_y_stride(cfg.multi_y_stride);
         let vs = match (wedge::VolStore::try_new(a, n, dev), wedge::VolStore::try_new(b, n, dev)) {
             (Some(sa), Some(sb)) => Some([sa, sb]),
             _ => None,
@@ -579,11 +583,12 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
         spec_origins = (0..32).map(|_| cropper.sample(&mut srng).map(|c| c as isize)).collect();
         origins = spec_origins.clone();
         eprintln!(
-            "cont_crop: dims={:?} cube={n} on_gpu={} mask_on_gpu={} stratified={}",
+            "cont_crop: dims={:?} cube={n} on_gpu={} mask_on_gpu={} stratified={} multi_y_stride={}",
             a.n,
             vs.is_some(),
             ms.is_some(),
-            cfg.stratified
+            cfg.stratified,
+            cfg.multi_y_stride
         );
         cont_cropper = Some(cropper);
         vol_stores = vs;
@@ -1299,26 +1304,52 @@ pub struct Output {
     pub mean: Vec<f32>,
 }
 
-/// Trains on the even/odd half tomograms (X fastest, then Y, then Z; beam
-/// along Z, tilt axis along Y; `tilts` = the tilt angles used, degrees) and
-/// applies the network to both. No low-frequency restore, no deconvolution:
-/// the network's own result.
-pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &Config, progress: impl FnMut(usize, usize, f32)) -> Result<Output> {
+/// Trains on `(even, odd)` at `dims`, then applies the trained network to
+/// `(target_even, target_odd)` at `target_dims` (which may be a single target
+/// tomogram from a multi-tomogram cohort or a completely unseen zero-shot test
+/// tomogram).
+pub fn run_with_target(
+    dev: &Device,
+    even: &[f32],
+    odd: &[f32],
+    dims: [usize; 3],
+    target_even: &[f32],
+    target_odd: &[f32],
+    target_dims: [usize; 3],
+    tilts: &[f32],
+    cfg: &Config,
+    progress: impl FnMut(usize, usize, f32),
+) -> Result<Output> {
     let len = dims[0] * dims[1] * dims[2];
     if even.len() != len || odd.len() != len {
         bail!("体数据大小和尺寸不符");
     }
+    let tlen = target_dims[0] * target_dims[1] * target_dims[2];
+    if target_even.len() != tlen || target_odd.len() != tlen {
+        bail!("目标体数据大小和尺寸不符");
+    }
     let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
     let ((m0, s0), (m1, s1)) = (wedge::stats(even), wedge::stats(odd));
     let (mean, std) = (0.5 * (m0 + m1), 0.5 * (s0 + s1));
-    let vol = |v: &[f32]| Vol { n: dims, v: v.par_iter().map(|&x| if x.is_finite() { (x - mean) / std } else { 0.0 }).collect() };
-    let (mut a, mut b) = (vol(even), vol(odd));
+    let norm_vol = |v: &[f32], d: [usize; 3], mu: f32, sd: f32| Vol {
+        n: d,
+        v: v.par_iter().map(|&x| if x.is_finite() { (x - mu) / sd } else { 0.0 }).collect(),
+    };
+    let (mut a, mut b) = (norm_vol(even, dims, mean, std), norm_vol(odd, dims, mean, std));
     if cfg.precut {
         wedge::cut_wedge(&mut a.v, dims, tilts);
         wedge::cut_wedge(&mut b.v, dims, tilts);
     }
     let g = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
     let fit = train(dev, &a, &b, &g, tilts, cfg, progress)?;
+
+    let ((tm0, ts0), (tm1, ts1)) = (wedge::stats(target_even), wedge::stats(target_odd));
+    let (tmean, tstd) = (0.5 * (tm0 + tm1), 0.5 * (ts0 + ts1));
+    let (mut ta, mut tb) = (norm_vol(target_even, target_dims, tmean, tstd), norm_vol(target_odd, target_dims, tmean, tstd));
+    if cfg.precut {
+        wedge::cut_wedge(&mut ta.v, target_dims, tilts);
+        wedge::cut_wedge(&mut tb.v, target_dims, tilts);
+    }
     let keep_apply = cfg.apply_mask.then(|| build_keep_mask(cfg.cube, &g, tilts, cfg.mask, cfg.known_low));
     let mut flips: Vec<[bool; 3]> = vec![[false, false, false]];
     if cfg.tta >= 4 {
@@ -1330,45 +1361,53 @@ pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f
     }
     let apply_one = |v: &Vol| -> Result<Vec<f32>> {
         if let Some(dc) = &fit.dc_mask {
-            Ok(apply_cubic_unroll(dev, &fit.net, v, cfg.cube, keep_apply.as_deref(), dc, cfg.unroll, dims))
+            Ok(apply_cubic_unroll(dev, &fit.net, v, cfg.cube, keep_apply.as_deref(), dc, cfg.unroll, target_dims))
         } else if let Some(keep) = &keep_apply {
-            Ok(apply_cubic_masked(dev, &fit.net, v, cfg.cube, keep, dims))
+            Ok(apply_cubic_masked(dev, &fit.net, v, cfg.cube, keep, target_dims))
         } else {
-            wedge::apply(dev, &fit.net, v, [0; 3], dims, &mut |_, _| Ok(()))
+            wedge::apply(dev, &fit.net, v, [0; 3], target_dims, &mut |_, _| Ok(()))
         }
     };
     let apply = |v: &Vol| -> Result<Vec<f32>> {
         if fit.dc_mask.is_none() && keep_apply.is_none() {
-            let mut buf = wedge::apply_buf_tta(&[dev.clone()], &fit.net, v, [0; 3], dims, cfg.tta, tilts, &mut |_, _| Ok(()))?;
-            buf.par_iter_mut().for_each(|x| *x = *x * std + mean);
+            let mut buf = wedge::apply_buf_tta(&[dev.clone()], &fit.net, v, [0; 3], target_dims, cfg.tta, tilts, &mut |_, _| Ok(()))?;
+            buf.par_iter_mut().for_each(|x| *x = *x * tstd + tmean);
             return Ok(buf.into_vec());
         }
-        let mut acc = vec![0.0f32; len];
+        let mut acc = vec![0.0f32; tlen];
         for &fl in &flips {
             let raw = if fl == [false; 3] {
                 apply_one(v)?
             } else {
                 let fv = v.flip_axes(fl);
                 let out = apply_one(&fv)?;
-                wedge::flip_vec(&out, dims, fl)
+                wedge::flip_vec(&out, target_dims, fl)
             };
             acc.par_iter_mut().zip(&raw).for_each(|(a, &r)| *a += r);
         }
         let inv = 1.0 / flips.len() as f32;
-        Ok(acc.into_par_iter().map(|x| (x * inv) * std + mean).collect())
+        Ok(acc.into_par_iter().map(|x| (x * inv) * tstd + tmean).collect())
     };
-    let mut halves = [apply(&a)?, apply(&b)?];
+    let mut halves = [apply(&ta)?, apply(&tb)?];
     if cfg.self_wiener {
-        let fsc = wedge::measure_cross_half_fsc(&halves[0], &halves[1], dims);
+        let fsc = wedge::measure_cross_half_fsc(&halves[0], &halves[1], target_dims);
         if !fsc.is_empty() {
             halves = [
-                wedge::apply_self_wiener_vec(&halves[0], dims, &fsc),
-                wedge::apply_self_wiener_vec(&halves[1], dims, &fsc),
+                wedge::apply_self_wiener_vec(&halves[0], target_dims, &fsc),
+                wedge::apply_self_wiener_vec(&halves[1], target_dims, &fsc),
             ];
         }
     }
     let mean = halves[0].par_iter().zip(&halves[1]).map(|(x, y)| 0.5 * (x + y)).collect();
     Ok(Output { fit, halves, mean })
+}
+
+/// Trains on the even/odd half tomograms (X fastest, then Y, then Z; beam
+/// along Z, tilt axis along Y; `tilts` = the tilt angles used, degrees) and
+/// applies the network to both. No low-frequency restore, no deconvolution:
+/// the network's own result.
+pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &Config, progress: impl FnMut(usize, usize, f32)) -> Result<Output> {
+    run_with_target(dev, even, odd, dims, even, odd, dims, tilts, cfg, progress)
 }
 
 fn build_keep_mask(n: usize, g: &Geometry, tilts: &[f32], kind: MaskKind, known_low: f32) -> Vec<f32> {

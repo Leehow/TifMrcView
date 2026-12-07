@@ -351,9 +351,22 @@ fn main() -> Result<()> {
         ssdu_ctx: env("TMV_D1_SSDU_CTX", 0) != 0,
         pyramid_v2: env("TMV_D1_PYRAMID_V2", 0) != 0,
         self_wiener: env("TMV_D1_SELF_WIENER", 0) != 0,
+        multi_y_stride: env("TMV_D1_MULTI_Y_STRIDE", 0),
         ..Default::default()
     };
     let save_halves = env("TMV_D1_SAVE_HALVES", 0) != 0;
+    let infer_target: Option<([Vec<f32>; 2], [usize; 3], f64)> = match (std::env::var("TMV_D1_INFER_EVEN").ok(), std::env::var("TMV_D1_INFER_ODD").ok()) {
+        (Some(pe), Some(po)) if !pe.trim().is_empty() && !po.trim().is_empty() => {
+            let (ie, id1, ipx) = pipeline::load(pe.trim())?;
+            let (io, id2, _) = pipeline::load(po.trim())?;
+            if id1 != id2 {
+                bail!("infer target halves dims mismatch: {id1:?} vs {id2:?}");
+            }
+            println!("infer target: {id1:?}, {:.2} Å/voxel (separate from train volume {:?})", ipx, d.dims);
+            Some(([ie, io], id1, ipx))
+        }
+        _ => None,
+    };
     if d.dims.iter().any(|&k| k < base.cube) {
         bail!("cube {} does not fit the volume {:?}", base.cube, d.dims);
     }
@@ -372,10 +385,12 @@ fn main() -> Result<()> {
         }
         Ok(())
     };
+    let out_dims = infer_target.as_ref().map_or(d.dims, |t| t.1);
+    let out_px = infer_target.as_ref().map_or(d.pixel_a, |t| t.2);
     let save = |tag: &str, vol: &[f32]| -> Result<()> {
         if let Some(dir) = &out_dir {
-            output::write_mrc(&format!("{dir}/{}_{tag}.mrc", d.name), vol, d.dims, d.pixel_a, false)?;
-            save_xz(&format!("{dir}/{}_{tag}.xz.png", d.name), vol, d.dims)?;
+            output::write_mrc(&format!("{dir}/{}_{tag}.mrc", d.name), vol, out_dims, out_px, false)?;
+            save_xz(&format!("{dir}/{}_{tag}.xz.png", d.name), vol, out_dims)?;
         }
         Ok(())
     };
@@ -383,18 +398,23 @@ fn main() -> Result<()> {
     println!("device {backend}; {base:?}");
 
     // The halves as they are: what every result is compared with.
-    let (input, input_score) = measures(&d, [&d.halves[0], &d.halves[1]], None)?;
-    println!("input (mean of the halves): {}", show(&input));
-    println!("  left-out views (tilt, FRC {:?}): {:.3?}", quality::HELD_WIDE, per_view(&input_score));
-    record(serde_json::json!({"data": d.name, "mode": "input", "measures": input.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "heldPerView": per_view(&input_score)}))?;
-    let mean: Vec<f32> = d.halves[0].iter().zip(&d.halves[1]).map(|(a, b)| 0.5 * (a + b)).collect();
-    save("input", &mean)?;
-    if let Some(truth) = &d.truth {
-        save("truth", truth)?;
-    }
-    // The halves themselves, for another program to run on.
-    save("even", &d.halves[0])?;
-    save("odd", &d.halves[1])?;
+    let (input, input_score) = if infer_target.is_none() {
+        let (inp, sc) = measures(&d, [&d.halves[0], &d.halves[1]], None)?;
+        println!("input (mean of the halves): {}", show(&inp));
+        println!("  left-out views (tilt, FRC {:?}): {:.3?}", quality::HELD_WIDE, per_view(&sc));
+        record(serde_json::json!({"data": d.name, "mode": "input", "measures": inp.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "heldPerView": per_view(&sc)}))?;
+        let mean: Vec<f32> = d.halves[0].iter().zip(&d.halves[1]).map(|(a, b)| 0.5 * (a + b)).collect();
+        save("input", &mean)?;
+        if let Some(truth) = &d.truth {
+            save("truth", truth)?;
+        }
+        // The halves themselves, for another program to run on.
+        save("even", &d.halves[0])?;
+        save("odd", &d.halves[1])?;
+        (inp, sc)
+    } else {
+        (vec![], None)
+    };
     if let Ok(paths) = std::env::var("TMV_D1_SCORE") {
         let name = std::env::var("TMV_D1_SCORE_NAME").unwrap_or_else(|_| "external".into());
         let vols: Vec<Vec<f32>> = paths.split(',').map(|p| -> Result<Vec<f32>> {
@@ -424,7 +444,9 @@ fn main() -> Result<()> {
                 }
             };
             let pyramid: f32 = env("TMV_D1_PYRAMID", 0.0);
-            let r = if pyramid > 0.0 {
+            let r = if let Some(([ie, io], idims, _)) = &infer_target {
+                wedge_d1::run_with_target(&dev, &d.halves[0], &d.halves[1], d.dims, ie, io, *idims, &d.tilts, &cfg, report)?
+            } else if pyramid > 0.0 {
                 let (coarse, fine) = wedge_d1::run_pyramid(&dev, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &cfg, env("TMV_D1_COARSE_CUBE", 48), pyramid, report)?;
                 // The coarse scale alone, brought back, as a reference.
                 let (mc, _) = measures(&d, [&coarse[0], &coarse[1]], input_score.as_ref())?;
@@ -434,7 +456,11 @@ fn main() -> Result<()> {
             } else {
                 wedge_d1::run(&dev, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &cfg, report)?
             };
-            let (mut m, score) = measures(&d, [&r.halves[0], &r.halves[1]], input_score.as_ref())?;
+            let (mut m, score) = if infer_target.is_none() {
+                measures(&d, [&r.halves[0], &r.halves[1]], input_score.as_ref())?
+            } else {
+                (vec![], None)
+            };
             m.extend([("train_s".to_string(), r.fit.seconds), ("step_s".to_string(), r.fit.step_s), ("loss".to_string(), r.fit.loss as f64)]);
             if !r.fit.wedge_share.is_empty() {
                 m.push(("wedge_share".to_string(), r.fit.wedge_share.iter().map(|s| s.1 as f64).sum::<f64>() / r.fit.wedge_share.len() as f64));
@@ -469,8 +495,8 @@ fn main() -> Result<()> {
             save(&format!("{}_s{seed}", mode.name()), &r.mean)?;
             if save_halves {
                 if let Some(dir) = &out_dir {
-                    output::write_mrc(&format!("{dir}/{}_{}_s{seed}_even.mrc", d.name, mode.name()), &r.halves[0], d.dims, d.pixel_a, false)?;
-                    output::write_mrc(&format!("{dir}/{}_{}_s{seed}_odd.mrc", d.name, mode.name()), &r.halves[1], d.dims, d.pixel_a, false)?;
+                    output::write_mrc(&format!("{dir}/{}_{}_s{seed}_even.mrc", d.name, mode.name()), &r.halves[0], out_dims, out_px, false)?;
+                    output::write_mrc(&format!("{dir}/{}_{}_s{seed}_odd.mrc", d.name, mode.name()), &r.halves[1], out_dims, out_px, false)?;
                 }
             }
             rows.push((mode, seed, m));
