@@ -105,7 +105,7 @@ pub fn set_kernels(on: bool) {
     KERNELS.store(if on { 1 } else { 2 }, Ordering::Relaxed);
 }
 
-/// 0: not read yet, 1: AMP on f16-MMA GPUs (default), 2: disabled, 3: forced on any f16 Cube device.
+/// 0: not read yet, 1: AMP on f16-MMA GPUs (default), 2: disabled, 3: forced on any f16 Cube device, 4: BF16 on bf16-MMA GPUs (no LossScaler/sync).
 static AMP: AtomicU8 = AtomicU8::new(0);
 
 fn amp_state() -> u8 {
@@ -114,6 +114,7 @@ fn amp_state() -> u8 {
             let s = match std::env::var("TMV_CONV_AMP").ok().as_deref().map(str::trim) {
                 Some("0") => 2,
                 Some(v) if v.eq_ignore_ascii_case("force") => 3,
+                Some(v) if v.eq_ignore_ascii_case("bf16") => 4,
                 _ => 1,
             };
             AMP.store(s, Ordering::Relaxed);
@@ -123,7 +124,7 @@ fn amp_state() -> u8 {
     }
 }
 
-/// Whether `f16` mixed precision is enabled (`TMV_CONV_AMP=0` turns it off; default `true`).
+/// Whether mixed precision (`f16` or `bf16`) is enabled (`TMV_CONV_AMP=0` turns it off; default `true`).
 pub fn amp_enabled() -> bool {
     amp_state() != 2
 }
@@ -150,6 +151,17 @@ pub fn has_f16_mma(dev: &Device) -> bool {
     false
 }
 
+/// Whether `dev` exposes hardware `bf16` matrix-multiply-accumulate instructions (CUDA Ampere `sm_80+`).
+pub fn has_bf16_mma(dev: &Device) -> bool {
+    #[cfg(not(feature = "train-fusion"))]
+    if let burn::backend::DispatchDevice::Cube(d) = dev.as_dispatch().clone().inner() {
+        return cube::has_bf16_mma_client(&d.client());
+    }
+    #[cfg(feature = "train-fusion")]
+    let _ = dev;
+    false
+}
+
 fn supports_f16_storage(dev: &Device) -> bool {
     #[cfg(not(feature = "train-fusion"))]
     if let burn::backend::DispatchDevice::Cube(d) = dev.as_dispatch().clone().inner() {
@@ -160,23 +172,30 @@ fn supports_f16_storage(dev: &Device) -> bool {
     false
 }
 
-/// Whether `f16` mixed precision runs on `dev` right now.
-pub fn amp_active_on(dev: &Device) -> bool {
+/// Active mixed-precision element type on `dev`, or `None` when running pure `F32`.
+pub fn amp_dtype_on(dev: &Device) -> Option<DType> {
     if plain() || !fused() || !kernels_enabled() {
-        return false;
+        return None;
     }
     match amp_state() {
-        1 => has_f16_mma(dev),
-        3 => supports_f16_storage(dev),
-        _ => false,
+        1 if has_f16_mma(dev) => Some(DType::F16),
+        3 if supports_f16_storage(dev) => Some(DType::F16),
+        4 if has_bf16_mma(dev) => Some(DType::BF16),
+        4 if has_f16_mma(dev) => Some(DType::F16),
+        _ => None,
     }
 }
 
-/// Casts `x` (`F32`) to `F16` when AMP is active on its device (differentiable:
-/// casts gradients back `F16 -> F32` in backward); no-op otherwise.
+/// Whether mixed precision (`f16` or `bf16`) runs on `dev` right now.
+pub fn amp_active_on(dev: &Device) -> bool {
+    amp_dtype_on(dev).is_some()
+}
+
+/// Casts `x` (`F32`) to the active AMP dtype (`F16` or `BF16`) on its device
+/// (differentiable: casts gradients back to `F32` in backward); no-op otherwise.
 pub fn to_amp<const D: usize>(x: Tensor<D>) -> Tensor<D> {
-    if amp_active_on(&x.device()) {
-        x.cast(DType::F16)
+    if let Some(dt) = amp_dtype_on(&x.device()) {
+        x.cast(dt)
     } else {
         x
     }
@@ -813,13 +832,26 @@ mod cube {
             || mm.cube_mma.iter().any(|c| c.a_type == f16_el && c.b_type == f16_el)
     }
 
+    pub(super) fn has_bf16_mma_client(client: &cubecl::client::Client) -> bool {
+        let bf16_el = ElemType::Float(FloatKind::BF16);
+        let props = client.properties();
+        if !props.supports_type(bf16_el) {
+            return false;
+        }
+        let mm = &props.features.matmul;
+        mm.cmma.iter().any(|c| c.a_type == bf16_el && c.b_type == bf16_el)
+            || mm.mma.iter().any(|c| c.a_type == bf16_el && c.b_type == bf16_el)
+            || mm.cube_mma.iter().any(|c| c.a_type == bf16_el && c.b_type == bf16_el)
+    }
+
     fn supported_dtype(dtype: DType) -> bool {
-        matches!(dtype, DType::F32 | DType::F16)
+        matches!(dtype, DType::F32 | DType::F16 | DType::BF16)
     }
 
     fn elem_type(dtype: DType) -> ElemType {
         match dtype {
             DType::F16 => ElemType::Float(FloatKind::F16),
+            DType::BF16 => ElemType::Float(FloatKind::BF16),
             _ => ElemType::Float(FloatKind::F32),
         }
     }
@@ -1836,19 +1868,25 @@ mod cube {
         part.write(units + i, sum_d2);
     }
 
-    /// Finalizes `blocks` partial shifted sums into `(mean, inv_std, var)` in `f32`.
+    /// Finalizes `blocks` partial shifted sums into `(mean, inv_std, new_rm, new_rv)` in `f32`,
+    /// fusing the running-mean/var exponential moving update into the same single kernel launch.
     #[allow(clippy::too_many_arguments)]
     #[cube(launch_unchecked, address_type = "dynamic")]
     fn tmv_bn_stats_finalize<F: Float, N: Size>(
         x: LinearView<'_, Vector<F, N>>,
         part: LinearView<'_, Vector<f32, N>>,
+        old_rm: LinearView<'_, Vector<f32, N>>,
+        old_rv: LinearView<'_, Vector<f32, N>>,
         mut mean: LinearViewMut<'_, Vector<f32, N>>,
         mut inv_std: LinearViewMut<'_, Vector<f32, N>>,
-        mut var: LinearViewMut<'_, Vector<f32, N>>,
+        mut new_rm: LinearViewMut<'_, Vector<f32, N>>,
+        mut new_rv: LinearViewMut<'_, Vector<f32, N>>,
         iv: usize,
         blocks: usize,
         inv_m: f32,
         eps: f32,
+        keep: f32,
+        momentum: f32,
         #[define(F)] _dtype: ElemType,
     ) {
         let i = ABSOLUTE_POS;
@@ -1871,9 +1909,12 @@ mod cube {
         let zero = Vector::new(0.0f32);
         let var_v = select_many(raw_var.less_than(&zero), zero, raw_var);
         let inv_std_v = Vector::new(1.0f32) / Vector::sqrt(var_v + Vector::new(eps));
+        let keep_v = Vector::new(keep);
+        let mom_v = Vector::new(momentum);
         mean.write(i, mean_v);
         inv_std.write(i, inv_std_v);
-        var.write(i, var_v);
+        new_rm.write(i, old_rm.read(i) * keep_v + mean_v * mom_v);
+        new_rv.write(i, old_rv.read(i) * keep_v + var_v * mom_v);
     }
 
     /// Fused BatchNorm + LeakyReLU directly on contiguous NDHWC `x` `[M, C]`.
@@ -3068,14 +3109,15 @@ mod cube {
                 return bn_train_stats_plain::<Cube>(x, old_rm, old_rv, eps, momentum);
             }
             let el = elem_type(dtype);
-            let old_rm = if old_rm.dtype != DType::F32 { Cube::float_cast(old_rm, FloatDType::F32) } else { old_rm };
-            let old_rv = if old_rv.dtype != DType::F32 { Cube::float_cast(old_rv, FloatDType::F32) } else { old_rv };
+            let old_rm = into_contiguous(if old_rm.dtype != DType::F32 { Cube::float_cast(old_rm, FloatDType::F32) } else { old_rm });
+            let old_rv = into_contiguous(if old_rv.dtype != DType::F32 { Cube::float_cast(old_rv, FloatDType::F32) } else { old_rv });
             let x_cl = into_contiguous(to_nhwc(x));
             let flat = Cube::float_reshape(x_cl, Shape::new([m, c]));
             let mean = fresh_contiguous(&flat, Shape::new([c]), DType::F32);
             let inv_std = fresh_contiguous(&flat, Shape::new([c]), DType::F32);
-            let var = fresh_contiguous(&flat, Shape::new([c]), DType::F32);
-            let v = vec_size(&flat).min(vec_size(&mean));
+            let new_rm = fresh_contiguous(&flat, Shape::new([c]), DType::F32);
+            let new_rv = fresh_contiguous(&flat, Shape::new([c]), DType::F32);
+            let v = vec_size(&flat).min(vec_size(&mean)).min(vec_size(&old_rm)).min(vec_size(&old_rv));
             let iv = c / v as usize;
             let blocks = (8192 / iv.max(1)).clamp(1, 512).min(m);
             let part = fresh_contiguous(&flat, Shape::new([2 * blocks, c]), DType::F32);
@@ -3101,6 +3143,7 @@ mod cube {
                     el,
                 );
             }
+            let keep = 1.0f32 - momentum;
             let dim_f = CubeDim::new(&client, iv);
             let count_f = calculate_cube_count_elemwise(&client, iv, dim_f);
             unsafe {
@@ -3108,29 +3151,25 @@ mod cube {
                     &client,
                     count_f,
                     dim_f,
-                    addr_type(&[&flat, &part, &mean, &inv_std, &var]),
+                    addr_type(&[&flat, &part, &old_rm, &old_rv, &mean, &inv_std, &new_rm, &new_rv]),
                     v,
                     flat.into_linear_view(),
                     part.into_linear_view(),
+                    old_rm.into_linear_view(),
+                    old_rv.into_linear_view(),
                     mean.clone().into_linear_view(),
                     inv_std.clone().into_linear_view(),
-                    var.clone().into_linear_view(),
+                    new_rm.clone().into_linear_view(),
+                    new_rv.clone().into_linear_view(),
                     iv,
                     blocks,
                     1.0f32 / (m as f32),
                     eps,
+                    keep,
+                    momentum,
                     el,
                 );
             }
-            let keep = 1.0f32 - momentum;
-            let new_rm = Cube::float_add(
-                Cube::float_mul_scalar(old_rm, keep.into()),
-                Cube::float_mul_scalar(mean.clone(), momentum.into()),
-            );
-            let new_rv = Cube::float_add(
-                Cube::float_mul_scalar(old_rv, keep.into()),
-                Cube::float_mul_scalar(var, momentum.into()),
-            );
             (mean, inv_std, new_rm, new_rv)
         }
         fn bn_fwd_act(
@@ -3435,10 +3474,12 @@ mod cube {
 /// 1e-4; a wrong kernel lands near 1.
 pub const TOLERANCE: f64 = 1e-3;
 pub const TOLERANCE_F16: f64 = 5e-3;
+pub const TOLERANCE_BF16: f64 = 1.5e-2;
 
 fn tol_for(dtype: DType) -> f64 {
     match dtype {
         DType::F16 => TOLERANCE_F16,
+        DType::BF16 => TOLERANCE_BF16,
         _ => TOLERANCE,
     }
 }
@@ -4610,12 +4651,40 @@ pub fn conv3d_cat_act(conv: &Conv3d, a: Tensor<5>, b: Tensor<5>, slope: f32) -> 
     }
 }
 
+thread_local! {
+    static SPLIT_HALF_BN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// RAII guard enabling split-half BatchNorm during training: normalizes `[0..B/2]`
+/// and `[B/2..B]` independently (zero cross-half Noise2Noise correlation leakage),
+/// sharing `(gamma, beta)` and pooling the two half moments (including the exact
+/// between-half mean-variance term) into one running-stat update.
+pub struct SplitHalfBnGuard(bool);
+
+impl SplitHalfBnGuard {
+    pub fn set(on: bool) -> Self {
+        let prev = SPLIT_HALF_BN.with(|c| c.replace(on));
+        SplitHalfBnGuard(prev)
+    }
+}
+
+impl Drop for SplitHalfBnGuard {
+    fn drop(&mut self) {
+        SPLIT_HALF_BN.with(|c| c.set(self.0));
+    }
+}
+
+fn split_half_bn_active() -> bool {
+    SPLIT_HALF_BN.with(Cell::get)
+}
+
 /// Fused 5D BatchNorm + LeakyReLU (`slope == 1.0`: no activation) operating
-/// directly on channels-last (`NDHWC`) `f16`/`f32` activations without layout
-/// transposes or 5D `f16 <-> f32` copies; statistics and parameter gradients
-/// are accumulated in `f32`.
+/// directly on channels-last (`NDHWC`) `f16`/`bf16`/`f32` activations without
+/// layout transposes or 5D `f16 <-> f32` copies; statistics and parameter
+/// gradients are accumulated in `f32`.
 pub fn batch_norm3d_act(bn: &BatchNorm, x: Tensor<5>, slope: f32) -> Tensor<5> {
-    if plain() || !fused() || !kernels_enabled() {
+    let split = split_half_bn_active();
+    if !split && (plain() || !fused() || !kernels_enabled()) {
         let orig_dtype = x.dtype();
         let h = if orig_dtype != DType::F32 { x.cast(DType::F32) } else { x };
         let h = bn.forward(h);
@@ -4626,6 +4695,46 @@ pub fn batch_norm3d_act(bn: &BatchNorm, x: Tensor<5>, slope: f32) -> Tensor<5> {
     if dev.is_autodiff() && bn.training.is_enabled() {
         let old_rm = bn.running_mean.value_sync().to_device(&dev);
         let old_rv = bn.running_var.value_sync().to_device(&dev);
+        let bsz = x.dims()[0];
+        if split && bsz >= 2 && bsz.is_multiple_of(2) {
+            let half = bsz / 2;
+            let xa = x.clone().narrow(0, 0, half);
+            let xb = x.narrow(0, half, half);
+            let mom = bn.momentum as f32;
+            let (out_a, rm_a, rv_a) = <Dispatch as ConvGrad>::bn3d_train_act(
+                xa.into_dispatch(),
+                bn.gamma.val().into_dispatch(),
+                bn.beta.val().into_dispatch(),
+                old_rm.clone().into_dispatch(),
+                old_rv.clone().into_dispatch(),
+                bn.epsilon as f32,
+                mom,
+                slope,
+            );
+            let (out_b, rm_b, rv_b) = <Dispatch as ConvGrad>::bn3d_train_act(
+                xb.into_dispatch(),
+                bn.gamma.val().into_dispatch(),
+                bn.beta.val().into_dispatch(),
+                old_rm.into_dispatch(),
+                old_rv.into_dispatch(),
+                bn.epsilon as f32,
+                mom,
+                slope,
+            );
+            let rm_a = Tensor::<1>::from_dispatch(rm_a).detach();
+            let rm_b = Tensor::<1>::from_dispatch(rm_b).detach();
+            let rv_a = Tensor::<1>::from_dispatch(rv_a).detach();
+            let rv_b = Tensor::<1>::from_dispatch(rv_b).detach();
+            // Exact Law-of-Total-Variance pooled running stats:
+            // rm_a - rm_b = mom * (mu_a - mu_b) => (rm_a - rm_b)^2 / (4 * mom) = mom * (mu_a - mu_b)^2 / 4.
+            let rm_pool = (rm_a.clone() + rm_b.clone()) * 0.5;
+            let dm = rm_a - rm_b;
+            let between = if mom > 1e-6 { dm.clone() * dm * (0.25 / mom) } else { dm.zeros_like() };
+            let rv_pool = (rv_a + rv_b) * 0.5 + between;
+            bn.running_mean.update(rm_pool);
+            bn.running_var.update(rv_pool);
+            return Tensor::cat(vec![Tensor::from_dispatch(out_a), Tensor::from_dispatch(out_b)], 0);
+        }
         let (out, new_rm, new_rv) = <Dispatch as ConvGrad>::bn3d_train_act(
             x.into_dispatch(),
             bn.gamma.val().into_dispatch(),
@@ -4838,10 +4947,11 @@ impl LossScaler {
         self.skipped
     }
 
-    /// Records whether AMP is active on `dev` for the upcoming backward pass and
-    /// returns the loss scale factor to multiply (`1.0` when AMP is off).
+    /// Records whether `F16` AMP loss scaling is active on `dev` for the upcoming backward pass
+    /// and returns the loss scale factor (`1.0` when AMP is off or running native `BF16`, which
+    /// shares FP32's exponent range and needs neither dynamic loss scaling nor per-step `all_finite` host sync).
     pub fn prepare_scale(&mut self, dev: &Device) -> f32 {
-        if amp_active_on(dev) {
+        if amp_dtype_on(dev) == Some(DType::F16) {
             self.last_active = true;
             self.last_scale = self.scale;
             self.scale

@@ -252,9 +252,10 @@ impl Geometry {
 }
 
 /// Enforces exact Hermitian conjugate symmetry `mask[k] == mask[-k mod n]`
-/// across Nyquist planes so Fourier filtering preserves real-valued cubes
-/// even for asymmetric tilt ranges.
-fn symmetrize_mask(mask: &mut [f32], n: usize) {
+/// Enforces Hermitian symmetry `m(k) = min(m(k), m(-k))` across Nyquist planes
+/// so Fourier filtering preserves real-valued cubes and conservative holdout
+/// even for asymmetric tilt ranges or one-sided SSDU edge trims.
+pub(crate) fn symmetrize_mask(mask: &mut [f32], n: usize) {
     if n < 2 || !n.is_multiple_of(2) {
         return;
     }
@@ -657,6 +658,57 @@ pub(crate) fn octahedral_symmetries(g: &Geometry) -> Vec<Rot> {
     out
 }
 
+/// Filters zero-interpolation cube symmetries according to `drop_zkept`:
+/// - `0`: keep all non-trivial wedge-moving symmetries (`40/44` for `O_h`, `20/22` for `SO(3)`).
+/// - `1` (recommended): drop beam-preserving horizontal-slab symmetries (`perm[g.beam] == g.beam`,
+///   i.e. `[0,1,2]` and `[1,0,2]`), retaining all `32` (`O_h`) or `16` (`SO(3)`) symmetries that
+///   genuinely rotate the missing-wedge beam axis onto X or Y. Eliminates the horizontal-slab
+///   shortcut responsible for `+75°..+90°` deep-cone shrinkage on strong fiducials/gold beads.
+/// - `>= 2`: additionally drop `Z -> Y` (`[0,2,1]`) symmetries, retaining only the `24` (`O_h`)
+///   or `12` (`SO(3)`) symmetries with maximum `+75°..+90°` deep-cone coverage.
+pub(crate) fn filter_symmetries(mut rots: Vec<Rot>, g: &Geometry, drop_zkept: u8) -> Vec<Rot> {
+    if drop_zkept >= 1 {
+        rots.retain(|r| r.perm[g.beam] != g.beam);
+        if drop_zkept >= 2 {
+            rots.retain(|r| !(r.perm[g.across()] == g.across() && r.perm[g.tilt] == g.beam));
+        }
+    }
+    rots
+}
+
+/// Half-map `FSC(0.20)` threshold separating thin/high-SNR strong-scattering specimens
+/// (where `SSDU_P_HIGH_SNR = 0.05` keeps deep-cone gold-bead recovery uninhibited while
+/// anchoring native-frame biological fidelity) from thick/low-SNR cellular lamellae
+/// (where `SSDU_P_LOW_SNR = 0.25` is required for high-tilt native-orientation denoising).
+pub const SSDU_AUTO_FSC20_THRESH: f32 = 0.70;
+/// Native-orientation `SSDU-tilt` dose for high-SNR / thin specimens (`FSC(0.20) >= 0.70`).
+pub const SSDU_P_HIGH_SNR: f32 = 0.05;
+/// Native-orientation `SSDU-tilt` dose for low-SNR / thick cellular lamellae (`FSC(0.20) < 0.70`).
+pub const SSDU_P_LOW_SNR: f32 = 0.25;
+
+/// Resolves the effective native-orientation `SSDU-tilt` step probability.
+///
+/// - When `ssdu_p <= 0.0`, SSDU-tilt is unconditionally disabled (`0.0`), even if
+///   `ssdu_auto` is set (so explicit overrides such as `ssdu_p: 0.0` in pyramid
+///   sub-stages cleanly turn SSDU off).
+/// - When `ssdu_auto` is true and `ssdu_p > 0.0`, selects `0.05` if measured half-map
+///   `FSC(0.20) >= 0.70` and `0.25` otherwise (falling back to `ssdu_p` if `fsc20` is `None`).
+/// - Otherwise returns `ssdu_p.clamp(0.0, 1.0)`.
+pub fn resolve_ssdu_p(ssdu_p: f32, ssdu_auto: bool, fsc20: Option<f32>) -> f32 {
+    if ssdu_p <= 0.0 {
+        return 0.0;
+    }
+    if ssdu_auto {
+        match fsc20 {
+            Some(f) if f >= SSDU_AUTO_FSC20_THRESH => SSDU_P_HIGH_SNR,
+            Some(_) => SSDU_P_LOW_SNR,
+            None => ssdu_p.clamp(0.0, 1.0),
+        }
+    } else {
+        ssdu_p.clamp(0.0, 1.0)
+    }
+}
+
 /// Device-resident volume split into Z-slabs (`<= BANK_SLAB` each) so random
 /// `n³` subvolumes can be sliced on-GPU without exceeding any backend's single-
 /// buffer size limit; returns `None` if a single `n`-thick slab exceeds `BANK_SLAB`.
@@ -673,15 +725,39 @@ impl VolStore {
             return None;
         }
         let plane_bytes = w * h * 4;
-        if plane_bytes * n > BANK_SLAB {
+        let is_cuda = format!("{dev:?}").contains("Cuda");
+        // CUDA has gigabyte-scale buffer limits: keep full volume in one contiguous slab
+        // (up to 2 GiB per half, e.g. 1.59 GiB for bin1 927×959×480) instead of falling back
+        // to CPU cropping at WebGPU's 96 MiB cap, while guarding against narrow `stride_z` slab duplication.
+        let slab_cap: usize = if is_cuda {
+            std::env::var("TMV_CUDA_VOL_SLAB_MIB")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&m| m >= 96)
+                .map(|m| m << 20)
+                .unwrap_or(2048 << 20)
+        } else {
+            BANK_SLAB
+        };
+        if plane_bytes * n > slab_cap {
             return None;
         }
-        let slab_z = (BANK_SLAB / plane_bytes).max(n).min(d);
+        let slab_z = (slab_cap / plane_bytes).max(n).min(d);
         let stride_z = (slab_z - n + 1).max(1);
+        // Reject pathological overlapping slabs where `stride_z` would duplicate most of the volume.
+        if slab_z < d && stride_z < (n / 2).max(1) {
+            return None;
+        }
         let mut slabs = vec![];
         let mut z0 = 0usize;
+        let mut total_bytes = 0usize;
+        let total_cap = if is_cuda { slab_cap.saturating_mul(2) } else { usize::MAX };
         loop {
             let z1 = (z0 + slab_z).min(d);
+            total_bytes = total_bytes.saturating_add((z1 - z0) * plane_bytes);
+            if total_bytes > total_cap {
+                return None;
+            }
             let slice = &vol.v[z0 * w * h..z1 * w * h];
             let t = Tensor::<3>::from_data(TensorData::new(slice.to_vec(), [z1 - z0, h, w]), dev);
             slabs.push((z0, z1, t));
@@ -769,7 +845,16 @@ pub(crate) struct ContCropper {
 }
 
 impl ContCropper {
+    #[cfg(test)]
     pub(crate) fn new(a: &Vol, b: &Vol, mask: Option<&Vol>, side: usize, signal: bool) -> ContCropper {
+        Self::new_with_gold(a, b, mask, side, signal, false)
+    }
+
+    /// Creates a continuous 3D summed-area crop sampler; when `allow_gold` is true,
+    /// relaxes the `±12σ` outlier rejection gate so high-contrast fiducials (e.g.,
+    /// 10 nm colloidal gold beads) remain eligible for continuous stratified sampling
+    /// instead of being starved out of training crops.
+    pub(crate) fn new_with_gold(a: &Vol, b: &Vol, mask: Option<&Vol>, side: usize, signal: bool, allow_gold: bool) -> ContCropper {
         let [w, h, d] = a.n;
         let min_d = w.min(h).min(d);
         let stride = if min_d >= 96 { 4 } else if min_d >= 48 { 2 } else { 1 };
@@ -780,7 +865,7 @@ impl ContCropper {
         let mut vab = vec![0.0f64; clen];
         let mut vout = vec![0.0f64; clen];
         let mut vmask = mask.map(|_| vec![0.0f64; clen]);
-        let out_lim: f64 = if std::env::var("TMV_D1_ALLOW_GOLD_CONT").as_deref() == Ok("1") { 1e9 } else { 12.0 };
+        let out_lim: f64 = if allow_gold { 1e9 } else { 12.0 };
         for cz in 0..cn[2] {
             let z = (cz * stride + stride / 2).min(d - 1);
             for cy in 0..cn[1] {
@@ -1246,6 +1331,29 @@ impl RadialSpectrum {
             ker[mid] = 1.0;
         }
         ker
+    }
+
+    /// Evaluates the actual real frequency transfer `H(f)` of a symmetric `ksize³`
+    /// FIR Wiener skip kernel along a coordinate axis `(f, 0, 0)` and the 3D
+    /// diagonal `(f/sqrt(3), f/sqrt(3), f/sqrt(3))`.
+    pub(crate) fn wiener_skip_response(ker: &[f32], ksize: usize, freqs: &[f32]) -> Vec<(f32, f32)> {
+        let half = (ksize / 2) as isize;
+        let two_pi = 2.0 * std::f32::consts::PI;
+        let eval = |kx: f32, ky: f32, kz: f32| -> f32 {
+            let mut acc = 0.0f64;
+            for (iz, dz) in (-half..=half).enumerate() {
+                for (iy, dy) in (-half..=half).enumerate() {
+                    for (ix, dx) in (-half..=half).enumerate() {
+                        let w = ker[(iz * ksize + iy) * ksize + ix] as f64;
+                        let ph = two_pi * (kx * dx as f32 + ky * dy as f32 + kz * dz as f32);
+                        acc += w * (ph as f64).cos();
+                    }
+                }
+            }
+            acc as f32
+        };
+        let inv_s3 = 1.0 / 3.0_f32.sqrt();
+        freqs.iter().map(|&f| (eval(f, 0.0, 0.0), eval(f * inv_s3, f * inv_s3, f * inv_s3))).collect()
     }
 
     /// Evaluates the radial FSC at normalized frequency `f` (cycles/voxel).
@@ -2461,9 +2569,23 @@ pub struct TrainConfig {
     #[serde(default)]
     pub auto_cont_crop: bool,
     /// Native-orientation tilt-holdout step probability (`SSDU-tilt v2`: 20 Edge+Sector masks
-    /// with Millard-Chiew global unbiased normalization; `0.0` off, `0.25` production default).
+    /// with Millard-Chiew global unbiased normalization; `0.0` off, `0.25` low-SNR / `0.05` high-SNR).
     #[serde(default)]
     pub ssdu_p: f32,
+    /// Automatically gate `SSDU-tilt` probability from measured half-map `FSC(0.20)` when
+    /// `ssdu_p > 0.0` (`>= 0.70 -> 0.05` for thin/high-SNR gold specimens; `< 0.70 -> 0.25`
+    /// for thick/low-SNR cellular lamellae).
+    #[serde(default)]
+    pub ssdu_auto: bool,
+    /// Beam-preserving symmetry filter (`0`: keep all `40/44` symmetries, legacy default;
+    /// `1`: drop beam-preserving `[0,1,2]`/`[1,0,2]` horizontal-slab symmetries → `32` Z-rotating
+    /// symmetries for round deep-cone fiducials; `2`: `24` max-deep-cone symmetries).
+    #[serde(default)]
+    pub drop_zkept: u8,
+    /// Allow high-contrast fiducials (e.g., colloidal gold beads exceeding `±12σ`) inside
+    /// continuous `ContCropper` training crops instead of rejecting them as outliers.
+    #[serde(default)]
+    pub allow_gold_cont: bool,
     /// Structure-agnostic 70/20/10 stratified cube bank selection (`signal_cubes_stratified`
     /// with `p90` outlier filter) on compact tomograms (`!use_cont`), protecting weak membranes,
     /// thin filaments, and empty ice while keeping `RadialSpectrum` strictly on strong specimen cubes.
@@ -2538,6 +2660,9 @@ impl Default for TrainConfig {
             specimen_mask: false,
             auto_cont_crop: false,
             ssdu_p: 0.0,
+            ssdu_auto: false,
+            drop_zkept: 0,
+            allow_gold_cont: false,
             stratified: false,
             pyramid: false,
             self_wiener: false,
@@ -2790,6 +2915,28 @@ pub(crate) fn dft3(re: Tensor<4>, im: Option<Tensor<4>>, c: &Tensor<2>, s: &Tens
     (re, im.unwrap())
 }
 
+/// 3D inverse DFT real part only: skips computing the discarded imaginary
+/// output on the final axis (saving 2 GEMMs + 1 permute per inverse transform).
+pub(crate) fn idft3_real(re: Tensor<4>, im: Tensor<4>, c: &Tensor<2>, s_neg: &Tensor<2>) -> Tensor<4> {
+    let [b, n, _, _] = re.dims();
+    let rows = b * n * n;
+    let mut re = re;
+    let mut im = im;
+    for pass in 0..3 {
+        let r = re.reshape([rows, n]);
+        let i = im.reshape([rows, n]);
+        let nr = r.clone().matmul(c.clone()) - i.clone().matmul(s_neg.clone());
+        re = nr.reshape([b, n, n, n]).permute([0, 3, 1, 2]);
+        if pass < 2 {
+            let ni = r.matmul(s_neg.clone()) + i.matmul(c.clone());
+            im = ni.reshape([b, n, n, n]).permute([0, 3, 1, 2]);
+        } else {
+            return re;
+        }
+    }
+    re
+}
+
 /// Σ w·|F e|² for e [B, 1, n, n, n], w [B, n, n, n] (unshifted frequencies).
 pub(crate) fn spectral_error(e: Tensor<5>, c: &Tensor<2>, s: &Tensor<2>, w: Tensor<4>) -> Tensor<1> {
     let [b, _, n, _, _] = e.dims();
@@ -2823,7 +2970,7 @@ pub(crate) fn spectral_error_charb(e: Tensor<5>, c: &Tensor<2>, s: &Tensor<2>, w
 pub(crate) fn spectral_cut(x: Tensor<4>, c: &Tensor<2>, s: &Tensor<2>, mask: &Tensor<4>) -> Tensor<4> {
     let n = x.dims()[1];
     let (re, im) = dft3(x, None, c, s);
-    let (re, _) = dft3(re * mask.clone(), Some(im * mask.clone()), c, &s.clone().neg());
+    let re = idft3_real(re * mask.clone(), im * mask.clone(), c, &s.clone().neg());
     re / (n * n * n) as f32
 }
 
@@ -3071,7 +3218,7 @@ fn halves_stretch(
     } else {
         phys_keep.clone()
     };
-    let rots = if cfg.oct { octahedral_symmetries(g) } else { rotations(g) };
+    let rots = filter_symmetries(if cfg.oct { octahedral_symmetries(g) } else { rotations(g) }, g, cfg.drop_zkept);
     let free_count = if cfg.refill && cfg.free_turns > 0.0 { free_turn_count(n, 512 << 20) } else { 0 };
     let free_seed = cfg.seed ^ 0x0F4E_E7A1;
     // Their masks, alike on every card (the turns themselves are made per card).
@@ -3100,7 +3247,7 @@ fn halves_stretch(
     } else {
         None
     };
-    let cont_cropper: Option<ContCropper> = use_cont.then(|| ContCropper::new(a, b, spec_mask.as_ref(), n, cfg.signal));
+    let cont_cropper: Option<ContCropper> = use_cont.then(|| ContCropper::new_with_gold(a, b, spec_mask.as_ref(), n, cfg.signal, cfg.allow_gold_cont));
     let (origins, held) = if let Some(cropper) = &cont_cropper {
         let mut srng = Rng((cfg.seed ^ 0xC047_C90B) | 1);
         ((0..32).map(|_| cropper.sample(&mut srng).map(|c| c as isize)).collect(), vec![])
@@ -3128,8 +3275,8 @@ fn halves_stretch(
     } else {
         &origins[..]
     };
-    // Self-supervised 1D radial spectrum for Wiener FSC weighting, empirical colored refill noise, and/or physics SkipKind::Auto/Wiener.
-    let rad_spec: Option<RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener {
+    // Self-supervised 1D radial spectrum for Wiener FSC weighting, empirical colored refill noise, physics SkipKind::Auto/Wiener, and/or FSC-gated SSDU_Auto.
+    let rad_spec: Option<RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener || (cfg.ssdu_auto && cfg.ssdu_p > 0.0) {
         let (c0, s0) = dft(n, &devs[0]);
         let taper_t = Tensor::<5>::from_data(TensorData::new(taper.clone(), [1, 1, n, n, n]), &devs[0]);
         Some(RadialSpectrum::measure(&devs[0], a, b, spec_origins, n, &phys_keep, &taper_t, &c0, &s0))
@@ -3140,7 +3287,8 @@ fn halves_stretch(
         Some(rs) if cfg.freq_weight != 0.0 => rs.spectral_weight_cube(cfg.freq_weight).0,
         _ => vec![1.0; n3],
     };
-    let ssdu_host: Vec<(Vec<f32>, Vec<f32>)> = if cfg.refill && cfg.ssdu_p > 0.0 && !cfg.full_loss {
+    let eff_ssdu_p = resolve_ssdu_p(cfg.ssdu_p, cfg.ssdu_auto, rad_spec.as_ref().map(|rs| rs.fsc_at(0.20)));
+    let ssdu_host: Vec<(Vec<f32>, Vec<f32>)> = if cfg.refill && eff_ssdu_p > 0.0 && !cfg.full_loss {
         build_ssdu_v2_masks(n, tilts, &keep, &phys_keep, &rad_w, cfg.known_low, cfg.omega)
     } else {
         vec![]
@@ -3497,7 +3645,7 @@ fn halves_stretch(
                     .map(|_| {
                         let (o, i) = match &cont_cropper {
                             Some(cropper) => {
-                                let o = cropper.sample(&mut rng);
+                                let o = if cfg.stratified { cropper.sample_stratified(&mut rng) } else { cropper.sample(&mut rng) };
                                 if cont_seen.len() < 2048 && cont_seen_cells.insert([o[0] / seen_q, o[1] / seen_q, o[2] / seen_q]) {
                                     cont_seen.push(o.map(|c| c as isize));
                                 }
@@ -3509,7 +3657,7 @@ fn halves_stretch(
                         (o, i, if free { nr + rng.below(free_count) } else { rng.below(nr) })
                     })
                     .collect();
-                let ssdu_idx = if n_ssdu > 0 && (rng.below(1 << 20) as f32) < cfg.ssdu_p * (1 << 20) as f32 {
+                let ssdu_idx = if n_ssdu > 0 && (rng.below(1 << 20) as f32) < eff_ssdu_p * (1 << 20) as f32 {
                     Some(rng.below(n_ssdu))
                 } else {
                     None
@@ -4096,11 +4244,37 @@ fn measure_pyramid_fcut(a: &[f32], b: &[f32], small: [usize; 3], tilts: &[f32], 
     f_cut.clamp(0.08, 0.125)
 }
 
+/// Dual-output result from a single halves training & inference pass:
+/// - `raw`: full-bandwidth high-frequency preserved tomogram (for STA, template matching, picking).
+/// - `wiener`: optional zero-retrain display tomogram filtered by self-supervised cross-half
+///   `Self-Wiener` (`H(r) = 2·FSC_out(r)/(1+FSC_out(r)) · nyq(r)`), computed directly from the
+///   same two predicted halves without extra GPU training or inference.
+pub struct HalvesDual {
+    pub raw: crate::bigbuf::Buf,
+    pub wiener: Option<crate::bigbuf::Buf>,
+    pub fit: HalvesFit,
+}
+
 /// As `train_halves_and_apply`, with what the training reported; with
 /// `all_cards` the result is computed on every free card (`multi_gpu`),
-/// taken only once the training is done.
+/// taken only once the training is done. Use [`train_halves_and_apply_dual`]
+/// to obtain both the full-bandwidth and Self-Wiener display volumes from one pass.
 #[allow(clippy::too_many_arguments)]
-pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &TrainConfig, check: Option<Check>, mut progress: impl FnMut(Progress)) -> Result<(crate::bigbuf::Buf, HalvesFit)> {
+pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &TrainConfig, check: Option<Check>, progress: impl FnMut(Progress)) -> Result<(crate::bigbuf::Buf, HalvesFit)> {
+    let use_sw = match std::env::var("TMV_WEDGE_SELF_WIENER").as_deref() {
+        Ok("1") | Ok("true") | Ok("yes") => true,
+        Ok("0") | Ok("false") | Ok("no") => false,
+        _ => cfg.self_wiener,
+    };
+    let dual = train_halves_and_apply_dual(dev, all_cards, even, odd, dims, tilts, cfg, check, use_sw, progress)?;
+    Ok((if use_sw { dual.wiener.unwrap_or(dual.raw) } else { dual.raw }, dual.fit))
+}
+
+/// Like [`train_halves_and_apply_on`], returning BOTH the full-bandwidth high-frequency
+/// volume (`raw`) and, when `produce_wiener` is true (unless `TMV_WEDGE_SELF_WIENER=0`),
+/// the zero-retrain Self-Wiener display companion (`wiener`) from the same single pass.
+#[allow(clippy::too_many_arguments)]
+pub fn train_halves_and_apply_dual(dev: &Device, all_cards: bool, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &TrainConfig, check: Option<Check>, produce_wiener: bool, mut progress: impl FnMut(Progress)) -> Result<HalvesDual> {
     let len = dims[0] * dims[1] * dims[2];
     if even.len() != len || odd.len() != len {
         bail!("体数据大小和尺寸不符");
@@ -4140,7 +4314,7 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
         let cb_in = Vol { n: small, v: crate::bigbuf::Buf::from_fn(bb.len(), |i| { let x = bb[i]; if x.is_finite() { (x - cmean) / cstd } else { 0.0 } }) };
         drop(ba);
         drop(bb);
-        let coarse_cfg = TrainConfig { pyramid: false, known_low: 0.0, coarse_wiener_skip: true, ssdu_p: 0.0, validate: false, patience: 0, ..cfg.clone() };
+        let coarse_cfg = TrainConfig { pyramid: false, known_low: 0.0, coarse_wiener_skip: true, ssdu_p: 0.0, ssdu_auto: false, validate: false, patience: 0, ..cfg.clone() };
         let coarse_fit = halves_stretch(&[dev.clone()], &ca_in, &cb_in, &gc, src_tilts, &coarse_cfg, None, 0..total, &mut progress)?.1;
         let apply_coarse = |v: &Vol| -> Result<crate::bigbuf::Buf> {
             let mut r = apply_buf_tta(&[dev.clone()], &coarse_fit.net, v, [0; 3], small, cfg.tta, src_tilts, &mut |_, _| {
@@ -4161,6 +4335,7 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
         fine_cfg.known_low = eff_known;
         fine_cfg.pyramid = false;
         fine_cfg.ssdu_p = 0.0;
+        fine_cfg.ssdu_auto = false;
         coarse_state = Some((coarse_fit.net, small, eff_known, Some([ca_out, cb_out])));
     }
     let fill_with_prior = |raw: &[f32], prior_small: &crate::bigbuf::Buf, small: [usize; 3], t_use: &[f32], f_cut: f32| -> Vol {
@@ -4275,10 +4450,10 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
     // first pass alone matched full ICECREAM.
     // The two results are summed into one volume as they come; each half's
     // standardised copy is let go once it has been through the network.
-    let use_sw = match std::env::var("TMV_WEDGE_SELF_WIENER").as_deref() {
+    let want_sw = match std::env::var("TMV_WEDGE_SELF_WIENER").as_deref() {
         Ok("1") | Ok("true") | Ok("yes") => true,
         Ok("0") | Ok("false") | Ok("no") => false,
-        _ => cfg.self_wiener,
+        _ => produce_wiener || cfg.self_wiener,
     };
     let mut out: Option<crate::bigbuf::Buf> = None;
     let mut sw_fsc: Option<Vec<f32>> = None;
@@ -4294,7 +4469,7 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
         match out.as_mut() {
             None => out = Some(r),
             Some(o) => {
-                if use_sw {
+                if want_sw {
                     sw_fsc = Some(measure_cross_half_fsc(o, &r, dims));
                 }
                 o.par_iter_mut().zip(&r[..]).for_each(|(x, y)| *x = 0.5 * (*x + y) * std + mean);
@@ -4302,15 +4477,11 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
             }
         }
     }
-    let mut out = out.expect("two halves");
-    if let Some(fsc) = &sw_fsc {
-        if !fsc.is_empty() {
-            let filtered = apply_self_wiener_buf(&out, dims, fsc);
-            drop(out);
-            out = filtered;
-        }
-    }
-    Ok((if restore { restore_low(out, even, odd, dims, tilts, LOW_HALF) } else { out }, fit))
+    let raw_avg = out.expect("two halves");
+    let wiener_raw = sw_fsc.as_ref().filter(|fsc| !fsc.is_empty()).map(|fsc| apply_self_wiener_buf(&raw_avg, dims, fsc));
+    let raw = if restore { restore_low(raw_avg, even, odd, dims, tilts, LOW_HALF) } else { raw_avg };
+    let wiener = wiener_raw.map(|w| if restore { restore_low(w, even, odd, dims, tilts, LOW_HALF) } else { w });
+    Ok(HalvesDual { raw, wiener, fit })
 }
 
 /// Half power (cycles/voxel) of the measured low frequencies taken from the
@@ -4386,18 +4557,27 @@ pub fn measure_cross_half_fsc(a: &[f32], b: &[f32], dims: [usize; 3]) -> Vec<f32
     let mut ib = vec![0.0f32; n3];
     for &[x0, y0, z0] in &origins {
         let (mut ma, mut mb) = (0.0f64, 0.0f64);
+        let (mut s2a, mut s2b) = (0.0f64, 0.0f64);
         for z in 0..n {
             for y in 0..n {
                 let base = ((z0 + z) * h + (y0 + y)) * w + x0;
                 for x in 0..n {
                     let va = a[base + x];
                     let vb = b[base + x];
-                    ma += if va.is_finite() { va as f64 } else { 0.0 };
-                    mb += if vb.is_finite() { vb as f64 } else { 0.0 };
+                    let xa = if va.is_finite() { va as f64 } else { 0.0 };
+                    let xb = if vb.is_finite() { vb as f64 } else { 0.0 };
+                    ma += xa;
+                    mb += xb;
+                    s2a += xa * xa;
+                    s2b += xb * xb;
                 }
             }
         }
-        let (ma, mb) = ((ma / n3 as f64) as f32, (mb / n3 as f64) as f32);
+        let inv_n3 = 1.0 / n3 as f64;
+        let (ma_f, mb_f) = (ma * inv_n3, mb * inv_n3);
+        let lim_a = (4.0 * (s2a * inv_n3 - ma_f * ma_f).max(1e-12).sqrt()) as f32;
+        let lim_b = (4.0 * (s2b * inv_n3 - mb_f * mb_f).max(1e-12).sqrt()) as f32;
+        let (ma, mb) = (ma_f as f32, mb_f as f32);
         for z in 0..n {
             let wz = hann[z];
             for y in 0..n {
@@ -4408,8 +4588,11 @@ pub fn measure_cross_half_fsc(a: &[f32], b: &[f32], dims: [usize; 3]) -> Vec<f32
                     let wt = wyz * hann[x];
                     let va = a[base + x];
                     let vb = b[base + x];
-                    ra[dst + x] = (if va.is_finite() { va - ma } else { 0.0 }) * wt;
-                    rb[dst + x] = (if vb.is_finite() { vb - mb } else { 0.0 }) * wt;
+                    // Clamp ±4σ fiducial/gold spikes so colloidal gold never inflates high-frequency bio FSC.
+                    let ca = if va.is_finite() { (va - ma).clamp(-lim_a, lim_a) } else { 0.0 };
+                    let cb = if vb.is_finite() { (vb - mb).clamp(-lim_b, lim_b) } else { 0.0 };
+                    ra[dst + x] = ca * wt;
+                    rb[dst + x] = cb * wt;
                     ia[dst + x] = 0.0;
                     ib[dst + x] = 0.0;
                 }
@@ -4471,10 +4654,10 @@ fn interp_radial(curve: &[f32], r: f32) -> f32 {
     curve[i0] * (1.0 - t) + curve[i1] * t
 }
 
-/// Exact full-map MMSE Wiener transfer function for the average of two
-/// independent half-volumes `(even + odd)/2`: `H(r) = 2·F/(1+F) · nyq(r)`.
-/// Preserves high-frequency biological amplitudes (`~75–80%` at `F=0.6`) while
-/// attenuating uncorrelated shot noise and Nyquist checkerboard corners.
+/// Zero-parameter display Self-Wiener transfer function `H(r) = FSC_out(r)^2 · nyq(r)`:
+/// keeps biological signal sharp while cleanly suppressing uncorrelated shot noise and
+/// Nyquist checkerboard corners (used for the `_wedge_wiener.mrc` display companion while
+/// `_wedge.mrc` keeps 100% unmodified full-bandwidth amplitudes for STA/quantitative use).
 fn self_wiener_transfer(fsc_curve: &[f32], r: f32) -> f32 {
     if r == 0.0 {
         return 1.0;
@@ -4482,7 +4665,7 @@ fn self_wiener_transfer(fsc_curve: &[f32], r: f32) -> f32 {
     let f = interp_radial(fsc_curve, r).clamp(0.0, 1.0);
     let t = ((0.50 - r) / 0.05).clamp(0.0, 1.0);
     let nyq = t * t * (3.0 - 2.0 * t);
-    (2.0 * f / (1.0 + f)) * nyq
+    (f * f) * nyq
 }
 
 fn mirror_idx(i: usize, dim: usize) -> usize {
@@ -5511,7 +5694,7 @@ mod tests {
         assert_eq!(legacy.tta, 1);
         assert_eq!(legacy.skip, SkipKind::On);
         assert!(!legacy.oct && !legacy.color_noise && !legacy.cut_refill);
-        assert!(legacy.ssdu_p == 0.0 && !legacy.stratified && !legacy.pyramid);
+        assert!(legacy.ssdu_p == 0.0 && !legacy.ssdu_auto && legacy.drop_zkept == 0 && !legacy.allow_gold_cont && !legacy.stratified && !legacy.pyramid);
 
         let dev = Device::flex();
         let truth = phantom(24, 4);
@@ -5538,6 +5721,7 @@ mod tests {
             slope: 0.01,
             weight_decay: 0.01,
             oct: true,
+            drop_zkept: 1,
             tta: 4,
             ema: 0.995,
             color_noise: true,
@@ -5545,10 +5729,12 @@ mod tests {
             freq_weight: -1.0,
             skip: SkipKind::Auto,
             ssdu_p: 0.25,
+            ssdu_auto: true,
             stratified: true,
             pyramid: true,
             specimen_mask: true,
             auto_cont_crop: true,
+            allow_gold_cont: true,
             ..Default::default()
         };
         let kept = &tilts[2..tilts.len() - 2];
@@ -6262,5 +6448,156 @@ mod bench {
             mse_sw < mse_raw * 0.25,
             "Self-Wiener should crush uncorrelated noise MSE by >4x: raw={mse_raw:.4} sw={mse_sw:.4}"
         );
+    }
+
+    #[test]
+    fn drop_zkept_symmetry_counts_and_beam_rotation() {
+        for (beam, tilt) in [(2, 1), (0, 1), (1, 2)] {
+            let g_sym = Geometry { beam, tilt, max_tilt: 60.0, min_tilt: Some(-60.0) };
+            let g_asym = Geometry { beam, tilt, max_tilt: 64.0, min_tilt: Some(-56.0) };
+            for g in [g_sym, g_asym] {
+                let oh0 = filter_symmetries(octahedral_symmetries(&g), &g, 0);
+                let oh1 = filter_symmetries(octahedral_symmetries(&g), &g, 1);
+                let oh2 = filter_symmetries(octahedral_symmetries(&g), &g, 2);
+                assert_eq!(oh1.len(), 32, "drop_zkept=1 must retain 32 Z-rotating O_h symmetries for {g:?}");
+                assert_eq!(oh2.len(), 24, "drop_zkept=2 must retain 24 max-deep-cone O_h symmetries for {g:?}");
+                assert!(oh0.len() == 40 || oh0.len() == 44);
+                for r in &oh1 {
+                    assert_ne!(r.perm[g.beam], g.beam, "drop_zkept=1 leaked beam-preserving symmetry {r:?}");
+                }
+                for r in &oh2 {
+                    assert_ne!(r.perm[g.beam], g.beam);
+                    assert!(!(r.perm[g.across()] == g.across() && r.perm[g.tilt] == g.beam), "drop_zkept=2 leaked Z->Y symmetry {r:?}");
+                }
+
+                let so1 = filter_symmetries(rotations(&g), &g, 1);
+                let so2 = filter_symmetries(rotations(&g), &g, 2);
+                assert_eq!(so1.len(), 16, "drop_zkept=1 must retain 16 Z-rotating SO(3) rotations");
+                assert_eq!(so2.len(), 12, "drop_zkept=2 must retain 12 max-deep-cone SO(3) rotations");
+                assert!(so1.iter().all(|r| r.perm[g.beam] != g.beam));
+            }
+        }
+    }
+
+    #[test]
+    fn ssdu_auto_gating_respects_fsc20_thickness_regimes() {
+        // Explicit off always stays off even when ssdu_auto=true (protects pyramid sub-stages).
+        assert_eq!(resolve_ssdu_p(0.0, false, Some(0.90)), 0.0);
+        assert_eq!(resolve_ssdu_p(0.0, true, Some(0.90)), 0.0);
+        assert_eq!(resolve_ssdu_p(0.0, true, Some(0.40)), 0.0);
+
+        // Explicit manual override ignores FSC(0.20) when ssdu_auto=false.
+        assert_eq!(resolve_ssdu_p(0.12, false, Some(0.90)), 0.12);
+        assert_eq!(resolve_ssdu_p(0.05, false, Some(0.30)), 0.05);
+        assert_eq!(resolve_ssdu_p(0.25, false, Some(0.88)), 0.25);
+
+        // Auto mode: thin/high-SNR (TS_01 bin4 FSC(0.20)=0.876 and threshold 0.70) -> 0.05.
+        assert_eq!(resolve_ssdu_p(0.25, true, Some(0.876)), SSDU_P_HIGH_SNR);
+        assert_eq!(resolve_ssdu_p(0.25, true, Some(SSDU_AUTO_FSC20_THRESH)), SSDU_P_HIGH_SNR);
+
+        // Auto mode: thick/low-SNR cellular lamella (EMPIAR-10988 FSC(0.20)=0.585 and 0.699) -> 0.25.
+        assert_eq!(resolve_ssdu_p(0.25, true, Some(0.585)), SSDU_P_LOW_SNR);
+        assert_eq!(resolve_ssdu_p(0.25, true, Some(0.699)), SSDU_P_LOW_SNR);
+        assert_eq!(resolve_ssdu_p(0.25, true, Some(0.10)), SSDU_P_LOW_SNR);
+
+        // Missing spectrum falls back cleanly to caller's ssdu_p.
+        assert_eq!(resolve_ssdu_p(0.25, true, None), 0.25);
+    }
+
+    #[test]
+    fn cont_cropper_allow_gold_controls_fiducial_sampling() {
+        // Uniform weak biological background + one high-contrast colloidal gold bead (-25σ) at center.
+        let dims = [64, 64, 64];
+        let len = dims[0] * dims[1] * dims[2];
+        let mut rng = Rng(4242);
+        let mut av = vec![0.0f32; len];
+        let mut bv = vec![0.0f32; len];
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    let i = (z * dims[1] + y) * dims[0] + x;
+                    let bio = 0.6 * (x as f32 * 0.35).sin() * (y as f32 * 0.35).cos();
+                    av[i] = bio + 0.3 * rng.gauss();
+                    bv[i] = bio + 0.3 * rng.gauss();
+                }
+            }
+        }
+        // Place a 6³ colloidal gold bead at [29..35, 29..35, 29..35] exceeding the ±12σ gate.
+        for z in 29..35 {
+            for y in 29..35 {
+                for x in 29..35 {
+                    let i = (z * dims[1] + y) * dims[0] + x;
+                    av[i] = -25.0;
+                    bv[i] = -25.0;
+                }
+            }
+        }
+        let va = Vol { n: dims, v: crate::bigbuf::Buf::from(av) };
+        let vb = Vol { n: dims, v: crate::bigbuf::Buf::from(bv) };
+        // Full inclusion of the bead center [30..34]³ exceeds the 0.5% coarse outlier gate (8/512 = 1.56%).
+        let contains_bead_core = |o: [usize; 3]| o[0] <= 30 && o[0] + 16 >= 34 && o[1] <= 30 && o[1] + 16 >= 34 && o[2] <= 30 && o[2] + 16 >= 34;
+
+        // Default allow_gold=false rejects gold-bead-centered crops via ±12σ outlier SAT.
+        let crop_reject = ContCropper::new_with_gold(&va, &vb, None, 16, true, false);
+        let mut r1 = Rng(9001);
+        let hits_reject = (0..200).filter(|_| contains_bead_core(crop_reject.sample(&mut r1))).count();
+        assert_eq!(hits_reject, 0, "allow_gold=false must exclude >12σ gold bead crops, got {hits_reject}");
+
+        // allow_gold=true keeps gold-bead fiducials inside continuous training crops (expected ~15% = ~30/200 under best-of-6).
+        let crop_allow = ContCropper::new_with_gold(&va, &vb, None, 16, true, true);
+        let mut r2 = Rng(9001);
+        let hits_allow = (0..200).filter(|_| contains_bead_core(crop_allow.sample(&mut r2))).count();
+        assert!(hits_allow >= 15, "allow_gold=true must admit gold-bead crops, got {hits_allow}/200");
+    }
+
+    #[test]
+    fn train_halves_dual_produces_both_raw_and_self_wiener_from_one_pass() {
+        let dev = Device::flex();
+        let n = 24usize;
+        let len = n * n * n;
+        let mut rng = Rng(77);
+        let mut sig = vec![0.0f32; len];
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let i = (z * n + y) * n + x;
+                    sig[i] = 2.0 * (2.0 * std::f32::consts::PI * x as f32 / n as f32).sin()
+                        * (2.0 * std::f32::consts::PI * y as f32 / n as f32).cos()
+                        + (2.0 * std::f32::consts::PI * z as f32 / n as f32).sin();
+                }
+            }
+        }
+        let half = |rng: &mut Rng| -> Vec<f32> { sig.iter().map(|v| v + 0.6 * rng.gauss()).collect() };
+        let (a, b) = (half(&mut rng), half(&mut rng));
+        let tilts: Vec<f32> = (-18..=18).map(|i| i as f32 * 3.0).collect();
+        let cfg = TrainConfig {
+            cube: 16,
+            count: 4,
+            iterations: 1,
+            steps: 4,
+            batch: 2,
+            lr: 3e-4,
+            base: 4,
+            levels: 2,
+            seed: 5,
+            refill: true,
+            signal: true,
+            norm: NormKind::Batch,
+            oct: true,
+            drop_zkept: 1,
+            skip: SkipKind::Auto,
+            ssdu_p: SSDU_P_LOW_SNR,
+            ssdu_auto: true,
+            self_wiener: false,
+            ..Default::default()
+        };
+        let dual = train_halves_and_apply_dual(&dev, false, &a, &b, [n; 3], &tilts, &cfg, None, true, |_| {}).unwrap();
+        let wiener = dual.wiener.as_ref().expect("dual output must produce Self-Wiener display companion");
+        assert_eq!(dual.raw.len(), len);
+        assert_eq!(wiener.len(), len);
+        assert!(dual.raw.iter().all(|v| v.is_finite()));
+        assert!(wiener.iter().all(|v| v.is_finite()));
+        let max_diff = dual.raw.iter().zip(wiener.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff > 1e-3, "Self-Wiener display companion should differ from raw high-freq output, diff={max_diff}");
     }
 }

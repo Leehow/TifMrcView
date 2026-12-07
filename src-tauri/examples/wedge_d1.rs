@@ -52,8 +52,11 @@
 //!   TMV_D1_DC_LAMBDA 0.7  Fourier data-consistency anchor strength lambda in [0, 1] (× keep × FSC(r))
 //!   TMV_D1_REFILL_SCALE 0 1 = rescale refill noise by 1/sqrt(f_keep) to match measured-region noise density
 //!   TMV_D1_ANG_WEIGHT 0   1 = angle-resolved 3D cross-half reliability W_3D(r, theta) instead of radial W(r)
-//!   TMV_D1_SSDU_P 0.0     probability of native-orientation tilt-holdout step (SSDU-tilt, e.g. 0.25)
+//!   TMV_D1_SSDU_P 0.0     probability of native-orientation tilt-holdout step (float e.g. 0.05/0.25, or "auto" via FSC(0.20))
+//!   TMV_D1_DROP_ZKEPT 1   beam-preserving symmetry filter (0 = all 40/44, 1 = drop Z-kept -> 32 [default], 2 = 24)
+//!   TMV_D1_ALLOW_GOLD_CONT 1  1 = allow high-contrast fiducials (>12σ gold beads) inside continuous ContCropper crops [default]
 //!   TMV_D1_SAVE_HALVES 0  1 = also write `{data}_{mode}_s{seed}_{even,odd}.mrc` for 3DFSC / 6D eval
+//!   TMV_D1_SAVE_WIENER 1  1 = when TMV_D1_OUT is set and self_wiener=0, also save `{data}_{mode}_s{seed}_wiener.mrc` display companion from the same halves
 //!   TMV_D1_PYRAMID 0 above 0: two scales (`wedge_d1::run_pyramid`): the
 //!                    halves binned by 2 first (cube TMV_D1_COARSE_CUBE 48),
 //!                    that result fills the wedge below this many cycles per
@@ -304,6 +307,14 @@ fn main() -> Result<()> {
     let norm = wedge::NormKind::parse(&std::env::var("TMV_D1_NORM").unwrap_or_else(|_| "none".into()))?;
     let specimen_mask = wedge_d1::SpecimenMaskMode::parse(&std::env::var("TMV_D1_SPECIMEN_MASK").unwrap_or_else(|_| "0".into()))?;
     let skip = wedge::SkipKind::parse(&std::env::var("TMV_D1_SKIP").unwrap_or_else(|_| "1".into()))?;
+    let (ssdu_p, ssdu_auto): (f32, bool) = match std::env::var("TMV_D1_SSDU_P") {
+        Ok(raw) if raw.trim().eq_ignore_ascii_case("auto") => (wedge::SSDU_P_LOW_SNR, true),
+        Ok(raw) => (
+            raw.trim().parse().with_context(|| format!("TMV_D1_SSDU_P={raw:?}"))?,
+            env("TMV_D1_SSDU_AUTO", 0u8) != 0,
+        ),
+        Err(_) => (0.0, false),
+    };
     let base = Config {
         steps: env("TMV_D1_STEPS", 3000),
         cube: env("TMV_D1_CUBE", 48),
@@ -346,16 +357,23 @@ fn main() -> Result<()> {
         dc_lambda: env("TMV_D1_DC_LAMBDA", 0.7),
         refill_scale: env("TMV_D1_REFILL_SCALE", 0) != 0,
         ang_weight: env("TMV_D1_ANG_WEIGHT", 0) != 0,
-        ssdu_p: env("TMV_D1_SSDU_P", 0.0),
+        ssdu_p,
+        ssdu_auto,
+        drop_zkept: env("TMV_D1_DROP_ZKEPT", 1u8),
+        allow_gold_cont: env("TMV_D1_ALLOW_GOLD_CONT", 1u8) != 0,
         stratified: env("TMV_D1_STRATIFIED", 0) != 0,
         ssdu_v2: env("TMV_D1_SSDU_V2", 0) != 0,
         ssdu_ctx: env("TMV_D1_SSDU_CTX", 0) != 0,
         pyramid_v2: env("TMV_D1_PYRAMID_V2", 0) != 0,
         self_wiener: env("TMV_D1_SELF_WIENER", 0) != 0,
         multi_y_stride: env("TMV_D1_MULTI_Y_STRIDE", 0),
+        project_target: env("TMV_D1_PROJECT_TARGET", 0) != 0,
+        refill_projected: env("TMV_D1_REFILL_PROJECTED", 0) != 0,
+        split_half_bn: env("TMV_D1_SPLIT_HALF_BN", 0) != 0,
         ..Default::default()
     };
     let save_halves = env("TMV_D1_SAVE_HALVES", 0) != 0;
+    let save_wiener = env("TMV_D1_SAVE_WIENER", 1) != 0;
     let infer_target: Option<([Vec<f32>; 2], [usize; 3], f64)> = match (std::env::var("TMV_D1_INFER_EVEN").ok(), std::env::var("TMV_D1_INFER_ODD").ok()) {
         (Some(pe), Some(po)) if !pe.trim().is_empty() && !po.trim().is_empty() => {
             let (ie, id1, ipx) = pipeline::load(pe.trim())?;
@@ -506,7 +524,9 @@ fn main() -> Result<()> {
                 "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "lr": cfg.lr, "omega": cfg.omega, "signal": cfg.signal, "ramp": cfg.ramp, "full": cfg.full, "free": cfg.free, "precut": cfg.precut,
                 "mask": cfg.mask.name(), "taper": cfg.taper, "stdMatch": cfg.std_match, "applyMask": cfg.apply_mask, "freshNoise": cfg.fresh_noise,
                 "norm": cfg.norm.name(), "nConv": cfg.n_conv, "slope": cfg.slope, "weightDecay": cfg.weight_decay, "lrMinRatio": cfg.lr_min_ratio, "specimenMask": cfg.specimen_mask.name(),
-                "maxCh": cfg.max_ch, "unroll": cfg.unroll, "dcLambda": cfg.dc_lambda, "refillScale": cfg.refill_scale, "angWeight": cfg.ang_weight, "ssduP": cfg.ssdu_p, "wedgeShare": r.fit.wedge_share,
+                "maxCh": cfg.max_ch, "unroll": cfg.unroll, "dcLambda": cfg.dc_lambda, "refillScale": cfg.refill_scale, "angWeight": cfg.ang_weight,
+                "ssduP": cfg.ssdu_p, "ssduAuto": cfg.ssdu_auto, "resolvedSsduP": r.fit.resolved_ssdu_p, "dropZKept": cfg.drop_zkept, "allowGoldCont": cfg.allow_gold_cont,
+                "wedgeShare": r.fit.wedge_share,
                 "resolvedSkip": format!("{:?}", r.fit.resolved_skip), "pyramidDepth": pyramid_depth, "pyramidStages": stages_json,
                 "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights, "heldPerView": per_view(&score),
             }))?;
@@ -515,6 +535,13 @@ fn main() -> Result<()> {
                 save_yz_01(&format!("{dir}/{}_{}_s{seed}_mask.yz.png", d.name, mode.name()), sm, d.dims)?;
             }
             save(&format!("{}_s{seed}", mode.name()), &r.mean)?;
+            if save_wiener && !cfg.self_wiener && out_dir.is_some() {
+                let fsc = wedge::measure_cross_half_fsc(&r.halves[0], &r.halves[1], out_dims);
+                if !fsc.is_empty() {
+                    let sw = wedge::apply_self_wiener_vec(&r.mean, out_dims, &fsc);
+                    save(&format!("{}_s{seed}_wiener", mode.name()), &sw)?;
+                }
+            }
             if save_halves {
                 if let Some(dir) = &out_dir {
                     output::write_mrc(&format!("{dir}/{}_{}_s{seed}_even.mrc", d.name, mode.name()), &r.halves[0], out_dims, out_px, false)?;
