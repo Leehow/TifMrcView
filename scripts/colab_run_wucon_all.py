@@ -213,31 +213,37 @@ def main():
 
     # Quick mid-slab noiseless sanity check (verifies WUCON works properly when noise=0)
     dev = torch.device("cuda")
-    A_kept_ph_T = rwb.build_exact_radon_matrix(128, 128, kept_tilts_ph).t().contiguous().to(dev)
+    A_kept_ph = rwb.build_exact_radon_matrix(128, 128, kept_tilts_ph)
+    A_kept_ph_T = (A_kept_ph / 128.0).t().contiguous().to(dev, dtype=torch.bfloat16)
     sys.path.insert(0, args.wucon_src)
     import modules as wm
     coords_ph = rwb.make_chunk_coords(128, 2, 128, dev)
     yc = 62
     c_sino = clean_vyx[keep_ph, yc:yc+2, :].transpose(1, 0, 2).reshape(2, -1)
-    sc = float(np.std(c_sino)) / (128.0 ** 0.5)
+    vsc = float(np.std(c_sino / 128.0)) * 4.0
     m_nl = wm.CoordinateNet(3, 256, 1, num_hidden_layers=4, nl="sine", w0=30, pe_scale=4, no_pe=False).to(dev)
     t_nl = time.perf_counter()
-    rec_nl = rwb.fit_chunk(m_nl, coords_ph, A_kept_ph_T, torch.from_numpy((c_sino / sc).astype(np.float32)).to(dev),
-                           128, 2, 128, 2001, 1e-3, 0.0, True, False).numpy() * sc
+    rec_nl = rwb.fit_chunk(m_nl, coords_ph, A_kept_ph_T, torch.from_numpy((c_sino / (128.0 * vsc)).astype(np.float32)).to(dev),
+                           128, 2, 128, 1001, 2e-4, 0.05, True, nonneg=True).numpy() * vsc
     cc_nl = float(np.corrcoef(rec_nl.ravel(), truth[:, yc:yc+2, :].ravel())[0, 1])
-    print(f"[phantom_128] WUCON noiseless mid-slab sanity ({time.perf_counter()-t_nl:.1f}s): GT_CC = {cc_nl:.4f}", flush=True)
-    all_results["phantom_shapes_128"]["wucon_noiseless_mid_cc"] = round(cc_nl, 4)
+    print(f"[phantom_128] WUCON noiseless nonneg mid-slab sanity ({time.perf_counter()-t_nl:.1f}s): GT_CC = {cc_nl:.4f}", flush=True)
+    all_results["phantom_shapes_128"]["wucon_noiseless_nonneg_mid_cc"] = round(cc_nl, 4)
 
-    # Full 128^3 WUCON runs on realistic noisy full-dose avg projections (lam_tv = 0.0 and 0.05)
+    # Full 128^3 WUCON runs on realistic noisy full-dose avg projections
     ph_items = [("Ground Truth", truth_p), ("Raw WBP\n(CC=0.269)", wbp_p)]
-    for tag, lam_tv in [("wucon_tv0.0", 0.0), ("wucon_tv0.05", 0.05)]:
-        print(f"\n>>> [phantom_128] Running FULL 128^3 {tag} (lam_tv={lam_tv}, 64 chunks, 2001/401 ep) ...", flush=True)
+    ph_configs = [
+        ("wucon_official_w30_tv0.05", 30.0, 0.05, False),
+        ("wucon_tuned_w10_tv0.05",    10.0, 0.05, False),
+        ("wucon_nonneg_oracle",       30.0, 0.50, True),
+    ]
+    for tag, w0, lam_tv, nonneg in ph_configs:
+        print(f"\n>>> [phantom_128] Running FULL 128^3 {tag} (w0={w0}, lam_tv={lam_tv}, nonneg={nonneg}, 64 chunks, 2001/401 ep) ...", flush=True)
         out_dir = os.path.join(args.out_root, "phantom_128", tag)
         os.makedirs(out_dir, exist_ok=True)
         rec, meta = rwb.reconstruct_volume_wucon(
             avg_sino_ph[keep_ph], kept_tilts_ph, 128, args.wucon_src,
             lam_tv=lam_tv, slices_per_net=2, epochs_mid=2001, epochs_all=401,
-            lr_mid=1e-3, clip_01=False, seed=0, use_amp=True,
+            lr_mid=2e-4, w0=w0, nonneg=nonneg, zero_mean_views=False, seed=0, use_amp=True,
         )
         out_mrc = os.path.join(out_dir, f"{tag}.mrc")
         rwb.save_mrc(out_mrc, rec, 10.0)
@@ -248,7 +254,9 @@ def main():
         rec_summary = {
             "wall_s": meta["wall_s"],
             "peak_vram_mib": meta["peak_vram_mib"],
+            "w0": w0,
             "lam_tv": lam_tv,
+            "nonneg": nonneg,
             "held": h_frc,
             "gt_cc_overall": gt["gt_cc_overall"],
             "gt_cc_missing": gt["gt_cc_missing_wedge"],
@@ -263,7 +271,8 @@ def main():
               f"held={h_frc['held_frc']:.4f} | GT_CC={gt['gt_cc_overall']:.4f} miss={gt['gt_cc_missing_wedge']:.4f} "
               f"known={gt['gt_cc_known_wedge']:.4f} | PSNR={gt['gt_psnr_db']:.2f} SSIM={gt['gt_ssim']:.4f} | "
               f"FWHM_xy={hf['autocorr_fwhm_xy_px']:.2f} FWHM_z={hf['autocorr_fwhm_z_px']:.2f}", flush=True)
-        ph_items.append((f"WUCON ({tag})\n(CC={gt['gt_cc_overall']:.3f}, {meta['wall_s']/60:.1f}m)", out_mrc))
+        short_lbl = tag.replace("wucon_", "WUCON\n")
+        ph_items.append((f"{short_lbl}\n(CC={gt['gt_cc_overall']:.3f}, {meta['wall_s']/60:.1f}m)", out_mrc))
 
     make_ortho_panel(ph_items, os.path.join(args.out_root, "wucon_phantom128_ortho.jpg"),
                      f"Phantom Shapes 128³ — WUCON (2024 CoordinateNet) on {gpu_name}", 42.0)
@@ -286,40 +295,49 @@ def main():
     avg_ts = 0.5 * (ev_ts + od_ts)
     A_held_ts = rwb.build_exact_radon_matrix(avg_ts.shape[2], 120, held_tilts_ts).numpy()
 
-    if os.path.exists(wbp_ts_p):
+    if not os.path.exists(wbp_ts_p):
+        import prepare_shrec2021 as ps
+        print("\n[ts01_bin4] Reconstructing Raw WBP reference from kept tilts ...", flush=True)
+        wbp_ts = ps.wbp_reconstruct(avg_ts[keep_ts], kept_tilts_ts, 120)
+        rwb.save_mrc(wbp_ts_p, wbp_ts, 21.6)
+    else:
         with mrcfile.open(wbp_ts_p, permissive=True) as m:
             wbp_ts = np.array(m.data, dtype=np.float32)
-        wbp_ts_frc = held_out_frc_from_volume(wbp_ts, avg_ts[~keep_ts], held_tilts_ts, A_held_ts)
-        print(f"\n[ts01_bin4] Raw WBP sanity held_frc={wbp_ts_frc['held_frc']:.4f} (ref 0.3377)", flush=True)
-        all_results["ts01_bin4"]["raw_wbp_check"] = wbp_ts_frc
-        ts_items = [("Raw WBP\n(held=0.338)", wbp_ts_p)]
-    else:
-        ts_items = []
+    wbp_ts_frc = held_out_frc_from_volume(wbp_ts, avg_ts[~keep_ts], held_tilts_ts, A_held_ts)
+    print(f"\n[ts01_bin4] Raw WBP sanity held_frc={wbp_ts_frc['held_frc']:.4f} hi={wbp_ts_frc['held_frc_0.2-0.35']:.4f} (ref 0.3377)", flush=True)
+    all_results["ts01_bin4"]["raw_wbp_check"] = wbp_ts_frc
+    ts_items = [(f"Raw WBP\n(held={wbp_ts_frc['held_frc']:.3f})", wbp_ts_p)]
 
-    for tag, lam_tv in [("wucon_tv1.0", 1.0), ("wucon_tv0.1", 0.1)]:
-        print(f"\n>>> [ts01_bin4] Running FULL 231x239x120 {tag} (lam_tv={lam_tv}, 120 chunks, 2001/401 ep) ...", flush=True)
+    ts_configs = [
+        ("wucon_official_w30_tv1.0", 30.0, 1.0),
+        ("wucon_tuned_w10_tv0.5",    10.0, 0.5),
+    ]
+    for tag, w0, lam_tv in ts_configs:
+        print(f"\n>>> [ts01_bin4] Running FULL 231x239x120 {tag} (w0={w0}, lam_tv={lam_tv}, 120 chunks, 2001/401 ep) ...", flush=True)
         out_dir = os.path.join(args.out_root, "ts01_bin4", tag)
         os.makedirs(out_dir, exist_ok=True)
         rec, meta = rwb.reconstruct_volume_wucon(
             avg_ts[keep_ts], kept_tilts_ts, 120, args.wucon_src,
             lam_tv=lam_tv, slices_per_net=2, epochs_mid=2001, epochs_all=401,
-            lr_mid=1e-3, clip_01=False, seed=0, use_amp=True,
+            lr_mid=2e-4, w0=w0, nonneg=False, zero_mean_views=True, seed=0, use_amp=True,
         )
         out_mrc = os.path.join(out_dir, f"{tag}.mrc")
         rwb.save_mrc(out_mrc, rec, 21.6)
         h_frc = held_out_frc_from_volume(rec, avg_ts[~keep_ts], held_tilts_ts, A_held_ts)
-        e6 = run_eval_6d(out_mrc, wbp_ts_p if os.path.exists(wbp_ts_p) else out_mrc,
-                         os.path.join(out_dir, "eval_6d.json"), tag, 21.6, 42.0)
+        e6 = run_eval_6d(out_mrc, wbp_ts_p, os.path.join(out_dir, "eval_6d.json"), tag, 21.6, 42.0)
         hf = e6["dim_hf_preservation"]
         d4 = e6["dim4_contrast"]
         d56 = e6["dim5_dim6_structure"]
         rec_summary = {
             "wall_s": meta["wall_s"],
             "peak_vram_mib": meta["peak_vram_mib"],
+            "w0": w0,
             "lam_tv": lam_tv,
             "held": h_frc,
             "fwhm_xy_px": hf["autocorr_fwhm_xy_px"],
             "fwhm_z_px": hf["autocorr_fwhm_z_px"],
+            "fg_lap_corr": hf.get("foreground_laplacian_corr"),
+            "fg_lap_gain": hf.get("foreground_laplacian_gain"),
             "z_elongation": d56["z_elongation_ratio"],
             "cnr": d4["cnr_peak_over_bgstd"],
             "tm_max_z": d56["template_match_max_zscore"],
@@ -327,8 +345,10 @@ def main():
         all_results["ts01_bin4"][tag] = rec_summary
         print(f"<<< [ts01_bin4] {tag} DONE in {meta['wall_s']:.1f}s (VRAM {meta['peak_vram_mib']} MiB) | "
               f"held={h_frc['held_frc']:.4f} hi(0.2-0.35)={h_frc['held_frc_0.2-0.35']:.4f} 61d={h_frc['held_max_tilt_frc']:.4f} | "
-              f"FWHM_xy={hf['autocorr_fwhm_xy_px']:.2f} FWHM_z={hf['autocorr_fwhm_z_px']:.2f} CNR={d4['cnr_peak_over_bgstd']:.2f}", flush=True)
-        ts_items.append((f"WUCON ({tag})\n(held={h_frc['held_frc']:.3f}, {meta['wall_s']/60:.1f}m)", out_mrc))
+              f"FWHM_xy={hf['autocorr_fwhm_xy_px']:.2f} FWHM_z={hf['autocorr_fwhm_z_px']:.2f} "
+              f"FG_Lap={hf.get('foreground_laplacian_corr', 0):.3f} CNR={d4['cnr_peak_over_bgstd']:.2f}", flush=True)
+        short_lbl = tag.replace("wucon_", "WUCON\n")
+        ts_items.append((f"{short_lbl}\n(held={h_frc['held_frc']:.3f}, {meta['wall_s']/60:.1f}m)", out_mrc))
 
     if ts_items:
         make_ortho_panel(ts_items, os.path.join(args.out_root, "wucon_ts01_bin4_ortho.jpg"),

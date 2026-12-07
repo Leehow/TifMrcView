@@ -104,10 +104,10 @@ def tv_loss_3d(vol: torch.Tensor, lam_tv: float) -> torch.Tensor:
 
 
 def make_chunk_coords(nz: int, ny_chunk: int, nx: int, device: torch.device) -> torch.Tensor:
-    """Normalized 3D coordinates in [-1, 1]^3 for a [nz, ny_chunk, nx] slab."""
-    cz = torch.linspace(-1.0, 1.0, nz, device=device)
-    cy = torch.linspace(-1.0, 1.0, ny_chunk, device=device) if ny_chunk > 1 else torch.zeros(1, device=device)
-    cx = torch.linspace(-1.0, 1.0, nx, device=device)
+    """Normalized 3D coordinates in [0, 1]^3 matching official `wucon/src/dataset.py#L285`."""
+    cz = torch.linspace(0.0, 1.0, nz, device=device)
+    cy = torch.linspace(0.0, 1.0, ny_chunk, device=device) if ny_chunk > 1 else torch.full((1,), 0.5, device=device)
+    cx = torch.linspace(0.0, 1.0, nx, device=device)
     gz, gy, gx = torch.meshgrid(cz, cy, cx, indexing="ij")
     # Shape: [1, nz * ny_chunk * nx, 3]
     return torch.stack([gx, gy, gz], dim=-1).reshape(1, -1, 3)
@@ -125,44 +125,41 @@ def fit_chunk(
     lr0: float,
     lam_tv: float,
     use_amp: bool,
-    clip_01: bool,
+    nonneg: bool = False,
 ) -> torch.Tensor:
-    """Train one Y-chunk with WUCON's exact recipe and return reconstructed [nz, ny_c, nx]."""
+    """Train one Y-chunk with WUCON's exact recipe (BF16 autocast) and return [nz, ny_c, nx]."""
     lrn = lr0 / 10.0
     optim = torch.optim.AdamW(model.parameters(), lr=1.0, amsgrad=True, weight_decay=0.0)
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optim, lr_lambda=lambda ep: wucon_lr_factor(ep, n_epochs, lr0, lrn)
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and coords.device.type == "cuda"))
     amp_dev = coords.device.type
+    use_bf16 = bool(use_amp and amp_dev == "cuda" and torch.cuda.is_bf16_supported())
     l1 = nn.L1Loss()
 
     model.train()
     for _ in range(n_epochs):
         optim.zero_grad(set_to_none=True)
-        with torch.amp.autocast(amp_dev, enabled=(use_amp and amp_dev == "cuda")):
+        with torch.amp.autocast(amp_dev, dtype=torch.bfloat16, enabled=use_bf16):
             out = model({"coords": coords})["model_out"]["output"]  # [1, nz*ny_c*nx, 1]
             vol = out.reshape(nz, ny_c, nx)
+            if nonneg:
+                vol = torch.relu(vol)
             # Project each y-slice: [ny_c, nz*nx] @ [nz*nx, n_views*nx] -> [ny_c, n_views*nx]
             slices_flat = vol.permute(1, 0, 2).reshape(ny_c, nz * nx)
             pred_sino = slices_flat @ A_T
-            loss = l1(pred_sino, tgt_sino)
+            loss = l1(pred_sino.float(), tgt_sino)
         if lam_tv > 0.0:
             loss = loss + tv_loss_3d(vol, lam_tv)
-        if use_amp and amp_dev == "cuda":
-            scaler.scale(loss).backward()
-            scaler.step(optim)
-            scaler.update()
-        else:
-            loss.backward()
-            optim.step()
+        loss.backward()
+        optim.step()
         scheduler.step()
 
     model.eval()
-    with torch.no_grad(), torch.amp.autocast(amp_dev, enabled=(use_amp and amp_dev == "cuda")):
+    with torch.no_grad(), torch.amp.autocast(amp_dev, dtype=torch.bfloat16, enabled=use_bf16):
         out = model({"coords": coords})["model_out"]["output"].reshape(nz, ny_c, nx).float()
-        if clip_01:
-            out = out.clamp(0.0, 1.0)
+        if nonneg:
+            out = torch.relu(out)
     return out.detach().cpu()
 
 
@@ -175,10 +172,12 @@ def reconstruct_volume_wucon(
     slices_per_net: int = 2,
     epochs_mid: int = 2001,
     epochs_all: int = 401,
-    lr_mid: float = 1e-3,
+    lr_mid: float = 2e-4,
+    w0: float = 30.0,
     n_features: int = 256,
     n_layers: int = 4,
-    clip_01: bool = False,
+    nonneg: bool = False,
+    zero_mean_views: bool = False,
     seed: int = 0,
     use_amp: bool = True,
     verbose: bool = True,
@@ -196,31 +195,37 @@ def reconstruct_volume_wucon(
         device = torch.device("mps")
     else:
         device = torch.device("cpu")
+    use_bf16 = bool(use_amp and device.type == "cuda" and torch.cuda.is_bf16_supported())
     if verbose:
-        print(f"  WUCON device: {device}", flush=True)
+        print(f"  WUCON device: {device} (bf16={use_bf16}, w0={w0}, lam_tv={lam_tv}, nonneg={nonneg})", flush=True)
 
     n_views, ny, nx = sino_vyx.shape
     assert len(tilts_deg) == n_views
 
-    # Normalize projections cleanly so network output has O(1) dynamic range
-    sino_scale = float(np.std(sino_vyx)) / math.sqrt(float(nz))
-    if sino_scale < 1e-8:
-        sino_scale = 1.0
-    sino_norm = (sino_vyx / sino_scale).astype(np.float32)
+    sino_work = sino_vyx.astype(np.float32, copy=True)
+    if zero_mean_views:
+        sino_work -= sino_work.mean(axis=(1, 2), keepdims=True)
+
+    # Scale A by 1/nz and projections by 1/(nz * vscale) so network output has O(0.5) std
+    # matching SIREN init and avoiding FP16/BF16 dynamic-range issues.
+    vscale = float(np.std(sino_work / float(nz))) * 4.0
+    if vscale < 1e-8:
+        vscale = 1.0
+    sino_norm = (sino_work / (float(nz) * vscale)).astype(np.float32)
 
     t0 = time.perf_counter()
-    A = build_exact_radon_matrix(nx, nz, tilts_deg)
-    A_T = A.t().contiguous().to(device)  # [nz*nx, n_views*nx]
+    A = build_exact_radon_matrix(nx, nz, tilts_deg) / float(nz)
+    A_T = A.t().contiguous().to(device, dtype=(torch.bfloat16 if use_bf16 else torch.float32))
     t_mat = time.perf_counter() - t0
     if verbose:
-        print(f"  WUCON Radon matrix {tuple(A.shape)} built in {t_mat:.2f}s (sino_scale={sino_scale:.4g})", flush=True)
+        print(f"  WUCON Radon matrix {tuple(A.shape)} built in {t_mat:.2f}s (vscale={vscale:.4g})", flush=True)
 
     # Pre-format sinogram as [ny, n_views * nx]
     sino_y = torch.from_numpy(np.transpose(sino_norm, (1, 0, 2)).reshape(ny, n_views * nx)).to(device)
 
     def new_model():
         m = wucon_modules.CoordinateNet(
-            3, n_features, 1, num_hidden_layers=n_layers, nl="sine", w0=30, pe_scale=4, no_pe=False
+            3, n_features, 1, num_hidden_layers=n_layers, nl="sine", w0=w0, pe_scale=4, no_pe=False
         )
         return m.to(device)
 
@@ -243,7 +248,7 @@ def reconstruct_volume_wucon(
     n_params = sum(p.numel() for p in model_mid.parameters())
     out_mid = fit_chunk(
         model_mid, get_coords(y1 - y0), A_T, sino_y[y0:y1],
-        nz, y1 - y0, nx, epochs_mid, lr_mid, lam_tv, use_amp, clip_01,
+        nz, y1 - y0, nx, epochs_mid, lr_mid, lam_tv, use_amp, nonneg,
     )
     recon[:, y0:y1, :] = out_mid.numpy()
     mid_state = {k: v.detach().cpu().clone() for k, v in model_mid.state_dict().items()}
@@ -251,6 +256,7 @@ def reconstruct_volume_wucon(
         print(f"  [mid chunk y={y0}:{y1}] {epochs_mid} ep done in {time.perf_counter()-t_train0:.1f}s (params={n_params})", flush=True)
 
     # Step 2: March upward from mid_idx + 1 -> end (warm-started from adjacent chunk)
+    lr_adj = lr_mid / 5.0  # warm-start lr (4e-5 -> 4e-6)
     model_up = new_model()
     model_up.load_state_dict(mid_state)
     done_chunks = 1
@@ -260,7 +266,7 @@ def reconstruct_volume_wucon(
         y1 = min(y0 + slices_per_net, ny)
         out_c = fit_chunk(
             model_up, get_coords(y1 - y0), A_T, sino_y[y0:y1],
-            nz, y1 - y0, nx, epochs_all, lr_mid / 10.0, lam_tv, use_amp, clip_01,
+            nz, y1 - y0, nx, epochs_all, lr_adj, lam_tv, use_amp, nonneg,
         )
         recon[:, y0:y1, :] = out_c.numpy()
         done_chunks += 1
@@ -276,7 +282,7 @@ def reconstruct_volume_wucon(
         y1 = min(y0 + slices_per_net, ny)
         out_c = fit_chunk(
             model_dn, get_coords(y1 - y0), A_T, sino_y[y0:y1],
-            nz, y1 - y0, nx, epochs_all, lr_mid / 10.0, lam_tv, use_amp, clip_01,
+            nz, y1 - y0, nx, epochs_all, lr_adj, lam_tv, use_amp, nonneg,
         )
         recon[:, y0:y1, :] = out_c.numpy()
         done_chunks += 1
@@ -291,7 +297,7 @@ def reconstruct_volume_wucon(
         peak_vram_mib = int(torch.mps.current_allocated_memory() / (1024 * 1024))
     else:
         peak_vram_mib = 0
-    recon *= sino_scale
+    recon *= vscale
     meta = {
         "wall_s": round(wall_s, 2),
         "radon_build_s": round(t_mat, 2),
@@ -299,10 +305,13 @@ def reconstruct_volume_wucon(
         "params_per_chunk": n_params,
         "num_chunks": total_chunks,
         "total_params": n_params * total_chunks,
+        "w0": w0,
         "lam_tv": lam_tv,
+        "nonneg": nonneg,
         "slices_per_net": slices_per_net,
         "epochs_mid": epochs_mid,
         "epochs_all": epochs_all,
+        "lr_mid": lr_mid,
     }
     return recon, meta
 
@@ -327,8 +336,9 @@ def main():
     ap.add_argument("--slices-per-net", type=int, default=2)
     ap.add_argument("--epochs-mid", type=int, default=2001)
     ap.add_argument("--epochs-all", type=int, default=401)
-    ap.add_argument("--lr", type=float, default=1e-3)
-    ap.add_argument("--clip-01", action="store_true")
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--w0", type=float, default=30.0)
+    ap.add_argument("--nonneg", action="store_true")
     ap.add_argument("--verify-wbp", default="", help="Optional reference WBP/truth .mrc to verify projector alignment")
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args()
@@ -363,7 +373,7 @@ def main():
         ev_stack, kept_tilts, args.thickness, args.wucon_src,
         lam_tv=args.lam_tv, slices_per_net=args.slices_per_net,
         epochs_mid=args.epochs_mid, epochs_all=args.epochs_all,
-        lr_mid=args.lr, clip_01=args.clip_01, seed=0,
+        lr_mid=args.lr, w0=args.w0, nonneg=args.nonneg, seed=0,
     )
     pe = os.path.join(args.out_dir, "wucon_even.mrc")
     save_mrc(pe, rec_even, args.apix)
@@ -373,7 +383,7 @@ def main():
         od_stack, kept_tilts, args.thickness, args.wucon_src,
         lam_tv=args.lam_tv, slices_per_net=args.slices_per_net,
         epochs_mid=args.epochs_mid, epochs_all=args.epochs_all,
-        lr_mid=args.lr, clip_01=args.clip_01, seed=1,
+        lr_mid=args.lr, w0=args.w0, nonneg=args.nonneg, seed=1,
     )
     po = os.path.join(args.out_dir, "wucon_odd.mrc")
     save_mrc(po, rec_odd, args.apix)
