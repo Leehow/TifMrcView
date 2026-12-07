@@ -306,6 +306,24 @@ def make_scaling_figure(results: dict, out_jpg: str):
     print(f"Saved scaling chart: {out_jpg} ({os.path.getsize(out_jpg)} bytes)", flush=True)
 
 
+def collect_runtime_provenance() -> dict:
+    """Capture exact Tier-0 hardware & software environment for paper reproducibility."""
+    import platform
+    def sh(cmd: str) -> str:
+        return subprocess.run(cmd, shell=True, capture_output=True, text=True).stdout.strip()
+    return {
+        "os": platform.platform(),
+        "distro": sh("grep PRETTY_NAME /etc/os-release"),
+        "cpu_model": sh("lscpu | grep 'Model name' | head -n 1"),
+        "cpu_cores": os.cpu_count(),
+        "ram_total": sh("free -h | awk '/Mem:/{print $2}'"),
+        "gpu_smi": sh("nvidia-smi --query-gpu=name,memory.total,driver_version,compute_cap,power.limit --format=csv,noheader"),
+        "nvcc": sh("nvcc --version 2>/dev/null | tail -n 1"),
+        "python": sys.version.split()[0],
+        "git_commit": sh(f"git -C {SCRIPT_DIR} rev-parse HEAD 2>/dev/null"),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--wedge-bin", default="/content/tifmrcview/src-tauri/target/release/examples/wedge_d1")
@@ -335,6 +353,8 @@ def main():
     os.makedirs(args.out_root, exist_ok=True)
     res_path = os.path.join(args.out_root, "cohort_scaling_results.json")
     results = json.load(open(res_path)) if os.path.exists(res_path) else {}
+    results["_hardware_provenance"] = collect_runtime_provenance()
+    json.dump(results, open(res_path, "w"), indent=2)
 
     # G0: Raw WBP baseline on model_0
     if "G0_raw_wbp" not in results:
