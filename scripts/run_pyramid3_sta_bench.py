@@ -272,7 +272,7 @@ def lowpass_3d(vol: np.ndarray, apix: float, res_a: float) -> np.ndarray:
     flt = np.exp(-0.5 * (np.maximum(0.0, r - 0.8 * f_cut) / max(0.15 * f_cut, 1e-4)) ** 2)
     flt[r > 1.3 * f_cut] = 0.0
     F = np.fft.rfftn(vol.astype(np.float32)) * flt.astype(np.float32)
-    return np.fft.irfftn(F, s=vol.shape).astype(np.float32)
+    return np.fft.irfftn(F, s=vol.shape, axes=(0, 1, 2)).astype(np.float32)
 
 
 def phase_randomize_3d(vol: np.ndarray, seed: int = 42) -> np.ndarray:
@@ -282,7 +282,7 @@ def phase_randomize_3d(vol: np.ndarray, seed: int = 42) -> np.ndarray:
     ph = rng.uniform(0.0, 2.0 * np.pi, size=F.shape)
     F_rand = np.abs(F) * (np.cos(ph) + 1j * np.sin(ph))
     F_rand[0, 0, 0] = F[0, 0, 0]
-    return np.fft.irfftn(F_rand, s=vol.shape).astype(np.float32)
+    return np.fft.irfftn(F_rand, s=vol.shape, axes=(0, 1, 2)).astype(np.float32)
 
 
 def rotate_template_batch_gpu(tmpl_t: torch.Tensor, R_batch: np.ndarray) -> torch.Tensor:
@@ -317,40 +317,46 @@ def verify_and_calibrate_sta_frame(vol_ref: np.ndarray, apix: float, gt: dict, t
     best = {"cc": -1e9}
     for flip_z in (1.0, -1.0):
         for sign_pol in (1.0, -1.0):
-            for compose_mode in ("sub_then_part", "part_only"):
-                ccs = []
-                # Build rotation matrices
-                Rs = []
-                coords = []
-                for idx in sub_idx:
-                    ix = int(round(xyz[idx, 0] / apix + nx / 2.0))
-                    iy = int(round(xyz[idx, 1] / apix + ny / 2.0))
-                    iz = int(round(flip_z * xyz[idx, 2] / apix + nz / 2.0))
-                    if half <= ix < nx - half and half <= iy < ny - half and half <= iz < nz - half:
-                        coords.append((iz, iy, ix))
-                        if compose_mode == "sub_then_part":
-                            R = compose_relion5_pose(*gt["sub_euler_deg"][idx], *gt["ang_euler_deg"][idx])
-                        else:
-                            R = relion_zyz_to_matrix(*gt["ang_euler_deg"][idx])
-                        Rs.append(R)
-                if len(coords) < 20:
-                    continue
-                rot_ts = rotate_template_batch_gpu(t_gpu, np.array(Rs)) * sign_pol
-                boxes = np.stack([vol_ref[z-half:z+half, y-half:y+half, x-half:x+half] for (z, y, x) in coords], axis=0)
-                b_gpu = torch.from_numpy(boxes).to(dev) * m_gpu[None]
-                # Normalized cross correlation per particle
-                b_zm = b_gpu - b_gpu.mean(dim=(1, 2, 3), keepdim=True)
-                r_zm = rot_ts - rot_ts.mean(dim=(1, 2, 3), keepdim=True)
-                cc = (b_zm * r_zm).sum(dim=(1, 2, 3)) / (b_zm.norm(dim=(1, 2, 3)) * r_zm.norm(dim=(1, 2, 3)) + 1e-8)
-                mcc = float(cc.mean().item())
-                if mcc > best["cc"]:
-                    best = {
-                        "cc": round(mcc, 4),
-                        "flip_z": flip_z,
-                        "sign_pol": sign_pol,
-                        "compose_mode": compose_mode,
-                        "n_in_bounds": len(coords),
-                    }
+            for compose_mode in ("sub_then_part", "part_only", "part_then_sub"):
+                for rot_trans in (False, True):
+                    Rs = []
+                    coords = []
+                    for idx in sub_idx:
+                        ix = int(round(xyz[idx, 0] / apix + nx / 2.0))
+                        iy = int(round(xyz[idx, 1] / apix + ny / 2.0))
+                        iz = int(round(flip_z * xyz[idx, 2] / apix + nz / 2.0))
+                        if half <= ix < nx - half and half <= iy < ny - half and half <= iz < nz - half:
+                            coords.append((iz, iy, ix))
+                            if compose_mode == "sub_then_part":
+                                R = compose_relion5_pose(*gt["sub_euler_deg"][idx], *gt["ang_euler_deg"][idx])
+                            elif compose_mode == "part_then_sub":
+                                R = relion_zyz_to_matrix(*gt["ang_euler_deg"][idx]) @ relion_zyz_to_matrix(*gt["sub_euler_deg"][idx])
+                            else:
+                                R = relion_zyz_to_matrix(*gt["ang_euler_deg"][idx])
+                            if rot_trans:
+                                R = R.T
+                            Rs.append(R)
+                    if len(coords) < 20:
+                        continue
+                    rot_ts = rotate_template_batch_gpu(t_gpu, np.array(Rs)) * sign_pol
+                    boxes = np.stack([vol_ref[z-half:z+half, y-half:y+half, x-half:x+half] for (z, y, x) in coords], axis=0)
+                    b_gpu = torch.from_numpy(boxes).to(dev) * m_gpu[None]
+                    # Normalized cross correlation per particle
+                    b_zm = b_gpu - b_gpu.mean(dim=(1, 2, 3), keepdim=True)
+                    r_zm = rot_ts - rot_ts.mean(dim=(1, 2, 3), keepdim=True)
+                    b_n = b_zm.pow(2).sum(dim=(1, 2, 3)).sqrt()
+                    r_n = r_zm.pow(2).sum(dim=(1, 2, 3)).sqrt()
+                    cc = (b_zm * r_zm).sum(dim=(1, 2, 3)) / (b_n * r_n + 1e-8)
+                    mcc = float(cc.mean().item())
+                    if mcc > best["cc"]:
+                        best = {
+                            "cc": round(mcc, 4),
+                            "flip_z": flip_z,
+                            "sign_pol": sign_pol,
+                            "compose_mode": compose_mode,
+                            "rot_trans": rot_trans,
+                            "n_in_bounds": len(coords),
+                        }
     print(f"[STA FRAME CALIBRATION] Best verified convention: {best}", flush=True)
     return best
 
@@ -380,6 +386,7 @@ def run_sta_benchmark_on_volume(
     flip_z = frame_cfg["flip_z"]
     sign_pol = frame_cfg["sign_pol"]
     compose_mode = frame_cfg["compose_mode"]
+    rot_trans = frame_cfg.get("rot_trans", False)
 
     xyz = gt["xyz_angst"]
     in_particles = []
@@ -390,8 +397,12 @@ def run_sta_benchmark_on_volume(
         if half + 8 <= ix < nx - half - 8 and half + 8 <= iy < ny - half - 8 and half + 8 <= iz < nz - half - 8:
             if compose_mode == "sub_then_part":
                 R = compose_relion5_pose(*gt["sub_euler_deg"][idx], *gt["ang_euler_deg"][idx])
+            elif compose_mode == "part_then_sub":
+                R = relion_zyz_to_matrix(*gt["ang_euler_deg"][idx]) @ relion_zyz_to_matrix(*gt["sub_euler_deg"][idx])
             else:
                 R = relion_zyz_to_matrix(*gt["ang_euler_deg"][idx])
+            if rot_trans:
+                R = R.T
             in_particles.append((idx, iz, iy, ix, R, int(gt["subset"][idx])))
 
     zz, yy, xx = np.ogrid[-half:half, -half:half, -half:half]
@@ -430,11 +441,11 @@ def run_sta_benchmark_on_volume(
     blind_Rs = np.array(blind_Rs)
     blind_ts = rotate_template_batch_gpu(t_gpu, blind_Rs)  # [54, B, B, B]
     blind_ts_zm = blind_ts - blind_ts.mean(dim=(1, 2, 3), keepdim=True)
-    blind_ts_n = blind_ts_zm / (blind_ts_zm.norm(dim=(1, 2, 3), keepdim=True) + 1e-8)
+    blind_ts_n = blind_ts_zm / (blind_ts_zm.pow(2).sum(dim=(1, 2, 3), keepdim=True).sqrt() + 1e-8)
 
     null_ts = rotate_template_batch_gpu(tnull_gpu, blind_Rs[:18])
     null_ts_zm = null_ts - null_ts.mean(dim=(1, 2, 3), keepdim=True)
-    null_ts_n = null_ts_zm / (null_ts_zm.norm(dim=(1, 2, 3), keepdim=True) + 1e-8)
+    null_ts_n = null_ts_zm / (null_ts_zm.pow(2).sum(dim=(1, 2, 3), keepdim=True).sqrt() + 1e-8)
 
     def blind_pick_scores(coords_list, tmpl_normed):
         out = []
@@ -443,7 +454,7 @@ def run_sta_benchmark_on_volume(
             boxes = np.stack([vol[z-half:z+half, y-half:y+half, x-half:x+half] for (z, y, x) in batch_c], axis=0)
             bg = torch.from_numpy(boxes).to(dev) * m_gpu[None]
             bg = bg - bg.mean(dim=(1, 2, 3), keepdim=True)
-            bg = bg / (bg.norm(dim=(1, 2, 3), keepdim=True) + 1e-8)
+            bg = bg / (bg.pow(2).sum(dim=(1, 2, 3), keepdim=True).sqrt() + 1e-8)
             # Max NCC over all orientation templates: [B, K]
             cc = torch.einsum("bzyx,kzyx->bk", bg, tmpl_normed).max(dim=1).values
             out.append(cc.cpu().numpy())
@@ -512,7 +523,7 @@ def run_sta_benchmark_on_volume(
         cand_Rs = np.einsum("kij,jl->kil", delta_Rs, R_init)
         cand_ts = rotate_template_batch_gpu(t_gpu, cand_Rs)  # [75, B, B, B]
         cand_zm = cand_ts - cand_ts.mean(dim=(1, 2, 3), keepdim=True)
-        cand_n = cand_zm / (cand_zm.norm(dim=(1, 2, 3), keepdim=True) + 1e-8)
+        cand_n = cand_zm / (cand_zm.pow(2).sum(dim=(1, 2, 3), keepdim=True).sqrt() + 1e-8)
         Ft = torch.fft.rfftn(cand_n, dim=(-3, -2, -1))
         # Cross-correlation volume via IFFT
         cc_vol = torch.fft.irfftn(Fb[None] * torch.conj(Ft), s=(bs, bs, bs), dim=(-3, -2, -1))
