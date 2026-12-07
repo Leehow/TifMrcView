@@ -49,9 +49,19 @@ class RangeFile(io.RawIOBase):
     def __init__(self, url: str):
         self.url = url
         self.pos = 0
-        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
+        # Use GET with Range: bytes=0-0 because DataverseNL redirects 302 to a
+        # GET-presigned S3 URL where HEAD returns 403 Forbidden.
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-0"},
+        )
         with urllib.request.urlopen(req, timeout=30) as resp:
-            self.size = int(resp.headers["Content-Length"])
+            self.url = resp.geturl()
+            cr = resp.headers.get("Content-Range", "")
+            if "/" in cr:
+                self.size = int(cr.split("/")[-1])
+            else:
+                self.size = int(resp.headers["Content-Length"])
 
     def seekable(self):
         return True
