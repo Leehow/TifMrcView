@@ -480,7 +480,15 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
     }
     let n3 = n * n * n;
     let keep = build_keep_mask(n, g, tilts, cfg.mask, cfg.known_low);
-    let rots = if cfg.oct { wedge::octahedral_symmetries(g) } else { wedge::rotations(g) };
+    let mut rots = if cfg.oct { wedge::octahedral_symmetries(g) } else { wedge::rotations(g) };
+    let drop_zkept: u8 = std::env::var("TMV_D1_DROP_ZKEPT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if drop_zkept >= 1 {
+        rots.retain(|r| r.perm[g.beam] != g.beam);
+        if drop_zkept >= 2 {
+            rots.retain(|r| !(r.perm[g.across()] == g.across() && r.perm[g.tilt] == g.beam));
+        }
+        eprintln!("drop_zkept={drop_zkept}: retained {} rotations", rots.len());
+    }
     let nr = rots.len();
     let free = if cfg.mode == Mode::Tomogram && cfg.free > 0.0 { wedge::free_turns(n, &keep, wedge::free_turn_count(n, 512 << 20), cfg.seed, dev) } else { vec![] };
     let spec_mask: Option<Vol> = match cfg.specimen_mask {
@@ -706,6 +714,32 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
             // Whole-cube MSE does not index per-rotation Fourier weights; skip allocating them.
             Loss::Tomogram(vec![])
         } else {
+            let deep_cone_beta: f32 = std::env::var("TMV_D1_DEEP_CONE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let dc_w: Vec<f32> = if deep_cone_beta > 0.0 {
+                let lo_deg = g.min_tilt.unwrap_or(-g.max_tilt);
+                let hi_deg = g.max_tilt;
+                let d_max = (0.5 * (lo_deg + 180.0 - hi_deg)).max(1.0);
+                let sf = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
+                let mut v = vec![1.0f32; n3];
+                for z in 0..n {
+                    let fz = sf(z);
+                    for y in 0..n {
+                        let row = (z * n + y) * n;
+                        for x in 0..n {
+                            let fx = sf(x);
+                            let deg = ((fz.atan2(fx).to_degrees() + 90.0).rem_euclid(180.0)) - 90.0;
+                            let ang_pos = if deg < lo_deg { deg + 180.0 } else { deg };
+                            let d_edge = (ang_pos - hi_deg).abs().min((lo_deg + 180.0 - ang_pos).abs());
+                            let dn = (d_edge / d_max).clamp(0.0, 1.0);
+                            v[row + x] = 1.0 + deep_cone_beta * dn * dn;
+                        }
+                    }
+                }
+                eprintln!("deep_cone: beta={deep_cone_beta:.2} lo={lo_deg:.1} hi={hi_deg:.1} d_max={d_max:.1}");
+                v
+            } else {
+                vec![1.0f32; n3]
+            };
             let build_rot_weight = |target: Vec<f32>, rw: &[f32]| -> Vec<f32> {
                 let sum_both: f32 = target
                     .iter()
@@ -719,15 +753,17 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
                     .iter()
                     .zip(&keep)
                     .zip(rw)
-                    .filter(|((&t, &k), _)| t > 0.0 && k == 0.0)
-                    .map(|((&t, _), &w)| t * w)
+                    .zip(&dc_w)
+                    .filter(|(((&t, &k), _), _)| t > 0.0 && k == 0.0)
+                    .map(|(((&t, _), &w), &dc)| t * w * dc)
                     .sum::<f32>()
                     .max(1e-12);
                 target
                     .iter()
                     .zip(&keep)
                     .zip(rw)
-                    .map(|((&t, &k), &w)| t * w * if k > 0.0 { 1.0 / sum_both } else { cfg.omega / sum_new })
+                    .zip(&dc_w)
+                    .map(|(((&t, &k), &w), &dc)| if k > 0.0 { t * w / sum_both } else { t * w * dc * cfg.omega / sum_new })
                     .collect()
             };
             let mut weights_host: Vec<Vec<f32>> = rots

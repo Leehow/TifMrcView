@@ -30,6 +30,7 @@ import json
 import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -289,6 +290,11 @@ def main():
     ap.add_argument("--apix", type=float, default=10.0)
     ap.add_argument("--steps-short", type=int, default=6000)
     ap.add_argument("--steps-long", type=int, default=18000)
+    ap.add_argument("--drop-zkept", type=int, default=1)
+    ap.add_argument("--ssdu-p", type=float, default=0.05)
+    ap.add_argument("--allow-gold-cont", type=int, default=1)
+    ap.add_argument("--deep-cone", type=float, default=0.0)
+    ap.add_argument("--drive-backup", default="")
     args = ap.parse_args()
 
     series = ["TS_01", "TS_03", "TS_43", "TS_45", "TS_54"]
@@ -316,6 +322,16 @@ def main():
     res_path = os.path.join(args.out_root, "empiar10164_cohort_results.json")
     results = json.load(open(res_path)) if os.path.exists(res_path) else {"groups": {}}
     results["_hardware_provenance"] = collect_provenance()
+    results["recipe"] = {
+        "name": "Wave-7 Champion (DropZKept=1 + 5% SSDU-tilt + ContCrop+Gold + Multi-Y Cohort)",
+        "wedge_bin": args.wedge_bin,
+        "drop_zkept": args.drop_zkept,
+        "ssdu_p": args.ssdu_p,
+        "allow_gold_cont": args.allow_gold_cont,
+        "deep_cone": args.deep_cone,
+        "steps_short": args.steps_short,
+        "steps_long": args.steps_long,
+    }
     results["per_tomo_shape_zyx"] = [nz, ny, nx]
     results["apix"] = args.apix
     json.dump(results, open(res_path, "w"), indent=2)
@@ -382,9 +398,12 @@ def main():
             "TMV_D1_OCT": "1",
             "TMV_D1_TTA": "4",
             "TMV_D1_SKIP": "2",
-            "TMV_D1_SSDU_P": "0.25",
+            "TMV_D1_SSDU_P": str(args.ssdu_p),
             "TMV_D1_SSDU_V2": "1",
             "TMV_D1_SSDU_CTX": "1",
+            "TMV_D1_DROP_ZKEPT": str(args.drop_zkept),
+            "TMV_D1_ALLOW_GOLD_CONT": str(args.allow_gold_cont),
+            "TMV_D1_DEEP_CONE": str(args.deep_cone),
             "TMV_D1_SAVE_HALVES": "1",
             "TMV_D1_MULTI_Y_STRIDE": str(y_stride),
             "TMV_D1_OUT": gdir,
@@ -422,6 +441,14 @@ def main():
                         m["step_s"] = round(float(ms["step_s"]), 4)
         results["groups"][tag] = m
         json.dump(results, open(res_path, "w"), indent=2)
+        if args.drive_backup:
+            bsub = os.path.join(args.drive_backup, tag)
+            os.makedirs(bsub, exist_ok=True)
+            for fn in ["tomograms_a_s1.mrc", "tomograms_a_s1_even.mrc", "tomograms_a_s1_odd.mrc", "d1.jsonl", "eval_6d.json", "train.log"]:
+                sp = os.path.join(gdir, fn)
+                if os.path.exists(sp):
+                    shutil.copy2(sp, os.path.join(bsub, fn))
+            shutil.copy2(res_path, os.path.join(args.drive_backup, "empiar10164_cohort_results.json"))
         print(
             f"<<< [{tag}] ({wall_s:.1f}s | tr={m.get('train_s',0):.1f}s inf={m.get('infer_plus_io_s',0):.1f}s) | "
             f"FSC0.143={m['fsc_0143_a']}A sph={m['sphericity']} z/xy={m['z_over_xy']} mw_fsc={m['mw_fsc_mean']} | "
@@ -446,6 +473,12 @@ def main():
         if os.path.exists(p):
             items.append((label_map[tag], p))
     make_visuals(items, args.out_root)
+    if args.drive_backup:
+        os.makedirs(args.drive_backup, exist_ok=True)
+        for fn in ["empiar10164_cohort_results.json", "empiar10164_cohort_ortho_fft.jpg", "empiar10164_cohort_zoom_capsids.jpg"]:
+            sp = os.path.join(args.out_root, fn)
+            if os.path.exists(sp):
+                shutil.copy2(sp, os.path.join(args.drive_backup, fn))
     print("\n=== EMPIAR10164_COHORT_ALL_DONE ===", res_path, flush=True)
 
 

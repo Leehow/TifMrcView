@@ -780,6 +780,7 @@ impl ContCropper {
         let mut vab = vec![0.0f64; clen];
         let mut vout = vec![0.0f64; clen];
         let mut vmask = mask.map(|_| vec![0.0f64; clen]);
+        let out_lim: f64 = if std::env::var("TMV_D1_ALLOW_GOLD_CONT").as_deref() == Ok("1") { 1e9 } else { 12.0 };
         for cz in 0..cn[2] {
             let z = (cz * stride + stride / 2).min(d - 1);
             for cy in 0..cn[1] {
@@ -793,7 +794,7 @@ impl ContCropper {
                     va[ci] = ua;
                     vb[ci] = ub;
                     vab[ci] = ua * ub;
-                    if (0.5 * (ua + ub)).abs() > 12.0 {
+                    if (0.5 * (ua + ub)).abs() > out_lim {
                         vout[ci] = 1.0;
                     }
                     if let (Some(m), Some(vm)) = (mask, vmask.as_mut()) {
