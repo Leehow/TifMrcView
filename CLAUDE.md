@@ -68,3 +68,24 @@ Use what the app already has before writing a new one: one label brush
 own; single-particle processing calls the cryo-ET motion, CTF and denoising
 code instead of keeping copies. Before adding a tool, an engine or a step,
 look for one that does the job and extend it.
+
+## Benchmark & experiment provenance (publication standard)
+
+Every benchmark script and result table (JSON/CSV) must automatically record
+exact Tier-0 hardware, software, and dataset provenance for *Nature Methods* /
+*Nature Communications* Reporting Summary compliance (see
+`docs/methods/missing_wedge_method/experiment_provenance.yaml`):
+
+- **Hardware & compute**: exact GPU model, architecture/`compute_cap`, GPU
+  count, total VRAM, driver/CUDA/cuDNN version, CPU model/cores, RAM, OS,
+  precision (`FP16`/`BF16`/`FP32`), separate `train_s`/`infer_s`/`wall_s` and
+  `peak_vram_mib`. Every master-table row must carry `gpu_model` and
+  `same_gpu_group`; never mix wall-clock speedup ratios across different GPUs.
+- **Software & baselines**: exact framework/compiler versions, git commit SHAs
+  of our binary and every baseline repo, parameter counts, random seeds, full
+  hyperparameters, and sanity verification before reporting weak competitor
+  scores.
+- **Dataset acquisition background**: public accession/DOI, specimen,
+  microscope/kV/detector/energy filter, tilt scheme/range, dimensions, voxel
+  size (`Å/px`), input SNR, polarity, and anti-leakage splits (explicitly mark
+  missing in-house metadata `[AUTHOR_TO_CONFIRM]`; never fabricate).
