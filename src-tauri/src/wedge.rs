@@ -3851,13 +3851,13 @@ fn halves_stretch(
         };
         profile::lap(&devs[k], 0, &mut t);
         // N2N-unbiased per-cube RMS loss balancing: computed strictly on the input half `x`
-        // (statistically independent of the cross-half target noise), preventing extreme fiducial
-        // cubes (e.g. -21σ gold beads) from monopolizing batch L2 gradients over biological signal.
+        // (statistically independent of the cross-half target noise), damping extreme fiducial
+        // cubes (`std > 1.0`, e.g. -21σ gold beads) without amplifying quiet empty-ice noise cubes.
         let x_inv_std = {
             let xf = x.clone().reshape([mm, n3]);
             let xm = xf.clone().mean_dim(1);
             let xc = xf - xm;
-            (xc.clone() * xc).mean_dim(1).sqrt().clamp(0.5, 10.0).recip().reshape([mm, 1, 1, 1, 1])
+            (xc.clone() * xc).mean_dim(1).sqrt().clamp(1.0, 10.0).recip().reshape([mm, 1, 1, 1, 1])
         };
         let turn_batch = |src: &Tensor<5>| {
             Tensor::cat(
