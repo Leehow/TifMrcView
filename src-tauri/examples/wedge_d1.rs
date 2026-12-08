@@ -53,7 +53,7 @@
 //!   TMV_D1_REFILL_SCALE 0 1 = rescale refill noise by 1/sqrt(f_keep) to match measured-region noise density
 //!   TMV_D1_ANG_WEIGHT 0   1 = angle-resolved 3D cross-half reliability W_3D(r, theta) instead of radial W(r)
 //!   TMV_D1_SSDU_P 0.0     probability of native-orientation tilt-holdout step (float e.g. 0.05/0.25, or "auto" via FSC(0.20))
-//!   TMV_D1_DROP_ZKEPT 1   beam-preserving symmetry filter (0 = all 40/44, 1 = drop Z-kept -> 32 [default], 2 = 24)
+//!   TMV_D1_DROP_ZKEPT 1   beam-preserving symmetry filter (0 = all 40/44, 1 = drop Z-kept -> 32 [default], 2 = 24, 3 = drop XY-swaps only -> 36 asym/32 sym, 4 = 32 + 2 beam-flip mirrors -> 34 asym, 5 = 32 + 8 XY-swaps -> 40 neg-ctrl)
 //!   TMV_D1_ALLOW_GOLD_CONT 1  1 = allow high-contrast fiducials (>12σ gold beads) inside continuous ContCropper crops [default]
 //!   TMV_D1_SAVE_HALVES 0  1 = also write `{data}_{mode}_s{seed}_{even,odd}.mrc` for 3DFSC / 6D eval
 //!   TMV_D1_SAVE_WIENER 1  1 = when TMV_D1_OUT is set and self_wiener=0, also save `{data}_{mode}_s{seed}_wiener.mrc` display companion from the same halves

@@ -47,6 +47,45 @@ pub fn offset(proj: &[f32], view: &[f32], w: usize, h: usize) -> Option<[f64; 2]
     Some([med(0), med(1)])
 }
 
+/// Removes the global 3D rigid-translation gauge from per-view shifts `d = [dx, dy]`.
+///
+/// A global 3D shift `(Δx, Δy, Δz)` of the reconstructed tomogram moves view `θ`
+/// by `(Δx·cos θ + Δz·sin θ, Δy)`. Subtracting a constant `mean(dx)` along X is
+/// geometrically wrong because a constant shift is NOT in `span{cos θ, sin θ}` and
+/// instead injects a spurious `−c·(1 − cos θ)` tilt-axis offset (turning point
+/// objects into crescents). Projecting `dx` onto `span{cos θ, sin θ}` removes
+/// pure 3D translations while preserving real tilt-axis center offsets.
+pub fn remove_rigid_gauge(moves: &[(usize, [f64; 2])], angles_deg: &[f64]) -> Vec<(usize, [f64; 2])> {
+    if moves.is_empty() {
+        return vec![];
+    }
+    let mean_y = moves.iter().map(|m| m.1[1]).sum::<f64>() / moves.len() as f64;
+    let (mut scc, mut scs, mut sss, mut rhs_c, mut rhs_s) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for &(k, d) in moves {
+        let (s, c) = angles_deg[k].to_radians().sin_cos();
+        scc += c * c;
+        scs += c * s;
+        sss += s * s;
+        rhs_c += c * d[0];
+        rhs_s += s * d[0];
+    }
+    let det = scc * sss - scs * scs;
+    let (gx, gz) = if det.abs() > 1e-12 {
+        ((sss * rhs_c - scs * rhs_s) / det, (scc * rhs_s - scs * rhs_c) / det)
+    } else if scc > 1e-12 {
+        (rhs_c / scc, 0.0)
+    } else {
+        (0.0, 0.0)
+    };
+    moves
+        .iter()
+        .map(|&(k, d)| {
+            let (s, c) = angles_deg[k].to_radians().sin_cos();
+            (k, [d[0] - (gx * c + gz * s), d[1] - mean_y])
+        })
+        .collect()
+}
+
 /// Refines the shifts of `a` by projection matching at `bin`, with a
 /// tomogram `thickness` sections thick (output pixels at `bin`) at `z_offset`.
 pub fn refine(
@@ -78,11 +117,11 @@ pub fn refine(
                 moves.push((k, d));
             }
         }
-        // A common move of all views is a shift of the whole tomogram, not an error.
-        let mean: [f64; 2] = std::array::from_fn(|c| moves.iter().map(|m| m.1[c]).sum::<f64>() / moves.len().max(1) as f64);
+        // Remove only the true 3D rigid translation gauge (Δx·cos θ + Δz·sin θ, Δy).
+        let view_angles: Vec<f64> = a.views.iter().map(|v| v.refined()).collect();
+        let gauge_free = remove_rigid_gauge(&moves, &view_angles);
         let mut sizes: Vec<f64> = Vec::new();
-        for (k, d) in moves {
-            let d = [d[0] - mean[0], d[1] - mean[1]];
+        for (k, d) in gauge_free {
             sizes.push(d[0].hypot(d[1]));
             let v = &mut a.views[k];
             let r = super::geometry::rotation(a.axis + v.rotation);
@@ -102,6 +141,38 @@ pub fn refine(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rigid_gauge_removes_3d_translation_and_preserves_axis_offset() {
+        let angles: Vec<f64> = (-20..=20).map(|i| i as f64 * 3.0).collect();
+        // Pure 3D rigid shift (Δx = 2.5, Δy = -1.3, Δz = 1.7) must vanish completely.
+        let rigid: Vec<(usize, [f64; 2])> = angles
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| {
+                let (s, c) = a.to_radians().sin_cos();
+                (i, [2.5 * c + 1.7 * s, -1.3])
+            })
+            .collect();
+        let out_rigid = super::remove_rigid_gauge(&rigid, &angles);
+        for (_, d) in &out_rigid {
+            assert!(d[0].abs() < 1e-10 && d[1].abs() < 1e-10, "rigid shift leaked: {d:?}");
+        }
+        // A real tilt-axis X-center error Δx_axis * (1 - cos θ) MUST survive (not be zeroed/inverted).
+        let axis_err: Vec<(usize, [f64; 2])> = angles
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| (i, [-2.0 * (1.0 - a.to_radians().cos()), 0.0]))
+            .collect();
+        let out_axis = super::remove_rigid_gauge(&axis_err, &angles);
+        // At 0° vs ±60°, the non-rigid curvature d(±60°) - d(0°) * cos(60°) must be preserved exactly!
+        let d0 = out_axis[20].1[0];
+        let d60 = out_axis[40].1[0];
+        let c60 = 60.0f64.to_radians().cos();
+        let inv_orig = (-2.0 * (1.0 - c60)) - 0.0 * c60;
+        let inv_after = d60 - d0 * c60;
+        assert!((inv_after - inv_orig).abs() < 1e-10, "axis offset curvature altered: {inv_after} vs {inv_orig}");
+        assert!(d60 < d0 - 0.5, "high-tilt axis shift sign must survive: d0={d0:.3}, d60={d60:.3}");
+    }
     #[test]
     fn offset_reads_a_known_shift() {
         let (w, h) = (192usize, 64usize);
