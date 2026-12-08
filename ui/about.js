@@ -9,17 +9,14 @@ const AUTHOR = {
   email: "lihao9x@iccas.ac.cn",
   links: [
     // [label, url]; https:// and mailto: only.
-    ["GitHub", "https://github.com/Leehow"],
     ["ORCID", "https://orcid.org/0009-0004-2696-3267"],
   ],
   // Shown under "引用" with a copy button; empty hides the section.
   // {app} is the edition's name (TifMrcView or TifMrcView Pro).
-  citation: "Li, H. {app} (software). https://github.com/Leehow/TifMrcView",
+  citation: "Li, H. {app} (software). https://tifmrcview.com",
 };
 
-// Pro is built from the same repository, so GitHub stays the same; the
-// site link, name and icon follow the edition (EDITION in app.js).
-const REPO_URL = "https://github.com/Leehow/TifMrcView";
+// The site link, name and icon follow the edition (EDITION in app.js).
 const SITE_URL = "https://tifmrcview.com/tifmrcview/";
 const PRO_SITE_URL = "https://tifmrcview.com/tifmrcview/pro/";
 
@@ -50,7 +47,7 @@ function renderAbout() {
   if (AUTHOR.email) all.push([AUTHOR.email, `mailto:${AUTHOR.email}`]);
   for (const [label, url] of all) links.append(aboutLink(label, url));
   const proj = $("about-project");
-  proj.replaceChildren(aboutLink("官网", EDITION.pro ? PRO_SITE_URL : SITE_URL), aboutLink("GitHub", REPO_URL));
+  proj.replaceChildren(aboutLink("官网", EDITION.pro ? PRO_SITE_URL : SITE_URL));
   $("about-cite-box").hidden = !AUTHOR.citation;
   $("about-cite").textContent = aboutCitation();
 }
