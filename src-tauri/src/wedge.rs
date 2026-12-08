@@ -2190,15 +2190,19 @@ impl MaskKind {
     }
 }
 
-/// Smooth Gaussian transfer weight matching `fill_wedge_low` (`0.5` amplitude at `|f| = known_low`),
-/// zeroed once attenuated below `0.02` so far frequencies stay exact physical support.
+/// Compact 4th-order super-Gaussian transfer weight matching [`fill_wedge_low`] (`0.5` amplitude
+/// at `|f| = known_low`), truncated cleanly below `0.35` (`r > ~1.11 * known_low`) so fine-stage
+/// training masks never expose tiny `0.02..0.25` attenuated copies of rotated targets that would
+/// force the U-Net to learn an ill-posed `1/g(r)` (`5x..50x`) noise-amplifying deconvolution gain
+/// inside the missing wedge.
 #[inline]
 fn known_low_gauss(r2: f32, known_low: f32) -> f32 {
     if known_low <= 0.0 {
         return 0.0;
     }
-    let g = (-std::f32::consts::LN_2 * r2 / (known_low * known_low)).exp();
-    if g < 0.02 { 0.0 } else { g }
+    let ratio2 = r2 / (known_low * known_low);
+    let g = (-std::f32::consts::LN_2 * ratio2 * ratio2).exp();
+    if g < 0.35 { 0.0 } else { g }
 }
 
 /// Builds the 3D unshifted Fourier support mask for `kind`, smoothly blended inside the
@@ -4444,16 +4448,20 @@ pub fn fill_wedge_low<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigb
     let pad = (3.0 * sx).ceil() as usize;
     let (px, pz) = ((w + pad).next_power_of_two(), (d + pad).next_power_of_two());
     let f = |i: usize, n: usize| (if i <= n / 2 { i as f64 } else { i as f64 - n as f64 }) / n as f64;
+    let half_f64 = (half as f64).max(1e-6);
     let filt: Vec<f32> = (0..px * pz)
         .map(|i| {
             let (mut a, mut b) = (f(i % px, px), f(i / px, pz));
             if a < 0.0 || (a == 0.0 && b < 0.0) {
                 (a, b) = (-a, -b);
             }
-            let g = (-(a * a + b * b) / (2.0 * sk * sk)).exp();
             if a == 0.0 && b == 0.0 {
                 return 0.0;
             }
+            // Compact 4th-order super-Gaussian (`0.5` at `|f| = half`, `< 0.001` by `1.8 * half`)
+            // matching `known_low_gauss` cleanly without a long mid-frequency tail.
+            let ratio2 = (a * a + b * b) / (half_f64 * half_f64);
+            let g = (-std::f64::consts::LN_2 * ratio2 * ratio2).exp();
             (g * (1.0 - smooth_wedge_weight(b.atan2(a).to_degrees(), lo, hi, 2.0))) as f32
         })
         .collect();
@@ -7551,5 +7559,23 @@ mod bench {
         let mut srng = Rng(123);
         let bio_hits = (0..200).filter(|_| cropper.sample(&mut srng)[0] + 8 < 48).count();
         assert!(bio_hits >= 140, "gold bead hijacked ContCropper: only {bio_hits}/200 bio crops");
+    }
+
+    #[test]
+    fn known_low_super_gaussian_prevents_high_freq_deconv_tail() {
+        let fc = 0.0703125f32;
+        // Clean passband below f_cut, 0.5 at f_cut, and strictly zero beyond ~1.12 * f_cut
+        // so training masks never expose tiny 0.02..0.25 attenuated copies (`1/g` noise explosion).
+        assert!(known_low_gauss(0.0, fc) > 0.999);
+        assert!((known_low_gauss(fc * fc, fc) - 0.5).abs() < 1e-5);
+        for &r in &[0.085f32, 0.10, 0.125, 0.15, 0.18, 0.22] {
+            assert_eq!(known_low_gauss(r * r, fc), 0.0, "residual tail at r={r}");
+        }
+        // Any non-zero weight must be >= 0.35 (bounded inverse gain <= 2.86x).
+        for k in 0..=200 {
+            let r = k as f32 * 0.002;
+            let g = known_low_gauss(r * r, fc);
+            assert!(g == 0.0 || g >= 0.35, "ill-posed tail weight g={g} at r={r}");
+        }
     }
 }
