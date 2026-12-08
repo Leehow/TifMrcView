@@ -301,7 +301,18 @@ fn save_xz_01(path: &str, vol: &[f32], [w, h, z]: [usize; 3]) -> Result<()> {
 
 fn main() -> Result<()> {
     let d = load()?;
-    let modes: Vec<Mode> = std::env::var("TMV_D1_MODE").unwrap_or_else(|_| "a,b".into()).split(',').filter(|m| *m != "none").map(Mode::parse).collect::<Result<_>>()?;
+    let mode_tokens: Vec<String> = std::env::var("TMV_D1_MODE")
+        .unwrap_or_else(|_| "a,b".into())
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty() && m != "none")
+        .collect();
+    let run_prod = mode_tokens.iter().any(|m| m == "prod");
+    let modes: Vec<Mode> = mode_tokens
+        .iter()
+        .filter(|m| m.as_str() != "prod")
+        .map(|m| Mode::parse(m))
+        .collect::<Result<_>>()?;
     let seeds: Vec<u64> = list("TMV_D1_SEEDS", "1,2,3");
     let mask = wedge_d1::MaskKind::parse(&std::env::var("TMV_D1_MASK").unwrap_or_else(|_| "tilts".into()))?;
     let norm = wedge::NormKind::parse(&std::env::var("TMV_D1_NORM").unwrap_or_else(|_| "none".into()))?;
@@ -450,6 +461,140 @@ fn main() -> Result<()> {
             println!("  left-out views (tilt, FRC): {:.3?}", per_view(&score));
         }
         record(serde_json::json!({"data": d.name, "mode": name, "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "heldPerView": per_view(&score)}))?;
+    }
+
+    if run_prod {
+        // Direct production execution path: invokes the exact shipped `wedge::train_halves_and_apply_full`
+        // + `pipeline::halves_config` that end users run in TifMrcView Pro. Optional env vars override
+        // individual fields ONLY when explicitly specified for controlled diagnostic A/B checks.
+        let mut prod_base = pipeline::halves_config(Some(80_000));
+        if let Ok(v) = std::env::var("TMV_D1_CUBE") {
+            if let Ok(c) = v.trim().parse::<usize>() {
+                prod_base.cube = c;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_STEPS") {
+            if let Ok(s) = v.trim().parse::<usize>() {
+                prod_base.iterations = 3;
+                prod_base.steps = s.div_ceil(3).max(1);
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_LR") {
+            if let Ok(lr) = v.trim().parse::<f64>() {
+                prod_base.lr = lr;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_LR_MIN_RATIO") {
+            if let Ok(r) = v.trim().parse::<f64>() {
+                prod_base.lr_min_ratio = r;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_MASK") {
+            prod_base.mask = wedge::MaskKind::parse(&v)?;
+        }
+        if let Ok(v) = std::env::var("TMV_D1_SKIP") {
+            prod_base.skip = wedge::SkipKind::parse(&v)?;
+        }
+        if let Ok(v) = std::env::var("TMV_D1_SPECIMEN_MASK") {
+            prod_base.specimen_mask = v.trim() != "0" && !v.trim().eq_ignore_ascii_case("off") && !v.trim().eq_ignore_ascii_case("false");
+        }
+        if let Ok(v) = std::env::var("TMV_D1_PYRAMID") {
+            if let Ok(p) = v.trim().parse::<f32>() {
+                prod_base.pyramid = p > 0.0;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_PYRAMID_DEPTH") {
+            if let Ok(depth) = v.trim().parse::<usize>() {
+                prod_base.pyramid_max_depth = depth;
+                if depth <= 1 {
+                    prod_base.pyramid = false;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_DEEP_CONE") {
+            if let Ok(dc) = v.trim().parse::<f32>() {
+                prod_base.deep_cone = dc;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_REFILL_PROJECTED") {
+            prod_base.refill_projected = v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false");
+        }
+        if let Ok(v) = std::env::var("TMV_D1_SSDU_CTX") {
+            prod_base.ssdu_ctx = v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false");
+        }
+        if let Ok(v) = std::env::var("TMV_D1_SSDU_P") {
+            if v.trim().eq_ignore_ascii_case("auto") {
+                prod_base.ssdu_p = wedge::SSDU_P_LOW_SNR;
+                prod_base.ssdu_auto = true;
+            } else if let Ok(p) = v.trim().parse::<f32>() {
+                prod_base.ssdu_p = p;
+                prod_base.ssdu_auto = env("TMV_D1_SSDU_AUTO", 0u8) != 0;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_OMEGA") {
+            if let Ok(o) = v.trim().parse::<f32>() {
+                prod_base.omega = o;
+            }
+        }
+        for &seed in &seeds {
+            let mut pcfg = prod_base.clone();
+            pcfg.seed = seed;
+            println!("PROD MODE (wedge::train_halves_and_apply_full) seed={seed}: {pcfg:?}");
+            let t0 = Instant::now();
+            let mut last_logged = 0usize;
+            let dual = wedge::train_halves_and_apply_full(&dev, false, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &pcfg, None, save_wiener, true, |p| {
+                if p.iteration <= p.iterations {
+                    let cur = (p.iteration.saturating_sub(1)) * p.steps + p.step;
+                    if cur == 1 || cur >= last_logged + 500 || (p.iteration == p.iterations && p.step == p.steps) {
+                        last_logged = cur;
+                        println!("  prod seed {seed}: it {}/{} step {}/{} loss {:.5} at {:.0} s", p.iteration, p.iterations, p.step, p.steps, p.loss, t0.elapsed().as_secs_f64());
+                    }
+                }
+            })?;
+            let wall_s = t0.elapsed().as_secs_f64();
+            let halves = dual.halves.as_ref().expect("return_halves=true");
+            let (mut m, score) = measures(&d, [&halves[0][..], &halves[1][..]], input_score.as_ref())?;
+            m.extend([("wall_s".to_string(), wall_s), ("loss".to_string(), dual.fit.loss as f64)]);
+            if !dual.fit.pyramid_stages.is_empty() {
+                let total_tr: f64 = dual.fit.pyramid_stages.iter().map(|s| s.train_s).sum();
+                m.push(("pyramid_train_s".to_string(), total_tr));
+            }
+            println!("prod seed {seed}: {}", show(&m));
+            if score.is_some() {
+                println!("  left-out views (tilt, FRC): {:.3?}", per_view(&score));
+            }
+            let stages_json: Vec<serde_json::Value> = dual
+                .fit
+                .pyramid_stages
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "depth": s.depth, "dims": s.dims, "cube": s.cube, "steps": s.steps,
+                        "train_s": s.train_s, "step_s": s.step_s, "f_cut_in": s.f_cut_in,
+                        "f_cut_out": s.f_cut_out, "resolved_skip": format!("{:?}", s.resolved_skip),
+                    })
+                })
+                .collect();
+            record(serde_json::json!({
+                "data": d.name, "mode": "prod", "seed": seed, "backend": backend,
+                "config": pcfg,
+                "resolvedSkip": format!("{:?}", dual.fit.resolved_skip),
+                "resolvedSsduP": dual.fit.resolved_ssdu_p,
+                "pyramidStages": stages_json,
+                "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+                "heldPerView": per_view(&score),
+            }))?;
+            save(&format!("prod_s{seed}"), &dual.raw)?;
+            if let Some(wiener) = &dual.wiener {
+                save(&format!("prod_s{seed}_wiener"), wiener)?;
+            }
+            if save_halves {
+                if let Some(dir) = &out_dir {
+                    output::write_mrc(&format!("{dir}/{}_prod_s{seed}_even.mrc", d.name), &halves[0], out_dims, out_px, false)?;
+                    output::write_mrc(&format!("{dir}/{}_prod_s{seed}_odd.mrc", d.name), &halves[1], out_dims, out_px, false)?;
+                }
+            }
+        }
     }
 
     let mut rows: Vec<(Mode, u64, Vec<(String, f64)>)> = vec![];

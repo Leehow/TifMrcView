@@ -2108,6 +2108,89 @@ pub fn detect(vol: &Vol) -> Detected {
 
 // ---- The network ----
 
+/// Fourier mask construction for measured tilt-series support.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MaskKind {
+    /// Measured tilt central sections (`tilt_mask`).
+    #[default]
+    Tilts,
+    /// Full angular wedge envelope (`Geometry::mask`), no inter-tilt spoke holes.
+    Envelope,
+    /// Angular wedge clipped to the spherical Nyquist ball `|k| <= n/2` (`sphere_mask`).
+    Sphere,
+}
+
+impl MaskKind {
+    pub fn parse(s: &str) -> Result<MaskKind> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
+            "tilts" | "tilt" => MaskKind::Tilts,
+            "envelope" | "env" => MaskKind::Envelope,
+            "sphere" | "spherical" => MaskKind::Sphere,
+            other => bail!("TMV_D1_MASK: tilts, envelope or sphere, not {other:?}"),
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MaskKind::Tilts => "tilts",
+            MaskKind::Envelope => "envelope",
+            MaskKind::Sphere => "sphere",
+        }
+    }
+}
+
+/// Builds the 3D unshifted Fourier support mask for `kind`, optionally unioned with
+/// the coarse-pyramid low-frequency ball `|f| < known_low` (cycles/voxel).
+pub(crate) fn build_keep_mask(n: usize, g: &Geometry, tilts: &[f32], kind: MaskKind, known_low: f32) -> Vec<f32> {
+    let mut keep = match kind {
+        MaskKind::Tilts => tilt_mask(n, g, tilts),
+        MaskKind::Envelope => g.mask(n),
+        MaskKind::Sphere => sphere_mask(n, g),
+    };
+    if known_low > 0.0 {
+        let f = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
+        let r2_max = known_low * known_low;
+        for z in 0..n {
+            let fz = f(z);
+            for y in 0..n {
+                let fy = f(y);
+                let row = (z * n + y) * n;
+                for x in 0..n {
+                    let fx = f(x);
+                    if fx * fx + fy * fy + fz * fz < r2_max {
+                        keep[row + x] = 1.0;
+                    }
+                }
+            }
+        }
+        symmetrize_mask(&mut keep, n);
+    }
+    keep
+}
+
+/// Exact 3D low-frequency ball `|f| < known_low` at grid size `m` (unshifted frequencies),
+/// used by `2n`-context SSDU cuts to avoid 2D cylinder leakage along `ky`.
+pub(crate) fn build_low_ball_3d(m: usize, known_low: f32) -> Vec<f32> {
+    let sf = |i: usize| (if i <= m / 2 { i as f32 } else { i as f32 - m as f32 }) / m as f32;
+    let r2_lim = known_low * known_low;
+    let mut ball = vec![0.0f32; m * m * m];
+    for z in 0..m {
+        let fz = sf(z);
+        for y in 0..m {
+            let fy = sf(y);
+            let row = (z * m + y) * m;
+            for x in 0..m {
+                let fx = sf(x);
+                if fx * fx + fy * fy + fz * fz < r2_lim {
+                    ball[row + x] = 1.0;
+                }
+            }
+        }
+    }
+    ball
+}
+
 /// Normalization layer choice for [`NetArch`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2628,8 +2711,25 @@ pub struct TrainConfig {
     /// thin filaments, and empty ice while keeping `RadialSpectrum` strictly on strong specimen cubes.
     #[serde(default)]
     pub stratified: bool,
-    /// Automatic two-scale smooth-Gaussian coarse-to-fine Pyramid (`bin2 → bin1`) for giant
-    /// full-resolution tomograms (`min(w, h, d) >= 256` and `voxels >= 128M`).
+    /// Fourier mask construction for `keep` (`Tilts`, `Envelope`, or `Sphere`).
+    #[serde(default)]
+    pub mask: MaskKind,
+    /// Leak-free `2n`-context Fourier cut on `SSDU-tilt v2` steps when continuous cropping is active.
+    #[serde(default)]
+    pub ssdu_ctx: bool,
+    /// Parseval-exact projected refill noise budget (`D_M` extrapolated from measured `K \ {0}`
+    /// minus missing-only teacher disagreement `P_M` on `1 - K`, normalized by missing-only noise PSD).
+    #[serde(default)]
+    pub refill_projected: bool,
+    /// Optional deep-cone quadratic missing-wedge loss boost (`0.0` = uniform inside wedge).
+    #[serde(default)]
+    pub deep_cone: f32,
+    /// Maximum recursion depth for automatic coarse-to-fine Pyramid (`3` enables up to
+    /// `bin4 → bin2 → bin1` on full-res volumes and `bin4 → bin2` on `bin2` volumes).
+    #[serde(default = "default_pyramid_max_depth")]
+    pub pyramid_max_depth: usize,
+    /// Automatic recursive smooth-Gaussian coarse-to-fine Pyramid (`bin4 → bin2 → bin1` or `bin4 → bin2`)
+    /// whenever the tomogram is wide enough (`max_xy >= 6 * cube`, `voxels >= 24M`, `dims/2 >= cube`).
     #[serde(default)]
     pub pyramid: bool,
     /// Optional zero-parameter self-supervised full-map Wiener post-filter
@@ -2658,6 +2758,7 @@ fn default_n_conv() -> usize { 2 }
 fn default_slope() -> f32 { 0.1 }
 fn default_lr_min_ratio() -> f64 { 0.1 }
 fn default_tta() -> usize { 1 }
+fn default_pyramid_max_depth() -> usize { 3 }
 
 impl Default for TrainConfig {
     fn default() -> Self {
@@ -2701,6 +2802,11 @@ impl Default for TrainConfig {
             drop_zkept: 0,
             allow_gold_cont: false,
             stratified: false,
+            mask: MaskKind::Tilts,
+            ssdu_ctx: false,
+            refill_projected: false,
+            deep_cone: 0.0,
+            pyramid_max_depth: 3,
             pyramid: false,
             self_wiener: false,
             known_low: 0.0,
@@ -3024,6 +3130,20 @@ pub fn train_halves(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32],
     Ok((f.net, f.loss))
 }
 
+/// Per-level timing and handoff provenance for automatic recursive coarse-to-fine Pyramid.
+#[derive(Clone, Debug)]
+pub struct PyramidStage {
+    pub depth: usize,
+    pub dims: [usize; 3],
+    pub cube: usize,
+    pub steps: usize,
+    pub train_s: f64,
+    pub step_s: f64,
+    pub f_cut_in: f32,
+    pub f_cut_out: f32,
+    pub resolved_skip: SkipKind,
+}
+
 /// What `train_halves_on` made.
 pub struct HalvesFit {
     pub net: Net,
@@ -3040,6 +3160,12 @@ pub struct HalvesFit {
     pub origins: Vec<[isize; 3]>,
     /// The check by place, made by `train_halves_and_apply_on`.
     pub map: Option<TrustMap>,
+    /// Resolved skip mode after `SkipKind::Auto` gating.
+    pub resolved_skip: SkipKind,
+    /// Resolved effective `SSDU-tilt` probability after `ssdu_auto` gating.
+    pub resolved_ssdu_p: f32,
+    /// Per-level recursive pyramid provenance (empty for single-scale runs).
+    pub pyramid_stages: Vec<PyramidStage>,
 }
 
 /// Constant tensors of the halves training on one card.
@@ -3048,8 +3174,14 @@ struct HalvesCard {
     s: Tensor<2>,
     c0: Tensor<2>,
     s0: Tensor<2>,
+    s0_neg: Tensor<2>,
     keep: Tensor<4>,
     keep_ad: Tensor<4>,
+    keep_nz: Tensor<4>,
+    miss: Tensor<4>,
+    count_k: f32,
+    count_m: f32,
+    refill_q_m: f32,
     taper: Tensor<5>,
     taper0: Tensor<5>,
     keep_w: Tensor<4>,
@@ -3068,6 +3200,12 @@ struct HalvesCard {
     free: Vec<FreeTurn>,
     /// Native-orientation `SSDU-tilt v2` `(sub_keep, w_ssdu)` masks on this card.
     ssdu_masks: Vec<(Tensor<4>, Tensor<4>)>,
+    /// Optional `2n`-context anti-leakage `SSDU-tilt v2` `(c2, s2)` DFT matrices.
+    ctx_dft: Option<(Tensor<2>, Tensor<2>)>,
+    /// Optional `2n`-resolution exact 3D low-frequency ball (`r < known_low`), avoiding `ky` cylinder leak.
+    ctx_low_ball_3d: Option<Tensor<4>>,
+    /// Optional `2n`-resolution 2D `(kz, kx)` Nyquist-symmetrized SSDU holdout masks `[1, 2n, 1, 2n]`.
+    ssdu_ctx_2d: Vec<Tensor<4>>,
 }
 
 /// One refill mini-batch slice handed to a card.
@@ -3082,25 +3220,30 @@ struct RefillPart {
 }
 
 /// Builds 20 native-orientation `SSDU-tilt v2` masks (asymmetric/symmetric edge cuts
-/// plus 6 interior sectors) with Millard-Chiew global unbiased normalization (`mean_sum_new`)
-/// and strict `phys_keep` provenance separation.
+/// plus 6 interior sectors) with M5 conservative Nyquist Hermitian symmetrization,
+/// Millard-Chiew global unbiased normalization (`mean_sum_new`), strict `phys_keep`
+/// provenance separation, and optional `2n`-context 2D `(kz, kx)` holdout masks.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn build_ssdu_v2_masks(
     n: usize,
+    g: &Geometry,
     tilts: &[f32],
+    mask_kind: MaskKind,
     keep: &[f32],
     phys_keep: &[f32],
     rad_w: &[f32],
     known_low: f32,
     omega: f32,
-) -> Vec<(Vec<f32>, Vec<f32>)> {
+    want_ctx_2n: bool,
+) -> (Vec<(Vec<f32>, Vec<f32>)>, Vec<Vec<f32>>) {
     if tilts.len() < 10 {
-        return vec![];
+        return (vec![], vec![]);
     }
     let mut sorted: Vec<f32> = tilts.to_vec();
     sorted.sort_by(f32::total_cmp);
     let (lo_t, hi_t) = (sorted[0], *sorted.last().unwrap());
     let n3 = n * n * n;
-    let sf = |i: usize| if i <= n / 2 { i as f32 / n as f32 } else { (i as f32 - n as f32) / n as f32 };
+    let sf = |i: usize, m: usize| if i <= m / 2 { i as f32 / m as f32 } else { (i as f32 - m as f32) / m as f32 };
     #[derive(Clone, Copy)]
     enum Spec {
         Edge(f32, f32),
@@ -3142,16 +3285,16 @@ fn build_ssdu_v2_masks(
             Spec::Sector(l, h) => !(deg >= l && deg <= h),
         }
     };
-    let mut raw: Vec<(Vec<f32>, f32, f32)> = Vec::new();
+    let mut raw: Vec<(Spec, Vec<f32>, f32, f32)> = Vec::new();
     for spec in specs {
         let mut sub_keep = vec![0.0f32; n3];
         for z in 0..n {
-            let fz = sf(z);
+            let fz = sf(z, n);
             for y in 0..n {
-                let fy = sf(y);
+                let fy = sf(y, n);
                 let row = (z * n + y) * n;
                 for x in 0..n {
-                    let fx = sf(x);
+                    let fx = sf(x, n);
                     let idx = row + x;
                     if keep[idx] <= 0.0 {
                         continue;
@@ -3163,24 +3306,58 @@ fn build_ssdu_v2_masks(
                 }
             }
         }
+        // M5: Conservative Nyquist Hermitian symmetrization `m'(k) = min(m(k), m(-k))`
+        // so one-sided SSDU edge trims never leak split Nyquist conjugate pairs at half amplitude.
+        symmetrize_mask(&mut sub_keep, n);
         let sum_both: f32 = phys_keep.iter().zip(&sub_keep).zip(rad_w).filter(|((&t, &k), _)| t > 0.0 && k > 0.0).map(|((&t, _), &w)| t * w).sum();
         let sum_new: f32 = phys_keep.iter().zip(&sub_keep).zip(rad_w).filter(|((&t, &k), _)| t > 0.0 && k == 0.0).map(|((&t, _), &w)| t * w).sum();
         if sum_both > 1e-6 && sum_new > 1e-6 {
-            raw.push((sub_keep, sum_both, sum_new));
+            raw.push((spec, sub_keep, sum_both, sum_new));
         }
     }
-    let mean_sum_new = (raw.iter().map(|m| m.2).sum::<f32>() / raw.len().max(1) as f32).max(1e-6);
-    raw.into_iter()
-        .map(|(sub_keep, sum_both, _)| {
-            let w_ssdu: Vec<f32> = phys_keep
-                .iter()
-                .zip(&sub_keep)
-                .zip(rad_w)
-                .map(|((&t, &k), &w)| t * w * if k > 0.0 { 1.0 / sum_both } else { omega / mean_sum_new })
-                .collect();
-            (sub_keep, w_ssdu)
-        })
-        .collect()
+    let mean_sum_new = (raw.iter().map(|m| m.3).sum::<f32>() / raw.len().max(1) as f32).max(1e-6);
+    let n2 = 2 * n;
+    let phys_2n = (want_ctx_2n && mask_kind == MaskKind::Tilts).then(|| tilt_mask(n2, g, tilts));
+    let mut masks_3d = Vec::with_capacity(raw.len());
+    let mut masks_2d = Vec::new();
+    for (spec, sub_keep, sum_both, _) in raw {
+        let w_ssdu: Vec<f32> = phys_keep
+            .iter()
+            .zip(&sub_keep)
+            .zip(rad_w)
+            .map(|((&t, &k), &w)| t * w * if k > 0.0 { 1.0 / sum_both } else { omega / mean_sum_new })
+            .collect();
+        masks_3d.push((sub_keep, w_ssdu));
+        if want_ctx_2n {
+            let mut m2d = vec![0.0f32; n2 * n2];
+            for z in 0..n2 {
+                let fz = sf(z, n2);
+                for x in 0..n2 {
+                    let fx = sf(x, n2);
+                    let in_phys = match &phys_2n {
+                        Some(tm) => tm[(z * n2) * n2 + x] > 0.5,
+                        None => angle_kept(Spec::Edge(lo_t, hi_t), fx, fz),
+                    };
+                    m2d[z * n2 + x] = if in_phys && angle_kept(spec, fx, fz) { 1.0 } else { 0.0 };
+                }
+            }
+            for z in 0..n2 {
+                let jz = (n2 - z) % n2;
+                for x in 0..n2 {
+                    let jx = (n2 - x) % n2;
+                    let i = z * n2 + x;
+                    let j = jz * n2 + jx;
+                    if i < j {
+                        let v = m2d[i].min(m2d[j]);
+                        m2d[i] = v;
+                        m2d[j] = v;
+                    }
+                }
+            }
+            masks_2d.push(m2d);
+        }
+    }
+    (masks_3d, masks_2d)
 }
 
 /// Takes one step's loss into the running mean.
@@ -3240,33 +3417,13 @@ fn halves_stretch(
         bail!("子块边长须为 {} 的倍数", 1 << cfg.levels);
     }
     let n3 = n * n * n;
-    let phys_keep = tilt_mask(n, g, tilts);
-    let keep = if cfg.known_low > 0.0 {
-        let mut k = phys_keep.clone();
-        let sf = |i: usize| if i <= n / 2 { i as f32 / n as f32 } else { (i as f32 - n as f32) / n as f32 };
-        let r2_max = cfg.known_low * cfg.known_low;
-        for z in 0..n {
-            let fz = sf(z);
-            for y in 0..n {
-                let fy = sf(y);
-                let row = (z * n + y) * n;
-                for x in 0..n {
-                    let fx = sf(x);
-                    if fx * fx + fy * fy + fz * fz < r2_max {
-                        k[row + x] = 1.0;
-                    }
-                }
-            }
-        }
-        k
-    } else {
-        phys_keep.clone()
-    };
+    let phys_keep = build_keep_mask(n, g, tilts, cfg.mask, 0.0);
+    let keep = build_keep_mask(n, g, tilts, cfg.mask, cfg.known_low);
     let rots = filter_symmetries(if cfg.oct { octahedral_symmetries(g) } else { rotations(g) }, g, cfg.drop_zkept);
     let free_count = if cfg.refill && cfg.free_turns > 0.0 { free_turn_count(n, 512 << 20) } else { 0 };
     let free_seed = cfg.seed ^ 0x0F4E_E7A1;
-    // Their masks, alike on every card (the turns themselves are made per card).
-    let free_masks: Vec<Vec<f32>> = if free_count > 0 { free_turns(n, &keep, free_count, free_seed, &Device::flex()).into_iter().map(|t| t.mask).collect() } else { vec![] };
+    // Their masks, alike on every card (strictly physical measured support so coarse `known_low` never leaks into targets).
+    let free_masks: Vec<Vec<f32>> = if free_count > 0 { free_turns(n, &phys_keep, free_count, free_seed, &Device::flex()).into_iter().map(|t| t.mask).collect() } else { vec![] };
     let edge = (n / 8).max(1);
     let taper1: Vec<f32> = (0..n).map(|i| {
         let d = i.min(n - 1 - i);
@@ -3332,25 +3489,73 @@ fn halves_stretch(
         _ => vec![1.0; n3],
     };
     let eff_ssdu_p = resolve_ssdu_p(cfg.ssdu_p, cfg.ssdu_auto, rad_spec.as_ref().map(|rs| rs.fsc_at(0.20)));
-    let ssdu_host: Vec<(Vec<f32>, Vec<f32>)> = if cfg.refill && eff_ssdu_p > 0.0 && !cfg.full_loss {
-        build_ssdu_v2_masks(n, tilts, &keep, &phys_keep, &rad_w, cfg.known_low, cfg.omega)
+    let want_ctx_2n = cfg.refill && eff_ssdu_p > 0.0 && cfg.ssdu_ctx && use_cont && !cfg.full_loss && n <= 64;
+    let (ssdu_host, ssdu_ctx_2d_host): (Vec<(Vec<f32>, Vec<f32>)>, Vec<Vec<f32>>) = if cfg.refill && eff_ssdu_p > 0.0 && !cfg.full_loss {
+        build_ssdu_v2_masks(n, g, tilts, cfg.mask, &keep, &phys_keep, &rad_w, cfg.known_low, cfg.omega, want_ctx_2n)
     } else {
-        vec![]
+        (vec![], vec![])
     };
     let n_ssdu = ssdu_host.len();
-    // Loss weights for each rotation: the part both input and target
-    // measured (denoising) and the part only the target measured (the
-    // wedge), each averaged over its own weighted size, the wedge × omega.
+    let ctx_low_ball_host: Option<Vec<f32>> = if want_ctx_2n && !ssdu_ctx_2d_host.is_empty() && cfg.known_low > 0.0 {
+        Some(build_low_ball_3d(2 * n, cfg.known_low))
+    } else {
+        None
+    };
+    // Optional deep-cone quadratic boost inside the missing wedge.
+    let dc_w: Vec<f32> = if cfg.deep_cone > 0.0 {
+        let lo_deg = g.min_tilt.unwrap_or(-g.max_tilt);
+        let hi_deg = g.max_tilt;
+        let d_max = (0.5 * (lo_deg + 180.0 - hi_deg)).max(1.0);
+        let sf = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
+        let mut v = vec![1.0f32; n3];
+        for z in 0..n {
+            let fz = sf(z);
+            for y in 0..n {
+                let row = (z * n + y) * n;
+                for x in 0..n {
+                    let fx = sf(x);
+                    let deg = ((fz.atan2(fx).to_degrees() + 90.0).rem_euclid(180.0)) - 90.0;
+                    let ang_pos = if deg < lo_deg { deg + 180.0 } else { deg };
+                    let d_edge = (ang_pos - hi_deg).abs().min((lo_deg + 180.0 - ang_pos).abs());
+                    let dn = (d_edge / d_max).clamp(0.0, 1.0);
+                    v[row + x] = 1.0 + cfg.deep_cone * dn * dn;
+                }
+            }
+        }
+        v
+    } else {
+        vec![1.0f32; n3]
+    };
+    // Loss weights for each rotation: supervise strictly on rotated true physical tilts
+    // (`phys_keep`) while using `keep` (which may include coarse `known_low`) for conditioning.
     let weights: Vec<Vec<f32>> = rots
         .iter()
-        .map(|r| turn_mask(&keep, n, r))
+        .map(|r| turn_mask(&phys_keep, n, r))
         .chain(free_masks)
         .map(|target| {
             let both: f32 = target.iter().zip(&keep).zip(&rad_w).filter(|((&t, &k), _)| t > 0.0 && k > 0.0).map(|((&t, _), &rw)| t * rw).sum::<f32>().max(1e-12);
-            let new: f32 = target.iter().zip(&keep).zip(&rad_w).filter(|((&t, &k), _)| t > 0.0 && k == 0.0).map(|((&t, _), &rw)| t * rw).sum::<f32>().max(1e-12);
-            target.iter().zip(&keep).zip(&rad_w).map(|((&t, &k), &rw)| t * rw * if k > 0.0 { 1.0 / both } else { cfg.omega / new }).collect()
+            let new: f32 = target.iter().zip(&keep).zip(&rad_w).zip(&dc_w).filter(|(((&t, &k), _), _)| t > 0.0 && k == 0.0).map(|(((&t, _), &rw), &dc)| t * rw * dc).sum::<f32>().max(1e-12);
+            target.iter().zip(&keep).zip(&rad_w).zip(&dc_w).map(|(((&t, &k), &rw), &dc)| if k > 0.0 { t * rw / both } else { t * rw * dc * cfg.omega / new }).collect()
         })
         .collect();
+    // Parseval-exact projected refill noise budget (`M2`) constants on host.
+    let mut keep_nz_host = keep.clone();
+    if !keep_nz_host.is_empty() {
+        keep_nz_host[0] = 0.0;
+    }
+    let miss_host: Vec<f32> = keep.iter().map(|&k| (1.0 - k).clamp(0.0, 1.0)).collect();
+    let count_k: f32 = keep_nz_host.iter().sum::<f32>().max(1.0);
+    let count_m: f32 = miss_host.iter().sum::<f32>().max(1.0);
+    let refill_q_m: f32 = {
+        let sum_m_amp2: f32 = match &rad_spec {
+            Some(rs) if cfg.color_noise => {
+                let amp = rs.noise_amplitude_cube();
+                miss_host.iter().zip(&amp).map(|(&mv, &a)| mv * a * a).sum()
+            }
+            _ => count_m,
+        };
+        (n3 as f32 * sum_m_amp2).max(1e-6)
+    };
     let orig: [Vec<Vec<f32>>; 2] = if use_cont {
         [vec![], vec![]]
     } else {
@@ -3396,13 +3601,24 @@ fn halves_stretch(
             } else {
                 None
             };
+            let n2 = 2 * n;
+            let ctx_dft = (!ssdu_ctx_2d_host.is_empty()).then(|| dft(n2, dev));
+            let ctx_low_ball_3d = ctx_low_ball_host.as_ref().map(|b| Tensor::<4>::from_data(TensorData::new(b.clone(), [1, n2, n2, n2]), dev));
+            let ssdu_ctx_2d = ssdu_ctx_2d_host.iter().map(|m2d| Tensor::<4>::from_data(TensorData::new(m2d.clone(), [1, n2, 1, n2]), dev)).collect();
+            let s0_neg = s0.clone().neg();
             HalvesCard {
                 c,
                 s,
                 c0,
                 s0,
+                s0_neg,
                 keep: Tensor::<4>::from_data(TensorData::new(keep.clone(), [1, n, n, n]), dev),
                 keep_ad: Tensor::<4>::from_data(TensorData::new(keep.clone(), [1, n, n, n]), ad),
+                keep_nz: Tensor::<4>::from_data(TensorData::new(keep_nz_host.clone(), [1, n, n, n]), dev),
+                miss: Tensor::<4>::from_data(TensorData::new(miss_host.clone(), [1, n, n, n]), dev),
+                count_k,
+                count_m,
+                refill_q_m,
                 taper: Tensor::<5>::from_data(TensorData::new(taper.clone(), [1, 1, n, n, n]), ad),
                 taper0: Tensor::<5>::from_data(TensorData::new(taper.clone(), [1, 1, n, n, n]), dev),
                 keep_w: Tensor::<4>::from_data(TensorData::new(keep.iter().map(|&k| k / measured).collect::<Vec<f32>>(), [1, n, n, n]), ad),
@@ -3411,7 +3627,7 @@ fn halves_stretch(
                 vol_store,
                 mask_store,
                 noise,
-                free: if free_count > 0 { free_turns(n, &keep, free_count, free_seed, dev) } else { vec![] },
+                free: if free_count > 0 { free_turns(n, &phys_keep, free_count, free_seed, dev) } else { vec![] },
                 ssdu_masks: ssdu_host
                     .iter()
                     .map(|(sk, sw)| {
@@ -3421,6 +3637,9 @@ fn halves_stretch(
                         )
                     })
                     .collect(),
+                ctx_dft,
+                ctx_low_ball_3d,
+                ssdu_ctx_2d,
             }
         })
         .collect();
@@ -3586,28 +3805,86 @@ fn halves_stretch(
             )
         };
         let (input, target) = if let Some(si) = part.ssdu_idx {
-            let inp = spectral_cut(x.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.ssdu_masks[si].0).reshape([mm, 1, n, n, n]);
+            let inp = if let (Some((c2, s2)), Some(m2d)) = (&pc.ctx_dft, pc.ssdu_ctx_2d.get(si)) {
+                // Leak-free 2n-context Fourier cut: eliminates finite-window leakage at edge tilts.
+                let n2 = 2 * n;
+                let half = (n / 2) as isize;
+                let vols = [a, b];
+                let x2 = if let Some(vs) = &pc.vol_store {
+                    let pieces: Vec<Tensor<4>> = (0..2)
+                        .flat_map(|h| {
+                            part.picks.iter().map(move |&(o, _, _)| {
+                                let orig = [o[0] as isize - half, o[1] as isize - half, o[2] as isize - half];
+                                vs[h].try_crop_side(orig, n2).unwrap_or_else(|| {
+                                    Tensor::<4>::from_data(TensorData::new(vols[h].cube(orig, [n2; 3]), [1, n2, n2, n2]), &devs[k])
+                                })
+                            })
+                        })
+                        .collect();
+                    Tensor::cat(pieces, 0)
+                } else {
+                    let flat2: Vec<f32> = (0..2)
+                        .flat_map(|h| part.picks.iter().flat_map(move |&(o, _, _)| vols[h].cube([o[0] as isize - half, o[1] as isize - half, o[2] as isize - half], [n2; 3])))
+                        .collect();
+                    Tensor::<4>::from_data(TensorData::new(flat2, [mm, n2, n2, n2]), &devs[k])
+                };
+                let mut m3d = m2d.clone().repeat_dim(2, n2);
+                if let Some(ball) = &pc.ctx_low_ball_3d {
+                    m3d = (m3d + ball.clone()).clamp_max(1.0);
+                }
+                let cut2 = spectral_cut(x2, c2, s2, &m3d);
+                cut2.narrow(1, n / 2, n).narrow(2, n / 2, n).narrow(3, n / 2, n).reshape([mm, 1, n, n, n])
+            } else {
+                spectral_cut(x.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.ssdu_masks[si].0).reshape([mm, 1, n, n, n])
+            };
             let tgt = Tensor::cat(vec![x.clone().narrow(0, m, m), x.narrow(0, 0, m)], 0);
             profile::lap(&devs[k], 3, &mut t);
             (inp, tgt)
         } else {
-            let x_refill = if cfg.cut_refill {
-                spectral_cut(x.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n])
-            } else {
-                x.clone()
-            };
-            let guess = match teacher {
-                Some(ema) => ema.forward(x_refill),
-                None => net.valid().forward(x_refill),
-            };
-            profile::lap(&devs[k], 1, &mut t);
-            // Noise of one half: what the halves disagree on; the guess has
-            // less, and is topped up.
-            let spread = |t: &Tensor<5>| (t.clone().narrow(0, 0, m) - t.clone().narrow(0, m, m)).reshape([m, n3]).var(1);
-            let short = ((spread(&x) - spread(&guess)) * 0.5).clamp_min(0.0).sqrt().repeat_dim(0, 2).reshape([mm, 1, 1, 1, 1]);
             let noise = pc.noise.as_ref().expect("noise for the refill");
             let z = Tensor::cat((0..mm).map(|j| { let (i, r) = part.noise[j % m]; turn_dev(noise.cube((i + j) % noise.len()), &rots_ref[r]) }).collect(), 0);
-            let filled = fill(x.reshape([mm, n, n, n]), (guess + z * short).reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n]);
+            let filled = if cfg.refill_projected {
+                // M2: Parseval-exact projected refill noise budget reusing X = dft3(x).
+                let (x_re, x_im) = dft3(x.clone().reshape([mm, n, n, n]), None, &pc.c0, &pc.s0);
+                let x_refill = if cfg.cut_refill {
+                    (idft3_real(x_re.clone() * pc.keep.clone(), x_im.clone() * pc.keep.clone(), &pc.c0, &pc.s0_neg) / n3 as f32).reshape([mm, 1, n, n, n])
+                } else {
+                    x.clone()
+                };
+                let guess = match teacher {
+                    Some(ema) => ema.forward(x_refill),
+                    None => net.valid().forward(x_refill),
+                };
+                profile::lap(&devs[k], 1, &mut t);
+                let dx_re = x_re.clone().narrow(0, 0, m) - x_re.clone().narrow(0, m, m);
+                let dx_im = x_im.clone().narrow(0, 0, m) - x_im.clone().narrow(0, m, m);
+                let e_dx_k = ((dx_re.clone() * dx_re + dx_im.clone() * dx_im) * pc.keep_nz.clone()).reshape([m, n3]).sum_dim(1);
+                let d_m = e_dx_k * (pc.count_m / (2.0 * pc.count_k));
+                let dp = (guess.clone().narrow(0, 0, m) - guess.clone().narrow(0, m, m)).reshape([m, n, n, n]);
+                let (dp_re, dp_im) = dft3(dp, None, &pc.c0, &pc.s0);
+                let p_m = ((dp_re.clone() * dp_re + dp_im.clone() * dp_im) * pc.miss.clone()).reshape([m, n3]).sum_dim(1) * 0.5;
+                let short = ((d_m - p_m).clamp_min(0.0) / pc.refill_q_m).sqrt().repeat_dim(0, 2).reshape([mm, 1, 1, 1, 1]);
+                let (g_re, g_im) = dft3((guess + z * short).reshape([mm, n, n, n]), None, &pc.c0, &pc.s0);
+                let f_re = x_re * pc.keep.clone() + g_re * pc.miss.clone();
+                let f_im = x_im * pc.keep.clone() + g_im * pc.miss.clone();
+                (idft3_real(f_re, f_im, &pc.c0, &pc.s0_neg) / n3 as f32).reshape([mm, 1, n, n, n])
+            } else {
+                let x_refill = if cfg.cut_refill {
+                    spectral_cut(x.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n])
+                } else {
+                    x.clone()
+                };
+                let guess = match teacher {
+                    Some(ema) => ema.forward(x_refill),
+                    None => net.valid().forward(x_refill),
+                };
+                profile::lap(&devs[k], 1, &mut t);
+                // Noise of one half: what the halves disagree on; the guess has
+                // less, and is topped up.
+                let spread = |t: &Tensor<5>| (t.clone().narrow(0, 0, m) - t.clone().narrow(0, m, m)).reshape([m, n3]).var(1);
+                let short = ((spread(&x) - spread(&guess)) * 0.5).clamp_min(0.0).sqrt().repeat_dim(0, 2).reshape([mm, 1, 1, 1, 1]);
+                fill(x.reshape([mm, n, n, n]), (guess + z * short).reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n])
+            };
             profile::lap(&devs[k], 2, &mut t);
             let turned = turn_batch(&filled);
             let inp = spectral_cut(turned.clone().reshape([mm, n, n, n]), &pc.c0, &pc.s0, &pc.keep).reshape([mm, 1, n, n, n]);
@@ -3798,7 +4075,7 @@ fn halves_stretch(
         let pc = &per_card[0];
         for _ in 0..(ran - span_start).min(40) {
             let x: Tensor<5> = if let Some(cropper) = &cont_cropper {
-                let origs: Vec<[usize; 3]> = (0..m).map(|_| cropper.sample(rng)).collect();
+                let origs: Vec<[usize; 3]> = (0..m).map(|_| if cfg.stratified { cropper.sample_stratified(rng) } else { cropper.sample(rng) }).collect();
                 match &pc.vol_store {
                     Some(vs) => Tensor::cat((0..2).flat_map(|h| origs.iter().map(move |&o| vs[h].crop(o))).collect(), 0),
                     None => {
@@ -3830,7 +4107,22 @@ fn halves_stretch(
         },
     };
     let fit_origins = if use_cont && !cont_seen.is_empty() { cont_seen } else { origins };
-    Ok(((net, ema_net, opt, scaler), HalvesFit { net: made, loss: loss_avg, val, history, steps: ran, cards, origins: fit_origins, map: None }))
+    Ok((
+        (net, ema_net, opt, scaler),
+        HalvesFit {
+            net: made,
+            loss: loss_avg,
+            val,
+            history,
+            steps: ran,
+            cards,
+            origins: fit_origins,
+            map: None,
+            resolved_skip,
+            resolved_ssdu_p: eff_ssdu_p,
+            pyramid_stages: vec![],
+        },
+    ))
 }
 
 /// Removes from a tomogram (X fastest, beam along Z, tilt axis Y) what lies
@@ -4185,13 +4477,66 @@ fn upsample_trilinear_buf(v: &[f32], small: [usize; 3], dims: [usize; 3]) -> cra
     })
 }
 
-/// Measures the coarse missing-wedge cross-half FSC on the top-24 specimen-rich cubes
-/// to pick an adaptive cutoff `f_cut` in `[0.08, 0.125]` cycles/fine-voxel.
-fn measure_pyramid_fcut(a: &[f32], b: &[f32], small: [usize; 3], tilts: &[f32], cube: usize) -> f32 {
-    let nc = cube.min(64).min(small[0]).min(small[1]).min(small[2]);
-    if nc < 16 {
-        return 0.12;
+/// Largest power-of-two FFT analysis side `<= min(coarse_cube, min(small), 64)` (at least 16),
+/// guaranteeing `Fft::new(nc)` never receives a non-power-of-two cube such as `cube=48`.
+pub(crate) fn pyramid_analysis_fft_size(coarse_cube: usize, small: [usize; 3]) -> usize {
+    let min_dim = small[0].min(small[1]).min(small[2]);
+    let target = coarse_cube.min(min_dim).min(64);
+    let mut p = 1usize;
+    while p * 2 <= target {
+        p *= 2;
     }
+    p.max(16)
+}
+
+/// Selects an adaptive missing-wedge handoff cutoff `f_cut` in `[0.0, f_ceil]` cycles/fine-voxel
+/// from the coarse cross-half missing-wedge FSC shells. Returns `0.0` (clean abstention) if the
+/// coarse stage lacks reliable cross-half consensus (`fsc < 0.45` across `[0.06, f_ceil]`).
+pub(crate) fn select_adaptive_fcut(nc: usize, cross: &[f64], pa: &[f64], pb: &[f64], f_ceil: f32) -> (f32, Vec<(f32, f32)>) {
+    let max_r = cross.len().min(nc / 2 + 1);
+    let mut f_cut = 0.0f32;
+    let mut curve = Vec::new();
+    for r in 2..max_r {
+        let f_fine = (r as f32 / nc as f32) * 0.5;
+        if f_fine > f_ceil + 1e-6 {
+            break;
+        }
+        let den = (pa[r] * pb[r]).sqrt();
+        let fsc = if den > 1e-12 { (cross[r] / den) as f32 } else { 0.0 };
+        curve.push((f_fine, fsc));
+        if fsc >= 0.45 && f_fine >= 0.06 {
+            f_cut = f_fine;
+        } else if f_fine >= 0.08 && fsc < 0.40 {
+            break;
+        }
+    }
+    (f_cut.min(f_ceil), curve)
+}
+
+/// Decides whether the automatic coarse-to-fine Pyramid should recurse one coarser `2×` level:
+/// triggers when `depth_remaining > 1`, the halved volume still fits `cube` cleanly on every axis
+/// (`dims/2 >= cube`), lateral FOV is narrow (`max(w, h) >= 6 * cube`, e.g. `>= 384` for `cube=64`),
+/// and total volume is at least `24M` voxels (automatically enabling `bin4 → bin2` on `10 Å/px`
+/// `500×500×210` volumes and `bin4 → bin2 → bin1` on `927×959×480` full-res volumes while keeping
+/// compact `bin4` volumes fast single-scale).
+pub(crate) fn pyramid_should_recurse(dims: [usize; 3], cube: usize, depth_remaining: usize) -> bool {
+    if depth_remaining <= 1 || cube == 0 {
+        return false;
+    }
+    let small = [dims[0] / 2, dims[1] / 2, dims[2] / 2];
+    let voxels = dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]);
+    let max_xy = dims[0].max(dims[1]);
+    small.iter().all(|&d| d >= cube) && max_xy >= cube.saturating_mul(6) && voxels >= 24_000_000
+}
+
+/// Measures the coarse missing-wedge cross-half FSC on the top-24 specimen-rich cubes
+/// using a power-of-two FFT (`pyramid_analysis_fft_size`) to pick an adaptive cutoff
+/// `f_cut` in `[0.0, 0.125]` cycles/fine-voxel (returning `0.0` to abstain if coarse consensus fails).
+fn measure_pyramid_fcut(a: &[f32], b: &[f32], small: [usize; 3], tilts: &[f32], cube: usize) -> f32 {
+    if small.iter().any(|&d| d < 16) {
+        return 0.0;
+    }
+    let nc = pyramid_analysis_fft_size(cube, small);
     let fft = Fft::new(nc);
     let win1 = crate::fft::hann(nc);
     let nc3 = nc * nc * nc;
@@ -4260,31 +4605,215 @@ fn measure_pyramid_fcut(a: &[f32], b: &[f32], small: [usize; 3], tilts: &[f32], 
             }
         }
     }
-    let mut f_cut = 0.08f32;
-    for r in 2..max_r {
-        let f_fine = (r as f32 / nc as f32) * 0.5;
-        if f_fine > 0.125 {
-            break;
-        }
-        let den = (pa[r] * pb[r]).sqrt();
-        let fsc = if den > 1e-12 { (cross[r] / den) as f32 } else { 0.0 };
-        if fsc >= 0.45 && f_fine >= 0.08 {
-            f_cut = f_fine;
-        } else if f_fine >= 0.10 && fsc < 0.40 {
-            break;
-        }
+    let (f_cut, curve) = select_adaptive_fcut(nc, &cross, &pa, &pb, 0.125);
+    let curve_s: Vec<String> = curve.iter().map(|(f, c)| format!("{f:.3}:{c:.2}")).collect();
+    eprintln!("pyramid: small={small:?} nc={nc} adaptive f_cut={f_cut:.3} shells=[{}]", curve_s.join(", "));
+    f_cut
+}
+
+/// Trained coarse pyramid hierarchy node (supports 2-level `bin4→bin2` and 3-level
+/// `bin4→bin2→bin1` recursion in scratch-backed `Buf` storage, with zero held-out `Check` leakage).
+struct CoarseHierarchy {
+    net: Net,
+    small: [usize; 3],
+    f_cut: f32,
+    tta: usize,
+    child: Option<Box<CoarseHierarchy>>,
+}
+
+impl CoarseHierarchy {
+    /// Applies the trained coarse hierarchy to raw physical `(parent_a, parent_b)` at `parent_dims`
+    /// and returns predicted coarse halves `[out_a, out_b]` at `self.small` in physical units.
+    fn apply_physical(
+        &self,
+        dev: &Device,
+        parent_a: &[f32],
+        parent_b: &[f32],
+        parent_dims: [usize; 3],
+        tilts: &[f32],
+    ) -> Result<[crate::bigbuf::Buf; 2]> {
+        let (ba, _) = bin2_buf(parent_a, parent_dims);
+        let (bb, _) = bin2_buf(parent_b, parent_dims);
+        let (cm0, cs0) = stats(&ba);
+        let (cm1, cs1) = stats(&bb);
+        let (cmean, cstd) = (0.5 * (cm0 + cm1), 0.5 * (cs0 + cs1));
+        let std_c = |raw: &crate::bigbuf::Buf| Vol {
+            n: self.small,
+            v: crate::bigbuf::Buf::from_fn(raw.len(), |i| {
+                let x = raw[i];
+                if x.is_finite() { (x - cmean) / cstd } else { 0.0 }
+            }),
+        };
+        let (ca_in, cb_in) = if let Some(child) = &self.child {
+            if child.f_cut > 0.0 {
+                let [pa, pb] = child.apply_physical(dev, &ba, &bb, self.small, tilts)?;
+                let fill_one = |raw: crate::bigbuf::Buf, prior: crate::bigbuf::Buf| -> Vol {
+                    let base = std_c(&raw);
+                    drop(raw);
+                    let mut p_std = prior;
+                    p_std.par_iter_mut().for_each(|x| *x = (*x - cmean) / cstd);
+                    let up = upsample_trilinear_buf(&p_std, child.small, self.small);
+                    drop(p_std);
+                    let filled = fill_wedge_low(base.v, &up, self.small, tilts, child.f_cut);
+                    drop(up);
+                    Vol { n: self.small, v: filled }
+                };
+                (fill_one(ba, pa), fill_one(bb, pb))
+            } else {
+                let (va, vb) = (std_c(&ba), std_c(&bb));
+                drop(ba);
+                drop(bb);
+                (va, vb)
+            }
+        } else {
+            let (va, vb) = (std_c(&ba), std_c(&bb));
+            drop(ba);
+            drop(bb);
+            (va, vb)
+        };
+        let run_one = |v: Vol| -> Result<crate::bigbuf::Buf> {
+            let mut r = apply_buf_tta(&[dev.clone()], &self.net, &v, [0; 3], self.small, self.tta, tilts, &mut |_, _| {
+                if CANCEL.load(Ordering::SeqCst) {
+                    bail!("已取消");
+                }
+                Ok(())
+            })?;
+            drop(v);
+            r.par_iter_mut().for_each(|x| *x = *x * cstd + cmean);
+            r.trim();
+            Ok(r)
+        };
+        Ok([run_one(ca_in)?, run_one(cb_in)?])
     }
-    f_cut.clamp(0.08, 0.125)
+}
+
+/// Recursively trains the coarse levels of the Auto-Pyramid on `(parent_a, parent_b)` at `parent_dims`
+/// (returning the trained hierarchy, the cached physical-unit coarse outputs `[ca_out, cb_out]` at
+/// `parent_dims / 2`, and per-stage provenance records).
+#[allow(clippy::too_many_arguments)]
+fn train_pyramid_coarse(
+    dev: &Device,
+    parent_a: &[f32],
+    parent_b: &[f32],
+    parent_dims: [usize; 3],
+    tilts: &[f32],
+    cfg: &TrainConfig,
+    depth_remaining: usize,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(CoarseHierarchy, [crate::bigbuf::Buf; 2], Vec<PyramidStage>)> {
+    let (ba, small) = bin2_buf(parent_a, parent_dims);
+    let (bb, _) = bin2_buf(parent_b, parent_dims);
+    let (cm0, cs0) = stats(&ba);
+    let (cm1, cs1) = stats(&bb);
+    let (cmean, cstd) = (0.5 * (cm0 + cm1), 0.5 * (cs0 + cs1));
+    let std_c = |raw: &crate::bigbuf::Buf| Vol {
+        n: small,
+        v: crate::bigbuf::Buf::from_fn(raw.len(), |i| {
+            let x = raw[i];
+            if x.is_finite() { (x - cmean) / cstd } else { 0.0 }
+        }),
+    };
+    let mut stages = Vec::new();
+    let (child_hier, child_f_cut, ca_in, cb_in) = if pyramid_should_recurse(small, cfg.cube, depth_remaining.saturating_sub(1)) {
+        eprintln!("pyramid: recursing from {small:?} (depth_remaining={})", depth_remaining - 1);
+        let (ch, [pa, pb], ch_stages) = train_pyramid_coarse(dev, &ba, &bb, small, tilts, cfg, depth_remaining - 1, progress)?;
+        stages.extend(ch_stages);
+        let fc = ch.f_cut;
+        let (va, vb) = if fc > 0.0 {
+            let fill_one = |raw: crate::bigbuf::Buf, mut prior: crate::bigbuf::Buf| -> Vol {
+                let base = std_c(&raw);
+                drop(raw);
+                prior.par_iter_mut().for_each(|x| *x = (*x - cmean) / cstd);
+                let up = upsample_trilinear_buf(&prior, ch.small, small);
+                drop(prior);
+                let filled = fill_wedge_low(base.v, &up, small, tilts, fc);
+                drop(up);
+                Vol { n: small, v: filled }
+            };
+            (fill_one(ba, pa), fill_one(bb, pb))
+        } else {
+            eprintln!("pyramid: coarse child abstained (f_cut=0.000) before {small:?}");
+            drop(pa);
+            drop(pb);
+            let (va, vb) = (std_c(&ba), std_c(&bb));
+            drop(ba);
+            drop(bb);
+            (va, vb)
+        };
+        (Some(Box::new(ch)), fc, va, vb)
+    } else {
+        let (va, vb) = (std_c(&ba), std_c(&bb));
+        drop(ba);
+        drop(bb);
+        (None, 0.0, va, vb)
+    };
+    let (clo, chi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+    let gc = Geometry { beam: 2, tilt: 1, max_tilt: chi, min_tilt: Some(clo) };
+    let total = cfg.iterations * cfg.steps;
+    let coarse_total = ((total * 2) / 3).max(1.min(total));
+    let coarse_iters = cfg.iterations.max(1);
+    let coarse_steps = coarse_total.div_ceil(coarse_iters).max(1);
+    let coarse_cfg = TrainConfig {
+        pyramid: false,
+        pyramid_max_depth: 1,
+        iterations: coarse_iters,
+        steps: coarse_steps,
+        known_low: child_f_cut,
+        coarse_wiener_skip: true,
+        validate: false,
+        patience: 0,
+        ..cfg.clone()
+    };
+    let t0 = std::time::Instant::now();
+    let coarse_fit = halves_stretch(&[dev.clone()], &ca_in, &cb_in, &gc, tilts, &coarse_cfg, None, 0..coarse_total, progress)?.1;
+    let train_s = t0.elapsed().as_secs_f64();
+    let apply_coarse = |v: Vol| -> Result<crate::bigbuf::Buf> {
+        let mut r = apply_buf_tta(&[dev.clone()], &coarse_fit.net, &v, [0; 3], small, cfg.tta, tilts, &mut |_, _| {
+            if CANCEL.load(Ordering::SeqCst) {
+                bail!("已取消");
+            }
+            Ok(())
+        })?;
+        drop(v);
+        r.par_iter_mut().for_each(|x| *x = *x * cstd + cmean);
+        r.trim();
+        Ok(r)
+    };
+    let ca_out = apply_coarse(ca_in)?;
+    let cb_out = apply_coarse(cb_in)?;
+    let eff_known = measure_pyramid_fcut(&ca_out, &cb_out, small, tilts, cfg.cube);
+    let stage_depth = stages.len() + 1;
+    stages.push(PyramidStage {
+        depth: stage_depth,
+        dims: small,
+        cube: cfg.cube,
+        steps: coarse_total,
+        train_s,
+        step_s: train_s / coarse_total.max(1) as f64,
+        f_cut_in: child_f_cut,
+        f_cut_out: eff_known,
+        resolved_skip: coarse_fit.resolved_skip,
+    });
+    let hier = CoarseHierarchy {
+        net: coarse_fit.net,
+        small,
+        f_cut: eff_known,
+        tta: cfg.tta,
+        child: child_hier,
+    };
+    Ok((hier, [ca_out, cb_out], stages))
 }
 
 /// Dual-output result from a single halves training & inference pass:
 /// - `raw`: full-bandwidth high-frequency preserved tomogram (for STA, template matching, picking).
-/// - `wiener`: optional zero-retrain display tomogram filtered by self-supervised cross-half
-///   `Self-Wiener` (`H(r) = 2·FSC_out(r)/(1+FSC_out(r)) · nyq(r)`), computed directly from the
-///   same two predicted halves without extra GPU training or inference.
+/// - `wiener`: optional zero-retrain display tomogram filtered by unimodal Gaussian Self-Wiener
+///   fitted to measured half-map `FSC_out(r)` (zero Gibbs ringing on high-contrast gold beads).
+/// - `halves`: optional strictly independent predicted even/odd half volumes in physical units
+///   (populated only when `return_halves` is true, e.g., for held-out tilt FRC / 3DFSC / STA).
 pub struct HalvesDual {
     pub raw: crate::bigbuf::Buf,
     pub wiener: Option<crate::bigbuf::Buf>,
+    pub halves: Option<[crate::bigbuf::Buf; 2]>,
     pub fit: HalvesFit,
 }
 
@@ -4307,7 +4836,28 @@ pub fn train_halves_and_apply_on(dev: &Device, all_cards: bool, even: &[f32], od
 /// volume (`raw`) and, when `produce_wiener` is true (unless `TMV_WEDGE_SELF_WIENER=0`),
 /// the zero-retrain Self-Wiener display companion (`wiener`) from the same single pass.
 #[allow(clippy::too_many_arguments)]
-pub fn train_halves_and_apply_dual(dev: &Device, all_cards: bool, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &TrainConfig, check: Option<Check>, produce_wiener: bool, mut progress: impl FnMut(Progress)) -> Result<HalvesDual> {
+pub fn train_halves_and_apply_dual(dev: &Device, all_cards: bool, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &TrainConfig, check: Option<Check>, produce_wiener: bool, progress: impl FnMut(Progress)) -> Result<HalvesDual> {
+    train_halves_and_apply_full(dev, all_cards, even, odd, dims, tilts, cfg, check, produce_wiener, false, progress)
+}
+
+/// Full production entry point behind [`train_halves_and_apply_dual`], with an optional
+/// `return_halves` flag that retains strictly independent even/odd predicted halves in
+/// physical units (for exact cross-half held-out FRC, 3DFSC, and STA evaluation directly
+/// from the production engine).
+#[allow(clippy::too_many_arguments)]
+pub fn train_halves_and_apply_full(
+    dev: &Device,
+    all_cards: bool,
+    even: &[f32],
+    odd: &[f32],
+    dims: [usize; 3],
+    tilts: &[f32],
+    cfg: &TrainConfig,
+    check: Option<Check>,
+    produce_wiener: bool,
+    return_halves: bool,
+    mut progress: impl FnMut(Progress),
+) -> Result<HalvesDual> {
     let len = dims[0] * dims[1] * dims[2];
     if even.len() != len || odd.len() != len {
         bail!("体数据大小和尺寸不符");
@@ -4325,55 +4875,33 @@ pub fn train_halves_and_apply_dual(dev: &Device, all_cards: bool, even: &[f32], 
     let std_vol = |v: &[f32]| Vol { n: dims, v: crate::bigbuf::Buf::from_fn(v.len(), |i| { let x = v[i]; if x.is_finite() { (x - mean) / std } else { 0.0 } }) };
     let g = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
     let total = cfg.iterations * cfg.steps;
-    // Automatic two-scale smooth-Gaussian Pyramid (`bin2 → bin1`) for giant full-res
-    // tomograms (`min_dim >= 256` and `voxels >= 128M`): recovers broad missing-wedge
-    // context at 2× binned scale without leaking held-out `Check` views.
-    let use_pyramid = cfg.pyramid && cfg.refill && dims.iter().all(|&d| d >= 256) && len >= 128_000_000;
-    let mut coarse_state: Option<(Net, [usize; 3], f32, Option<[crate::bigbuf::Buf; 2]>)> = None;
+    // Automatic recursive smooth-Gaussian Pyramid (`bin4 → bin2 → bin1` on full-res volumes,
+    // `bin4 → bin2` on `10 Å/px` volumes): recovers wide-FOV global missing-wedge geometry
+    // (gold beads, full viral capsids, organelles) without leaking held-out `Check` views.
+    let use_pyramid = cfg.pyramid && cfg.refill && pyramid_should_recurse(dims, cfg.cube, cfg.pyramid_max_depth);
+    let mut coarse_state: Option<(CoarseHierarchy, Option<[crate::bigbuf::Buf; 2]>)> = None;
+    let mut pyramid_stages: Vec<PyramidStage> = Vec::new();
     let mut fine_cfg = cfg.clone();
     if use_pyramid {
         let (src_a, src_b, src_tilts) = match &check {
             Some(c) => (c.even, c.odd, c.tilts),
             None => (even, odd, tilts),
         };
-        let (clo, chi) = src_tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
-        let gc = Geometry { beam: 2, tilt: 1, max_tilt: chi, min_tilt: Some(clo) };
-        let (ba, small) = bin2_buf(src_a, dims);
-        let (bb, _) = bin2_buf(src_b, dims);
-        let (cm0, cs0) = stats(&ba);
-        let (cm1, cs1) = stats(&bb);
-        let (cmean, cstd) = (0.5 * (cm0 + cm1), 0.5 * (cs0 + cs1));
-        let ca_in = Vol { n: small, v: crate::bigbuf::Buf::from_fn(ba.len(), |i| { let x = ba[i]; if x.is_finite() { (x - cmean) / cstd } else { 0.0 } }) };
-        let cb_in = Vol { n: small, v: crate::bigbuf::Buf::from_fn(bb.len(), |i| { let x = bb[i]; if x.is_finite() { (x - cmean) / cstd } else { 0.0 } }) };
-        drop(ba);
-        drop(bb);
-        let coarse_cfg = TrainConfig { pyramid: false, known_low: 0.0, coarse_wiener_skip: true, ssdu_p: 0.0, ssdu_auto: false, validate: false, patience: 0, ..cfg.clone() };
-        let coarse_fit = halves_stretch(&[dev.clone()], &ca_in, &cb_in, &gc, src_tilts, &coarse_cfg, None, 0..total, &mut progress)?.1;
-        let apply_coarse = |v: &Vol| -> Result<crate::bigbuf::Buf> {
-            let mut r = apply_buf_tta(&[dev.clone()], &coarse_fit.net, v, [0; 3], small, cfg.tta, src_tilts, &mut |_, _| {
-                if CANCEL.load(Ordering::SeqCst) {
-                    bail!("已取消");
-                }
-                Ok(())
-            })?;
-            r.par_iter_mut().for_each(|x| *x = (*x * cstd + cmean - mean) / std);
-            r.trim();
-            Ok(r)
-        };
-        let ca_out = apply_coarse(&ca_in)?;
-        drop(ca_in);
-        let cb_out = apply_coarse(&cb_in)?;
-        drop(cb_in);
-        let eff_known = measure_pyramid_fcut(&ca_out, &cb_out, small, src_tilts, cfg.cube);
-        fine_cfg.known_low = eff_known;
+        let (hier, cached_out, stages) = train_pyramid_coarse(dev, src_a, src_b, dims, src_tilts, cfg, cfg.pyramid_max_depth, &mut progress)?;
+        fine_cfg.known_low = hier.f_cut;
         fine_cfg.pyramid = false;
-        fine_cfg.ssdu_p = 0.0;
-        fine_cfg.ssdu_auto = false;
-        coarse_state = Some((coarse_fit.net, small, eff_known, Some([ca_out, cb_out])));
+        fine_cfg.pyramid_max_depth = 1;
+        pyramid_stages = stages;
+        coarse_state = Some((hier, Some(cached_out)));
     }
-    let fill_with_prior = |raw: &[f32], prior_small: &crate::bigbuf::Buf, small: [usize; 3], t_use: &[f32], f_cut: f32| -> Vol {
+    let fill_with_prior = |raw: &[f32], prior_small_phys: &crate::bigbuf::Buf, small: [usize; 3], t_use: &[f32], f_cut: f32| -> Vol {
         let base = std_vol(raw);
-        let up = upsample_trilinear_buf(prior_small, small, dims);
+        if f_cut <= 0.0 {
+            return base;
+        }
+        let prior_std = crate::bigbuf::Buf::from_fn(prior_small_phys.len(), |i| (prior_small_phys[i] - mean) / std);
+        let up = upsample_trilinear_buf(&prior_std, small, dims);
+        drop(prior_std);
         let filled = fill_wedge_low(base.v, &up, dims, t_use, f_cut);
         drop(up);
         Vol { n: dims, v: filled }
@@ -4390,11 +4918,11 @@ pub fn train_halves_and_apply_dual(dev: &Device, all_cards: bool, even: &[f32], 
         let (lo, hi) = check.tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
         let gv = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
         let first = ((total as f64 * CHECK_PART) as usize).clamp(1.min(total), total);
-        let (va, vb) = if let Some((_, small, f_cut, cached)) = coarse_state.as_mut() {
+        let (va, vb) = if let Some((hier, cached)) = coarse_state.as_mut() {
             let [pa, pb] = cached.take().unwrap();
-            let va = fill_with_prior(check.even, &pa, *small, check.tilts, *f_cut);
+            let va = fill_with_prior(check.even, &pa, hier.small, check.tilts, hier.f_cut);
             drop(pa);
-            let vb = fill_with_prior(check.odd, &pb, *small, check.tilts, *f_cut);
+            let vb = fill_with_prior(check.odd, &pb, hier.small, check.tilts, hier.f_cut);
             drop(pb);
             (va, vb)
         } else {
@@ -4424,37 +4952,28 @@ pub fn train_halves_and_apply_dual(dev: &Device, all_cards: bool, even: &[f32], 
         Ok("1") => restore = true,
         _ => {}
     }
-    let (a, b) = if let Some((coarse_net, small, f_cut, cached)) = coarse_state.take() {
-        let [pa, pb] = match cached {
-            Some(pair) => pair,
-            None => {
-                let (ba, _) = bin2_buf(even, dims);
-                let (bb, _) = bin2_buf(odd, dims);
-                let (cm0, cs0) = stats(&ba);
-                let (cm1, cs1) = stats(&bb);
-                let (cmean, cstd) = (0.5 * (cm0 + cm1), 0.5 * (cs0 + cs1));
-                let run_h = |raw_b: crate::bigbuf::Buf| -> Result<crate::bigbuf::Buf> {
-                    let v = Vol { n: small, v: crate::bigbuf::Buf::from_fn(raw_b.len(), |i| { let x = raw_b[i]; if x.is_finite() { (x - cmean) / cstd } else { 0.0 } }) };
-                    drop(raw_b);
-                    let mut r = apply_buf_tta(&[dev.clone()], &coarse_net, &v, [0; 3], small, cfg.tta, tilts, &mut |_, _| {
-                        if CANCEL.load(Ordering::SeqCst) {
-                            bail!("已取消");
-                        }
-                        Ok(())
-                    })?;
-                    r.par_iter_mut().for_each(|x| *x = (*x * cstd + cmean - mean) / std);
-                    r.trim();
-                    Ok(r)
-                };
-                [run_h(ba)?, run_h(bb)?]
-            }
+    let (a, b) = if let Some((hier, cached)) = coarse_state.take() {
+        let (small, f_cut) = (hier.small, hier.f_cut);
+        let pair_opt = if f_cut > 0.0 {
+            Some(match cached {
+                Some(pair) => pair,
+                None => hier.apply_physical(dev, even, odd, dims, tilts)?,
+            })
+        } else {
+            drop(cached);
+            None
         };
-        drop(coarse_net);
-        let a = fill_with_prior(even, &pa, small, tilts, f_cut);
-        drop(pa);
-        let b = fill_with_prior(odd, &pb, small, tilts, f_cut);
-        drop(pb);
-        (a, b)
+        drop(hier);
+        if let Some([pa, pb]) = pair_opt {
+            let a = fill_with_prior(even, &pa, small, tilts, f_cut);
+            drop(pa);
+            let b = fill_with_prior(odd, &pb, small, tilts, f_cut);
+            drop(pb);
+            (a, b)
+        } else {
+            eprintln!("pyramid: f_cut=0.000 -> abstaining from coarse injection at {dims:?}");
+            (std_vol(even), std_vol(odd))
+        }
     } else {
         (std_vol(even), std_vol(odd))
     };
@@ -4468,7 +4987,24 @@ pub fn train_halves_and_apply_dual(dev: &Device, all_cards: bool, even: &[f32], 
         Some((net, at)) => (Some(net), at),
         None => (None, 0),
     };
+    let t_fine = std::time::Instant::now();
     let mut fit = halves_stretch(&gpus.devs, &a, &b, &g, tilts, &fine_cfg, start, from..total, &mut progress)?.1;
+    let fine_train_s = t_fine.elapsed().as_secs_f64();
+    if !pyramid_stages.is_empty() {
+        let fine_depth = pyramid_stages.len() + 1;
+        pyramid_stages.push(PyramidStage {
+            depth: fine_depth,
+            dims,
+            cube: fine_cfg.cube,
+            steps: total,
+            train_s: fine_train_s,
+            step_s: fine_train_s / total.max(1) as f64,
+            f_cut_in: fine_cfg.known_low,
+            f_cut_out: 0.0,
+            resolved_skip: fit.resolved_skip,
+        });
+        fit.pyramid_stages = pyramid_stages;
+    }
     // Too small a tomogram for one box, or a cancelled map: the result
     // goes on without it.
     fit.map = trust_map(&gpus.devs[0], &fit.net, &a, &b, &g, tilts, cfg.cube, &fit.origins).ok().flatten();
@@ -4481,13 +5017,42 @@ pub fn train_halves_and_apply_dual(dev: &Device, all_cards: bool, even: &[f32], 
     // One pass only: a second pass on the wedge-cut first result (as in
     // ICECREAM) smeared EMPIAR-10164 into a low-pass image, while the
     // first pass alone matched full ICECREAM.
-    // The two results are summed into one volume as they come; each half's
-    // standardised copy is let go once it has been through the network.
     let want_sw = match std::env::var("TMV_WEDGE_SELF_WIENER").as_deref() {
         Ok("1") | Ok("true") | Ok("yes") => true,
         Ok("0") | Ok("false") | Ok("no") => false,
         _ => produce_wiener || cfg.self_wiener,
     };
+    if return_halves {
+        let mut preds: Vec<crate::bigbuf::Buf> = Vec::with_capacity(2);
+        for (h, vol) in [a, b].into_iter().enumerate() {
+            let mut r = apply_buf_tta(devs, net, &vol, [0; 3], dims, cfg.tta, tilts, &mut |done, total| {
+                if CANCEL.load(Ordering::SeqCst) {
+                    bail!("已取消");
+                }
+                progress(Progress { iteration: it, iterations: cfg.iterations, step: h * total + done, steps: 2 * total, loss: 0.0 });
+                Ok(())
+            })?;
+            drop(vol);
+            r.par_iter_mut().for_each(|x| *x = *x * std + mean);
+            r.trim();
+            preds.push(r);
+        }
+        let mut pred_odd = preds.pop().unwrap();
+        let mut pred_even = preds.pop().unwrap();
+        let sw_fsc = want_sw.then(|| measure_cross_half_fsc(&pred_even, &pred_odd, dims));
+        if restore {
+            // Apply linear `restore_low` independently per half so `0.5*(h0 + h1)` equals
+            // `restore_low(raw_avg, even, odd)` identically while keeping halves strictly independent.
+            pred_even = restore_low(pred_even, even, even, dims, tilts, LOW_HALF);
+            pred_odd = restore_low(pred_odd, odd, odd, dims, tilts, LOW_HALF);
+        }
+        let raw = crate::bigbuf::Buf::from_fn(len, |i| 0.5 * (pred_even[i] + pred_odd[i]));
+        let wiener = sw_fsc.as_ref().filter(|fsc| !fsc.is_empty()).map(|fsc| {
+            let w = apply_self_wiener_buf(&raw, dims, fsc);
+            if restore { restore_low(w, even, odd, dims, tilts, LOW_HALF) } else { w }
+        });
+        return Ok(HalvesDual { raw, wiener, halves: Some([pred_even, pred_odd]), fit });
+    }
     let mut out: Option<crate::bigbuf::Buf> = None;
     let mut sw_fsc: Option<Vec<f32>> = None;
     for (h, vol) in [a, b].into_iter().enumerate() {
@@ -4514,7 +5079,7 @@ pub fn train_halves_and_apply_dual(dev: &Device, all_cards: bool, even: &[f32], 
     let wiener_raw = sw_fsc.as_ref().filter(|fsc| !fsc.is_empty()).map(|fsc| apply_self_wiener_buf(&raw_avg, dims, fsc));
     let raw = if restore { restore_low(raw_avg, even, odd, dims, tilts, LOW_HALF) } else { raw_avg };
     let wiener = wiener_raw.map(|w| if restore { restore_low(w, even, odd, dims, tilts, LOW_HALF) } else { w });
-    Ok(HalvesDual { raw, wiener, fit })
+    Ok(HalvesDual { raw, wiener, halves: None, fit })
 }
 
 /// Half power (cycles/voxel) of the measured low frequencies taken from the
@@ -4687,160 +5252,142 @@ fn interp_radial(curve: &[f32], r: f32) -> f32 {
     curve[i0] * (1.0 - t) + curve[i1] * t
 }
 
-/// Zero-parameter display Self-Wiener transfer function `H(r) = FSC_out(r)^2 · nyq(r)`:
-/// keeps biological signal sharp while cleanly suppressing uncorrelated shot noise and
-/// Nyquist checkerboard corners (used for the `_wedge_wiener.mrc` display companion while
-/// `_wedge.mrc` keeps 100% unmodified full-bandwidth amplitudes for STA/quantitative use).
-fn self_wiener_transfer(fsc_curve: &[f32], r: f32) -> f32 {
-    if r == 0.0 {
-        return 1.0;
+/// Fits the zero-parameter, strictly positive, radially unimodal Gaussian Self-Wiener
+/// width `sigma` (voxels) directly to the monotone non-increasing envelope of measured
+/// half-map `FSC_out(r)` (`H(r) = exp(-2 π² σ² r²) ≈ FSC_mono(r)^1.25`).
+///
+/// Why unimodal Gaussian instead of raw non-monotone `FSC(r)² · nyq(r)`?
+/// A bumpy non-monotone radial transfer curve with a steep Nyquist cliff produces an
+/// oscillating real-space PSF (`- / + / -` sidelobes), which turns `-25σ` colloidal gold
+/// beads into concentric chrome-marble bullseye rings (Gibbs ringing). Fitting a strictly
+/// unimodal positive Gaussian PSF guarantees `min(src) <= dst <= max(src)` everywhere
+/// (mathematically zero Gibbs overshoot/ringing on fiducials at any contrast).
+fn fit_self_wiener_sigma(fsc_curve: &[f32]) -> f32 {
+    if fsc_curve.is_empty() {
+        return 0.0;
     }
-    let f = interp_radial(fsc_curve, r).clamp(0.0, 1.0);
-    let t = ((0.50 - r) / 0.05).clamp(0.0, 1.0);
-    let nyq = t * t * (3.0 - 2.0 * t);
-    (f * f) * nyq
+    let nb = fsc_curve.len();
+    let dr = SELF_WIENER_RMAX / nb as f32;
+    let mut mono = vec![0.0f32; nb];
+    let mut cur = 1.0f32;
+    for i in 0..nb {
+        cur = cur.min(fsc_curve[i].clamp(0.0, 1.0));
+        mono[i] = cur;
+    }
+    let mut fit_pts: Vec<(f32, f32)> = Vec::with_capacity(nb);
+    let mut min_m = 1.0f32;
+    for i in 0..nb {
+        let r = (i as f32 + 0.5) * dr;
+        if (0.03..=0.45).contains(&r) {
+            min_m = min_m.min(mono[i]);
+            fit_pts.push((r, mono[i].powf(1.25)));
+        }
+    }
+    if fit_pts.is_empty() || min_m >= 0.999 {
+        return 0.0;
+    }
+    let two_pi2 = 2.0 * std::f32::consts::PI * std::f32::consts::PI;
+    let mut best_sigma = 0.8f32;
+    let mut best_err = f32::INFINITY;
+    for step in 30..=500 {
+        let s = step as f32 * 0.005;
+        let coeff = -two_pi2 * s * s;
+        let err: f32 = fit_pts.iter().map(|&(r, tgt)| {
+            let d = (coeff * r * r).exp() - tgt;
+            d * d
+        }).sum();
+        if err < best_err {
+            best_err = err;
+            best_sigma = s;
+        }
+    }
+    best_sigma
 }
 
-fn mirror_idx(i: usize, dim: usize) -> usize {
+fn reflect_idx(i: isize, dim: usize) -> usize {
     if dim <= 1 {
         return 0;
     }
-    if i < dim {
-        return i;
-    }
-    let period = 2 * dim - 2;
-    let m = i % period;
-    if m < dim { m } else { period - m }
+    let period = (2 * dim - 2) as isize;
+    let m = i.rem_euclid(period) as usize;
+    if m < dim { m } else { (period as usize) - m }
 }
 
-fn axis_tiles_and_weights(dim: usize, tile: usize, min_ov: usize) -> (Vec<usize>, Vec<Vec<f32>>, Vec<f32>) {
-    if dim <= tile {
-        return (vec![0], vec![vec![1.0; dim]], vec![1.0; dim]);
-    }
-    let step = (tile - min_ov).max(1);
-    let n_tiles = ((dim - min_ov + step - 1) / step).max(2);
-    let starts: Vec<usize> = (0..n_tiles).map(|k| (k * (dim - tile) + (n_tiles - 1) / 2) / (n_tiles - 1)).collect();
-    let mut ws = Vec::with_capacity(n_tiles);
-    let mut norm = vec![0.0f32; dim];
-    for (k, &s) in starts.iter().enumerate() {
-        let mut w = vec![1.0f32; tile];
-        if k > 0 {
-            for t in 0..min_ov.min(tile) {
-                w[t] = 0.5 - 0.5 * (std::f32::consts::PI * (t as f32 + 0.5) / min_ov as f32).cos();
-            }
-        }
-        if k + 1 < n_tiles {
-            for t in 0..min_ov.min(tile) {
-                let idx = tile - 1 - t;
-                let v = 0.5 - 0.5 * (std::f32::consts::PI * (t as f32 + 0.5) / min_ov as f32).cos();
-                w[idx] = w[idx].min(v);
-            }
-        }
-        for t in 0..tile {
-            if s + t < dim {
-                norm[s + t] += w[t];
-            }
-        }
-        ws.push(w);
-    }
-    for v in &mut norm {
-        if *v <= 1e-12 {
-            *v = 1.0;
-        }
-    }
-    (starts, ws, norm)
-}
-
+/// Applies the zero-parameter, strictly non-negative, radially unimodal Gaussian
+/// Self-Wiener display filter using 3-axis separable convolution with mirror boundaries.
+/// Peak extra RAM is `< (rad + 2) * w * h * 4` bytes (safe for `1.7 GB bin1`),
+/// with zero tile seams and mathematically zero Gibbs ringing on high-contrast gold beads.
 fn apply_self_wiener_into(src: &[f32], dst: &mut [f32], dims: [usize; 3], fsc_curve: &[f32]) {
     let [w, h, d] = dims;
-    if fsc_curve.is_empty() || w.min(h).min(d) < 16 {
+    let sigma = fit_self_wiener_sigma(fsc_curve);
+    if sigma <= 1e-4 || w.min(h).min(d) < 4 {
         dst.copy_from_slice(src);
         return;
     }
-    let max_d = w.max(h).max(d);
-    let tile = if max_d >= 96 {
-        128
-    } else if max_d >= 48 {
-        64
-    } else {
-        32
-    };
-    let min_ov = tile / 4;
-    let (xs, wxs, nx) = axis_tiles_and_weights(w, tile, min_ov);
-    let (ys, wys, ny) = axis_tiles_and_weights(h, tile, min_ov);
-    let (zs, wzs, nz) = axis_tiles_and_weights(d, tile, min_ov);
-
-    let fft = Fft::new(tile);
-    let t3 = tile * tile * tile;
-    let freq = |i: usize| (if i <= tile / 2 { i as f32 } else { i as f32 - tile as f32 }) / tile as f32;
-    let mut h_filt = vec![0.0f32; t3];
-    for kz in 0..tile {
-        let fz = freq(kz);
-        for ky in 0..tile {
-            let fy = freq(ky);
-            for kx in 0..tile {
-                let fx = freq(kx);
-                let r = (fx * fx + fy * fy + fz * fz).sqrt();
-                h_filt[(kz * tile + ky) * tile + kx] = self_wiener_transfer(fsc_curve, r);
-            }
-        }
+    let rad = (3.5 * sigma).ceil().max(1.0) as usize;
+    let mut ker = vec![0.0f32; 2 * rad + 1];
+    let inv_2s2 = -0.5 / (sigma * sigma);
+    let mut ksum = 0.0f32;
+    for k in 0..=2 * rad {
+        let t = k as f32 - rad as f32;
+        let v = (inv_2s2 * t * t).exp();
+        ker[k] = v;
+        ksum += v;
     }
-
-    let mut re = vec![0.0f32; t3];
-    let mut im = vec![0.0f32; t3];
-    for (iz, &z0) in zs.iter().enumerate() {
-        let z_len = (d - z0).min(tile);
-        for (iy, &y0) in ys.iter().enumerate() {
-            let y_len = (h - y0).min(tile);
-            for (ix, &x0) in xs.iter().enumerate() {
-                let x_len = (w - x0).min(tile);
-                let mut sum = 0.0f64;
-                for tz in 0..tile {
-                    let zz = mirror_idx(z0 + tz, d);
-                    for ty in 0..tile {
-                        let yy = mirror_idx(y0 + ty, h);
-                        let row = (zz * h + yy) * w;
-                        let dst_row = (tz * tile + ty) * tile;
-                        for tx in 0..tile {
-                            let xx = mirror_idx(x0 + tx, w);
-                            let v = src[row + xx];
-                            let vf = if v.is_finite() { v } else { 0.0 };
-                            re[dst_row + tx] = vf;
-                            im[dst_row + tx] = 0.0;
-                            sum += vf as f64;
-                        }
-                    }
+    for v in &mut ker {
+        *v /= ksum;
+    }
+    let plane = w * h;
+    // Pass 1 & 2 (X then Y) per Z-slice in parallel, writing X+Y smoothed planes into `dst`.
+    dst.par_chunks_mut(plane).enumerate().for_each(|(z, out_plane)| {
+        let in_plane = &src[z * plane..(z + 1) * plane];
+        let mut tmp_x = vec![0.0f32; plane];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let mut acc = 0.0f32;
+                for (ki, &kw) in ker.iter().enumerate() {
+                    let xx = reflect_idx(x as isize + ki as isize - rad as isize, w);
+                    let v = in_plane[row + xx];
+                    acc += kw * if v.is_finite() { v } else { 0.0 };
                 }
-                let mu = (sum / t3 as f64) as f32;
-                re.par_iter_mut().for_each(|v| *v -= mu);
-                fft3(&fft, tile, &mut re, &mut im, false);
-                re.par_iter_mut().zip(im.par_iter_mut()).zip(&h_filt).for_each(|((r, i), &hf)| {
-                    *r *= hf;
-                    *i *= hf;
-                });
-                fft3(&fft, tile, &mut re, &mut im, true);
-                for tz in 0..z_len {
-                    let z = z0 + tz;
-                    let wz = wzs[iz][tz] / nz[z];
-                    for ty in 0..y_len {
-                        let y = y0 + ty;
-                        let wyz = wz * (wys[iy][ty] / ny[y]);
-                        let out_row = (z * h + y) * w + x0;
-                        let src_row = (tz * tile + ty) * tile;
-                        for tx in 0..x_len {
-                            let x = x0 + tx;
-                            let wt = wyz * (wxs[ix][tx] / nx[x]);
-                            dst[out_row + tx] += (re[src_row + tx] + mu) * wt;
-                        }
-                    }
-                }
+                tmp_x[row + x] = acc;
             }
         }
+        for y in 0..h {
+            let dst_row = y * w;
+            for x in 0..w {
+                let mut acc = 0.0f32;
+                for (ki, &kw) in ker.iter().enumerate() {
+                    let yy = reflect_idx(y as isize + ki as isize - rad as isize, h);
+                    acc += kw * tmp_x[yy * w + x];
+                }
+                out_plane[dst_row + x] = acc;
+            }
+        }
+    });
+    // Pass 3 (along Z) in-place over `dst` using a compact sliding ring buffer of `rad + 1`
+    // pre-smoothed XY slices (`O(rad * w * h)` RAM, safe for 1.7 GB full-res tomograms).
+    let mut saved: Vec<Vec<f32>> = (0..rad + 1).map(|_| vec![0.0f32; plane]).collect();
+    let mut out_slice = vec![0.0f32; plane];
+    for z in 0..d {
+        saved[z % (rad + 1)].copy_from_slice(&dst[z * plane..(z + 1) * plane]);
+        out_slice.fill(0.0);
+        for (ki, &kw) in ker.iter().enumerate() {
+            let zz = reflect_idx(z as isize + ki as isize - rad as isize, d);
+            let sl: &[f32] = if zz <= z && z - zz <= rad {
+                &saved[zz % (rad + 1)]
+            } else {
+                &dst[zz * plane..(zz + 1) * plane]
+            };
+            out_slice.par_iter_mut().zip(sl.par_iter()).for_each(|(o, &v)| *o += kw * v);
+        }
+        dst[z * plane..(z + 1) * plane].copy_from_slice(&out_slice);
     }
 }
 
-/// Applies the zero-parameter self-supervised cross-half Wiener filter (`H(r) = FSC_out(r)^2 * nyq(r)`)
-/// to a `bigbuf::Buf` volume using memory-safe overlapped 3D FFT tiles (`< 32 MB` working RAM).
+/// Applies the zero-parameter, Gibbs-ringing-free unimodal Gaussian Self-Wiener display filter
+/// fitted from `FSC_out(r)` to a `bigbuf::Buf` volume (`O(rad · w · h)` working RAM).
 pub fn apply_self_wiener_buf(vol: &crate::bigbuf::Buf, dims: [usize; 3], fsc_curve: &[f32]) -> crate::bigbuf::Buf {
     let mut out = crate::bigbuf::Buf::zeros(vol.len());
     apply_self_wiener_into(vol, &mut out, dims, fsc_curve);
@@ -6668,5 +7215,146 @@ mod bench {
         let deg = mk_spec(0.02, 0.01);
         assert_eq!(resolve_auto_skip(Some(&deg), false), SkipKind::Off);
         assert_eq!(resolve_auto_skip(None, false), SkipKind::Off);
+    }
+
+    #[test]
+    fn self_wiener_has_zero_gibbs_ringing_on_gold_bead_impulse() {
+        // Synthetic -25σ colloidal gold bead embedded in zero background, filtered with a
+        // realistic bumpy non-monotone half-map FSC curve (the exact pattern that triggers
+        // Gibbs bullseye halos in raw FFT transfer filters).
+        let dims = [32, 32, 32];
+        let mut vol = vec![0.0f32; 32 * 32 * 32];
+        for z in 14..18 {
+            for y in 14..18 {
+                for x in 14..18 {
+                    vol[(z * 32 + y) * 32 + x] = -25.0;
+                }
+            }
+        }
+        let mut bumpy_fsc = vec![0.45f32; SELF_WIENER_BINS];
+        bumpy_fsc[0] = 1.0;
+        for i in 1..10 { bumpy_fsc[i] = 0.95 - 0.03 * i as f32; }
+        for i in 10..20 { bumpy_fsc[i] = 0.65 + 0.01 * ((i - 10) as f32); }
+        for i in 20..30 { bumpy_fsc[i] = 0.44 + 0.012 * ((i - 20) as f32); }
+        for i in 30..SELF_WIENER_BINS { bumpy_fsc[i] = 0.52; }
+
+        let out = apply_self_wiener_vec(&vol, dims, &bumpy_fsc);
+        let max_v = out.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let min_v = out.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!(max_v <= 1e-6, "Self-Wiener must produce ZERO positive Gibbs ringing halo around -25σ gold bead, got max={max_v}");
+        assert!(min_v >= -25.0 - 1e-5 && min_v < -5.0, "gold core must stay cleanly dark without undershoot, got min={min_v}");
+    }
+
+    #[test]
+    fn pyramid_recursion_rule_handles_bin1_3lvl_bin2_2lvl_and_compact_bin4() {
+        // Full-res bin1 (927×959×480, cube=64, max_depth=3): recurses twice -> 3 levels (bin4 -> bin2 -> bin1).
+        assert!(pyramid_should_recurse([927, 959, 480], 64, 3));
+        assert!(pyramid_should_recurse([463, 479, 240], 64, 2));
+        assert!(!pyramid_should_recurse([231, 239, 120], 64, 1));
+        assert!(!pyramid_should_recurse([231, 239, 120], 64, 3)); // compact bin4 stays single-scale
+
+        // 10 Å/px bin2 (500×500×210, cube=64, max_depth=3): recurses once -> 2 levels (bin4 -> bin2).
+        assert!(pyramid_should_recurse([500, 500, 210], 64, 3));
+        assert!(!pyramid_should_recurse([250, 250, 105], 64, 2));
+
+        // Mac cube=48: triggers bin4 -> bin2 on 500×500×210 and picks pow2 FFT size 32 (never 48!).
+        assert!(pyramid_should_recurse([500, 500, 210], 48, 3));
+        assert_eq!(pyramid_analysis_fft_size(48, [250, 250, 105]), 32);
+        assert_eq!(pyramid_analysis_fft_size(64, [231, 239, 120]), 64);
+
+        // Adaptive f_cut abstains cleanly at 0.0 on uncorrelated coarse noise and caps at 0.125 on consensus.
+        let zeros = vec![0.0f64; 33];
+        let ones = vec![1.0f64; 33];
+        let (fc0, _) = select_adaptive_fcut(64, &zeros, &ones, &ones, 0.125);
+        assert_eq!(fc0, 0.0, "adaptive f_cut must abstain cleanly at 0.0 on zero consensus");
+        let (fc1, _) = select_adaptive_fcut(64, &ones, &ones, &ones, 0.125);
+        assert!((fc1 - 0.125).abs() < 1e-6, "adaptive f_cut should reach ceiling 0.125 on full consensus, got {fc1}");
+    }
+
+    #[test]
+    fn ssdu_v2_masks_preserve_nyquist_hermitian_symmetry_3d_and_2n_ctx() {
+        let n = 16usize;
+        let tilts: Vec<f32> = (-20..=20).map(|i| i as f32 * 3.0).collect();
+        let g = Geometry { beam: 2, tilt: 1, max_tilt: 60.0, min_tilt: Some(-60.0) };
+        let phys_keep = build_keep_mask(n, &g, &tilts, MaskKind::Tilts, 0.0);
+        let keep = build_keep_mask(n, &g, &tilts, MaskKind::Tilts, 0.10);
+        let rad_w = vec![1.0f32; n * n * n];
+        let (masks_3d, masks_2d) = build_ssdu_v2_masks(n, &g, &tilts, MaskKind::Tilts, &keep, &phys_keep, &rad_w, 0.10, 2.0, true);
+        assert!(!masks_3d.is_empty());
+        assert_eq!(masks_3d.len(), masks_2d.len());
+        for (sub_keep, _) in &masks_3d {
+            for z in 0..n {
+                let jz = (n - z) % n;
+                for y in 0..n {
+                    let jy = (n - y) % n;
+                    for x in 0..n {
+                        let jx = (n - x) % n;
+                        assert_eq!(sub_keep[(z * n + y) * n + x], sub_keep[(jz * n + jy) * n + jx]);
+                    }
+                }
+            }
+        }
+        let n2 = 2 * n;
+        for m2d in &masks_2d {
+            for z in 0..n2 {
+                let jz = (n2 - z) % n2;
+                for x in 0..n2 {
+                    let jx = (n2 - x) % n2;
+                    assert_eq!(m2d[z * n2 + x], m2d[jz * n2 + jx]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn train_halves_full_with_m2_and_ssdu_ctx_returns_exact_independent_halves() {
+        let dev = Device::flex();
+        let n = 24usize;
+        let len = n * n * n;
+        let mut rng = Rng(101);
+        let mut sig = vec![0.0f32; len];
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let i = (z * n + y) * n + x;
+                    sig[i] = 1.8 * (2.0 * std::f32::consts::PI * x as f32 / n as f32).sin()
+                        * (2.0 * std::f32::consts::PI * y as f32 / n as f32).cos()
+                        + (2.0 * std::f32::consts::PI * z as f32 / n as f32).sin();
+                }
+            }
+        }
+        let half = |rng: &mut Rng| -> Vec<f32> { sig.iter().map(|v| v + 0.5 * rng.gauss()).collect() };
+        let (a, b) = (half(&mut rng), half(&mut rng));
+        let tilts: Vec<f32> = (-18..=18).map(|i| i as f32 * 3.0).collect();
+        let cfg = TrainConfig {
+            cube: 16,
+            count: 4,
+            iterations: 1,
+            steps: 4,
+            batch: 2,
+            lr: 3e-4,
+            base: 4,
+            levels: 2,
+            seed: 9,
+            refill: true,
+            refill_projected: true,
+            ssdu_ctx: true,
+            signal: true,
+            norm: NormKind::Batch,
+            oct: true,
+            drop_zkept: 1,
+            skip: SkipKind::Auto,
+            ssdu_p: SSDU_P_LOW_SNR,
+            ssdu_auto: true,
+            color_noise: true,
+            cut_refill: true,
+            freq_weight: -1.0,
+            ..Default::default()
+        };
+        let dual = train_halves_and_apply_full(&dev, false, &a, &b, [n; 3], &tilts, &cfg, None, true, true, |_| {}).unwrap();
+        let halves = dual.halves.as_ref().expect("return_halves=true must return independent halves");
+        assert!(dual.wiener.is_some());
+        let max_mean_err = dual.raw.iter().enumerate().map(|(i, &r)| (r - 0.5 * (halves[0][i] + halves[1][i])).abs()).fold(0.0f32, f32::max);
+        assert!(max_mean_err < 1e-5, "raw must match exact mean of independent halves, err={max_mean_err}");
     }
 }

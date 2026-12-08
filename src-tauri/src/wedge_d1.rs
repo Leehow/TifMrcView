@@ -54,36 +54,11 @@ use burn::tensor::{Device, Distribution, Tensor, TensorData};
 use rayon::prelude::*;
 
 use crate::tomo::recon;
-use crate::wedge::{self, fill, turn_dev, Bank, Geometry, Net, NetArch, NormKind, Rng, SkipKind, Spectral, Vol};
+use crate::wedge::{
+    self, build_keep_mask, build_low_ball_3d, fill, pyramid_analysis_fft_size, select_adaptive_fcut, turn_dev, Bank, Geometry, Net, NetArch, NormKind, Rng, SkipKind, Spectral, Vol,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum MaskKind {
-    /// Measured tilt central sections (`wedge::tilt_mask`).
-    Tilts,
-    /// Full angular wedge envelope (`Geometry::mask`), no inter-tilt spoke holes.
-    Envelope,
-    /// Angular wedge clipped to the spherical Nyquist ball `|k| <= n/2` (`wedge::sphere_mask`).
-    Sphere,
-}
-
-impl MaskKind {
-    pub fn parse(s: &str) -> Result<MaskKind> {
-        Ok(match s.trim().to_ascii_lowercase().as_str() {
-            "tilts" | "tilt" => MaskKind::Tilts,
-            "envelope" | "env" => MaskKind::Envelope,
-            "sphere" | "spherical" => MaskKind::Sphere,
-            other => bail!("TMV_D1_MASK: tilts, envelope or sphere, not {other:?}"),
-        })
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            MaskKind::Tilts => "tilts",
-            MaskKind::Envelope => "envelope",
-            MaskKind::Sphere => "sphere",
-        }
-    }
-}
+pub use crate::wedge::{MaskKind, PyramidStage};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SpecimenMaskMode {
@@ -340,20 +315,6 @@ impl Default for Config {
             split_half_bn: false,
         }
     }
-}
-
-/// Per-level timing and handoff provenance for [`run_pyramid_levels`].
-#[derive(Clone, Debug)]
-pub struct PyramidStage {
-    pub depth: usize,
-    pub dims: [usize; 3],
-    pub cube: usize,
-    pub steps: usize,
-    pub train_s: f64,
-    pub step_s: f64,
-    pub f_cut_in: f32,
-    pub f_cut_out: f32,
-    pub resolved_skip: SkipKind,
 }
 
 pub struct Fit {
@@ -1683,81 +1644,12 @@ pub fn run_with_target(
     Ok(Output { fit, halves, mean, pyramid_stages: vec![] })
 }
 
-fn build_low_ball_3d(m: usize, known_low: f32) -> Vec<f32> {
-    let sf = |i: usize| (if i <= m / 2 { i as f32 } else { i as f32 - m as f32 }) / m as f32;
-    let r2_lim = known_low * known_low;
-    let mut ball = vec![0.0f32; m * m * m];
-    for z in 0..m {
-        let fz = sf(z);
-        for y in 0..m {
-            let fy = sf(y);
-            let row = (z * m + y) * m;
-            for x in 0..m {
-                let fx = sf(x);
-                if fx * fx + fy * fy + fz * fz < r2_lim {
-                    ball[row + x] = 1.0;
-                }
-            }
-        }
-    }
-    ball
-}
-
-fn pyramid_analysis_fft_size(coarse_cube: usize, small: [usize; 3]) -> usize {
-    let min_dim = small[0].min(small[1]).min(small[2]);
-    let target = coarse_cube.min(min_dim).min(64);
-    let mut p = 1usize;
-    while p * 2 <= target {
-        p *= 2;
-    }
-    p.max(16)
-}
-
-fn select_adaptive_fcut(nc: usize, cross: &[f64], pa: &[f64], pb: &[f64], f_ceil: f32) -> (f32, Vec<(f32, f32)>) {
-    let max_r = cross.len().min(nc / 2 + 1);
-    let mut f_cut = 0.0f32;
-    let mut curve = Vec::new();
-    for r in 2..max_r {
-        let f_fine = (r as f32 / nc as f32) * 0.5;
-        if f_fine > f_ceil + 1e-6 {
-            break;
-        }
-        let den = (pa[r] * pb[r]).sqrt();
-        let fsc = if den > 1e-12 { (cross[r] / den) as f32 } else { 0.0 };
-        curve.push((f_fine, fsc));
-        if fsc >= 0.45 && f_fine >= 0.06 {
-            f_cut = f_fine;
-        } else if f_fine >= 0.08 && fsc < 0.40 {
-            break;
-        }
-    }
-    (f_cut.min(f_ceil), curve)
-}
-
 /// Trains on the even/odd half tomograms (X fastest, then Y, then Z; beam
 /// along Z, tilt axis along Y; `tilts` = the tilt angles used, degrees) and
 /// applies the network to both. No low-frequency restore, no deconvolution:
 /// the network's own result.
 pub fn run(dev: &Device, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], cfg: &Config, progress: impl FnMut(usize, usize, f32)) -> Result<Output> {
     run_with_target(dev, even, odd, dims, even, odd, dims, tilts, cfg, progress)
-}
-
-fn build_keep_mask(n: usize, g: &Geometry, tilts: &[f32], kind: MaskKind, known_low: f32) -> Vec<f32> {
-    let mut keep = match kind {
-        MaskKind::Tilts => wedge::tilt_mask(n, g, tilts),
-        MaskKind::Envelope => g.mask(n),
-        MaskKind::Sphere => wedge::sphere_mask(n, g),
-    };
-    if known_low > 0.0 {
-        let f = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
-        for (i, k) in keep.iter_mut().enumerate() {
-            let r = (f(i % n).powi(2) + f((i / n) % n).powi(2) + f(i / (n * n)).powi(2)).sqrt();
-            if r < known_low {
-                *k = 1.0;
-            }
-        }
-    }
-    keep
 }
 
 /// Applies `net` on exact `cube³` tiles after cutting each tile's Fourier

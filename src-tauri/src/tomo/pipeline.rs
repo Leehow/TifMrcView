@@ -547,9 +547,11 @@ pub struct WedgeStep {
     /// (judged after the first half minute); the error is `TooSlow`.
     #[serde(default)]
     pub budget_s: Option<f64>,
-    /// Optional display-oriented full-map Self-Wiener post-filter (`2F/(1+F)`).
-    /// Off by default so downstream analysis (STA / template matching) keeps
-    /// unmodified high-frequency signal amplitudes.
+    /// When true, return and open the zero-retrain Self-Wiener (`2F/(1+F)`)
+    /// display companion (`_wedge_wiener.mrc`) first; in halves mode, BOTH the
+    /// full-bandwidth high-frequency volume (`_wedge.mrc`, for STA/quantitative
+    /// analysis) and the Self-Wiener display companion (`_wedge_wiener.mrc`) are
+    /// always written from the same single training pass.
     #[serde(default)]
     pub self_wiener: bool,
 }
@@ -585,22 +587,27 @@ impl std::error::Error for NoGpu {}
 /// Even/odd halves: trained across the halves with each input's wedge
 /// refilled (`TrainConfig::refill`), using our proven multi-dataset Grand-Slam
 /// v2 configuration: fused NDHWC `BatchNorm` + AdamW (`wd=0.01`), 3-conv U-Net
-/// (`base=16, levels=3`, 2.4M params), 40 zero-interpolation octahedral
-/// symmetries `O_h` (`free_turns=0.0`), EMA teacher (`0.995`) with inference-
+/// (`base=16, levels=3`, 2.4M params), 32 Z-rotating zero-interpolation octahedral
+/// symmetries `O_h` (`drop_zkept=1`, `free_turns=0.0`), EMA teacher (`0.995`) with inference-
 /// distribution BN recalibration, empirical colored refill noise from `even - odd`,
 /// `cut_refill`, pure Wiener half-map `FSC(r)` corner-noise damping
 /// (`freq_weight=-1.0`), three-regime physics `SkipKind::Auto`
-/// (`FSC(0.20) >= 0.55 → On`, `0.25..0.55 → 7³ Wiener FIR`, `< 0.25 → Off`),
-/// native-orientation `SSDU-tilt v2` (`ssdu_p=0.25`, 20 Edge+Sector masks with
-/// Millard-Chiew global unbiased weights), 70/20/10 stratified cube bank with
-/// `p90` outlier filtering on compact volumes (`stratified=true`, keeping
-/// `RadialSpectrum` strictly on strong specimen cubes), large-volume coarse 3D
-/// specimen mask + continuous best-of-6 cropping (`V > 40 * cube³`), automatic
-/// two-scale smooth-Gaussian Pyramid (`bin2 → bin1`) for giant full-res volumes
-/// (`min_dim >= 256 && voxels >= 128M`), and exact 4-fold Friedel-invariant TTA.
+/// (`FSC(0.20) >= 0.55 → On`, `FSC(0.05) >= 0.10 → 7³ Wiener FIR`, `< 0.10 → Off`),
+/// Parseval-exact projected refill noise (`refill_projected=true`), thickness/SNR-adaptive
+/// native-orientation `SSDU-tilt v2` with M5 Nyquist symmetrization and leak-free `2n`-context
+/// cutting (`ssdu_auto=true`, `ssdu_ctx=true`: `FSC(0.20) >= 0.70 → 0.05` on thin/high-SNR
+/// gold specimens, `< 0.70 → 0.25` on thick/low-SNR cellular lamellae; 20 Edge+Sector masks with
+/// Millard-Chiew global unbiased weights), 70/20/10 stratified cube bank with `p90` outlier
+/// filtering on compact volumes (`stratified=true`, keeping `RadialSpectrum` strictly on strong
+/// specimen cubes), large-volume coarse 3D specimen mask + gold-inclusive continuous stratified
+/// cropping (`V > 40 * cube³`, `allow_gold_cont=true`), automatic recursive smooth-Gaussian
+/// Auto-Pyramid up to 3 levels (`bin4 → bin2 → bin1` on full-res volumes, `bin4 → bin2` on
+/// `10 Å/px` volumes; `max_xy >= 6 * cube`, `voxels >= 24M`, `dims/2 >= cube`), and exact
+/// 4-fold Friedel-invariant TTA.
 pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
     let base = crate::wedge::TrainConfig {
         refill: true,
+        refill_projected: true,
         signal: true,
         iterations: 3,
         batch: 4,
@@ -613,6 +620,7 @@ pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
         slope: 0.01,
         weight_decay: 0.01,
         oct: true,
+        drop_zkept: 1,
         tta: 4,
         ema: 0.995,
         color_noise: true,
@@ -621,9 +629,13 @@ pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
         skip: crate::wedge::SkipKind::Auto,
         specimen_mask: true,
         auto_cont_crop: true,
-        ssdu_p: 0.25,
+        allow_gold_cont: true,
+        ssdu_p: crate::wedge::SSDU_P_LOW_SNR,
+        ssdu_auto: true,
+        ssdu_ctx: true,
         stratified: true,
         pyramid: true,
+        pyramid_max_depth: 3,
         self_wiener: false,
         ..Default::default()
     };
@@ -853,15 +865,13 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
                 bail!("两半体积与原始重构的尺寸或像素标定不一致，不能训练缺失楔补偿");
             }
             let tilts: Vec<f32> = used.iter().map(|&t| t as f32).collect();
-            let mut cfg = req.cfg.clone().unwrap_or_else(|| halves_config(card_mb()));
-            if req.self_wiener {
-                cfg.self_wiener = true;
-            }
+            let cfg = req.cfg.clone().unwrap_or_else(|| halves_config(card_mb()));
+            let prefer_wiener = req.self_wiener || cfg.self_wiener;
             let method = if cfg.refill { "halves-refill" } else if cfg.equivariant > 0.0 { "icecream" } else { "halves" };
             // The check on views kept back: part of the step, however long
             // the two extra reconstructions take on this computer.
             let total = cfg.iterations * cfg.steps;
-            let out = match check_data(d, &src, shape, progress)? {
+            let dual = match check_data(d, &src, shape, progress)? {
                 Ok(c) => {
                     let mut score = |r: [&[f32]; 2], at: usize| -> Result<bool> {
                         progress("缺失楔补偿：留出倾转验证", 0, 1);
@@ -871,48 +881,81 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
                         Ok(restore)
                     };
                     let check = crate::wedge::Check { even: &c.halves[0], odd: &c.halves[1], tilts: &c.tilts, score: &mut score };
-                    let (out, fit) = crate::wedge::train_halves_and_apply_on(dev, true, &a, &b, shape, &tilts, &cfg, Some(check), tick)?;
-                    map = fit.map;
-                    out
+                    let dual = crate::wedge::train_halves_and_apply_dual(dev, true, &a, &b, shape, &tilts, &cfg, Some(check), true, tick)?;
+                    map = dual.fit.map.clone();
+                    dual
                 }
                 Err(reason) => {
                     trust = Some(super::dataset::WedgeTrust { line: format!("缺失楔补偿：未做留出倾转验证（{reason}）"), reason: Some(reason), restored_low: true, ..Default::default() });
-                    let (out, fit) = crate::wedge::train_halves_and_apply_on(dev, true, &a, &b, shape, &tilts, &cfg, None, tick)?;
-                    map = fit.map;
-                    out
+                    let dual = crate::wedge::train_halves_and_apply_dual(dev, true, &a, &b, shape, &tilts, &cfg, None, true, tick)?;
+                    map = dual.fit.map.clone();
+                    dual
                 }
             };
-            (out, shape, px, method)
+            (dual.raw, dual.wiener, shape, px, method, prefer_wiener)
         }
         _ => {
             let (v, shape, px) = load(&src.path)?;
             let cfg = req.cfg.clone().unwrap_or_else(single_config);
-            (crate::wedge::train_and_apply(dev, &v, shape, range, &cfg, tick)?.into(), shape, px, "isonet")
+            (crate::wedge::train_and_apply(dev, &v, shape, range, &cfg, tick)?.into(), None, shape, px, "isonet", false)
         }
     }) })();
     if let Some(projected_s) = *projected.lock().unwrap() {
         crate::wedge::CANCEL.store(false, Ordering::SeqCst);
         return Err(TooSlow { projected_s }.into());
     }
-    let (out, shape, px, method) = trained?;
+    let (raw_out, wiener_opt, shape, px, method, prefer_wiener) = trained?;
     if CANCEL.load(Ordering::SeqCst) {
         bail!("已取消");
     }
-    crate::live::show_section("缺失楔补偿：中间层", &out, shape, shape[2] / 2, &[]);
-    let path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_wedge", stem_suffix(&src.path, &d.stack)));
-    output::write_mrc(&path, &out, shape, px, false)?;
+    let suffix = stem_suffix(&src.path, &d.stack);
+    let raw_path = output_path(d, crate::project_dirs::CLEAN, &format!("{suffix}_wedge"));
+    output::write_mrc(&raw_path, &raw_out, shape, px, false)?;
+    let mut wiener_path: Option<String> = None;
+    if let Some(wiener_out) = &wiener_opt {
+        let wp = output_path(d, crate::project_dirs::CLEAN, &format!("{suffix}_wedge_wiener"));
+        output::write_mrc(&wp, wiener_out, shape, px, false)?;
+        wiener_path = Some(wp);
+    }
+    if prefer_wiener {
+        if let Some(wiener_out) = &wiener_opt {
+            crate::live::show_section("缺失楔补偿：Self-Wiener 展示版（中间层）", wiener_out, shape, shape[2] / 2, &[]);
+        } else {
+            crate::live::show_section("缺失楔补偿：中间层", &raw_out, shape, shape[2] / 2, &[]);
+        }
+    } else {
+        crate::live::show_section("缺失楔补偿：中间层", &raw_out, shape, shape[2] / 2, &[]);
+    }
     if let (Some(m), Some(t)) = (map, trust.as_mut()) {
-        let map_path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_wedge_trust", stem_suffix(&src.path, &d.stack)));
+        let map_path = output_path(d, crate::project_dirs::CLEAN, &format!("{suffix}_wedge_trust"));
         // Boxes with nothing to compare hold 0: no evidence either way.
         let values: Vec<f32> = m.corr.iter().map(|c| if c.is_finite() { *c } else { 0.0 }).collect();
         output::write_mrc(&map_path, &values, m.boxes, px * m.side as f64, false)?;
         record_map(t, &m, map_path);
     }
     let note = trust.as_ref().map(|t| t.line.clone());
-    d.add_tomogram(Tomogram { path: path.clone(), kind: "wedge".into(), method: method.into(), halves: None, trust, ..src });
+    // Register the Self-Wiener display companion first, then the primary full-bandwidth
+    // high-frequency volume so both appear in the dataset while `tomograms.last()` stays
+    // the full-bandwidth quantitative output.
+    if let Some(wp) = &wiener_path {
+        d.add_tomogram(Tomogram {
+            path: wp.clone(),
+            kind: "wedge".into(),
+            method: format!("{method}-wiener"),
+            halves: None,
+            trust: trust.clone(),
+            ..src.clone()
+        });
+    }
+    d.add_tomogram(Tomogram { path: raw_path.clone(), kind: "wedge".into(), method: method.into(), halves: None, trust, ..src });
     d.save()?;
     crate::compute::executed("缺失楔学习与补全", dev);
-    Ok(Made { paths: vec![path], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note })
+    let paths = match wiener_path {
+        Some(wp) if prefer_wiener => vec![wp, raw_path],
+        Some(wp) => vec![raw_path, wp],
+        None => vec![raw_path],
+    };
+    Ok(Made { paths, backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note })
 }
 
 /// Segments the membranes of `source` (else the latest tomogram that is not
@@ -1197,5 +1240,48 @@ mod wedge_acceptance {
         assert!(!crate::wedge::CANCEL.load(Ordering::SeqCst));
         let req = WedgeStep { source:None, cfg:Some(settings()), single:false, budget_s:None, self_wiener:false };
         assert!(wedge(&burn::tensor::Device::flex(), &mut d, &req, &|_,_,_| {}).is_ok());
+    }
+
+    #[test]
+    fn halves_config_enables_drop_zkept_ssdu_auto_and_gold_cont_crop() {
+        for card in [None, Some(6_000), Some(24_000)] {
+            let cfg = halves_config(card);
+            assert!(cfg.oct);
+            assert_eq!(cfg.drop_zkept, 1);
+            assert!(cfg.ssdu_auto);
+            assert!(cfg.ssdu_ctx);
+            assert!(cfg.refill_projected);
+            assert_eq!(cfg.ssdu_p, crate::wedge::SSDU_P_LOW_SNR);
+            assert!(cfg.auto_cont_crop);
+            assert!(cfg.allow_gold_cont);
+            assert!(cfg.stratified);
+            assert!(cfg.pyramid);
+            assert_eq!(cfg.pyramid_max_depth, 3);
+            assert_eq!(cfg.skip, crate::wedge::SkipKind::Auto);
+        }
+    }
+
+    #[test]
+    fn wedge_halves_writes_both_highfreq_and_self_wiener_display() {
+        let dev = burn::tensor::Device::flex();
+        for prefer_wiener in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut d = fixture(dir.path(), true);
+            let cfg = crate::wedge::TrainConfig { refill: true, equivariant: 0.0, ..settings() };
+            let req = WedgeStep { source: None, cfg: Some(cfg), single: false, budget_s: None, self_wiener: prefer_wiener };
+            let made = wedge(&dev, &mut d, &req, &|_, _, _| {}).unwrap();
+            assert_eq!(made.paths.len(), 2, "halves mode must produce both high-freq and Self-Wiener display files");
+            assert!(made.paths.iter().all(|p| std::path::Path::new(p).exists()));
+            if prefer_wiener {
+                assert!(made.paths[0].ends_with("_wedge_wiener.mrc"), "got {}", made.paths[0]);
+                assert!(made.paths[1].ends_with("_wedge.mrc"), "got {}", made.paths[1]);
+            } else {
+                assert!(made.paths[0].ends_with("_wedge.mrc"), "got {}", made.paths[0]);
+                assert!(made.paths[1].ends_with("_wedge_wiener.mrc"), "got {}", made.paths[1]);
+            }
+            assert!(d.tomograms.iter().any(|t| t.method == "halves-refill"));
+            assert!(d.tomograms.iter().any(|t| t.method == "halves-refill-wiener"));
+            assert_eq!(d.tomograms.last().unwrap().method, "halves-refill");
+        }
     }
 }

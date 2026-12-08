@@ -15,8 +15,8 @@
     <div class="al-row"><button id="pp-n2n" class="small primary">Noise2Noise 去噪并打开</button></div>
     <p class="dim">缺失楔补偿：补回倾转角之外缺失的信息，减轻沿电子束方向的拉长。参数自动选择。</p>
     <div class="al-opts">
-      <label class="al-check al-wide" title="用奇偶两半输出的实测交错相关做全图维纳滤波（2F/(1+F)）：去除高频雪花更干净，适合可视化展示与出图；若需继续做子断层平均（STA）或模板匹配等后续分析，请保持默认不勾选以完整保留原始高频幅度。">
-        <input id="pp-wedge-wiener" type="checkbox">展示去噪滤波（Self-Wiener，仅建议用于视觉展示；后续分析请默认不勾）
+      <label class="al-check al-wide" title="有奇偶两半时，一次训练会自动同时输出两份断层：① 高频保留版（_wedge.mrc，保留完整高频幅度，供 STA / 模板匹配 / 挑颗粒）；② Self-Wiener 展示版（_wedge_wiener.mrc，零重训一键降噪，适合视觉展示与出图）。勾选此项仅控制完成后优先在视口打开展示版。">
+        <input id="pp-wedge-wiener" type="checkbox">完成后优先打开 Self-Wiener 展示版（两种版本均会自动同时生成）
       </label>
     </div>
     <p id="pp-wedge-note" class="dim"></p>
