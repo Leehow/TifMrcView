@@ -119,7 +119,9 @@ pub fn fft_cube_enabled() -> bool {
     }
 }
 
-/// 0: not read yet, 1: AMP on f16-MMA GPUs (default), 2: disabled, 3: forced on any f16 Cube device, 4: BF16 on bf16-MMA GPUs (no LossScaler/sync).
+/// 0: not read yet, 1: Auto AMP (BF16 on `sm_80+` bf16-MMA GPUs, else F16 on f16-MMA GPUs; default),
+/// 2: disabled (`TMV_CONV_AMP=0`), 3: forced F16 on any f16 Cube device (`force`),
+/// 4: explicit BF16 (`bf16`), 5: explicit F16 (`f16` / `fp16`).
 static AMP: AtomicU8 = AtomicU8::new(0);
 
 fn amp_state() -> u8 {
@@ -129,6 +131,7 @@ fn amp_state() -> u8 {
                 Some("0") => 2,
                 Some(v) if v.eq_ignore_ascii_case("force") => 3,
                 Some(v) if v.eq_ignore_ascii_case("bf16") => 4,
+                Some(v) if v.eq_ignore_ascii_case("f16") || v.eq_ignore_ascii_case("fp16") => 5,
                 _ => 1,
             };
             AMP.store(s, Ordering::Relaxed);
@@ -192,10 +195,9 @@ pub fn amp_dtype_on(dev: &Device) -> Option<DType> {
         return None;
     }
     match amp_state() {
-        1 if has_f16_mma(dev) => Some(DType::F16),
+        1 | 4 if has_bf16_mma(dev) => Some(DType::BF16),
+        1 | 4 | 5 if has_f16_mma(dev) => Some(DType::F16),
         3 if supports_f16_storage(dev) => Some(DType::F16),
-        4 if has_bf16_mma(dev) => Some(DType::BF16),
-        4 if has_f16_mma(dev) => Some(DType::F16),
         _ => None,
     }
 }

@@ -429,15 +429,18 @@ fn main() -> Result<()> {
         );
     }
 
-    // 4. Dedicated f16 AMP check (when the device supports hardware f16 matrix instructions):
-    //    verifies AMP forward + backward + LossScaler + FusedAdam within f16 tolerance (<= 1.5e-2).
-    if conv_grad::has_f16_mma(&dev) {
-        const AMP_TOL: f64 = 1.5e-2;
+    // 4. Dedicated AMP check (BF16 on bf16-MMA GPUs, else F16 on f16-MMA GPUs):
+    //    verifies AMP forward + backward + LossScaler + FusedAdam within AMP tolerance.
+    if conv_grad::has_f16_mma(&dev) || conv_grad::has_bf16_mma(&dev) {
         let mut amp_bad = 0;
         conv_grad::set_amp(true);
+        let amp_dt = conv_grad::amp_dtype_on(&dev);
+        let amp_tol: f64 = if amp_dt == Some(burn::tensor::DType::BF16) { 2.5e-2 } else { 1.5e-2 };
+        #[allow(non_snake_case)]
+        let AMP_TOL = amp_tol;
         conv_grad::set_stock(false);
         conv_grad::forget();
-        println!("\n--- f16 AMP verification (tol {AMP_TOL:.1e}) ---");
+        println!("\n--- {:?} AMP verification (tol {AMP_TOL:.1e}) ---", amp_dt);
 
         let dims = [2, 16, 12, 12, 12];
         let x_c = Tensor::<5>::random(dims, normal, &dev);
