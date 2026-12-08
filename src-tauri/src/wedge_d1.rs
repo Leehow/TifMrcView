@@ -251,6 +251,11 @@ pub struct Config {
     /// and odd `[m..2m]` independently (zero cross-half Noise2Noise leakage) while
     /// sharing `(gamma, beta)` and pooling moments into one running-stat update.
     pub split_half_bn: bool,
+    /// Paper 1 EXP-P1-3: skip 40-batch EMA BatchNorm recalibration at end of training.
+    pub no_recal: bool,
+    /// Paper 1 EXP-P1-3: evaluate the identical trained EMA checkpoint BOTH before
+    /// and after 40-batch BN recalibration (paired ON vs OFF on identical weights).
+    pub recal_pair: bool,
 }
 
 impl Default for Config {
@@ -313,12 +318,18 @@ impl Default for Config {
             project_target: false,
             refill_projected: false,
             split_half_bn: false,
+            no_recal: false,
+            recal_pair: false,
         }
     }
 }
 
 pub struct Fit {
     pub net: Net,
+    /// Exact trainable parameter count (`net.num_params()`).
+    pub num_params: usize,
+    /// Optional identical EMA checkpoint captured BEFORE 40-batch BN recalibration (`recal_pair=true`).
+    pub pre_recal_net: Option<Net>,
     /// Running training loss at the end (each mode in its own units).
     pub loss: f32,
     /// (step, running loss) every 50 steps.
@@ -777,7 +788,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
             let build_rot_weight = |target: Vec<f32>, rw: &[f32]| -> Vec<f32> {
                 let sum_both: f32 = target
                     .iter()
-                    .zip(&keep)
+                    .zip(&phys_keep)
                     .zip(rw)
                     .filter(|((&t, &k), _)| t > 0.0 && k > 0.0)
                     .map(|((&t, _), &w)| t * w)
@@ -785,7 +796,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
                     .max(1e-12);
                 let sum_new: f32 = target
                     .iter()
-                    .zip(&keep)
+                    .zip(&phys_keep)
                     .zip(rw)
                     .zip(&dc_w)
                     .filter(|(((&t, &k), _), _)| t > 0.0 && k == 0.0)
@@ -794,7 +805,7 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
                     .max(1e-12);
                 target
                     .iter()
-                    .zip(&keep)
+                    .zip(&phys_keep)
                     .zip(rw)
                     .zip(&dc_w)
                     .map(|(((&t, &k), &w), &dc)| if k > 0.0 { t * w / sum_both } else { t * w * dc * cfg.omega / sum_new })
@@ -1475,10 +1486,14 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
             }
         }
     }
+    let mut pre_recal_net: Option<Net> = None;
     let final_net = match ema_net {
         Some(mut ema) => {
             // Refresh EMA BatchNorm running statistics over up to 40 training-distribution batches.
-            if cfg.norm == NormKind::Batch && cfg.steps > 0 {
+            if cfg.norm == NormKind::Batch && cfg.steps > 0 && !cfg.no_recal {
+                if cfg.recal_pair {
+                    pre_recal_net = Some(ema.clone());
+                }
                 let ema_ad = ema.to_device(&ad);
                 for _ in 0..cfg.steps.min(40) {
                     let x = if let Some(cropper) = &cont_cropper {
@@ -1519,9 +1534,12 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
     if let Some(alpha) = final_net.skip_alpha() {
         eprintln!("skip_auto: learned alpha = {alpha:.4}");
     }
+    let num_params = final_net.num_params();
     let seconds = started.elapsed().as_secs_f64();
     Ok(Fit {
         net: final_net,
+        num_params,
+        pre_recal_net,
         loss: loss_avg,
         history,
         seconds,
@@ -1540,6 +1558,8 @@ pub struct Output {
     pub fit: Fit,
     /// The network's result for the even and for the odd half.
     pub halves: [Vec<f32>; 2],
+    /// Optional identical-weight halves evaluated BEFORE 40-batch BN recalibration (`recal_pair=true`).
+    pub pre_recal_halves: Option<[Vec<f32>; 2]>,
     /// Their mean: the filled volume.
     pub mean: Vec<f32>,
     /// Per-level pyramid timing & handoff records (empty for single-scale runs).
@@ -1601,28 +1621,28 @@ pub fn run_with_target(
             flips.extend([[true, false, false], [true, true, false], [false, false, true], [false, true, true]]);
         }
     }
-    let apply_one = |v: &Vol| -> Result<Vec<f32>> {
+    let apply_one = |net_ref: &Net, v: &Vol| -> Result<Vec<f32>> {
         if let Some(dc) = &fit.dc_mask {
-            Ok(apply_cubic_unroll(dev, &fit.net, v, cfg.cube, keep_apply.as_deref(), dc, cfg.unroll, target_dims))
+            Ok(apply_cubic_unroll(dev, net_ref, v, cfg.cube, keep_apply.as_deref(), dc, cfg.unroll, target_dims))
         } else if let Some(keep) = &keep_apply {
-            Ok(apply_cubic_masked(dev, &fit.net, v, cfg.cube, keep, target_dims))
+            Ok(apply_cubic_masked(dev, net_ref, v, cfg.cube, keep, target_dims))
         } else {
-            wedge::apply(dev, &fit.net, v, [0; 3], target_dims, &mut |_, _| Ok(()))
+            wedge::apply(dev, net_ref, v, [0; 3], target_dims, &mut |_, _| Ok(()))
         }
     };
-    let apply = |v: &Vol| -> Result<Vec<f32>> {
+    let apply = |net_ref: &Net, v: &Vol| -> Result<Vec<f32>> {
         if fit.dc_mask.is_none() && keep_apply.is_none() {
-            let mut buf = wedge::apply_buf_tta(&[dev.clone()], &fit.net, v, [0; 3], target_dims, cfg.tta, tilts, &mut |_, _| Ok(()))?;
+            let mut buf = wedge::apply_buf_tta(&[dev.clone()], net_ref, v, [0; 3], target_dims, cfg.tta, tilts, &mut |_, _| Ok(()))?;
             buf.par_iter_mut().for_each(|x| *x = *x * tstd + tmean);
             return Ok(buf.into_vec());
         }
         let mut acc = vec![0.0f32; tlen];
         for &fl in &flips {
             let raw = if fl == [false; 3] {
-                apply_one(v)?
+                apply_one(net_ref, v)?
             } else {
                 let fv = v.flip_axes(fl);
-                let out = apply_one(&fv)?;
+                let out = apply_one(net_ref, &fv)?;
                 wedge::flip_vec(&out, target_dims, fl)
             };
             acc.par_iter_mut().zip(&raw).for_each(|(a, &r)| *a += r);
@@ -1630,7 +1650,11 @@ pub fn run_with_target(
         let inv = 1.0 / flips.len() as f32;
         Ok(acc.into_par_iter().map(|x| (x * inv) * tstd + tmean).collect())
     };
-    let mut halves = [apply(&ta)?, apply(&tb)?];
+    let mut halves = [apply(&fit.net, &ta)?, apply(&fit.net, &tb)?];
+    let pre_recal_halves = match &fit.pre_recal_net {
+        Some(pre) => Some([apply(pre, &ta)?, apply(pre, &tb)?]),
+        None => None,
+    };
     if cfg.self_wiener {
         let fsc = wedge::measure_cross_half_fsc(&halves[0], &halves[1], target_dims);
         if !fsc.is_empty() {
@@ -1641,7 +1665,7 @@ pub fn run_with_target(
         }
     }
     let mean = halves[0].par_iter().zip(&halves[1]).map(|(x, y)| 0.5 * (x + y)).collect();
-    Ok(Output { fit, halves, mean, pyramid_stages: vec![] })
+    Ok(Output { fit, halves, pre_recal_halves, mean, pyramid_stages: vec![] })
 }
 
 /// Trains on the even/odd half tomograms (X fastest, then Y, then Z; beam
@@ -1970,7 +1994,8 @@ pub fn run_pyramid_levels(
                 }
             }
         }
-        let (f_cut, curve) = select_adaptive_fcut(nc, &cross, &pa, &pb, 0.125);
+        let f_ceil: f32 = std::env::var("TMV_D1_FCUT_CEIL").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.075);
+        let (f_cut, curve) = select_adaptive_fcut(nc, &cross, &pa, &pb, f_ceil);
         let curve_s: Vec<String> = curve.iter().map(|(f, c)| format!("{f:.3}:{c:.2}")).collect();
         eprintln!(
             "pyramid_v2[depth={depth} dims={dims:?}]: nc={nc} coarse_steps={c_steps} coarse_wall={coarse_wall_s:.1}s adaptive f_cut={f_cut:.3} shells=[{}]",
@@ -2364,14 +2389,27 @@ fn gap(n: usize) -> f32 {
     2.0 * n as f32 / 64.0
 }
 
-/// The objects of `phantom_shapes`, none within `gap` of another.
+/// The objects of `phantom_shapes`, none within `gap` of another (default 0° horizontal sheets).
+#[allow(dead_code)]
 fn shapes(n: usize, seed: u64) -> Vec<Object> {
+    shapes_with_angle(n, seed, 0.0)
+}
+
+/// The objects of `phantom_shapes`, none within `gap` of another.
+/// `sheet_deg` tilts the flat sheets around the Y tilt axis (0° = horizontal XY plane).
+fn shapes_with_angle(n: usize, seed: u64, sheet_deg: f32) -> Vec<Object> {
     let mut rng = Rng(seed | 1);
     let mut unit = move || rng.below(1 << 20) as f32 / (1 << 20) as f32;
     let s = n as f32 / 64.0;
     // Nothing thinner than a voxel can be drawn.
     let thin = |v: f32| (v * s).max(1.0);
     let upright = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0f32]];
+    let sheet_axes = if sheet_deg.abs() < 1e-4 {
+        upright
+    } else {
+        let (ss, cc) = sheet_deg.to_radians().sin_cos();
+        [[cc, 0.0, -ss], [0.0, 1.0, 0.0], [ss, 0.0, cc]]
+    };
     // Every rod's long axis: in the XZ plane, 30° off the beam, which is
     // the way reconstruction smears a ball; a network that has learnt to
     // undo smears is tempted to shorten these.
@@ -2386,11 +2424,11 @@ fn shapes(n: usize, seed: u64) -> Vec<Object> {
         let r = thin(2.5 + 1.5 * unit());
         wanted.push((0, 1.3 * r, vec![Part { kind: Kind::Solid, at: [0.0; 3], axes: upright, size: [r; 3], amp: 0.6 + 0.4 * unit() }]));
     }
-    // Sheets lie in the XY plane, their normal along the beam: nearly all
-    // of what tells their thickness is inside the wedge.
+    // Sheets lie in the XY plane (tilted by `sheet_deg` around Y): at 0°, nearly all
+    // of what tells their thickness is inside the missing wedge.
     for _ in 0..3 {
         let r = (5.0 + 2.5 * unit()) * s;
-        wanted.push((1, 1.3 * r, vec![Part { kind: Kind::Solid, at: [0.0; 3], axes: upright, size: [r, r * (0.7 + 0.3 * unit()), thin(1.3)], amp: 0.6 + 0.4 * unit() }]));
+        wanted.push((1, 1.3 * r, vec![Part { kind: Kind::Solid, at: [0.0; 3], axes: sheet_axes, size: [r, r * (0.7 + 0.3 * unit()), thin(1.3)], amp: 0.6 + 0.4 * unit() }]));
     }
     for _ in 0..4 {
         let l = (5.5 + 1.5 * unit()) * s;
@@ -2486,7 +2524,11 @@ fn render(objects: &[Object], n: usize, class: Option<usize>, rho: f32) -> Vec<f
 /// plane), and a few blobs of five lumps each, no two alike. Score a result
 /// with `against_classes`.
 pub fn phantom_shapes(n: usize, seed: u64, noise: f32) -> Result<Phantom> {
-    let objects = shapes(n, seed);
+    phantom_shapes_with_angle(n, seed, noise, 0.0)
+}
+
+pub fn phantom_shapes_with_angle(n: usize, seed: u64, noise: f32, sheet_deg: f32) -> Result<Phantom> {
+    let objects = shapes_with_angle(n, seed, sheet_deg);
     let truth = render(&objects, n, None, 0.0);
     let classes = (0..CLASSES.len())
         .map(|class| {

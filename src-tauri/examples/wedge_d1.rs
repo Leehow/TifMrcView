@@ -89,6 +89,7 @@
 //!            tilts they were made from); nothing is left out, so no
 //!            held-out score
 use anyhow::{bail, Context, Result};
+use burn::module::Module;
 use std::{path::Path, str::FromStr, time::Instant};
 use tifmrcview_lib::{
     formats,
@@ -184,8 +185,12 @@ fn load() -> Result<Data> {
             if !n.is_power_of_two() {
                 bail!("TMV_D1_PHANTOM_N must be a power of two");
             }
-            let (seed, noise) = (env("TMV_D1_PHANTOM_SEED", 21), env("TMV_D1_NOISE", 1.0));
-            let ph = if name == "phantom" { wedge_d1::phantom(n, seed, noise)? } else { wedge_d1::phantom_shapes(n, seed, noise)? };
+            let (seed, noise, sheet_deg) = (env("TMV_D1_PHANTOM_SEED", 21), env("TMV_D1_NOISE", 1.0), env("TMV_D1_SHEET_ANGLE", 0.0f32));
+            let ph = if name == "phantom" {
+                wedge_d1::phantom(n, seed, noise)?
+            } else {
+                wedge_d1::phantom_shapes_with_angle(n, seed, noise, sheet_deg)?
+            };
             let mut d = from_views(name, [&ph.views[0], &ph.views[1]], n, n, n, &ph.angles, hold(Some((42.0, 60.0))), 1.0, Some(ph.truth))?;
             d.classes = ph.classes;
             Ok(d)
@@ -264,6 +269,27 @@ fn measures(d: &Data, halves: [&[f32]; 2], input: Option<&quality::TiltScore>) -
 /// Each left-out view's tilt and FRC over the wide band.
 fn per_view(s: &Option<quality::TiltScore>) -> Vec<(f64, f64)> {
     s.as_ref().map(|s| s.angles.iter().copied().zip(s.wide_per_view()).collect()).unwrap_or_default()
+}
+
+/// Each left-out view's tilt and FRC across all 4 `HELD_BANDS`.
+fn per_view_bands(s: &Option<quality::TiltScore>) -> Vec<serde_json::Value> {
+    let Some(s) = s.as_ref() else { return vec![] };
+    let b: Vec<Vec<f64>> = (0..quality::HELD_BANDS.len()).map(|i| s.per_view(i)).collect();
+    let w = s.wide_per_view();
+    s.angles
+        .iter()
+        .enumerate()
+        .map(|(k, &ang)| {
+            serde_json::json!({
+                "tilt_deg": ang,
+                "frc_005_025": w[k],
+                "frc_002_005": b[0][k],
+                "frc_005_010": b[1][k],
+                "frc_010_020": b[2][k],
+                "frc_020_035": b[3][k],
+            })
+        })
+        .collect()
 }
 
 fn show(m: &[(String, f64)]) -> String {
@@ -381,6 +407,8 @@ fn main() -> Result<()> {
         project_target: env("TMV_D1_PROJECT_TARGET", 0) != 0,
         refill_projected: env("TMV_D1_REFILL_PROJECTED", 0) != 0,
         split_half_bn: env("TMV_D1_SPLIT_HALF_BN", 0) != 0,
+        no_recal: env("TMV_D1_NO_RECAL", 0) != 0,
+        recal_pair: env("TMV_D1_RECAL_PAIR", 0) != 0,
         ..Default::default()
     };
     let save_halves = env("TMV_D1_SAVE_HALVES", 0) != 0;
@@ -428,11 +456,26 @@ fn main() -> Result<()> {
     println!("device {backend}; {base:?}");
 
     // The halves as they are: what every result is compared with.
+    let fsc_curve = wedge::measure_cross_half_fsc(&d.halves[0], &d.halves[1], d.dims);
+    let fsc_sample = |f: f32| -> Option<f32> {
+        if fsc_curve.is_empty() {
+            return None;
+        }
+        let idx = ((f / 0.52) * fsc_curve.len() as f32).floor() as usize;
+        fsc_curve.get(idx.min(fsc_curve.len() - 1)).copied()
+    };
+    let (in_fsc05, in_fsc20, in_fsc35) = (fsc_sample(0.05), fsc_sample(0.20), fsc_sample(0.35));
     let (input, input_score) = if infer_target.is_none() {
         let (inp, sc) = measures(&d, [&d.halves[0], &d.halves[1]], None)?;
         println!("input (mean of the halves): {}", show(&inp));
+        println!("  input FSC: f(0.05)={in_fsc05:?} f(0.20)={in_fsc20:?} f(0.35)={in_fsc35:?}");
         println!("  left-out views (tilt, FRC {:?}): {:.3?}", quality::HELD_WIDE, per_view(&sc));
-        record(serde_json::json!({"data": d.name, "mode": "input", "measures": inp.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "heldPerView": per_view(&sc)}))?;
+        record(serde_json::json!({
+            "data": d.name, "mode": "input",
+            "inputFsc05": in_fsc05, "inputFsc20": in_fsc20, "inputFsc35": in_fsc35,
+            "measures": inp.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+            "heldPerView": per_view(&sc), "heldPerViewBands": per_view_bands(&sc),
+        }))?;
         let mean: Vec<f32> = d.halves[0].iter().zip(&d.halves[1]).map(|(a, b)| 0.5 * (a + b)).collect();
         save("input", &mean)?;
         if let Some(truth) = &d.truth {
@@ -460,7 +503,7 @@ fn main() -> Result<()> {
         if score.is_some() {
             println!("  left-out views (tilt, FRC): {:.3?}", per_view(&score));
         }
-        record(serde_json::json!({"data": d.name, "mode": name, "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "heldPerView": per_view(&score)}))?;
+        record(serde_json::json!({"data": d.name, "mode": name, "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "heldPerView": per_view(&score), "heldPerViewBands": per_view_bands(&score)}))?;
     }
 
     if run_prod {
@@ -536,15 +579,49 @@ fn main() -> Result<()> {
                 prod_base.omega = o;
             }
         }
+        if let Ok(v) = std::env::var("TMV_D1_BASE") {
+            if let Ok(b) = v.trim().parse::<usize>() {
+                prod_base.base = b;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_LEVELS") {
+            if let Ok(l) = v.trim().parse::<usize>() {
+                prod_base.levels = l;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_CONVS") {
+            if let Ok(c) = v.trim().parse::<usize>() {
+                prod_base.n_conv = c;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_BATCH") {
+            if let Ok(b) = v.trim().parse::<usize>() {
+                prod_base.batch = b;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_DROP_ZKEPT") {
+            if let Ok(dz) = v.trim().parse::<u8>() {
+                prod_base.drop_zkept = dz;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_NORM") {
+            prod_base.norm = wedge::NormKind::parse(&v)?;
+        }
         for &seed in &seeds {
             let mut pcfg = prod_base.clone();
             pcfg.seed = seed;
             println!("PROD MODE (wedge::train_halves_and_apply_full) seed={seed}: {pcfg:?}");
             let t0 = Instant::now();
             let mut last_logged = 0usize;
+            let mut prod_history: Vec<(usize, f32)> = vec![];
+            let mut last_hist = 0usize;
             let dual = wedge::train_halves_and_apply_full(&dev, false, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &pcfg, None, save_wiener, true, |p| {
                 if p.iteration <= p.iterations {
                     let cur = (p.iteration.saturating_sub(1)) * p.steps + p.step;
+                    if cur >= last_hist + 50 || (p.iteration == p.iterations && p.step == p.steps) {
+                        last_hist = cur;
+                        prod_history.push((cur, p.loss));
+                    }
                     if cur == 1 || cur >= last_logged + 500 || (p.iteration == p.iterations && p.step == p.steps) {
                         last_logged = cur;
                         println!("  prod seed {seed}: it {}/{} step {}/{} loss {:.5} at {:.0} s", p.iteration, p.iterations, p.step, p.steps, p.loss, t0.elapsed().as_secs_f64());
@@ -552,14 +629,15 @@ fn main() -> Result<()> {
                 }
             })?;
             let wall_s = t0.elapsed().as_secs_f64();
+            let num_params = dual.fit.net.num_params();
             let halves = dual.halves.as_ref().expect("return_halves=true");
             let (mut m, score) = measures(&d, [&halves[0][..], &halves[1][..]], input_score.as_ref())?;
-            m.extend([("wall_s".to_string(), wall_s), ("loss".to_string(), dual.fit.loss as f64)]);
+            m.extend([("wall_s".to_string(), wall_s), ("loss".to_string(), dual.fit.loss as f64), ("num_params".to_string(), num_params as f64)]);
             if !dual.fit.pyramid_stages.is_empty() {
                 let total_tr: f64 = dual.fit.pyramid_stages.iter().map(|s| s.train_s).sum();
                 m.push(("pyramid_train_s".to_string(), total_tr));
             }
-            println!("prod seed {seed}: {}", show(&m));
+            println!("prod seed {seed} (params={num_params}): {}", show(&m));
             if score.is_some() {
                 println!("  left-out views (tilt, FRC): {:.3?}", per_view(&score));
             }
@@ -576,13 +654,15 @@ fn main() -> Result<()> {
                 })
                 .collect();
             record(serde_json::json!({
-                "data": d.name, "mode": "prod", "seed": seed, "backend": backend,
+                "data": d.name, "mode": "prod", "seed": seed, "backend": backend, "numParams": num_params,
                 "config": pcfg,
                 "resolvedSkip": format!("{:?}", dual.fit.resolved_skip),
                 "resolvedSsduP": dual.fit.resolved_ssdu_p,
                 "pyramidStages": stages_json,
                 "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+                "history": prod_history,
                 "heldPerView": per_view(&score),
+                "heldPerViewBands": per_view_bands(&score),
             }))?;
             save(&format!("prod_s{seed}"), &dual.raw)?;
             if let Some(wiener) = &dual.wiener {
@@ -617,9 +697,19 @@ fn main() -> Result<()> {
                 let mut rep = report;
                 let (coarse, fine) = wedge_d1::run_pyramid_levels(&dev, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &cfg, env("TMV_D1_COARSE_CUBE", 48), pyramid, pyramid_depth, coarse_steps, &mut rep)?;
                 // The coarse scale alone, brought back, as a reference.
-                let (mc, _) = measures(&d, [&coarse[0], &coarse[1]], input_score.as_ref())?;
+                let (mc, sc) = measures(&d, [&coarse[0], &coarse[1]], input_score.as_ref())?;
                 println!("  coarse scale alone: {}", show(&mc));
-                record(serde_json::json!({"data": d.name, "mode": "coarse", "seed": seed, "measures": mc.iter().cloned().collect::<std::collections::BTreeMap<_, _>>()}))?;
+                record(serde_json::json!({
+                    "data": d.name, "mode": "coarse", "seed": seed, "backend": backend,
+                    "measures": mc.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+                    "heldPerView": per_view(&sc), "heldPerViewBands": per_view_bands(&sc),
+                }))?;
+                if save_halves {
+                    if let Some(dir) = &out_dir {
+                        output::write_mrc(&format!("{dir}/{}_coarse_s{seed}_even.mrc", d.name), &coarse[0], out_dims, out_px, false)?;
+                        output::write_mrc(&format!("{dir}/{}_coarse_s{seed}_odd.mrc", d.name), &coarse[1], out_dims, out_px, false)?;
+                    }
+                }
                 fine
             } else {
                 wedge_d1::run(&dev, &d.halves[0], &d.halves[1], d.dims, &d.tilts, &cfg, report)?
@@ -665,16 +755,36 @@ fn main() -> Result<()> {
                 })
                 .collect();
             record(serde_json::json!({
-                "data": d.name, "mode": mode.name(), "seed": seed, "backend": backend, "refill": cfg.refill, "steps": cfg.steps, "cube": cfg.cube,
+                "data": d.name, "mode": mode.name(), "seed": seed, "backend": backend, "numParams": r.fit.num_params, "refill": cfg.refill, "steps": cfg.steps, "cube": cfg.cube,
                 "base": cfg.base, "levels": cfg.levels, "batch": cfg.batch, "count": cfg.count, "lr": cfg.lr, "omega": cfg.omega, "signal": cfg.signal, "ramp": cfg.ramp, "full": cfg.full, "free": cfg.free, "precut": cfg.precut,
                 "mask": cfg.mask.name(), "taper": cfg.taper, "stdMatch": cfg.std_match, "applyMask": cfg.apply_mask, "freshNoise": cfg.fresh_noise,
                 "norm": cfg.norm.name(), "nConv": cfg.n_conv, "slope": cfg.slope, "weightDecay": cfg.weight_decay, "lrMinRatio": cfg.lr_min_ratio, "specimenMask": cfg.specimen_mask.name(),
                 "maxCh": cfg.max_ch, "unroll": cfg.unroll, "dcLambda": cfg.dc_lambda, "refillScale": cfg.refill_scale, "angWeight": cfg.ang_weight,
                 "ssduP": cfg.ssdu_p, "ssduAuto": cfg.ssdu_auto, "resolvedSsduP": r.fit.resolved_ssdu_p, "dropZKept": cfg.drop_zkept, "allowGoldCont": cfg.allow_gold_cont,
+                "noRecal": cfg.no_recal, "recalPair": cfg.recal_pair,
                 "wedgeShare": r.fit.wedge_share,
                 "resolvedSkip": format!("{:?}", r.fit.resolved_skip), "pyramidDepth": pyramid_depth, "pyramidStages": stages_json,
-                "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights, "heldPerView": per_view(&score),
+                "measures": m.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(), "history": r.fit.history, "viewWeights": r.fit.view_weights, "heldPerView": per_view(&score), "heldPerViewBands": per_view_bands(&score),
             }))?;
+            if let Some([ref pre_e, ref pre_o]) = r.pre_recal_halves {
+                if infer_target.is_none() {
+                    let (mp, sp) = measures(&d, [pre_e, pre_o], input_score.as_ref())?;
+                    println!("{}_norecal seed {seed}: {}", mode.name(), show(&mp));
+                    record(serde_json::json!({
+                        "data": d.name, "mode": format!("{}_norecal", mode.name()), "seed": seed, "backend": backend, "numParams": r.fit.num_params,
+                        "noRecal": true, "recalPair": true,
+                        "measures": mp.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+                        "heldPerView": per_view(&sp),
+                        "heldPerViewBands": per_view_bands(&sp),
+                    }))?;
+                }
+                if save_halves {
+                    if let Some(dir) = &out_dir {
+                        output::write_mrc(&format!("{dir}/{}_{}_norecal_s{seed}_even.mrc", d.name, mode.name()), pre_e, out_dims, out_px, false)?;
+                        output::write_mrc(&format!("{dir}/{}_{}_norecal_s{seed}_odd.mrc", d.name, mode.name()), pre_o, out_dims, out_px, false)?;
+                    }
+                }
+            }
             if let (Some(dir), Some(sm)) = (&out_dir, &r.fit.specimen_mask) {
                 save_xz_01(&format!("{dir}/{}_{}_s{seed}_mask.xz.png", d.name, mode.name()), sm, d.dims)?;
                 save_yz_01(&format!("{dir}/{}_{}_s{seed}_mask.yz.png", d.name, mode.name()), sm, d.dims)?;
