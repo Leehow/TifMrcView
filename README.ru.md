@@ -5,7 +5,7 @@
 Небольшая, быстрая и удобная программа для просмотра изображений микроскопии и электронной микроскопии: TIFF / OME-TIFF / ImageJ, MRC для крио-ЭМ и крио-ЭТ, Zeiss CZI и SmartSEM. Рисуйте линии, прямоугольники и окружности с измерениями в физических единицах, переключайтесь между видами XY / XZ / YZ и просматривайте многоканальную флуоресценцию с включением и цветом для каждого канала. Установщик занимает всего несколько МБ, но мгновенно открывает стеки на несколько ГБ. Работает в macOS, Windows и Linux и расширяется плагинами. Создана на Rust + Tauri 2.
 
 [![Download](https://img.shields.io/badge/download-tifmrcview.com-2f6fed)](https://tifmrcview.com/tifmrcview/#download)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-proprietary-lightgrey)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
 [![GitHub stars](https://img.shields.io/github/stars/Leehow/TifMrcView?style=social)](https://github.com/Leehow/TifMrcView)
 
@@ -204,4 +204,4 @@ README доступен на нескольких языках (см. строк
 
 ## Лицензия
 
-Проект распространяется с открытым исходным кодом под лицензией [Apache License 2.0](LICENSE).
+Copyright © 2026 Hao Li. Все права защищены; см. [LICENSE](LICENSE). Версии, опубликованные до 2026-12-08 (до 0.7.337), остаются под Apache License 2.0.

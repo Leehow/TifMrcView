@@ -5,7 +5,7 @@
 Ein kleiner, schneller und bequemer Viewer für Mikroskopie- und Elektronenmikroskopie-Bilder: TIFF / OME-TIFF / ImageJ, MRC für Kryo-EM und Kryo-ET, Zeiss CZI und SmartSEM. Zeichnen Sie Linien, Rechtecke und Kreise mit Messwerten in physikalischen Einheiten, wechseln Sie zwischen XY-, XZ- und YZ-Ansicht und betrachten Sie mehrkanalige Fluoreszenzbilder mit kanalweisem Ein-/Ausblenden und eigenen Farben. Das Installationspaket ist nur wenige MB groß und öffnet trotzdem mehrere GB große Stapel sofort. Läuft unter macOS, Windows und Linux und lässt sich mit Plugins erweitern. Entwickelt mit Rust + Tauri 2.
 
 [![Download](https://img.shields.io/badge/download-tifmrcview.com-2f6fed)](https://tifmrcview.com/tifmrcview/#download)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-proprietary-lightgrey)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
 [![GitHub stars](https://img.shields.io/github/stars/Leehow/TifMrcView?style=social)](https://github.com/Leehow/TifMrcView)
 
@@ -204,4 +204,4 @@ Wenn TifMrcView Ihrer Forschung hilft, zitieren Sie es bitte. GitHub zeigt das Z
 
 ## Lizenz
 
-Dieses Projekt ist unter der [Apache License 2.0](LICENSE) quelloffen.
+Copyright © 2026 Hao Li. Alle Rechte vorbehalten; siehe [LICENSE](LICENSE). Vor dem 2026-12-08 veröffentlichte Versionen (bis 0.7.337) bleiben unter der Apache License 2.0.

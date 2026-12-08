@@ -5,7 +5,7 @@
 The website (https://tifmrcview.com) is **not** in this repository: its
 source is the private repo `Leehow/tifmrcview-site`, which deploys itself
 (static files, no build) on every push to its `main`. Never add website
-pages, site text or site screenshots to this public repo.
+pages, site text or site screenshots to this repo.
 
 A change to the app is not finished until the site matches it, so a PR
 here that changes the UI or features needs a companion change there:
@@ -26,18 +26,19 @@ here that changes the UI or features needs a companion change there:
 
 ## CI and releases
 
-This repository is public, so its GitHub Actions are free and always
-available; use them.
+Since 2026-12-08 this repository is **private** and its code is
+proprietary (see LICENSE): never publish its source anywhere, link to it
+from the site or the app, or copy it into public places. Private repos get
+only the account's small free Actions quota (the private site repo has had no
+minutes since 2026-11-10), so assume GitHub Actions will not run.
 
-- **Release.** Run the `build` workflow (`build.yml`) on `main` by hand
-  with `publish` on. It builds macOS, Windows, Linux, the CLI and Android,
-  signs them and uploads everything to the download site. Do not build a
-  release on a local machine or ask the owner for keys, licences or
-  installs to do so; a local release is a fallback only when Actions is
-  down.
+- **Release.** `build.yml` still describes every step (macOS, Windows,
+  Linux, the CLI and Android, signing, upload order). Until Actions minutes
+  are available again, follow those steps on the owner's machines (Mac for
+  macOS, leehowpc for Windows/Linux) and upload to the download site as the
+  workflow does; ask the owner before using signing keys.
 - **While developing**, put `[skip ci]` in the commit messages of pushes
-  that do not need the full matrix (it takes over an hour), and test on a
-  local machine. Let CI run when a change is ready to merge.
+  so a run does not eat minutes, and test on a local machine.
 - **Local test builds** that are installed for the owner to try (in
   /Applications, standard or Pro) carry the *next* release's version with a
   `-local.N` suffix, e.g. `0.7.336-local.1` when 0.7.335 is the newest

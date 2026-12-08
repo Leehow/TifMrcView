@@ -5,7 +5,7 @@
 顕微鏡・電子顕微鏡画像のための、小さくて速く、使いやすいビューアです。TIFF / OME-TIFF / ImageJ、クライオ電顕・クライオ電子線トモグラフィー用の MRC、Zeiss CZI、SmartSEM に対応します。線・矩形・円を描いて物理単位で計測でき、XY / XZ / YZ ビューを切り替えられ、多チャンネル蛍光画像ではチャンネルごとの表示切替と色変更ができます。インストーラーはわずか数 MB ですが、数 GB のスタックも瞬時に開きます。macOS、Windows、Linux で動作し、プラグインで拡張できます。Rust + Tauri 2 で作られています。
 
 [![Download](https://img.shields.io/badge/download-tifmrcview.com-2f6fed)](https://tifmrcview.com/tifmrcview/#download)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-proprietary-lightgrey)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
 [![GitHub stars](https://img.shields.io/github/stars/Leehow/TifMrcView?style=social)](https://github.com/Leehow/TifMrcView)
 
@@ -204,4 +204,4 @@ TifMrcView が研究の役に立った場合は、引用をお願いします。
 
 ## ライセンス
 
-このプロジェクトは [Apache License 2.0](LICENSE) のオープンソースです。
+Copyright © 2026 Hao Li. All rights reserved（[LICENSE](LICENSE) を参照）。2026-12-08 より前に公開した版（0.7.337 まで）は引き続き Apache License 2.0 で提供されます。
