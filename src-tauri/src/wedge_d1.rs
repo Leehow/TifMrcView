@@ -1086,15 +1086,10 @@ fn train_inner(dev: &Device, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], cfg:
 
     let resolved_skip = match cfg.skip {
         SkipKind::Auto => {
+            let fsc05 = rad_spec.as_ref().map_or(0.0, |rs| rs.fsc_at(0.05));
             let fsc20 = rad_spec.as_ref().map_or(0.0, |rs| rs.fsc_at(0.20));
-            let s = if fsc20 >= 0.55 {
-                SkipKind::On
-            } else if fsc20 >= 0.25 {
-                SkipKind::Wiener
-            } else {
-                SkipKind::Off
-            };
-            eprintln!("skip_auto: fsc(0.20)={fsc20:.3} -> {s:?}");
+            let s = wedge::resolve_auto_skip(rad_spec.as_ref(), false);
+            eprintln!("skip_auto: fsc(0.05)={fsc05:.3} fsc(0.20)={fsc20:.3} -> {s:?}");
             s
         }
         other => other,

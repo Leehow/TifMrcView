@@ -2146,9 +2146,12 @@ pub enum SkipKind {
     /// Fixed residual skip `input + head(x)` (legacy default).
     #[default]
     On,
-    /// Three-regime physics-adaptive skip resolved from measured half-map `FSC(0.20)`:
-    /// `>= 0.55 → On` (high SNR, crisp identity skip), `0.25..0.55 → Wiener` (mid-low SNR,
-    /// frozen isotropic 7³ FIR Wiener skip), `< 0.25 → Off` (ultra-low SNR, zero noise leak).
+    /// Physics-adaptive skip resolved from measured half-map radial FSC:
+    /// - `FSC(0.20) >= 0.55` → `On` (high SNR, crisp identity skip),
+    /// - `FSC(0.20) < 0.55` with measurable low-frequency signal `FSC(0.05) >= 0.10` → `Wiener`
+    ///   (frozen isotropic 7³ radial-FSC FIR Wiener skip; replaces the old `0.25` cliff that
+    ///   erased 94.4% of biological HF on `-10.63 dB` `bin1`),
+    /// - degenerate / unmeasured spectrum (`FSC(0.05) < 0.10` or `None`) → `Off`.
     Auto,
     /// Frequency-resolved frozen isotropic 7³ FIR Wiener skip `h_G ⊛ input + head(x)`:
     /// passes clean low frequencies straight through while blocking high-frequency shot noise.
@@ -2164,6 +2167,23 @@ impl SkipKind {
             "3" | "wiener" | "fir" => SkipKind::Wiener,
             other => bail!("TMV_D1_SKIP: 0/off, 1/on, 2/auto or 3/wiener, not {other:?}"),
         })
+    }
+}
+
+/// Resolves `SkipKind::Auto` from the self-supervised even/odd radial FSC.
+/// Used identically by production (`wedge.rs`) and D1 benchmarks (`wedge_d1.rs`).
+pub(crate) fn resolve_auto_skip(rad_spec: Option<&RadialSpectrum>, coarse_wiener_skip: bool) -> SkipKind {
+    let Some(rs) = rad_spec else {
+        return SkipKind::Off;
+    };
+    let fsc20 = rs.fsc_at(0.20);
+    let fsc05 = rs.fsc_at(0.05);
+    if !coarse_wiener_skip && fsc20 >= 0.55 {
+        SkipKind::On
+    } else if fsc05 >= 0.10 {
+        SkipKind::Wiener
+    } else {
+        SkipKind::Off
     }
 }
 
@@ -3411,18 +3431,7 @@ fn halves_stretch(
     drop(white_noise_cubes);
     drop(ssdu_host);
     let resolved_skip = match cfg.skip {
-        SkipKind::Auto => {
-            let fsc20 = rad_spec.as_ref().map_or(0.0, |rs| rs.fsc_at(0.20));
-            if cfg.coarse_wiener_skip {
-                if fsc20 >= 0.25 { SkipKind::Wiener } else { SkipKind::Off }
-            } else if fsc20 >= 0.55 {
-                SkipKind::On
-            } else if fsc20 >= 0.25 {
-                SkipKind::Wiener
-            } else {
-                SkipKind::Off
-            }
-        }
+        SkipKind::Auto => resolve_auto_skip(rad_spec.as_ref(), cfg.coarse_wiener_skip),
         other => other,
     };
     let (mut net, mut ema_net, mut opt, mut scaler) = match start {
@@ -6623,5 +6632,41 @@ mod bench {
         assert!(wiener.iter().all(|v| v.is_finite()));
         let max_diff = dual.raw.iter().zip(wiener.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
         assert!(max_diff > 1e-3, "Self-Wiener display companion should differ from raw high-freq output, diff={max_diff}");
+    }
+
+    #[test]
+    fn auto_skip_selects_wiener_on_low_snr_and_off_on_degenerate_noise() {
+        let mk_spec = |fsc05: f32, fsc20: f32| -> RadialSpectrum {
+            let n = 64usize;
+            let mut fsc = vec![0.0f32; n / 2 + 2];
+            fsc[0] = 1.0;
+            // r_idx for 0.05*64=3, 0.20*64=13
+            fsc[3] = fsc05;
+            fsc[13] = fsc20;
+            let len = n / 2 + 2;
+            RadialSpectrum {
+                n,
+                signal: vec![0.0; len],
+                noise: vec![1.0; len],
+                power: vec![1.0; len],
+                fsc,
+                ang_fsc: vec![0.0; len * 18],
+            }
+        };
+        // High SNR (e.g. TS_01 bin2): On (or Wiener in coarse pyramid stage).
+        let hi = mk_spec(0.974, 0.656);
+        assert_eq!(resolve_auto_skip(Some(&hi), false), SkipKind::On);
+        assert_eq!(resolve_auto_skip(Some(&hi), true), SkipKind::Wiener);
+        // Moderate SNR (e.g. nav24): Wiener.
+        let mid = mk_spec(0.85, 0.35);
+        assert_eq!(resolve_auto_skip(Some(&mid), false), SkipKind::Wiener);
+        // Extreme low-SNR real bin1 (TS_01 bin1: fsc05=0.912, fsc20=0.092): Wiener!
+        let lo_bin1 = mk_spec(0.912, 0.092);
+        assert_eq!(resolve_auto_skip(Some(&lo_bin1), false), SkipKind::Wiener);
+        assert_eq!(resolve_auto_skip(Some(&lo_bin1), true), SkipKind::Wiener);
+        // Degenerate zero-signal noise or absent spectrum: safe fallback to Off.
+        let deg = mk_spec(0.02, 0.01);
+        assert_eq!(resolve_auto_skip(Some(&deg), false), SkipKind::Off);
+        assert_eq!(resolve_auto_skip(None, false), SkipKind::Off);
     }
 }
