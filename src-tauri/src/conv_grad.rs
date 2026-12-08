@@ -189,13 +189,20 @@ fn supports_f16_storage(dev: &Device) -> bool {
     false
 }
 
+/// Whether `dev` is a CUDA GPU (Ampere+ CUDA defaults to native `BF16`, while Apple Metal and
+/// Vulkan keep native `F16` where 10-bit `half` `simdgroup_matrix` is faster and higher precision).
+fn is_cuda_dev(dev: &Device) -> bool {
+    format!("{dev:?}").contains("Cuda")
+}
+
 /// Active mixed-precision element type on `dev`, or `None` when running pure `F32`.
 pub fn amp_dtype_on(dev: &Device) -> Option<DType> {
     if plain() || !fused() || !kernels_enabled() {
         return None;
     }
     match amp_state() {
-        1 | 4 if has_bf16_mma(dev) => Some(DType::BF16),
+        1 if is_cuda_dev(dev) && has_bf16_mma(dev) => Some(DType::BF16),
+        4 if has_bf16_mma(dev) => Some(DType::BF16),
         1 | 4 | 5 if has_f16_mma(dev) => Some(DType::F16),
         3 if supports_f16_storage(dev) => Some(DType::F16),
         _ => None,

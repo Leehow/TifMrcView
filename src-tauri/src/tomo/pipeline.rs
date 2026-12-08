@@ -588,7 +588,9 @@ impl std::error::Error for NoGpu {}
 /// refilled (`TrainConfig::refill`), using our proven multi-dataset Grand-Slam
 /// v2 configuration: fused NDHWC `BatchNorm` + AdamW (`wd=0.01`), 3-conv U-Net
 /// (`base=16, levels=3`, 2.4M params), 32 Z-rotating zero-interpolation octahedral
-/// symmetries `O_h` (`drop_zkept=1`, `free_turns=0.0`), EMA teacher (`0.995`) with inference-
+/// symmetries `O_h` (`drop_zkept=3`: 32 Z-rotating deep-cone symmetries plus 4 asymmetric-wedge
+/// mirrors when the tilt range is asymmetric, identical 32 on symmetric series; `free_turns=0.0`),
+/// EMA teacher (`0.995`) with inference-
 /// distribution BN recalibration, empirical colored refill noise from `even - odd`,
 /// `cut_refill`, pure Wiener half-map `FSC(r)` corner-noise damping
 /// (`freq_weight=-1.0`), three-regime physics `SkipKind::Auto`
@@ -619,7 +621,7 @@ pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
         slope: 0.01,
         weight_decay: 0.01,
         oct: true,
-        drop_zkept: 1,
+        drop_zkept: 3,
         tta: 4,
         ema: 0.995,
         color_noise: true,
@@ -1246,7 +1248,7 @@ mod wedge_acceptance {
         for card in [None, Some(6_000), Some(24_000)] {
             let cfg = halves_config(card);
             assert!(cfg.oct);
-            assert_eq!(cfg.drop_zkept, 1);
+            assert_eq!(cfg.drop_zkept, 3);
             assert!(cfg.ssdu_auto);
             assert!(cfg.ssdu_ctx);
             assert!(cfg.refill_projected);

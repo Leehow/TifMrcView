@@ -2190,8 +2190,21 @@ impl MaskKind {
     }
 }
 
-/// Builds the 3D unshifted Fourier support mask for `kind`, optionally unioned with
-/// the coarse-pyramid low-frequency ball `|f| < known_low` (cycles/voxel).
+/// Smooth Gaussian transfer weight matching `fill_wedge_low` (`0.5` amplitude at `|f| = known_low`),
+/// zeroed once attenuated below `0.02` so far frequencies stay exact physical support.
+#[inline]
+fn known_low_gauss(r2: f32, known_low: f32) -> f32 {
+    if known_low <= 0.0 {
+        return 0.0;
+    }
+    let g = (-std::f32::consts::LN_2 * r2 / (known_low * known_low)).exp();
+    if g < 0.02 { 0.0 } else { g }
+}
+
+/// Builds the 3D unshifted Fourier support mask for `kind`, smoothly blended inside the
+/// missing wedge with the coarse-pyramid Gaussian prior profile (`0.5` at `|f| = known_low`,
+/// matching [`fill_wedge_low`] identically so fine training has zero train/test mismatch and
+/// actively sharpens the `0.05..0.12` transition band instead of learning an identity shortcut).
 pub(crate) fn build_keep_mask(n: usize, g: &Geometry, tilts: &[f32], kind: MaskKind, known_low: f32) -> Vec<f32> {
     let mut keep = match kind {
         MaskKind::Tilts => tilt_mask(n, g, tilts),
@@ -2200,7 +2213,6 @@ pub(crate) fn build_keep_mask(n: usize, g: &Geometry, tilts: &[f32], kind: MaskK
     };
     if known_low > 0.0 {
         let f = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
-        let r2_max = known_low * known_low;
         for z in 0..n {
             let fz = f(z);
             for y in 0..n {
@@ -2208,8 +2220,10 @@ pub(crate) fn build_keep_mask(n: usize, g: &Geometry, tilts: &[f32], kind: MaskK
                 let row = (z * n + y) * n;
                 for x in 0..n {
                     let fx = f(x);
-                    if fx * fx + fy * fy + fz * fz < r2_max {
-                        keep[row + x] = 1.0;
+                    let gw = known_low_gauss(fx * fx + fy * fy + fz * fz, known_low);
+                    if gw > 0.0 {
+                        let k = keep[row + x];
+                        keep[row + x] = k + (1.0 - k) * gw;
                     }
                 }
             }
@@ -2219,11 +2233,11 @@ pub(crate) fn build_keep_mask(n: usize, g: &Geometry, tilts: &[f32], kind: MaskK
     keep
 }
 
-/// Exact 3D low-frequency ball `|f| < known_low` at grid size `m` (unshifted frequencies),
-/// used by `2n`-context SSDU cuts to avoid 2D cylinder leakage along `ky`.
+/// Exact 3D smooth Gaussian low-frequency prior weight (`0.5` at `|f| = known_low`) at grid
+/// size `m` (unshifted frequencies), matching [`fill_wedge_low`] and [`build_keep_mask`] for
+/// `2n`-context SSDU cuts without `ky` cylinder leakage.
 pub(crate) fn build_low_ball_3d(m: usize, known_low: f32) -> Vec<f32> {
     let sf = |i: usize| (if i <= m / 2 { i as f32 } else { i as f32 - m as f32 }) / m as f32;
-    let r2_lim = known_low * known_low;
     let mut ball = vec![0.0f32; m * m * m];
     for z in 0..m {
         let fz = sf(z);
@@ -2232,9 +2246,7 @@ pub(crate) fn build_low_ball_3d(m: usize, known_low: f32) -> Vec<f32> {
             let row = (z * m + y) * m;
             for x in 0..m {
                 let fx = sf(x);
-                if fx * fx + fy * fy + fz * fz < r2_lim {
-                    ball[row + x] = 1.0;
-                }
+                ball[row + x] = known_low_gauss(fx * fx + fy * fy + fz * fz, known_low);
             }
         }
     }
@@ -3341,9 +3353,10 @@ fn build_ssdu_v2_masks(
             Spec::Sector(l, h) => !(deg >= l && deg <= h),
         }
     };
-    let mut raw: Vec<(Spec, Vec<f32>, f32, f32)> = Vec::new();
+    let mut raw: Vec<(Spec, Vec<f32>, Vec<f32>, f32, f32)> = Vec::new();
     for spec in specs {
         let mut sub_keep = vec![0.0f32; n3];
+        let mut sub_phys = vec![0.0f32; n3];
         for z in 0..n {
             let fz = sf(z, n);
             for y in 0..n {
@@ -3355,9 +3368,14 @@ fn build_ssdu_v2_masks(
                     if keep[idx] <= 0.0 {
                         continue;
                     }
-                    let r = (fx * fx + fy * fy + fz * fz).sqrt();
-                    if (known_low > 0.0 && r < known_low) || angle_kept(spec, fx, fz) {
+                    if angle_kept(spec, fx, fz) {
                         sub_keep[idx] = keep[idx];
+                        sub_phys[idx] = phys_keep[idx];
+                    } else if known_low > 0.0 {
+                        let gw = known_low_gauss(fx * fx + fy * fy + fz * fz, known_low);
+                        if gw > 0.0 {
+                            sub_keep[idx] = gw.min(keep[idx]);
+                        }
                     }
                 }
             }
@@ -3365,21 +3383,22 @@ fn build_ssdu_v2_masks(
         // M5: Conservative Nyquist Hermitian symmetrization `m'(k) = min(m(k), m(-k))`
         // so one-sided SSDU edge trims never leak split Nyquist conjugate pairs at half amplitude.
         symmetrize_mask(&mut sub_keep, n);
-        let sum_both: f32 = phys_keep.iter().zip(&sub_keep).zip(rad_w).filter(|((&t, &k), _)| t > 0.0 && k > 0.0).map(|((&t, _), &w)| t * w).sum();
-        let sum_new: f32 = phys_keep.iter().zip(&sub_keep).zip(rad_w).filter(|((&t, &k), _)| t > 0.0 && k == 0.0).map(|((&t, _), &w)| t * w).sum();
+        symmetrize_mask(&mut sub_phys, n);
+        let sum_both: f32 = phys_keep.iter().zip(&sub_phys).zip(rad_w).filter(|((&t, &k), _)| t > 0.0 && k > 0.0).map(|((&t, _), &w)| t * w).sum();
+        let sum_new: f32 = phys_keep.iter().zip(&sub_phys).zip(rad_w).filter(|((&t, &k), _)| t > 0.0 && k == 0.0).map(|((&t, _), &w)| t * w).sum();
         if sum_both > 1e-6 && sum_new > 1e-6 {
-            raw.push((spec, sub_keep, sum_both, sum_new));
+            raw.push((spec, sub_keep, sub_phys, sum_both, sum_new));
         }
     }
-    let mean_sum_new = (raw.iter().map(|m| m.3).sum::<f32>() / raw.len().max(1) as f32).max(1e-6);
+    let mean_sum_new = (raw.iter().map(|m| m.4).sum::<f32>() / raw.len().max(1) as f32).max(1e-6);
     let n2 = 2 * n;
     let phys_2n = (want_ctx_2n && mask_kind == MaskKind::Tilts).then(|| tilt_mask(n2, g, tilts));
     let mut masks_3d = Vec::with_capacity(raw.len());
     let mut masks_2d = Vec::new();
-    for (spec, sub_keep, sum_both, _) in raw {
+    for (spec, sub_keep, sub_phys, sum_both, _) in raw {
         let w_ssdu: Vec<f32> = phys_keep
             .iter()
-            .zip(&sub_keep)
+            .zip(&sub_phys)
             .zip(rad_w)
             .map(|((&t, &k), &w)| t * w * if k > 0.0 { 1.0 / sum_both } else { omega / mean_sum_new })
             .collect();
@@ -3596,8 +3615,10 @@ fn halves_stretch(
             target.iter().zip(&phys_keep).zip(&rad_w).zip(&dc_w).map(|(((&t, &k), &rw), &dc)| if k > 0.0 { t * rw / both } else { t * rw * dc * cfg.omega / new }).collect()
         })
         .collect();
-    // Parseval-exact projected refill noise budget (`M2`) constants on host.
-    let mut keep_nz_host = keep.clone();
+    // Parseval-exact projected refill noise budget (`M2`) constants on host:
+    // measure physical noise density strictly on `phys_keep` (excluding Stage-1 smoothed
+    // coarse prior voxels), while matching the un-filled missing fraction `miss = 1 - keep`.
+    let mut keep_nz_host = phys_keep.clone();
     if !keep_nz_host.is_empty() {
         keep_nz_host[0] = 0.0;
     }
@@ -3897,7 +3918,8 @@ fn halves_stretch(
                 };
                 let mut m3d = m2d.clone().repeat_dim(2, n2);
                 if let Some(ball) = &pc.ctx_low_ball_3d {
-                    m3d = (m3d + ball.clone()).clamp_max(1.0);
+                    let b = ball.clone();
+                    m3d = m3d.clone() + (b.clone() - m3d * b);
                 }
                 let cut2 = spectral_cut(x2, c2, s2, &m3d);
                 cut2.narrow(1, n / 2, n).narrow(2, n / 2, n).narrow(3, n / 2, n).reshape([mm, 1, n, n, n])
@@ -4687,7 +4709,7 @@ fn measure_pyramid_fcut(a: &[f32], b: &[f32], small: [usize; 3], tilts: &[f32], 
             }
         }
     }
-    let (f_cut, curve) = select_adaptive_fcut(nc, &cross, &pa, &pb, 0.125);
+    let (f_cut, curve) = select_adaptive_fcut(nc, &cross, &pa, &pb, 0.075);
     let curve_s: Vec<String> = curve.iter().map(|(f, c)| format!("{f:.3}:{c:.2}")).collect();
     eprintln!("pyramid: small={small:?} nc={nc} adaptive f_cut={f_cut:.3} shells=[{}]", curve_s.join(", "));
     f_cut
@@ -4835,13 +4857,21 @@ fn train_pyramid_coarse(
     let coarse_total = ((total * 2) / 3).max(1.min(total));
     let coarse_iters = cfg.iterations.max(1);
     let coarse_steps = coarse_total.div_ceil(coarse_iters).max(1);
+    // Coarsest leaf pyramid stage (`bin4`, no child prior): dedicate 100% of steps to wide-FOV
+    // deep-cone 3D missing-wedge recovery (`SkipKind::Off`, zero raw-WBP X-arm shortcut,
+    // `ssdu_p=0.0`, `deep_cone=1.5`) so gold beads become round (`z_elong ~ 1.0`) and viral
+    // capsids close cleanly before feeding the high-frequency fine stages (`SkipKind::Auto`).
+    let is_coarsest_leaf = child_hier.is_none();
     let coarse_cfg = TrainConfig {
         pyramid: false,
         pyramid_max_depth: 1,
         iterations: coarse_iters,
         steps: coarse_steps,
         known_low: child_f_cut,
-        coarse_wiener_skip: true,
+        skip: if is_coarsest_leaf { SkipKind::Off } else { cfg.skip },
+        ssdu_p: if is_coarsest_leaf { 0.0 } else { cfg.ssdu_p },
+        deep_cone: if is_coarsest_leaf { cfg.deep_cone.max(1.5) } else { cfg.deep_cone },
+        coarse_wiener_skip: !is_coarsest_leaf,
         validate: false,
         patience: 0,
         ..cfg.clone()
