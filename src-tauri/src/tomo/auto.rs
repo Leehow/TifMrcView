@@ -680,6 +680,72 @@ pub fn level(
 /// Most the views are turned in all to lay the specimen flat (degrees).
 const MOST_TURN: f64 = 20.0;
 
+/// Computes the `[u_lo, u_hi]` non-constant horizontal support of each view in an aligned stack
+/// (excluding alignment-shift/rotation constant-filled borders) and returns a `depth × w` boolean
+/// mask marking every `(z, x)` voxel whose projection stays strictly inside every view's valid
+/// interior by at least `margin` pixels. This eliminates diagonal WBP/SART view-dropout diamond
+/// edges from Z-extent and plane estimation on thick/offset lamellae.
+fn valid_fov_mask(stack: &[f32], w: usize, h: usize, angles: &[f64], depth: usize, z_offset: f64) -> Option<Vec<bool>> {
+    let nv = angles.len();
+    if nv == 0 || w < 32 || h < 8 || stack.len() < nv * w * h {
+        return None;
+    }
+    let g = recon::Geometry::new(w, depth, angles, z_offset).ok()?;
+    let y0 = h / 4;
+    let y1 = (3 * h / 4).max(y0 + 1).min(h);
+    let mut bounds: Vec<(f64, f64)> = Vec::with_capacity(nv);
+    for v in 0..nv {
+        let base = v * w * h;
+        // Scan central Y rows to find the strict intersection `[lo, hi]` where EVERY row has
+        // non-flat real data (rotated/shifted tilt edges are trapezoidal, so intersection prevents
+        // any rotated border edge from leaking into the valid diamond).
+        let mut lo = 0usize;
+        let mut hi = w - 1;
+        let mut seen = false;
+        let step_y = ((y1 - y0) / 12).max(1);
+        for y in (y0..y1).step_by(step_y) {
+            let row = &stack[base + y * w..base + (y + 1) * w];
+            let mut l = 0usize;
+            while l + 1 < w && (row[l + 1] - row[l]).abs() <= 1e-4 {
+                l += 1;
+            }
+            let mut r = w - 1;
+            while r > l && (row[r] - row[r - 1]).abs() <= 1e-4 {
+                r -= 1;
+            }
+            if r > l + 16 {
+                lo = lo.max(l);
+                hi = hi.min(r);
+                seen = true;
+            }
+        }
+        if !seen || lo + 16 >= hi {
+            bounds.push((0.0, (w - 1) as f64));
+        } else {
+            bounds.push((lo as f64, hi as f64));
+        }
+    }
+    // Margin > 4 * sigma(4) so the band_pass kernel never touches a view-dropout step edge.
+    let margin = (18.0f64).min(w as f64 * 0.14);
+    let mut mask = vec![false; depth * w];
+    let mut any_valid = false;
+    for k in 0..depth {
+        for x in 0..w {
+            let mut ok = true;
+            for (v, &(ulo, uhi)) in bounds.iter().enumerate() {
+                let u = g.detector(v, x, k);
+                if u < ulo + margin || u > uhi - margin {
+                    ok = false;
+                    break;
+                }
+            }
+            mask[k * w + x] = ok;
+            any_valid |= ok;
+        }
+    }
+    any_valid.then_some(mask)
+}
+
 pub fn level_as(
     img: &std::sync::Arc<crate::image::OpenImage>,
     a: &mut super::Alignment,
@@ -690,25 +756,35 @@ pub fn level_as(
 ) -> Result<Placement> {
     let level_y = mode == Flatten::Both;
     let probe = 8usize.max(bin);
-    // 600 nm of depth is more than a lamella or a thin cell edge has.
-    let depth = ((6000.0 / (px * probe as f64)).ceil() as usize).clamp(16, 512);
+    // 1400 nm (±700 nm) covers thick cellular lamellae even with large eucentric Z offsets
+    // and pre-tilt, while `valid_fov_mask` strictly excludes diagonal view-dropout diamond edges.
+    let depth = ((14000.0 / (px * probe as f64)).ceil() as usize).clamp(32, 512);
     let mut y_slope = 0.0;
     let mut offset = 0.0;
+    let mut z_offset_probe = 0.0;
     let mut round = 0;
-    let (vol, w, h) = loop {
+    let (vol, w, h, mask) = loop {
         check_cancel()?;
         let (stack, w, h, angles) = output::aligned(img, a, probe, 0, 0, &|i, n| progress("估计厚度和倾斜", i, n))?;
-        let params = recon::Params { thickness: depth, y_slope, ..Default::default() };
+        let mask = valid_fov_mask(&stack, w, h, &angles, depth, z_offset_probe);
+        let params = recon::Params { thickness: depth, y_slope, z_offset: z_offset_probe, ..Default::default() };
         let how = pipeline::Build { alignment: a, bin: probe, params: &params, ctf: None, ctf_3d: false };
         let vol = pipeline::volume(&how, stack, w, h, &angles)?;
         round += 1;
         if mode == Flatten::No {
-            break (vol, w, h);
+            let (lo, hi) = specimen_extent_masked(&vol, w, h, depth, mask.as_deref());
+            let dz = (lo + hi) as f64 / 2.0 - (depth as f64 - 1.0) / 2.0;
+            if round == 1 && dz.abs() > 4.0 {
+                z_offset_probe += dz;
+                continue;
+            }
+            break (vol, w, h, mask);
         }
-        let Some([sx, sy, _]) = plane(&vol, w, h, depth) else { break (vol, w, h) };
+        let Some([sx, sy, c]) = plane_masked(&vol, w, h, depth, mask.as_deref()) else { break (vol, w, h, mask) };
         let sy = if level_y { sy } else { 0.0 };
-        if (sx.abs() < LEVEL && sy.abs() < LEVEL) || round == 4 {
-            break (vol, w, h);
+        let dz = c - (depth as f64 - 1.0) / 2.0;
+        if (sx.abs() < LEVEL && sy.abs() < LEVEL && dz.abs() < 4.0) || round == 4 {
+            break (vol, w, h, mask);
         }
         // The band rises by sx sections per column: turning every view by
         // −atan(sx) lays it flat.
@@ -719,7 +795,11 @@ pub fn level_as(
         // believed, the views are left as they are.
         let steepest = a.views.iter().map(|v| (v.refined() + turn).abs()).fold(0.0, f64::max);
         if (offset + turn).abs() > MOST_TURN || steepest >= 85.0 {
-            break (vol, w, h);
+            if dz.abs() > 4.0 && round == 1 {
+                z_offset_probe += dz;
+                continue;
+            }
+            break (vol, w, h, mask);
         }
         for v in &mut a.views {
             v.tilt = v.refined() + turn;
@@ -727,14 +807,15 @@ pub fn level_as(
         a.tilt_offset += turn;
         offset += turn;
         y_slope += sy;
+        z_offset_probe += dz;
     };
-    let (lo, hi) = specimen_extent(&vol, w, h, depth);
+    let (lo, hi) = specimen_extent_masked(&vol, w, h, depth, mask.as_deref());
     let scale = probe as f64 / bin as f64;
     // A margin of a quarter of the extent (at least 20 nm) on each side.
     let margin = ((hi - lo) as f64 / 4.0).max(200.0 / (px * probe as f64));
     let extent = ((hi - lo) as f64 + 2.0 * margin) * scale;
     let thickness = (extent.round() as usize).clamp(32, 2048);
-    let centre = ((lo + hi) as f64 / 2.0 - (depth as f64 - 1.0) / 2.0) * scale;
+    let centre = (z_offset_probe + ((lo + hi) as f64 / 2.0 - (depth as f64 - 1.0) / 2.0)) * scale;
     Ok(Placement { thickness: thickness.div_ceil(8) * 8, z_offset: centre, y_slope, tilt_offset: offset })
 }
 
@@ -770,6 +851,10 @@ fn band_pass(s: &[f32], w: usize, h: usize) -> Vec<f32> {
 /// weighted by the excess; blocks without a clear band are left out, and
 /// the fit drops blocks far off it (local structure) twice.
 pub fn plane(vol: &[f32], w: usize, h: usize, z: usize) -> Option<[f64; 3]> {
+    plane_masked(vol, w, h, z, None)
+}
+
+fn plane_masked(vol: &[f32], w: usize, h: usize, z: usize, valid_xz: Option<&[bool]>) -> Option<[f64; 3]> {
     use rayon::prelude::*;
     let plane = w * h;
     let power: Vec<Vec<f32>> = (0..z)
@@ -780,25 +865,43 @@ pub fn plane(vol: &[f32], w: usize, h: usize, z: usize) -> Option<[f64; 3]> {
     let side = (w.max(h) / 12).max(16);
     let (nx, ny) = ((w / side).max(1), (h / side).max(1));
     let mut points = Vec::new();
+    let bx_range = if nx >= 5 { 1..(nx - 1) } else { 0..nx };
     for by in 0..ny {
-        for bx in 0..nx {
+        for bx in bx_range.clone() {
             let (x0, x1, y0, y1) = (bx * w / nx, (bx + 1) * w / nx, by * h / ny, (by + 1) * h / ny);
-            let raw: Vec<f64> = power
+            // Collect only depths where the entire block stays inside the all-views valid FOV.
+            let valid_ks: Vec<usize> = match valid_xz {
+                Some(mask) => (0..z)
+                    .filter(|&k| (x0..x1).all(|x| mask[k * w + x]))
+                    .collect(),
+                None => (0..z).collect(),
+            };
+            let nz_v = valid_ks.len();
+            if nz_v < 12 {
+                continue;
+            }
+            let raw: Vec<f64> = valid_ks
                 .iter()
-                .map(|p| (y0..y1).map(|y| p[y * w + x0..y * w + x1].iter().map(|&v| v as f64).sum::<f64>()).sum::<f64>())
+                .map(|&k| {
+                    let p = &power[k];
+                    (y0..y1).map(|y| p[y * w + x0..y * w + x1].iter().map(|&v| v as f64).sum::<f64>()).sum::<f64>()
+                })
                 .collect();
-            let prof: Vec<f64> = (0..z).map(|k| {
-                let r = &raw[k.saturating_sub(2)..(k + 3).min(z)];
+            let prof: Vec<f64> = (0..nz_v).map(|i| {
+                let r = &raw[i.saturating_sub(2)..(i + 3).min(nz_v)];
                 r.iter().sum::<f64>() / r.len() as f64
             }).collect();
             let mut sorted = prof.clone();
             sorted.sort_by(f64::total_cmp);
-            let median = sorted[z / 2];
-            let mut dev: Vec<f64> = prof.iter().map(|p| (p - median).abs()).collect();
+            // Quiet baseline from the lower 30% tail so thick cellular lamellae filling >50% of Z
+            // never pull the baseline inside the specimen.
+            let qn = ((nz_v * 3) / 10).max(4).min(nz_v);
+            let quiet = sorted[qn / 2];
+            let mut dev: Vec<f64> = sorted[..qn].iter().map(|p| (p - quiet).abs()).collect();
             dev.sort_by(f64::total_cmp);
-            let spread = (dev[z / 2] * 1.4826).max(1e-12);
-            let top = (0..z).max_by(|&a, &b| prof[a].total_cmp(&prof[b])).unwrap();
-            if prof[top] < median + 6.0 * spread {
+            let spread = (dev[qn / 2] * 1.4826).max((sorted[qn - 1] - sorted[0]) * 0.25).max(1e-12);
+            let top = (0..nz_v).max_by(|&a, &b| prof[a].total_cmp(&prof[b])).unwrap();
+            if prof[top] < (quiet + 6.0 * spread).max(quiet * 1.20) {
                 continue;
             }
             // The band: the run around the peak clearly above the quiet
@@ -806,22 +909,26 @@ pub fn plane(vol: &[f32], w: usize, h: usize, z: usize) -> Option<[f64; 3]> {
             // (contamination on a lamella) would then stand for the band in
             // some blocks and not in others, and tilt the fit
             // (EMPIAR-10988 TS_026: 3.6° found, 2.2° true).
-            let cut = median + 3.0 * spread;
+            let cut = (quiet + 3.0 * spread).max(quiet * 1.15);
             let (mut lo, mut hi) = (top, top);
             while lo > 0 && prof[lo - 1] >= cut {
                 lo -= 1;
             }
-            while hi + 1 < z && prof[hi + 1] >= cut {
+            while hi + 1 < nz_v && prof[hi + 1] >= cut {
                 hi += 1;
             }
             let (mut sum, mut at) = (0.0, 0.0);
-            for k in lo..=hi {
-                sum += prof[k] - median;
-                at += (prof[k] - median) * k as f64;
+            for i in lo..=hi {
+                let ex = (prof[i] - quiet).max(0.0);
+                sum += ex;
+                at += ex * valid_ks[i] as f64;
+            }
+            if sum <= 1e-12 {
+                continue;
             }
             let cx = (x0 + x1) as f64 / 2.0 - w as f64 / 2.0;
             let cy = (y0 + y1) as f64 / 2.0 - h as f64 / 2.0;
-            points.push((cx, cy, at / sum, ((prof[top] - median) / spread).sqrt()));
+            points.push((cx, cy, at / sum, ((prof[top] - quiet) / spread).sqrt()));
         }
     }
     let mut keep = vec![true; points.len()];
@@ -892,62 +999,116 @@ fn least_squares(p: &[&(f64, f64, f64, f64)]) -> Option<[f64; 3]> {
 /// particles, vesicles) show detail at their surfaces and little inside,
 /// and a layer of gold beside them shows more than they do.
 pub fn specimen_extent(vol: &[f32], w: usize, h: usize, z: usize) -> (usize, usize) {
+    specimen_extent_masked(vol, w, h, z, None)
+}
+
+fn specimen_extent_masked(vol: &[f32], w: usize, h: usize, z: usize, valid_xz: Option<&[bool]>) -> (usize, usize) {
     use rayon::prelude::*;
     let plane = w * h;
-    let raw: Vec<f64> = (0..z)
+    // Exclude outer 15% X/Y border when unmasked so WBP side-edge backprojection fan rays
+    // never inflate empty Z-slice variance.
+    let (mx, my) = if w >= 48 && h >= 48 { (w * 15 / 100, h * 15 / 100) } else { (0, 0) };
+    let (x0, x1, y0, y1) = (mx, w - mx, my, h - my);
+    let min_cols = (w / 2).max(16).min(w);
+    let raw_opt: Vec<Option<f64>> = (0..z)
         .into_par_iter()
         .map(|k| {
             let d = band_pass(&vol[k * plane..(k + 1) * plane], w, h);
-            let m = d.iter().map(|&v| v as f64).sum::<f64>() / d.len() as f64;
-            d.iter().map(|&v| (v as f64 - m).powi(2)).sum::<f64>() / d.len() as f64
+            let (mut sum, mut sum2, mut cnt) = (0.0f64, 0.0f64, 0usize);
+            match valid_xz {
+                Some(mask) => {
+                    let row_mask = &mask[k * w..(k + 1) * w];
+                    let valid_cols = row_mask.iter().filter(|&&ok| ok).count();
+                    if valid_cols < min_cols {
+                        return None;
+                    }
+                    for y in y0..y1 {
+                        let row = y * w;
+                        for x in 0..w {
+                            if row_mask[x] {
+                                let v = d[row + x] as f64;
+                                sum += v;
+                                sum2 += v * v;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for y in y0..y1 {
+                        let row = y * w;
+                        for x in x0..x1 {
+                            let v = d[row + x] as f64;
+                            sum += v;
+                            sum2 += v * v;
+                            cnt += 1;
+                        }
+                    }
+                }
+            }
+            if cnt == 0 {
+                return None;
+            }
+            let n = cnt as f64;
+            let m = sum / n;
+            Some((sum2 / n - m * m).max(0.0))
         })
         .collect();
-    let detail: Vec<f64> = (0..z).map(|k| {
-        let r: Vec<f64> = (k.saturating_sub(2)..(k + 3).min(z)).map(|j| raw[j]).collect();
+    let valid_ks: Vec<usize> = (0..z).filter(|&k| raw_opt[k].is_some()).collect();
+    let nz_v = valid_ks.len();
+    if nz_v < 8 {
+        return (z / 4, 3 * z / 4);
+    }
+    let raw: Vec<f64> = valid_ks.iter().map(|&k| raw_opt[k].unwrap()).collect();
+    let detail: Vec<f64> = (0..nz_v).map(|i| {
+        let r = &raw[i.saturating_sub(2)..(i + 3).min(nz_v)];
         r.iter().sum::<f64>() / r.len() as f64
     }).collect();
     let mut sorted = detail.clone();
     sorted.sort_by(f64::total_cmp);
-    let median = sorted[z / 2];
-    let mut dev: Vec<f64> = detail.iter().map(|d| (d - median).abs()).collect();
+    // Quiet baseline from the lower 30% tail (immune even when a thick cellular lamella spans
+    // 50-65% of the probe depth, where the global median would land inside the specimen).
+    let qn = ((nz_v * 3) / 10).max(4).min(nz_v);
+    let quiet = sorted[qn / 2];
+    let mut dev: Vec<f64> = sorted[..qn].iter().map(|d| (d - quiet).abs()).collect();
     dev.sort_by(f64::total_cmp);
-    let spread = dev[z / 2] * 1.4826;
-    let peak = sorted[z - 1];
-    if peak < median + 4.0 * spread {
+    let spread = (dev[qn / 2] * 1.4826).max((sorted[qn - 1] - sorted[0]) * 0.25).max(1e-12);
+    let peak = sorted[nz_v - 1];
+    if peak < (quiet + 4.0 * spread).max(quiet * 1.35) {
         return (z / 4, 3 * z / 4);
     }
-    let cut = median + 3.0 * spread;
+    let cut = (quiet + 3.5 * spread).max(quiet * 1.30);
     // Runs above the cut, as (first, one past the last); one or two
     // sections alone are not a structure (the level is smoothed over five).
     let mut runs: Vec<(usize, usize)> = vec![];
-    let mut k = 0;
-    while k < z {
-        if detail[k] >= cut {
-            let first = k;
-            while k < z && detail[k] >= cut {
-                k += 1;
+    let mut i = 0;
+    while i < nz_v {
+        if detail[i] >= cut {
+            let first = i;
+            while i < nz_v && detail[i] >= cut {
+                i += 1;
             }
-            if k - first >= 3 {
-                runs.push((first, k));
+            if i - first >= 3 {
+                runs.push((valid_ks[first], valid_ks[i - 1] + 1));
             }
         } else {
-            k += 1;
+            i += 1;
         }
     }
     match (runs.first(), runs.last()) {
         (Some(a), Some(b)) => (a.0, b.1),
         _ => {
             // Only the peak itself stands out: out from it to the quiet level.
-            let top = (0..z).max_by(|&a, &b| detail[a].total_cmp(&detail[b])).unwrap();
+            let top = (0..nz_v).max_by(|&a, &b| detail[a].total_cmp(&detail[b])).unwrap();
             let mut lo = top;
             while lo > 0 && detail[lo - 1] >= cut {
                 lo -= 1;
             }
             let mut hi = top;
-            while hi + 1 < z && detail[hi + 1] >= cut {
+            while hi + 1 < nz_v && detail[hi + 1] >= cut {
                 hi += 1;
             }
-            (lo, hi + 1)
+            (valid_ks[lo], valid_ks[hi] + 1)
         }
     }
 }
@@ -1010,5 +1171,229 @@ mod tests {
         assert!((sx - 0.1).abs() < 0.02, "sx {sx}");
         assert!((sy + 0.05).abs() < 0.02, "sy {sy}");
         assert!((c - 24.0).abs() < 1.5, "c {c}");
+    }
+
+    #[test]
+    fn specimen_extent_finds_thick_offset_lamella_with_edge_streaks() {
+        // Thick cellular lamella occupying 58% of Z (sections 36..92 of 96), shifted to the top,
+        // with strong WBP side-edge backprojection fan rays along the outer left/right 10% columns
+        // across ALL Z (including empty bottom sections 0..36). Previously the p50 median landed
+        // inside the lamella and edge streaks polluted empty sections, triggering (z/4, 3z/4).
+        let (w, h, z) = (96usize, 64usize, 96usize);
+        let mut seed = 99u64;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 1000) as f32 / 1000.0 - 0.5
+        };
+        let mut vol = vec![0f32; w * h * z];
+        for k in 0..z {
+            let in_lamella = (36..92).contains(&k);
+            for y in 0..h {
+                for x in 0..w {
+                    let edge_streak = x < 9 || x >= w - 9;
+                    let amp = if edge_streak {
+                        2.5
+                    } else if in_lamella {
+                        0.6
+                    } else {
+                        0.08
+                    };
+                    vol[(k * h + y) * w + x] = noise() * amp;
+                }
+            }
+        }
+        let (lo, hi) = super::specimen_extent(&vol, w, h, z);
+        assert!((33..=39).contains(&lo), "expected lo near 36, got {lo}");
+        assert!((89..=96).contains(&hi), "expected hi near 92, got {hi}");
+    }
+
+    /// Real-dataset Z-range & leveling check (read-only on input dataset).
+    /// Run with:
+    ///   TMV_LEVEL_TOMO_JSON=/path/to/foo.tomo.json TMV_LEVEL_OUT_DIR=/tmp/out \
+    ///   cargo test --release --features pro --lib level_as_real_dataset_smoke -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn level_as_real_dataset_smoke() {
+        let json_path = std::env::var("TMV_LEVEL_TOMO_JSON").expect("set TMV_LEVEL_TOMO_JSON");
+        let out_dir = std::env::var("TMV_LEVEL_OUT_DIR").expect("set TMV_LEVEL_OUT_DIR");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let d: super::super::dataset::Dataset =
+            serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+        let px = d.optics.pixel_a.expect("pixel_a");
+        let a0 = d.alignment.clone().expect("alignment");
+        let img = std::sync::Arc::new(
+            crate::image::OpenImage::new(
+                1,
+                crate::formats::open(std::path::Path::new(&d.stack)).unwrap(),
+                256 << 20,
+            ),
+        );
+        // Bin=4 reconstruction preview (e.g. 512x512 on 2048x2048 stack -> fast & crisp)
+        let eval_bin = 4usize;
+        let save_xz_slab = |name: &str, vol: &[f32], w: usize, h: usize, depth: usize| {
+            // Average central 16 Y rows around h/2 for clean XZ visualization
+            let y0 = h / 2 - 8;
+            let y1 = (h / 2 + 8).min(h);
+            let mut xz = vec![0f32; depth * w];
+            for k in 0..depth {
+                for y in y0..y1 {
+                    let row = (k * h + y) * w;
+                    for x in 0..w {
+                        xz[k * w + x] += vol[row + x];
+                    }
+                }
+                let inv = 1.0 / (y1 - y0) as f32;
+                for x in 0..w {
+                    xz[k * w + x] *= inv;
+                }
+            }
+            let bytes: Vec<u8> = xz.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(format!("{out_dir}/{name}_{depth}x{w}.f32"), bytes).unwrap();
+        };
+
+        // 1. OLD baseline: thickness=600 at bin=1 -> 150 at bin=4, z_offset=0, y_slope=0, unlevelled
+        let (stack0, w, h, angles0) =
+            super::output::aligned(&img, &a0, eval_bin, 0, 0, &|_, _| {}).unwrap();
+        let p_old = super::recon::Params {
+            thickness: 150,
+            method: super::recon::Method::Sart,
+            iterations: 3,
+            lambda: 0.5,
+            z_offset: 0.0,
+            y_slope: 0.0,
+            ..Default::default()
+        };
+        let v_old = super::pipeline::volume(
+            &super::pipeline::Build { alignment: &a0, bin: eval_bin, params: &p_old, ctf: None, ctf_3d: false },
+            stack0.clone(),
+            w,
+            h,
+            &angles0,
+        )
+        .unwrap();
+        save_xz_slab("before_old_z0_t150", &v_old, w, h, 150);
+
+        // Also dump wide unlevelled probe (1400 nm) to see FULL true specimen depth
+        let wide_d = ((14000.0 / (px * eval_bin as f64)).ceil() as usize).clamp(64, 512);
+        let p_wide = super::recon::Params {
+            thickness: wide_d,
+            method: super::recon::Method::Sart,
+            iterations: 3,
+            lambda: 0.5,
+            z_offset: 0.0,
+            y_slope: 0.0,
+            ..Default::default()
+        };
+        let v_wide = super::pipeline::volume(
+            &super::pipeline::Build { alignment: &a0, bin: eval_bin, params: &p_wide, ctf: None, ctf_3d: false },
+            stack0,
+            w,
+            h,
+            &angles0,
+        )
+        .unwrap();
+        save_xz_slab("wide_unlevelled", &v_wide, w, h, wide_d);
+
+        // 2. NEW level_as(Flatten::No)
+        let mut a_no = a0.clone();
+        let pl_no = super::level_as(&img, &mut a_no, px, 1, super::Flatten::No, &|_, _, _| {}).unwrap();
+        eprintln!("NEW Flatten::No  (bin=1): {:?}", pl_no);
+        let t_no = pl_no.thickness.div_ceil(eval_bin);
+        let z_no = pl_no.z_offset / eval_bin as f64;
+        let (st_no, w, h, ang_no) =
+            super::output::aligned(&img, &a_no, eval_bin, 0, 0, &|_, _| {}).unwrap();
+        let v_no = super::pipeline::volume(
+            &super::pipeline::Build {
+                alignment: &a_no,
+                bin: eval_bin,
+                params: &super::recon::Params {
+                    thickness: t_no,
+                    method: super::recon::Method::Sart,
+                    iterations: 3,
+                    lambda: 0.5,
+                    z_offset: z_no,
+                    y_slope: pl_no.y_slope,
+                    ..Default::default()
+                },
+                ctf: None,
+                ctf_3d: false,
+            },
+            st_no,
+            w,
+            h,
+            &ang_no,
+        )
+        .unwrap();
+        save_xz_slab("after_flatten_no", &v_no, w, h, t_no);
+
+        // 3. NEW level_as(Flatten::Both)
+        let mut a_both = a0.clone();
+        let pl_both = super::level_as(&img, &mut a_both, px, 1, super::Flatten::Both, &|_, _, _| {}).unwrap();
+        eprintln!("NEW Flatten::Both (bin=1): {:?}", pl_both);
+        let t_both = pl_both.thickness.div_ceil(eval_bin);
+        let z_both = pl_both.z_offset / eval_bin as f64;
+        let (st_both, w, h, ang_both) =
+            super::output::aligned(&img, &a_both, eval_bin, 0, 0, &|_, _| {}).unwrap();
+        let v_both = super::pipeline::volume(
+            &super::pipeline::Build {
+                alignment: &a_both,
+                bin: eval_bin,
+                params: &super::recon::Params {
+                    thickness: t_both,
+                    method: super::recon::Method::Sart,
+                    iterations: 3,
+                    lambda: 0.5,
+                    z_offset: z_both,
+                    y_slope: pl_both.y_slope,
+                    ..Default::default()
+                },
+                ctf: None,
+                ctf_3d: false,
+            },
+            st_both,
+            w,
+            h,
+            &ang_both,
+        )
+        .unwrap();
+        save_xz_slab("after_flatten_both", &v_both, w, h, t_both);
+
+        let meta = serde_json::json!({
+            "px_bin1_A": px,
+            "eval_bin": eval_bin,
+            "w": w, "h": h, "wide_d": wide_d,
+            "old": {"thickness_b1": 600, "z_offset_b1": 0.0, "eval_d": 150},
+            "flatten_no": {"thickness_b1": pl_no.thickness, "z_offset_b1": pl_no.z_offset, "tilt_offset_deg": pl_no.tilt_offset, "y_slope": pl_no.y_slope, "eval_d": t_no},
+            "flatten_both": {"thickness_b1": pl_both.thickness, "z_offset_b1": pl_both.z_offset, "tilt_offset_deg": pl_both.tilt_offset, "y_slope": pl_both.y_slope, "eval_d": t_both},
+        });
+        std::fs::write(format!("{out_dir}/meta.json"), serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn valid_fov_mask_excludes_rotated_shifted_diamond_edges() {
+        // Synthetic 60-view aligned stack (w=128, h=64) where high-tilt views have a 16-px
+        // constant-filled alignment border on the right and angles span -56..+64 deg.
+        let (w, h, depth) = (128usize, 64usize, 112usize);
+        let angles: Vec<f64> = (0..60).map(|i| -56.0 + i as f64 * (120.0 / 59.0)).collect();
+        let mut stack = vec![0f32; angles.len() * w * h];
+        for (v, &ang) in angles.iter().enumerate() {
+            let border = if ang.abs() > 45.0 { 16usize } else { 2usize };
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = (v * h + y) * w + x;
+                    // Real varying image interior vs constant-filled shifted border
+                    stack[idx] = if x + border < w { ((x * 7 + y * 13 + v) % 97) as f32 } else { 42.0 };
+                }
+            }
+        }
+        let mask = super::valid_fov_mask(&stack, w, h, &angles, depth, 0.0).expect("valid mask");
+        // Centre of the diamond (mid-Z, mid-X) must be valid
+        assert!(mask[(depth / 2) * w + (w / 2)], "diamond centre should be valid");
+        // Corners outside the high-tilt FOV diamond (top-left, bottom-right, extreme Z) must be excluded
+        assert!(!mask[0 * w + 10], "top-left outside diamond should be masked");
+        assert!(!mask[(depth - 1) * w + (w - 10)], "bottom-right outside diamond should be masked");
+        assert!(!mask[(depth / 2) * w + (w - 5)], "constant-filled right border should be masked");
     }
 }
