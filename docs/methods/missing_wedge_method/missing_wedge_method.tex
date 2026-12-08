@@ -225,20 +225,20 @@
   \label{fig:wiener}
 \end{figure}
 
-\subsection{护栏一：三段式物理自适应残差（\texttt{SkipKind::Auto}）}
+\subsection{护栏一：物理自适应残差（\texttt{SkipKind::Auto}，Task 4 低信噪比维纳升级）}
 如图~\ref{fig:wiener}A 所示，残差连接（$\hat{y} = x + f_\theta(x)$）在不同信噪比下呈现截然不同的物理行为：
 \begin{itemize}
   \item 在高信噪比断层（如 \texttt{TS\_01 bin4/bin2}，中频 $\mathrm{FSC}(0.20) \ge 0.55$）上，实测锥内本身就富含锐利高频信号，直接残差可完整透传高频（若强加 $7^3$ 卷积反而轻度柔化高频、拉低留出 FRC 约 $0.012\text{--}0.025$）；
-  \item 在中低信噪比断层（如 \texttt{nav24}，$\mathrm{FSC}(0.20) = 0.35$）上，普通残差会漏噪、全关残差又损失低频，固定 $7\times 7\times 7$ 各向同性维纳核 $K_W$（由实测 $\mathrm{FSC}(r)$ 反变换加汉宁窗构造，直流增益为 1）恰好拦截雪花噪声、保住有效低中频，一举刷新该数据集历史最高纪录；
-  \item 在极低信噪比满分辨率断层或极噪体模（$\mathrm{FSC}(0.20) < 0.25$）上，直接关闭残差可彻底杜绝任何高频漏噪。
+  \item 在中低信噪比（如 \texttt{nav24}，$\mathrm{FSC}(0.20) = 0.35$）乃至极端低信噪比满分辨率断层（如 $-10.63\,\text{dB}$ \texttt{TS\_01 bin1}，$\mathrm{FSC}(0.05) = 0.912, \mathrm{FSC}(0.20) = 0.092$）上，直接残差会漏噪，而早期将 $\mathrm{FSC}(0.20) < 0.25$ 强行关断残差（\texttt{SkipKind::Off}）虽能抹平背景，却在 Task 4 Gate C 实测中抹除了 $94.4\%$ 的生物高频信号。改用固定 $7\times 7\times 7$ 各向同性径向维纳核 $K_W$（由实测 $\mathrm{FSC}(r)$ 反变换加汉宁窗构造，直流增益为 1）后，$-10.63\,\text{dB}$ \texttt{bin1} 在全部 4 个留出倾角 FRC 频段均胜出（总体 $+4.80\%$，高频 $+17.84\%$），生物高频保留率提高 $+86.8\%$，前景拉普拉斯相关性提升 $2.41\times$，并直接改进下游 \texttt{RELION-5} 3D 颗粒对齐（联合召回 $83.75\% \to 85.00\%$）；
+  \item 仅在无有效低频信号的退化纯噪输入（$\mathrm{FSC}(0.05) < 0.10$ 或未测频谱）下，才自动回落至关闭残差（\texttt{SkipKind::Off}）兜底。
 \end{itemize}
-这套经过全部 5 套跨分辨率数据集实测验证的统一三段式物理门控律零人工调参、零额外推理延迟：
+经 Task 4 升级后的统一自适应物理门控律（提交 \texttt{0c77f3d}，\texttt{resolve\_auto\_skip}）零人工调参、推理开销可忽略：
 \begin{equation}
   \hat{y} =
   \begin{cases}
     x + f_\theta(x), & \text{若 } \mathrm{FSC}(0.20) \ge 0.55 \quad (\text{高信噪比，如 } \texttt{bin4 / bin2}), \\[4pt]
-    K_W * x + f_\theta(x), & \text{若 } 0.25 \le \mathrm{FSC}(0.20) < 0.55 \quad (\text{中低信噪比，如 } \texttt{nav24}), \\[4pt]
-    f_\theta(x), & \text{若 } \mathrm{FSC}(0.20) < 0.25 \quad (\text{超低信噪比，如 } \texttt{bin1} \text{ 或极噪体模}).
+    K_W * x + f_\theta(x), & \text{若 } \mathrm{FSC}(0.20) < 0.55 \text{ 且 } \mathrm{FSC}(0.05) \ge 0.10 \quad (7^3\text{ 径向维纳 FIR}), \\[4pt]
+    f_\theta(x), & \text{若 } \mathrm{FSC}(0.05) < 0.10 \text{ 或未测频谱} \quad (\text{退化纯噪兜底}).
   \end{cases}
 \end{equation}
 \textbf{为什么选 $7^3$ 而淘汰更大的 $25^3$ 可分离维纳核？}我们曾专门实测过 $25^3$ 大半径可分离维纳核，结果在 $64^3$ 子块上因宽核撞到子块边界引发严重截断伪影，速度慢 2 倍且满分辨率球形度暴跌（$0.830 \to 0.389$）；因此基于实证果断淘汰 $25^3$，锁定三段式自适应门控！
@@ -402,8 +402,21 @@
   \item \textbf{淘汰两步展开数据一致性（\texttt{Unroll=2}）作为默认方案}：速度慢 2 倍，且在 \texttt{bin4} 泄露原图噪声、在极低信噪比 \texttt{nav24} 导致振幅塌缩（$\mathrm{psd/sig}=0.44$）；
   \item \textbf{淘汰分块硬掩膜后处理融合（\texttt{Terwilliger-DC} 切块版）}：即使严格约束凸加权 $w_1+w_2=1$，在体模、\texttt{bin1}、\texttt{bin4}、\texttt{bin2} 四套基准上\textbf{四战四败}（\texttt{bin4} 模板匹配峰值从 $7.76$ 跌至 $6.04$），已彻底删除；
   \item \textbf{淘汰平顶 Tukey 补偿窗（\texttt{fill\_wedge\_low\_v2}）与大体积空冰分层}：平顶窗 $1.25\times$ 中频过冲将满分辨率球形度从 $0.846$ 压低至 $0.588$，改回平滑高斯窗后立涨至 \textbf{0.2968}；大体积连续裁切上 70/20/10 分层会浪费 30\% 步数在空冰区，故正式版仅对紧凑块库启用分层采样；
+  \item \textbf{淘汰 \texttt{M1} 窗前频域投影目标（\texttt{PROJECT\_TARGET=1}）}：在有限 $64^3$ 立方体上先做间断傅里叶硬截断再乘空间汉宁窗，会因周期边界阶跃引发三维吉布斯环绕振铃，在合成体模（缺失楔相关 $-0.0090$）与真实 \texttt{TS\_01 bin2}（留出 FRC $-0.0096$）上均被明确证伪；
   \item \textbf{拒绝生成对抗网络（CycleGAN）与多步扩散采样}：对抗判别器极易在生物电镜缺失楔中「脑补逼真但不存在的高频纹理」，直接违背我们的零幻觉北极星。
 \end{itemize}
+
+% ==============================================================================
+\section{A100 同卡四项专题拓展验证摘要（队列泛化、速度归因、三层金字塔 STA 与纯 Rust 算力追平）}
+% ==============================================================================
+
+在单张 \texttt{NVIDIA A100-SXM4-80GB}（CUDA 13.0，提交 \texttt{e855612}--\texttt{0c77f3d}）上，我们进一步完成了四组同卡受控实验（完整双语论文与原始一级审计详见同目录 \texttt{a100\_experiments\_paper.tex} 与 \texttt{a100\_experiments\_paper\_zh.tex}）：
+\begin{enumerate}
+  \item \textbf{真实五卷队列与跨离焦零样本（Task 1）}：在 \texttt{EMPIAR-10164} 五卷 HIV-1 Gag 断层上，无缝多卷训练（\texttt{E4}）将无偏前景 SNR 由 $+0.92\,\text{dB}$ 提至 $+3.16\,\text{dB}$、CNR 由 $3.426$ 升至 $6.101$；仅在其余四卷训练的冻结模型零样本推理未见 \texttt{TS\_01}（\texttt{E5}）取得全场最高 3DFSC 球形度（$0.7633$）与最低轴向拉长比（$1.502$）。
+  \item \textbf{算法 vs 算子同卡速度归因（Task 2）}：纯 Rust 定制 CubeCL 算子栈相对原版 Burn F32 贡献 $34.17\times$ 加速（$3310.53 \to 96.88\,\text{ms/step}$）；算法与流水线侧 $64^3$ 块相对 $96^3$ 块提供 $3.15\times$ 吞吐优势，GPU 零插值 $O_h$ 置换较 CPU SciPy 快 $3{,}924\times$，显存常驻裁切较磁盘读取快 $72.7\times$。
+  \item \textbf{三层递归金字塔（\texttt{bin4}$\to$\texttt{bin2}$\to$\texttt{bin1}）与 \texttt{RELION-5} $3.32\,\text{\AA}$ STA（Task 3）}：在 $1.71\,\text{GB}$ 满分辨率 \texttt{TS\_01 bin1} 上，三层递归级联（\texttt{P3}）将留出 FRC 从单尺度 $0.2165$ 与两层 $0.2275$ 推升至 $0.2325$（高频 $+20.5\%$），并在 $1{,}808$ 颗真值六聚体 STA 基准中取得六法最高挑选 AUPRC（$0.9404$）与 $86.67\%$ 联合姿态召回率。
+  \item \textbf{纯 Rust 算力追平 PyTorch+cuDNN 与 \texttt{M3} 维纳突破（Task 4）}：四项底层 CubeCL 优化（\texttt{Opt A} 池化分块 GEMM 提速 $8.0\times\text{--}10.1\times$、\texttt{Opt B} 直算 $16^3$ CMMA Split-K 权重梯度提速 $1.52\times\text{--}3.00\times$、\texttt{Opt C} 256-CTA 协同批归一化、\texttt{Opt D} 原生 \texttt{cubek-fft} 三维 RFFT）叠加原生 Ampere BF16，将完整单步耗时压缩至 $57.62\,\text{ms}$（FP16，$1.69\times$）与 $52.98\,\text{ms}$（BF16，$1.84\times$），在零 cuDNN/cuBLAS/cuFFT 依赖下距同卡 PyTorch+cuDNN（$52.51\,\text{ms}$）仅差 $0.9\%$；全尺寸 \texttt{bin1} 提速 $1.85\times$（$106.04 \to 57.45\,\text{ms}$，峰值显存 $8.1\,\text{GiB}$）。
+\end{enumerate}
 
 % ==============================================================================
 \appendix
@@ -414,8 +427,8 @@
 \small
 \begin{enumerate}[itemsep=4pt]
   \item \textbf{输入}：独立偶/奇帧三维半断层 $(V_A, V_B)$、真实倾角列表 $\{\theta_i\}$；
-  \item \textbf{物理自适应体检（$<1\,\text{s}$）}：按真实倾角构建连续包络掩膜 $M_{\mathrm{env}}$；仅从强信号样品区自动测量两半图径向 $\mathrm{FSC}(r)$ 与噪声功率谱 $P_{\mathrm{noise}}(r)$；自动执行三段式残差门控：$\mathrm{FSC}(0.20)\ge 0.55$ 开清晰直连，$0.25\text{--}0.55$ 用 $7^3$ 维纳核 $K_W$，低于 $0.25$ 关直连；
-  \item \textbf{大体积自动两级平滑高斯金字塔（如 \texttt{bin1}）}：若体积达到满分辨率阈值（各轴 $\ge 256$ 且体素 $\ge 1.28\times 10^8$），先在 \texttt{bin2} 跑完 100\% 粗尺度骨架，自动测定 $f_{\mathrm{cut}}$ 后通过平滑高斯窗（\texttt{fill\_wedge\_low}）无损植入细尺度缺失楔（严守实测区原封不动且与先验分账 \texttt{phys\_keep}）；
+  \item \textbf{物理自适应体检（$<1\,\text{s}$）}：按真实倾角构建连续包络掩膜 $M_{\mathrm{env}}$；仅从强信号样品区自动测量两半图径向 $\mathrm{FSC}(r)$ 与噪声功率谱 $P_{\mathrm{noise}}(r)$；自动执行物理残差门控（\texttt{resolve\_auto\_skip}）：$\mathrm{FSC}(0.20)\ge 0.55$ 开清晰直连，$\mathrm{FSC}(0.20)<0.55$ 且 $\mathrm{FSC}(0.05)\ge 0.10$ 启用 $7^3$ 径向维纳核 $K_W$，仅退化纯噪（$\mathrm{FSC}(0.05)<0.10$）关直连；
+  \item \textbf{大体积自动两级/三级平滑高斯递归金字塔（\texttt{bin4}$\to$\texttt{bin2}$\to$\texttt{bin1}）}：若体积达到满分辨率阈值（各轴 $\ge 256$ 且体素 $\ge 1.28\times 10^8$），由粗至细递归训练大视野骨架，经三维球壳界限与自动弃权测定 $f_{\mathrm{cut}}$ 后通过平滑高斯窗（\texttt{fill\_wedge\_low}）无损植入细尺度缺失楔（严守实测区原封不动且与先验分账 \texttt{phys\_keep}）；
   \item \textbf{70/20/10 分层采样 + $p_{90}$ 去极值}：按局部能量划分强信号（70\%）、弱薄膜/纤维（20\%）、干净空冰（10\%）三桶，用 $4\times p_{90}$ 安全剔除金颗粒极值；
   \item \textbf{双路径单轮自监督训练（零伪标签）}：
     \begin{itemize}

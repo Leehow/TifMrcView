@@ -1,0 +1,176 @@
+manuscript_id: "tifmrcview_pro_v2_a100_experiments"
+repo_root: "/Users/haoli/leehow/tifview/.claude/worktrees/agy-wedge-quality"
+
+claims:
+  - claim_id: "C1_cohort_scaling_zeroshot"
+    section: "Results"
+    claim_type: "direct_observation"
+    epistemic_tag: "a_priori_unregistered"
+    statement: "On the real EMPIAR-10164 5-tomogram HIV-1 Gag VLP cohort (10.0 A/px, A100-SXM4-80GB), seam-free multi-tomogram training (E4, 5T 18k) raises unbiased foreground SNR from +0.92 dB (raw WBP) and +2.67 dB (E1, 1T 6k) to +3.16 dB and CNR from 3.426 to 6.101, while zero-shot cross-tomogram inference on unseen TS_01 (E5, trained strictly on 4 other tomograms) achieves highest 3DFSC sphericity (0.7633) and lowest axial elongation (1.502)."
+    evidence_anchor:
+      data_sources: ["docs/methods/missing_wedge_method/benchmarks/empiar10164_cohort_complete_audit.json"]
+      analysis_unit: "independent even/odd half-maps of EMPIAR-10164 TS_01 (10.0 A/px)"
+      denominator: "5 tilt series from EMPIAR-10164 RELION-5 cohort (TS_01, TS_03, TS_43, TS_45, TS_54); evaluated on TS_01"
+      reference_frame: "Independent even/odd half-map 3DFSC sphericity (0.5 threshold), gold-masked unbiased foreground SNR/CNR, and axial autocorrelation ratio."
+    in_title_or_abstract: true
+    verified: true
+
+  - claim_id: "C2_speed_attribution_parity"
+    section: "Results"
+    claim_type: "direct_observation"
+    epistemic_tag: "a_priori_unregistered"
+    statement: "On identical NVIDIA A100-SXM4-80GB hardware (64^3 cube, batch=4, n_conv=3, BatchNorm), custom Rust+CubeCL operators accelerate training 34.17x over stock Burn F32 (3310.53 -> 96.88 ms/step), and Task 4 Opt A-D plus S1 BF16 further reduce full training step time to 57.62 ms/step (FP16, 1.69x) and 52.98 ms/step (BF16, 1.84x, 84.8% GPU util), matching same-card PyTorch+cuDNN (52.51 ms/step) within 0.9% with zero cuDNN/cuBLAS/cuFFT."
+    evidence_anchor:
+      data_sources: ["docs/methods/missing_wedge_method/benchmarks/speed_attribution_audit.json", "docs/methods/missing_wedge_method/benchmarks/task4_ablation_audit.json"]
+      analysis_unit: "steady-state GPU training step (ms/step) on NVIDIA A100-SXM4-80GB"
+      denominator: "220 to 3,000 training steps per run (60 steady iters for PyTorch+cuDNN)"
+      reference_frame: "Clean steady-state wall ms/step on identical NVIDIA A100-SXM4-80GB (CUDA 13.0) across R0..R8, G0..G12, B0/B4, and PT_tmv_2.4M_c64_b4_fullstep_amp."
+    in_title_or_abstract: true
+    verified: true
+
+  - claim_id: "C3_pyramid3_sta"
+    section: "Results"
+    claim_type: "direct_observation"
+    epistemic_tag: "a_priori_unregistered"
+    statement: "On unbinned 1.71 GB EMPIAR-10164 TS_01 bin1 (927x959x480, 5.4 A/px, -10.63 dB), the 3-level recursive Auto-Pyramid (bin4->bin2->bin1, P3) monotonically improves held-out tilt FRC (+40..+61 deg) from 0.2165 (P1 single-scale) and 0.2275 (P2 2-level) to 0.2325 (+7.4%), while raising calibrated RELION-5 3.32 A HIV-1 Gag picking AUPRC to 0.9404 (highest of 6 methods, vs 0.8932 raw WBP, 0.9346 IsoNet2 n2n, 0.9323 DeepDeWedge) and joint alignment recall to 86.67%."
+    evidence_anchor:
+      data_sources: ["docs/methods/missing_wedge_method/benchmarks/pyramid3_sta_audit.json"]
+      analysis_unit: "held-out tilt projections (+40..+61 deg) and within-tomogram HIV-1 Gag CA-SP1 hexamers"
+      denominator: "8 held-out tilts; 1,808 in-bounds GT hexamers for picking (of 1,829 total); 240 particles for local C6 alignment"
+      reference_frame: "Held-out cross-half tilt FRC and calibrated RELION-5 3.32 A STA reference (cc=0.3102, shift=[-35,-1,-2] px) + raw-tomogram pose-transfer STA."
+    in_title_or_abstract: true
+    verified: true
+
+  - claim_id: "C4_m3_wiener_and_m1_falsified"
+    section: "Results"
+    claim_type: "direct_observation"
+    epistemic_tag: "a_priori_unregistered"
+    statement: "On -10.63 dB TS_01 bin1 (3,000 steps), replacing SkipKind::Off with a 7x7x7 isotropic radial-FSC Wiener FIR skip (M3, SkipKind::Wiener) improves held-out tilt FRC in all four spatial-frequency shells (+4.80% overall 0.19518->0.20454; +17.84% in 0.20-0.35 cyc/px), increases biological HF retention by +86.8% (0.0559->0.1044), raises foreground Laplacian correlation 2.41x (0.2990->0.7211), and improves STA joint alignment recall (83.75%->85.00%) at an honest background-smoothing tradeoff in raw picking AUPRC (0.9204->0.8910). Conversely, M1 (PROJECT_TARGET=1) is falsified on both phantom (-0.0090 missing_corr) and real bin2 (-0.0096 held_frc) due to finite-cube 3D Gibbs ringing."
+    evidence_anchor:
+      data_sources: ["docs/methods/missing_wedge_method/benchmarks/task4_ablation_audit.json"]
+      analysis_unit: "paired synthetic phantom volumes (2 seeds) and real EMPIAR-10164 TS_01 bin2/bin1 half-maps"
+      denominator: "2 paired seeds on phantom_shapes_128; 3,000 steps per real variant; 1,808 picking / 240 align GT hexamers"
+      reference_frame: "Held-out tilt FRC, 7D eval_6d.py gold-masked bio-HF metrics, and calibrated RELION-5 3.32 A STA on TS_01 bin1 (C0 vs C1) plus phantom_shapes_128 paired seeds (A0 vs A1)."
+    in_title_or_abstract: true
+    verified: true
+
+literature_claims:
+  - lit_claim_id: "L1_isonet1"
+    citation_key: "liu2022isonet"
+    method_generation: "IsoNet"
+    source_tier: "tier0_primary"
+    grounding_status: "verified_primary_pdf"
+    paperca_id: 154
+    page: 1
+    verbatim_quote: "Here, we have developed IsoNet, a deep learning-based software package that iteratively reconstructs the missing-wedge information and increases signal-to-noise ratio"
+
+  - lit_claim_id: "L2_isonet2"
+    citation_key: "liu2025isonet2"
+    method_generation: "IsoNet2"
+    source_tier: "tier0_primary"
+    grounding_status: "verified_primary_pdf"
+    paperca_id: 108
+    page: 2
+    verbatim_quote: "A unified network simultaneously performs denoising, contrast transfer function correction, and missing-wedge restoration"
+
+  - lit_claim_id: "L3_deepdewedge"
+    citation_key: "wiedemann2024deepdewedge"
+    method_generation: "DeepDeWedge"
+    source_tier: "tier0_primary"
+    grounding_status: "verified_primary_pdf"
+    paperca_id: 115
+    page: 1
+    verbatim_quote: "Here, we propose a deep-learning approach for simultaneous denoising and missing wedge reconstruction called DeepDeWedge."
+
+  - lit_claim_id: "L4_noise2noise"
+    citation_key: "lehtinen2018noise2noise"
+    method_generation: "Noise2Noise"
+    source_tier: "tier0_primary"
+    grounding_status: "verified_primary_pdf"
+    paperca_id: 342
+    page: 1
+    verbatim_quote: "learning to map corrupted observations to clean signals"
+
+  - lit_claim_id: "L5_ssdu"
+    citation_key: "yaman2020ssdu"
+    method_generation: "SSDU"
+    source_tier: "tier0_primary"
+    grounding_status: "verified_primary_pdf"
+    paperca_id: 422
+    page: 1
+    verbatim_quote: "Self-Supervised Learning of Physics-Guided Reconstruction Neural Networks without Fully-Sampled Reference Data"
+
+  - lit_claim_id: "L6_relion5"
+    citation_key: "burt2024relion5"
+    method_generation: "RELION-5"
+    source_tier: "tier0_primary"
+    grounding_status: "verified_primary_pdf"
+    paperca_id: 364
+    page: 12
+    verbatim_quote: "Subtomogram averaging of the CA-SP1 hexamer of the immature HIV1 capsid."
+
+  - lit_claim_id: "L7_schur_hiv"
+    citation_key: "schur2016hiv"
+    method_generation: "EMPIAR-10164"
+    source_tier: "tier0_primary"
+    grounding_status: "verified_primary_pdf"
+    paperca_id: 414
+    page: 1
+    verbatim_quote: "An atomic model of HIV-1 capsid-SP1 reveals structures regulating assembly and maturation"
+
+method_code_trace:
+  - trace_id: "T1_wiener_skip_kernel"
+    source_tier: "tier0_primary"
+    repo_path: "/Users/haoli/leehow/tifview/.claude/worktrees/agy-wedge-quality"
+    repo_commit: "0c77f3d"
+    file_path: "src-tauri/src/wedge.rs"
+    line_range: "1289-1352"
+    code_symbols: ["wiener_skip_kernel", "g_grid", "hann"]
+
+  - trace_id: "T2_resolve_auto_skip"
+    source_tier: "tier0_primary"
+    repo_path: "/Users/haoli/leehow/tifview/.claude/worktrees/agy-wedge-quality"
+    repo_commit: "0c77f3d"
+    file_path: "src-tauri/src/wedge.rs"
+    line_range: "2175-2189"
+    code_symbols: ["resolve_auto_skip", "SkipKind::Wiener", "SkipKind::On", "SkipKind::Off"]
+
+  - trace_id: "T3_pyramid3_ball_guard"
+    source_tier: "tier0_primary"
+    repo_path: "/Users/haoli/leehow/tifview/.claude/worktrees/agy-wedge-quality"
+    repo_commit: "0c77f3d"
+    file_path: "src-tauri/src/wedge_d1.rs"
+    line_range: "1686-1715"
+    code_symbols: ["build_low_ball_3d"]
+
+  - trace_id: "T4_opt_a_patch2"
+    source_tier: "tier0_primary"
+    repo_path: "/Users/haoli/leehow/tifview/.claude/worktrees/agy-wedge-quality"
+    repo_commit: "0c77f3d"
+    file_path: "src-tauri/src/conv_grad.rs"
+    line_range: "2820-2860"
+    code_symbols: ["patch2_x_grad"]
+
+  - trace_id: "T5_opt_b_cmma_wgrad"
+    source_tier: "tier0_primary"
+    repo_path: "/Users/haoli/leehow/tifview/.claude/worktrees/agy-wedge-quality"
+    repo_commit: "0c77f3d"
+    file_path: "src-tauri/src/conv_grad.rs"
+    line_range: "1889-1940"
+    code_symbols: ["tmv_wgrad_cmma"]
+
+  - trace_id: "T6_opt_c_coop_bn"
+    source_tier: "tier0_primary"
+    repo_path: "/Users/haoli/leehow/tifview/.claude/worktrees/agy-wedge-quality"
+    repo_commit: "0c77f3d"
+    file_path: "src-tauri/src/conv_grad.rs"
+    line_range: "2046-2090"
+    code_symbols: ["tmv_bn_stats_part"]
+
+  - trace_id: "T7_opt_d_rfft3"
+    source_tier: "tier0_primary"
+    repo_path: "/Users/haoli/leehow/tifview/.claude/worktrees/agy-wedge-quality"
+    repo_commit: "0c77f3d"
+    file_path: "src-tauri/src/conv_grad.rs"
+    line_range: "3950-3995, 5512-5540"
+    code_symbols: ["rfft3_cut_cube", "rfft3_cut"]

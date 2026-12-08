@@ -1,0 +1,13 @@
+venue_name: "Nature Methods / Nature Communications"
+discipline: "cryo-ET computational structural biology & GPU systems"
+output_format: "latex"
+bilingual_zh_companion: true
+double_blind_review: false
+results_discussion_mode: "separate"
+hype_budget: "strict_conservative"
+required_reproducibility:
+  - "git_commit_hashes"
+  - "gpu_hardware_exact_model"
+  - "random_seeds"
+  - "public_empiar_accessions"
+  - "honest_negative_results"
