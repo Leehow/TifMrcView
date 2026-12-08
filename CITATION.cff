@@ -12,8 +12,7 @@ authors:
     orcid: "https://orcid.org/0009-0004-2696-3267"
 version: "0.7.0"
 date-released: "2026-10-29"
-license: Apache-2.0
-repository-code: "https://github.com/Leehow/TifMrcView"
+repository-code: "https://tifmrcview.com"
 url: "https://tifmrcview.com/tifmrcview/"
 keywords:
   - microscopy

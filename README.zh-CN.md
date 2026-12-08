@@ -5,7 +5,7 @@
 一个小巧、快速、好用的显微镜与电镜图像查看器：支持 TIFF / OME-TIFF / ImageJ、冷冻电镜 / 冷冻电子断层的 MRC，并通过插件支持蔡司（CZI、LSM）、徕卡（LIF、LOF）、尼康（ND2）、奥林巴斯 / Evident（OIB、OIR）和 Imaris（IMS）的共聚焦格式、Gatan DigitalMicrograph（DM3、DM4）、赛默飞 / FEI（TIA SER、Velox EMD、EER）和 TVIPS 的电镜格式，以及蔡司 SmartSEM。可画线、框、圆并按物理单位测量，可切换 XY / XZ / YZ 视图，多通道荧光图可逐通道开关、换颜色。安装包只有几 MB，却能瞬间打开数 GB 的图像栈。支持 macOS、Windows 和 Linux，并可通过插件扩展。基于 Rust + Tauri 2。
 
 [![Download](https://img.shields.io/badge/download-tifmrcview.com-2f6fed)](https://tifmrcview.com/tifmrcview/#download)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-proprietary-lightgrey)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
 [![GitHub stars](https://img.shields.io/github/stars/Leehow/TifMrcView?style=social)](https://github.com/Leehow/TifMrcView)
 
@@ -208,4 +208,4 @@ README 提供多种语言（见顶部的语言栏）。**英文版 README（`REA
 
 ## 许可证
 
-本项目以 [Apache License 2.0](LICENSE) 开源。
+版权所有 © 2026 Hao Li，保留所有权利，见 [LICENSE](LICENSE)。2026-12-08 之前发布的版本（至 0.7.337）仍按 Apache License 2.0 提供。

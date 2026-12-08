@@ -5,7 +5,7 @@
 Une visionneuse petite, rapide et pratique pour les images de microscopie et de microscopie électronique : TIFF / OME-TIFF / ImageJ, MRC pour la cryo-EM et la cryo-ET, Zeiss CZI et SmartSEM. Tracez des lignes, des rectangles et des cercles avec des mesures en unités physiques, passez des vues XY / XZ / YZ, et visualisez la fluorescence multicanal avec activation et couleur par canal. Le programme d'installation ne pèse que quelques Mo et ouvre pourtant instantanément des piles de plusieurs Go. Fonctionne sous macOS, Windows et Linux, et s'étend avec des plugins. Développé avec Rust + Tauri 2.
 
 [![Download](https://img.shields.io/badge/download-tifmrcview.com-2f6fed)](https://tifmrcview.com/tifmrcview/#download)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-proprietary-lightgrey)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
 [![GitHub stars](https://img.shields.io/github/stars/Leehow/TifMrcView?style=social)](https://github.com/Leehow/TifMrcView)
 
@@ -204,4 +204,4 @@ Si TifMrcView vous aide dans vos recherches, merci de le citer. GitHub affiche l
 
 ## Licence
 
-Ce projet est open source sous [Apache License 2.0](LICENSE).
+Copyright © 2026 Hao Li. Tous droits réservés ; voir [LICENSE](LICENSE). Les versions publiées avant le 2026-12-08 (jusqu’à 0.7.337) restent sous Apache License 2.0.

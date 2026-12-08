@@ -5,7 +5,7 @@
 Un visor pequeño, rápido y cómodo para imágenes de microscopía y microscopía electrónica: TIFF / OME-TIFF / ImageJ, MRC para crio-EM y crio-ET, Zeiss CZI y SmartSEM. Dibuje líneas, rectángulos y círculos con mediciones en unidades físicas, cambie entre las vistas XY / XZ / YZ y vea fluorescencia multicanal con activación y color por canal. El instalador ocupa solo unos pocos MB y aun así abre pilas de varios GB al instante. Funciona en macOS, Windows y Linux, y se puede ampliar con plugins. Creado con Rust + Tauri 2.
 
 [![Download](https://img.shields.io/badge/download-tifmrcview.com-2f6fed)](https://tifmrcview.com/tifmrcview/#download)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-proprietary-lightgrey)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
 [![GitHub stars](https://img.shields.io/github/stars/Leehow/TifMrcView?style=social)](https://github.com/Leehow/TifMrcView)
 
@@ -204,4 +204,4 @@ Si TifMrcView le resulta útil en su investigación, cítelo. GitHub muestra la 
 
 ## Licencia
 
-Este proyecto es de código abierto bajo la [Apache License 2.0](LICENSE).
+Copyright © 2026 Hao Li. Todos los derechos reservados; véase [LICENSE](LICENSE). Las versiones publicadas antes del 2026-12-08 (hasta la 0.7.337) siguen bajo la Apache License 2.0.

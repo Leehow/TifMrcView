@@ -5,7 +5,7 @@
 A small, fast and convenient viewer for microscopy and electron microscopy images: TIFF / OME-TIFF / ImageJ, MRC for cryo-EM and cryo-ET, and through plugins the confocal formats of Zeiss (CZI, LSM), Leica (LIF, LOF), Nikon (ND2), Olympus / Evident (OIB, OIR) and Imaris (IMS), the electron-microscopy formats of Gatan DigitalMicrograph (DM3, DM4), Thermo Fisher / FEI (TIA SER, Velox EMD, EER) and TVIPS, plus Zeiss SmartSEM. Draw lines, boxes and circles with measurements in physical units, switch between XY / XZ / YZ views, and view multichannel fluorescence with per-channel toggles and colours. The installer is only a few MB, yet it opens multi-GB stacks instantly. Runs on macOS, Windows and Linux, and can be extended with plugins. Built with Rust + Tauri 2.
 
 [![Download](https://img.shields.io/badge/download-tifmrcview.com-2f6fed)](https://tifmrcview.com/tifmrcview/#download)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-proprietary-lightgrey)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey)
 [![GitHub stars](https://img.shields.io/github/stars/Leehow/TifMrcView?style=social)](https://github.com/Leehow/TifMrcView)
 
@@ -220,4 +220,4 @@ Windows installers are built by GitHub Actions from this repository (not yet cod
 
 ## License
 
-This project is open source under the [Apache License 2.0](LICENSE).
+Copyright © 2026 Hao Li. All rights reserved; see [LICENSE](LICENSE). Releases published before 2026-12-08 (up to 0.7.337) remain available under the Apache License 2.0.
