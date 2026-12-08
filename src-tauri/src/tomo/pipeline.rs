@@ -592,18 +592,15 @@ impl std::error::Error for NoGpu {}
 /// distribution BN recalibration, empirical colored refill noise from `even - odd`,
 /// `cut_refill`, pure Wiener half-map `FSC(r)` corner-noise damping
 /// (`freq_weight=-1.0`), three-regime physics `SkipKind::Auto`
-/// (`FSC(0.20) >= 0.55 → On`, `FSC(0.05) >= 0.10 → 7³ Wiener FIR`, `< 0.10 → Off`),
-/// Parseval-exact projected refill noise (`refill_projected=true`), thickness/SNR-adaptive
-/// native-orientation `SSDU-tilt v2` with M5 Nyquist symmetrization and leak-free `2n`-context
-/// cutting (`ssdu_auto=true`, `ssdu_ctx=true`: `FSC(0.20) >= 0.70 → 0.05` on thin/high-SNR
-/// gold specimens, `< 0.70 → 0.25` on thick/low-SNR cellular lamellae; 20 Edge+Sector masks with
-/// Millard-Chiew global unbiased weights), 70/20/10 stratified cube bank with `p90` outlier
-/// filtering on compact volumes (`stratified=true`, keeping `RadialSpectrum` strictly on strong
-/// specimen cubes), large-volume coarse 3D specimen mask + gold-inclusive continuous stratified
-/// cropping (`V > 40 * cube³`, `allow_gold_cont=true`), automatic recursive smooth-Gaussian
-/// Auto-Pyramid up to 3 levels (`bin4 → bin2 → bin1` on full-res volumes, `bin4 → bin2` on
-/// `10 Å/px` volumes; `max_xy >= 6 * cube`, `voxels >= 24M`, `dims/2 >= cube`), and exact
-/// 4-fold Friedel-invariant TTA.
+/// (`FSC(0.35) >= 0.65 && FSC(0.20) >= 0.75 → On` for noiseless data, `FSC(0.05) >= 0.10 → 7³ Wiener FIR`
+/// for all real cryo-ET data to block raw WBP high-freq aliasing spokes, `< 0.10 → Off`),
+/// deep-cone polar wedge boost (`omega=3.0, deep_cone=1.5`), Parseval-exact projected refill noise
+/// (`refill_projected=true`), thickness/SNR-adaptive native-orientation `SSDU-tilt v2` with M5 Nyquist
+/// symmetrization and leak-free `2n`-context cutting (`ssdu_auto=true`, `ssdu_ctx=true`),
+/// `±4σ`-robust cross-half covariance sampling + N2N-unbiased per-cube RMS loss balancing,
+/// automatic recursive smooth-Gaussian Auto-Pyramid up to 3 levels (`bin4 → bin2 → bin1` on full-res
+/// volumes, `bin4 → bin2` on `10 Å/px` volumes; `max_xy >= 6 * cube`, `voxels >= 24M`, `dims/2 >= cube`),
+/// and exact 4-fold Friedel-invariant TTA.
 pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
     let base = crate::wedge::TrainConfig {
         refill: true,
@@ -613,7 +610,8 @@ pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
         batch: 4,
         lr: 3e-4,
         lr_min_ratio: 1.0,
-        omega: 2.0,
+        omega: 3.0,
+        deep_cone: 1.5,
         free_turns: 0.0,
         norm: crate::wedge::NormKind::Batch,
         n_conv: 3,
@@ -1257,6 +1255,8 @@ mod wedge_acceptance {
             assert!(cfg.stratified);
             assert!(cfg.pyramid);
             assert_eq!(cfg.pyramid_max_depth, 3);
+            assert_eq!(cfg.omega, 3.0);
+            assert_eq!(cfg.deep_cone, 1.5);
             assert_eq!(cfg.skip, crate::wedge::SkipKind::Auto);
         }
     }

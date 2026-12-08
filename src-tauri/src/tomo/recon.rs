@@ -116,15 +116,21 @@ impl Geometry {
         }
         let mut order: Vec<usize> = (0..angles.len()).collect();
         order.sort_by(|&a, &b| angles[a].total_cmp(&angles[b]));
+        // Median adjacent tilt spacing: caps one-sided intervals across excluded-view gaps
+        // so missing bad tilts never inflate boundary weights to 4x (16x Fourier power laser streaks).
+        let mut steps: Vec<f64> = order.windows(2).map(|w| (angles[w[1]] - angles[w[0]]).abs()).filter(|&d| d > 1e-6).collect();
+        steps.sort_by(f64::total_cmp);
+        let med_step = steps.get(steps.len() / 2).copied().unwrap_or(3.0).max(1e-3);
+        let cap_step = 1.5 * med_step;
         let mut weight = vec![0.0; angles.len()];
         for (k, &i) in order.iter().enumerate() {
-            let lo = if k > 0 { angles[order[k - 1]] } else { 2.0 * angles[i] - angles[order[k + 1]] };
-            let hi = if k + 1 < order.len() { angles[order[k + 1]] } else { 2.0 * angles[i] - angles[order[k - 1]] };
-            weight[i] = (hi - lo) / 2.0;
+            let d_lo = if k > 0 { (angles[i] - angles[order[k - 1]]).abs().min(cap_step) } else { med_step };
+            let d_hi = if k + 1 < order.len() { (angles[order[k + 1]] - angles[i]).abs().min(cap_step) } else { med_step };
+            weight[i] = 0.5 * (d_lo + d_hi);
         }
         let mean = weight.iter().sum::<f64>() / weight.len() as f64;
         for v in &mut weight {
-            *v = (*v / mean).clamp(0.25, 4.0);
+            *v = (*v / mean).clamp(0.25, 1.5);
         }
         let trig = angles.iter().map(|a| { let (s, c) = a.to_radians().sin_cos(); [c, s] }).collect();
         Ok(Geometry { w, z, z_offset, trig, weight })
@@ -489,4 +495,28 @@ pub fn reconstruct(
         progress(y0 + n, h);
     }
     Ok(backend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gap_capped_wbp_weights_prevent_laser_spikes_across_missing_tilts() {
+        // Uniform 3° series with a 21° gap (+42..+57 excluded) and an orphan +61° tilt:
+        // boundary weights must stay bounded <= 1.5x instead of exploding to 4.0x (16x power).
+        let mut angles: Vec<f64> = (-19..=13).map(|i| i as f64 * 3.0).collect();
+        angles.push(61.0);
+        let g = Geometry::new(64, 64, &angles, 0.0).unwrap();
+        let max_w = g.weight.iter().copied().fold(0.0f64, f64::max);
+        let min_w = g.weight.iter().copied().fold(f64::MAX, f64::min);
+        assert!(max_w <= 1.5 + 1e-9, "gap boundary weight exploded to {max_w}");
+        assert!(min_w >= 0.25 - 1e-9, "weight collapsed to {min_w}");
+        // Uniform series without gaps stays ~1.0 everywhere.
+        let unif: Vec<f64> = (-20..=20).map(|i| i as f64 * 3.0).collect();
+        let gu = Geometry::new(64, 64, &unif, 0.0).unwrap();
+        for &w in &gu.weight {
+            assert!((w - 1.0).abs() < 1e-9, "uniform tilt weight drifted: {w}");
+        }
+    }
 }

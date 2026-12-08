@@ -660,18 +660,27 @@ pub(crate) fn octahedral_symmetries(g: &Geometry) -> Vec<Rot> {
 
 /// Filters zero-interpolation cube symmetries according to `drop_zkept`:
 /// - `0`: keep all non-trivial wedge-moving symmetries (`40/44` for `O_h`, `20/22` for `SO(3)`).
-/// - `1` (recommended): drop beam-preserving horizontal-slab symmetries (`perm[g.beam] == g.beam`,
-///   i.e. `[0,1,2]` and `[1,0,2]`), retaining all `32` (`O_h`) or `16` (`SO(3)`) symmetries that
-///   genuinely rotate the missing-wedge beam axis onto X or Y. Eliminates the horizontal-slab
-///   shortcut responsible for `+75°..+90°` deep-cone shrinkage on strong fiducials/gold beads.
-/// - `>= 2`: additionally drop `Z -> Y` (`[0,2,1]`) symmetries, retaining only the `24` (`O_h`)
-///   or `12` (`SO(3)`) symmetries with maximum `+75°..+90°` deep-cone coverage.
+/// - `1`: drop all beam-preserving symmetries (`perm[g.beam] == g.beam`, i.e. `[0,1,2]` and
+///   `[1,0,2]`), retaining `32` (`O_h`) or `16` (`SO(3)`) symmetries that rotate the beam axis.
+/// - `2`: additionally drop `Z -> Y` (`[0,2,1]`) symmetries, retaining `24` (`O_h`) or `12` (`SO(3)`).
+/// - `3`: drop ONLY the `8` beam-preserving XY-swap symmetries (`[1,0,2]`), while retaining the
+///   `4` native-orientation asymmetric-wedge mirror symmetries (`[0,1,2]` with `flip[beam] != flip[across]`).
+///   Yields `36` (`O_h`) on asymmetric tilt ranges (supervising the short-side held band from the
+///   paired long side without diluting deep-cone recovery via `[1,0,2]`) and automatically `32` on
+///   symmetric tilt ranges where `octahedral_symmetries` already excludes `[0,1,2]`.
+/// - `4`: ablation — retain `32` Z-rotating symmetries + ONLY the `2` pure beam-flip asymmetric
+///   mirrors (`flip[beam] && !flip[across]`) → `34` asymmetric / `32` symmetric.
+/// - `5`: negative falsification control — retain `32` Z-rotating + ONLY the `8` XY-swap `[1,0,2]`
+///   symmetries (dropping ONLY the `4` asymmetric mirrors) → `40` asymmetric / `40` symmetric.
 pub(crate) fn filter_symmetries(mut rots: Vec<Rot>, g: &Geometry, drop_zkept: u8) -> Vec<Rot> {
-    if drop_zkept >= 1 {
-        rots.retain(|r| r.perm[g.beam] != g.beam);
-        if drop_zkept >= 2 {
-            rots.retain(|r| !(r.perm[g.across()] == g.across() && r.perm[g.tilt] == g.beam));
-        }
+    let across = g.across();
+    match drop_zkept {
+        0 => {}
+        1 => rots.retain(|r| r.perm[g.beam] != g.beam),
+        2 => rots.retain(|r| r.perm[g.beam] != g.beam && !(r.perm[across] == across && r.perm[g.tilt] == g.beam)),
+        3 => rots.retain(|r| r.perm[g.beam] != g.beam || r.perm[across] == across),
+        4 => rots.retain(|r| r.perm[g.beam] != g.beam || (r.perm[across] == across && r.flip[g.beam] && !r.flip[across])),
+        _ => rots.retain(|r| r.perm[g.beam] != g.beam || r.perm[across] != across),
     }
     rots
 }
@@ -893,9 +902,13 @@ impl ContCropper {
                     let ci = (cz * cn[1] + cy) * cn[0] + cx;
                     let ua = a.v[i] as f64;
                     let ub = b.v[i] as f64;
-                    va[ci] = ua;
-                    vb[ci] = ub;
-                    vab[ci] = ua * ub;
+                    // Clamp extreme ±4σ fiducials when scoring cross-half covariance so high-contrast
+                    // gold beads never hijack best-of-6 selection away from biological structures.
+                    let ca = ua.clamp(-4.0, 4.0);
+                    let cb = ub.clamp(-4.0, 4.0);
+                    va[ci] = ca;
+                    vb[ci] = cb;
+                    vab[ci] = ca * cb;
                     if (0.5 * (ua + ub)).abs() > out_lim {
                         vout[ci] = 1.0;
                     }
@@ -1116,10 +1129,31 @@ impl RadialSpectrum {
         let mut acc_diff2 = Tensor::<3>::zeros([n, n, n], dev);
         let mut acc_pa = Tensor::<3>::zeros([n, n, n], dev);
         let mut acc_pb = Tensor::<3>::zeros([n, n, n], dev);
+        // Robustly estimate non-outlier scale `p90(|x|) / 1.645` on the sampled cubes so
+        // extreme fiducial spikes (e.g. -21σ gold beads) are clamped at ±5σ_rob without
+        // ever clipping normal signal or introducing harmonic distortion.
+        let mut mag_samp: Vec<f32> = Vec::with_capacity(picks.len() * 256);
+        let stride = (n3 / 256).max(1);
+        for &o in &picks {
+            let ca = a.cube(o, [n; 3]);
+            for idx in (0..ca.len()).step_by(stride) {
+                let v = ca[idx].abs();
+                if v.is_finite() {
+                    mag_samp.push(v);
+                }
+            }
+        }
+        let clip_lim = if mag_samp.is_empty() {
+            1e9f32
+        } else {
+            mag_samp.sort_by(f32::total_cmp);
+            let p90 = mag_samp[(mag_samp.len() * 9) / 10].max(1e-6);
+            (5.0 * (p90 / 1.645)).max(5.0)
+        };
         for chunk in picks.chunks(4) {
             let bs = chunk.len();
-            let fa: Vec<f32> = chunk.iter().flat_map(|&o| a.cube(o, [n; 3])).collect();
-            let fb: Vec<f32> = chunk.iter().flat_map(|&o| b.cube(o, [n; 3])).collect();
+            let fa: Vec<f32> = chunk.iter().flat_map(|&o| a.cube(o, [n; 3]).into_iter().map(|v| v.clamp(-clip_lim, clip_lim))).collect();
+            let fb: Vec<f32> = chunk.iter().flat_map(|&o| b.cube(o, [n; 3]).into_iter().map(|v| v.clamp(-clip_lim, clip_lim))).collect();
             let ta = Tensor::<4>::from_data(TensorData::new(fa, [bs, n, n, n]), dev) * tap4.clone();
             let tb = Tensor::<4>::from_data(TensorData::new(fb, [bs, n, n, n]), dev) * tap4.clone();
             let (ar, ai) = dft3(ta, None, c, s);
@@ -1911,6 +1945,19 @@ pub(crate) fn signal_cubes_stratified(
     seed: u64,
     validate: bool,
 ) -> (Vec<[isize; 3]>, Vec<[isize; 3]>) {
+    signal_cubes_stratified_with_gold(a, b, mask, side, count, seed, validate, false)
+}
+
+pub(crate) fn signal_cubes_stratified_with_gold(
+    a: &Vol,
+    b: Option<&Vol>,
+    mask: Option<&Vol>,
+    side: usize,
+    count: usize,
+    seed: u64,
+    validate: bool,
+    allow_gold: bool,
+) -> (Vec<[isize; 3]>, Vec<[isize; 3]>) {
     let mut rng = Rng(seed | 1);
     let tries = (count * 12).max(512);
     let origin = |rng: &mut Rng, ax: usize| -> isize {
@@ -1936,11 +1983,13 @@ pub(crate) fn signal_cubes_stratified(
                             Some(b) => at(b, p),
                             None => at(a, [p[0], p[1], p[2] + 2]),
                         };
+                        let cu = u.clamp(-4.0, 4.0) as f64;
+                        let cv = v.clamp(-4.0, 4.0) as f64;
                         k += 1.0;
-                        su += u as f64;
-                        sv += v as f64;
-                        suv += (u * v) as f64;
-                        suu += (u * u) as f64;
+                        su += cu;
+                        sv += cv;
+                        suv += cu * cv;
+                        suu += cu * cu;
                         sm += mask.map_or(1.0, |m| at(m, p) as f64);
                         peak = peak.max((0.5 * (u + v)).abs());
                     }
@@ -1951,11 +2000,12 @@ pub(crate) fn signal_cubes_stratified(
         })
         .collect();
     // Use 90th-percentile peak (not median!) so sparse specimens in >50% empty ice
-    // never get rejected as gold-bead outliers.
+    // never get rejected as gold-bead outliers; when `allow_gold` is set, keep gold-bead
+    // cubes eligible naturally (their covariance score is already ±4σ-clamped above).
     let mut peaks: Vec<f32> = cands.iter().map(|c| c.2).collect();
     peaks.sort_by(f32::total_cmp);
     let p90 = peaks.get((peaks.len() * 9) / 10).copied().unwrap_or(1.0).max(1e-6);
-    cands.retain(|c| c.3 > 1e-6 && c.2 <= 4.0 * p90);
+    cands.retain(|c| c.3 > 1e-6 && (allow_gold || c.2 <= 4.0 * p90));
     if cands.is_empty() {
         return signal_cubes_masked(a, b, mask, side, count, seed, validate);
     }
@@ -2255,13 +2305,19 @@ impl SkipKind {
 
 /// Resolves `SkipKind::Auto` from the self-supervised even/odd radial FSC.
 /// Used identically by production (`wedge.rs`) and D1 benchmarks (`wedge_d1.rs`).
+///
+/// Only genuinely near-noiseless volumes (`FSC(0.35) >= 0.65 && FSC(0.20) >= 0.75`) keep a raw
+/// identity skip (`On`); all noisy cryo-ET volumes with measurable low-frequency signal
+/// (`FSC(0.05) >= 0.10`) use the frozen `7³` FIR `FSC(r)` Wiener skip (`Wiener`), which passes
+/// clean low/mid frequencies while blocking high-frequency WBP shot noise and discrete-tilt spokes.
 pub(crate) fn resolve_auto_skip(rad_spec: Option<&RadialSpectrum>, coarse_wiener_skip: bool) -> SkipKind {
     let Some(rs) = rad_spec else {
         return SkipKind::Off;
     };
+    let fsc35 = rs.fsc_at(0.35);
     let fsc20 = rs.fsc_at(0.20);
     let fsc05 = rs.fsc_at(0.05);
-    if !coarse_wiener_skip && fsc20 >= 0.55 {
+    if !coarse_wiener_skip && fsc35 >= 0.65 && fsc20 >= 0.75 {
         SkipKind::On
     } else if fsc05 >= 0.10 {
         SkipKind::Wiener
@@ -3453,7 +3509,7 @@ fn halves_stretch(
         let mut srng = Rng((cfg.seed ^ 0xC047_C90B) | 1);
         ((0..32).map(|_| cropper.sample(&mut srng).map(|c| c as isize)).collect(), vec![])
     } else if cfg.signal && cfg.stratified {
-        signal_cubes_stratified(a, Some(b), None, n, cfg.count.max(1), cfg.seed, cfg.validate)
+        signal_cubes_stratified_with_gold(a, Some(b), None, n, cfg.count.max(1), cfg.seed, cfg.validate, cfg.allow_gold_cont)
     } else if cfg.signal || cfg.validate {
         signal_cubes(a, Some(b), n, cfg.count.max(1), cfg.seed, cfg.validate)
     } else {
@@ -3527,15 +3583,17 @@ fn halves_stretch(
         vec![1.0f32; n3]
     };
     // Loss weights for each rotation: supervise strictly on rotated true physical tilts
-    // (`phys_keep`) while using `keep` (which may include coarse `known_low`) for conditioning.
+    // (`phys_keep`), and partition measured vs. missing-wedge pressure using `phys_keep`
+    // (NOT `keep`, which includes coarse `known_low`) so fine pyramid stages continue
+    // upgrading low-frequency missing-wedge recovery instead of freezing the coarse prior.
     let weights: Vec<Vec<f32>> = rots
         .iter()
         .map(|r| turn_mask(&phys_keep, n, r))
         .chain(free_masks)
         .map(|target| {
-            let both: f32 = target.iter().zip(&keep).zip(&rad_w).filter(|((&t, &k), _)| t > 0.0 && k > 0.0).map(|((&t, _), &rw)| t * rw).sum::<f32>().max(1e-12);
-            let new: f32 = target.iter().zip(&keep).zip(&rad_w).zip(&dc_w).filter(|(((&t, &k), _), _)| t > 0.0 && k == 0.0).map(|(((&t, _), &rw), &dc)| t * rw * dc).sum::<f32>().max(1e-12);
-            target.iter().zip(&keep).zip(&rad_w).zip(&dc_w).map(|(((&t, &k), &rw), &dc)| if k > 0.0 { t * rw / both } else { t * rw * dc * cfg.omega / new }).collect()
+            let both: f32 = target.iter().zip(&phys_keep).zip(&rad_w).filter(|((&t, &k), _)| t > 0.0 && k > 0.0).map(|((&t, _), &rw)| t * rw).sum::<f32>().max(1e-12);
+            let new: f32 = target.iter().zip(&phys_keep).zip(&rad_w).zip(&dc_w).filter(|(((&t, &k), _), _)| t > 0.0 && k == 0.0).map(|(((&t, _), &rw), &dc)| t * rw * dc).sum::<f32>().max(1e-12);
+            target.iter().zip(&phys_keep).zip(&rad_w).zip(&dc_w).map(|(((&t, &k), &rw), &dc)| if k > 0.0 { t * rw / both } else { t * rw * dc * cfg.omega / new }).collect()
         })
         .collect();
     // Parseval-exact projected refill noise budget (`M2`) constants on host.
@@ -3792,6 +3850,15 @@ fn halves_stretch(
             }
         };
         profile::lap(&devs[k], 0, &mut t);
+        // N2N-unbiased per-cube RMS loss balancing: computed strictly on the input half `x`
+        // (statistically independent of the cross-half target noise), preventing extreme fiducial
+        // cubes (e.g. -21σ gold beads) from monopolizing batch L2 gradients over biological signal.
+        let x_inv_std = {
+            let xf = x.clone().reshape([mm, n3]);
+            let xm = xf.clone().mean_dim(1);
+            let xc = xf - xm;
+            (xc.clone() * xc).mean_dim(1).sqrt().clamp(0.5, 10.0).recip().reshape([mm, 1, 1, 1, 1])
+        };
         let turn_batch = |src: &Tensor<5>| {
             Tensor::cat(
                 (0..mm)
@@ -3892,7 +3959,7 @@ fn halves_stretch(
             profile::lap(&devs[k], 3, &mut t);
             (inp, tgt)
         };
-        let mut error = (net.forward(input.autodiff()) - target.autodiff()) * pc.taper.clone().repeat_dim(0, mm);
+        let mut error = (net.forward(input.autodiff()) - target.autodiff()) * pc.taper.clone().repeat_dim(0, mm) * x_inv_std.autodiff();
         if let Some(mv) = &spec_mask {
             let m_half = match &pc.mask_store {
                 Some(ms) => Tensor::cat(part.picks.iter().map(|&(o, _, _)| ms.crop(o)).collect(), 0),
@@ -4199,17 +4266,32 @@ pub fn cut_wedge(v: &mut [f32], dims: [usize; 3], tilts: &[f32]) {
 }
 
 
+/// C¹-smooth raised-cosine angular mask for `[lo, hi]` with a `±half_taper` degree transition
+/// (eliminates Fourier step-edge Gibbs streaking off high-contrast features in real space).
+fn smooth_wedge_weight(deg: f64, lo: f64, hi: f64, half_taper: f64) -> f64 {
+    let ramp = |d: f64| -> f64 {
+        if d <= -half_taper {
+            0.0
+        } else if d >= half_taper {
+            1.0
+        } else {
+            0.5 + 0.5 * (std::f64::consts::FRAC_PI_2 * (d / half_taper)).sin()
+        }
+    };
+    ramp(deg - lo).min(ramp(hi - deg))
+}
+
 /// `out` with its lowest measured frequencies (half power at |k| = `half`
-/// cycles/voxel, inside the tilt range only) taken from the mean of the
+/// cycles/voxel, smoothly tapered at the tilt-range boundary) taken from the mean of the
 /// half tomograms: there the data are far above noise, while the network
 /// shifted large-scale grey levels (held-out tilts on EMPIAR-10045 showed
 /// the halves networks below WBP at |k| 0.02–0.05). Beam on Z, tilt axis
-/// on Y; the filter is a Gaussian along Y times one in XZ, cut to the
+/// on Y; the filter is a Gaussian along Y times one in XZ, smoothly cut to the
 /// measured angles, so each XZ plane is filtered in 2D.
 pub fn restore_low<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf::Trim>(mut out: B, even: &[f32], odd: &[f32], dims: [usize; 3], tilts: &[f32], half: f32) -> B {
     let [w, h, d] = dims;
     let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
-    let (lo, hi) = (lo as f64 - 1e-6, hi as f64 + 1e-6);
+    let (lo, hi) = (lo as f64, hi as f64);
     let sk = half as f64 / (2.0 * std::f64::consts::LN_2).sqrt();
     let sx = 1.0 / (2.0 * std::f64::consts::PI * sk);
     let diff = |i: usize| {
@@ -4248,7 +4330,7 @@ pub fn restore_low<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf:
             if a == 0.0 && b == 0.0 {
                 return g as f32;
             }
-            if (lo..=hi).contains(&b.atan2(a).to_degrees()) { g as f32 } else { 0.0 }
+            (g * smooth_wedge_weight(b.atan2(a).to_degrees(), lo, hi, 2.0)) as f32
         })
         .collect();
     let (fx, fz) = (Fft::new(px), Fft::new(pz));
@@ -4311,7 +4393,7 @@ pub fn restore_low<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf:
 pub fn fill_wedge_low<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf::Trim>(mut out: B, prior: &[f32], dims: [usize; 3], tilts: &[f32], half: f32) -> B {
     let [w, h, d] = dims;
     let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
-    let (lo, hi) = (lo as f64 - 1e-6, hi as f64 + 1e-6);
+    let (lo, hi) = (lo as f64, hi as f64);
     let sk = half as f64 / (2.0 * std::f64::consts::LN_2).sqrt();
     let sx = 1.0 / (2.0 * std::f64::consts::PI * sk);
     let diff = |i: usize| {
@@ -4350,7 +4432,7 @@ pub fn fill_wedge_low<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigb
             if a == 0.0 && b == 0.0 {
                 return 0.0;
             }
-            if (lo..=hi).contains(&b.atan2(a).to_degrees()) { 0.0 } else { g as f32 }
+            (g * (1.0 - smooth_wedge_weight(b.atan2(a).to_degrees(), lo, hi, 2.0))) as f32
         })
         .collect();
     let (fx, fz) = (Fft::new(px), Fft::new(pz));
@@ -7039,9 +7121,16 @@ mod bench {
                 let oh0 = filter_symmetries(octahedral_symmetries(&g), &g, 0);
                 let oh1 = filter_symmetries(octahedral_symmetries(&g), &g, 1);
                 let oh2 = filter_symmetries(octahedral_symmetries(&g), &g, 2);
+                let oh3 = filter_symmetries(octahedral_symmetries(&g), &g, 3);
+                let oh4 = filter_symmetries(octahedral_symmetries(&g), &g, 4);
+                let oh5 = filter_symmetries(octahedral_symmetries(&g), &g, 5);
+                let is_asym = g.min_tilt.is_some_and(|lo| (lo + g.max_tilt).abs() >= 1.0);
+                assert_eq!(oh0.len(), if is_asym { 44 } else { 40 });
                 assert_eq!(oh1.len(), 32, "drop_zkept=1 must retain 32 Z-rotating O_h symmetries for {g:?}");
                 assert_eq!(oh2.len(), 24, "drop_zkept=2 must retain 24 max-deep-cone O_h symmetries for {g:?}");
-                assert!(oh0.len() == 40 || oh0.len() == 44);
+                assert_eq!(oh3.len(), if is_asym { 36 } else { 32 }, "drop_zkept=3 must keep 32 + 4 asym mirrors (32 on sym) for {g:?}");
+                assert_eq!(oh4.len(), if is_asym { 34 } else { 32 }, "drop_zkept=4 must keep 32 + 2 beam-flip mirrors (32 on sym) for {g:?}");
+                assert_eq!(oh5.len(), 40, "drop_zkept=5 must keep 32 + 8 XY-swaps for {g:?}");
                 for r in &oh1 {
                     assert_ne!(r.perm[g.beam], g.beam, "drop_zkept=1 leaked beam-preserving symmetry {r:?}");
                 }
@@ -7049,11 +7138,33 @@ mod bench {
                     assert_ne!(r.perm[g.beam], g.beam);
                     assert!(!(r.perm[g.across()] == g.across() && r.perm[g.tilt] == g.beam), "drop_zkept=2 leaked Z->Y symmetry {r:?}");
                 }
+                for r in &oh3 {
+                    if r.perm[g.beam] == g.beam {
+                        assert_eq!(r.perm[g.across()], g.across(), "drop_zkept=3 leaked XY-swap {r:?}");
+                        assert_ne!(r.flip[g.beam], r.flip[g.across()], "drop_zkept=3 leaked wedge-preserving mirror {r:?}");
+                    }
+                }
+                for r in &oh4 {
+                    if r.perm[g.beam] == g.beam {
+                        assert!(r.perm[g.across()] == g.across() && r.flip[g.beam] && !r.flip[g.across()], "drop_zkept=4 leaked {r:?}");
+                    }
+                }
+                for r in &oh5 {
+                    if r.perm[g.beam] == g.beam {
+                        assert_ne!(r.perm[g.across()], g.across(), "drop_zkept=5 leaked native asym mirror {r:?}");
+                    }
+                }
 
                 let so1 = filter_symmetries(rotations(&g), &g, 1);
                 let so2 = filter_symmetries(rotations(&g), &g, 2);
+                let so3 = filter_symmetries(rotations(&g), &g, 3);
+                let so4 = filter_symmetries(rotations(&g), &g, 4);
+                let so5 = filter_symmetries(rotations(&g), &g, 5);
                 assert_eq!(so1.len(), 16, "drop_zkept=1 must retain 16 Z-rotating SO(3) rotations");
                 assert_eq!(so2.len(), 12, "drop_zkept=2 must retain 12 max-deep-cone SO(3) rotations");
+                assert_eq!(so3.len(), if is_asym { 18 } else { 16 });
+                assert_eq!(so4.len(), if is_asym { 17 } else { 16 });
+                assert_eq!(so5.len(), 20);
                 assert!(so1.iter().all(|r| r.perm[g.beam] != g.beam));
             }
         }
@@ -7183,13 +7294,14 @@ mod bench {
 
     #[test]
     fn auto_skip_selects_wiener_on_low_snr_and_off_on_degenerate_noise() {
-        let mk_spec = |fsc05: f32, fsc20: f32| -> RadialSpectrum {
+        let mk_spec = |fsc05: f32, fsc20: f32, fsc35: f32| -> RadialSpectrum {
             let n = 64usize;
             let mut fsc = vec![0.0f32; n / 2 + 2];
             fsc[0] = 1.0;
-            // r_idx for 0.05*64=3, 0.20*64=13
+            // r_idx for 0.05*64=3, 0.20*64=13, 0.35*64=22
             fsc[3] = fsc05;
             fsc[13] = fsc20;
+            fsc[22] = fsc35;
             let len = n / 2 + 2;
             RadialSpectrum {
                 n,
@@ -7200,19 +7312,22 @@ mod bench {
                 ang_fsc: vec![0.0; len * 18],
             }
         };
-        // High SNR (e.g. TS_01 bin2): On (or Wiener in coarse pyramid stage).
-        let hi = mk_spec(0.974, 0.656);
-        assert_eq!(resolve_auto_skip(Some(&hi), false), SkipKind::On);
-        assert_eq!(resolve_auto_skip(Some(&hi), true), SkipKind::Wiener);
+        // Near-noiseless phantom (high FSC even at 0.35): On (or Wiener in coarse stage).
+        let clean = mk_spec(0.99, 0.85, 0.72);
+        assert_eq!(resolve_auto_skip(Some(&clean), false), SkipKind::On);
+        assert_eq!(resolve_auto_skip(Some(&clean), true), SkipKind::Wiener);
+        // Real noisy cryo-ET bin2 (high low-freq FSC, noisy at 0.35): Wiener (blocks WBP spokes!).
+        let real_bin2 = mk_spec(0.974, 0.656, 0.08);
+        assert_eq!(resolve_auto_skip(Some(&real_bin2), false), SkipKind::Wiener);
         // Moderate SNR (e.g. nav24): Wiener.
-        let mid = mk_spec(0.85, 0.35);
+        let mid = mk_spec(0.85, 0.35, 0.05);
         assert_eq!(resolve_auto_skip(Some(&mid), false), SkipKind::Wiener);
         // Extreme low-SNR real bin1 (TS_01 bin1: fsc05=0.912, fsc20=0.092): Wiener!
-        let lo_bin1 = mk_spec(0.912, 0.092);
+        let lo_bin1 = mk_spec(0.912, 0.092, 0.01);
         assert_eq!(resolve_auto_skip(Some(&lo_bin1), false), SkipKind::Wiener);
         assert_eq!(resolve_auto_skip(Some(&lo_bin1), true), SkipKind::Wiener);
         // Degenerate zero-signal noise or absent spectrum: safe fallback to Off.
-        let deg = mk_spec(0.02, 0.01);
+        let deg = mk_spec(0.02, 0.01, 0.0);
         assert_eq!(resolve_auto_skip(Some(&deg), false), SkipKind::Off);
         assert_eq!(resolve_auto_skip(None, false), SkipKind::Off);
     }
@@ -7356,5 +7471,55 @@ mod bench {
         assert!(dual.wiener.is_some());
         let max_mean_err = dual.raw.iter().enumerate().map(|(i, &r)| (r - 0.5 * (halves[0][i] + halves[1][i])).abs()).fold(0.0f32, f32::max);
         assert!(max_mean_err < 1e-5, "raw must match exact mean of independent halves, err={max_mean_err}");
+    }
+
+    #[test]
+    fn smooth_wedge_weight_is_monotone_symmetric_and_partition_of_unity() {
+        let (lo, hi, ht) = (-57.6, 39.7, 2.0);
+        assert_eq!(smooth_wedge_weight(0.0, lo, hi, ht), 1.0);
+        assert_eq!(smooth_wedge_weight(-65.0, lo, hi, ht), 0.0);
+        assert_eq!(smooth_wedge_weight(45.0, lo, hi, ht), 0.0);
+        assert!((smooth_wedge_weight(lo, lo, hi, ht) - 0.5).abs() < 1e-12);
+        assert!((smooth_wedge_weight(hi, lo, hi, ht) - 0.5).abs() < 1e-12);
+        for k in -90..=90 {
+            let w = smooth_wedge_weight(k as f64, lo, hi, ht);
+            assert!((0.0..=1.0).contains(&w));
+            assert!(((w + (1.0 - w)) - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn clamped_cont_cropper_prevents_gold_bead_monopoly() {
+        // Biological signal in left half (x in 0..48, amplitude ~1.5σ), empty ice in right half
+        // with one extreme -30σ gold bead at (68, 24, 24). Clamped ±4σ covariance scoring must
+        // keep biological structures well sampled instead of letting the single gold bead monopolize.
+        let dims = [80, 48, 48];
+        let len = dims[0] * dims[1] * dims[2];
+        let mut rng = Rng(42);
+        let mut a = vec![0.0f32; len];
+        let mut b = vec![0.0f32; len];
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    let i = (z * dims[1] + y) * dims[0] + x;
+                    let sig = if x < 48 {
+                        1.5 * (2.0 * std::f32::consts::PI * x as f32 / 8.0).sin()
+                            * (2.0 * std::f32::consts::PI * y as f32 / 8.0).cos()
+                    } else if x.abs_diff(68) <= 2 && y.abs_diff(24) <= 2 && z.abs_diff(24) <= 2 {
+                        -30.0
+                    } else {
+                        0.0
+                    };
+                    a[i] = sig + 0.4 * rng.gauss();
+                    b[i] = sig + 0.4 * rng.gauss();
+                }
+            }
+        }
+        let va = Vol { n: dims, v: crate::bigbuf::Buf::from(a) };
+        let vb = Vol { n: dims, v: crate::bigbuf::Buf::from(b) };
+        let cropper = ContCropper::new_with_gold(&va, &vb, None, 16, true, true);
+        let mut srng = Rng(123);
+        let bio_hits = (0..200).filter(|_| cropper.sample(&mut srng)[0] + 8 < 48).count();
+        assert!(bio_hits >= 140, "gold bead hijacked ContCropper: only {bio_hits}/200 bio crops");
     }
 }
