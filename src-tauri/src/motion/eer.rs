@@ -314,6 +314,98 @@ impl Eer {
         Ok(buckets)
     }
 
+    /// Single-pass exact `K`-way Binomial thinning of all raw EER fractions with
+    /// per-group global motion shifts (`shifts[g]` in binned output pixels) and
+    /// integer detector binning (`bin >= 1`, e.g. `bin = 2` maps `4096 -> 2048`).
+    /// Preserves exact shot-noise independence across all `K` output planes and
+    /// matches `motion::series` shift/scale conventions without materializing
+    /// uncompressed 4K frame stacks.
+    pub fn thin_kfold_shifted_binned(
+        &self,
+        group_counts: &[usize],
+        shifts: &[[f64; 2]],
+        bin: usize,
+        k: usize,
+        seed: u64,
+    ) -> Result<(Vec<Vec<f32>>, usize, usize)> {
+        if bin == 0 || !(2..=16).contains(&k) {
+            bail!("thin_kfold_shifted_binned 参数无效 (bin={bin}, k={k})");
+        }
+        let ow = self.w / bin;
+        let oh = self.h / bin;
+        if ow == 0 || oh == 0 {
+            bail!("bin={bin} 超过 EER 尺寸 ({}x{})", self.w, self.h);
+        }
+        // Build fraction -> shift lookup table from `group_counts` & `shifts`.
+        let mut frac_shift = Vec::with_capacity(self.len());
+        for (gi, &cnt) in group_counts.iter().enumerate() {
+            let sh = shifts.get(gi).copied().unwrap_or([0.0, 0.0]);
+            for _ in 0..cnt {
+                if frac_shift.len() < self.len() {
+                    frac_shift.push(sh);
+                }
+            }
+        }
+        let last_sh = shifts.last().copied().unwrap_or([0.0, 0.0]);
+        while frac_shift.len() < self.len() {
+            frac_shift.push(last_sh);
+        }
+
+        let lists: Vec<(usize, Vec<u32>)> = self
+            .frames
+            .par_iter()
+            .enumerate()
+            .map(|(fi, f)| -> Result<(usize, Vec<u32>)> {
+                super::check_cancel()?;
+                let mut v = Vec::with_capacity(f.strips.iter().map(|s| s.1).sum::<usize>() * 8 / 10);
+                self.events(f, 1, &mut v)?;
+                Ok((fi, v))
+            })
+            .collect::<Result<_>>()?;
+
+        let len = ow * oh;
+        let mut buckets: Vec<Vec<f32>> = (0..k).map(|_| vec![0.0f32; len]).collect();
+        let inv_bin = 1.0 / bin as f64;
+        let scale = 1.0 / (bin * bin) as f32;
+        let k_u64 = k as u64;
+        let w_raw = self.w;
+
+        // Partition fractions into chunks processed in parallel (capped at 4 to keep peak RAM
+        // bounded even for k=16), then reduce into `buckets`.
+        let n_chunks = rayon::current_num_threads().clamp(1, 4).min(lists.len().max(1));
+        let chunk_sz = lists.len().div_ceil(n_chunks);
+        let partials: Vec<Vec<Vec<f32>>> = lists
+            .par_chunks(chunk_sz)
+            .map(|chunk| {
+                let mut local: Vec<Vec<f32>> = (0..k).map(|_| vec![0.0f32; len]).collect();
+                for (fi, list) in chunk {
+                    let [dx, dy] = frac_shift[*fi];
+                    let fmix = splitmix64(seed ^ ((*fi as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+                    for (ord, &e) in list.iter().enumerate() {
+                        let h = splitmix64(fmix ^ ((ord as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)) ^ (e as u64));
+                        let bkt = (h % k_u64) as usize;
+                        let p = (e >> 2) as usize;
+                        let ex = (p % w_raw) as f64;
+                        let ey = (p / w_raw) as f64;
+                        let ox = ((ex + 0.5) * inv_bin - dx).floor() as isize;
+                        let oy = ((ey + 0.5) * inv_bin - dy).floor() as isize;
+                        if ox >= 0 && ox < ow as isize && oy >= 0 && oy < oh as isize {
+                            local[bkt][oy as usize * ow + ox as usize] += scale;
+                        }
+                    }
+                }
+                local
+            })
+            .collect();
+
+        for part in partials {
+            for bkt in 0..k {
+                buckets[bkt].par_iter_mut().zip(&part[bkt]).for_each(|(a, &b)| *a += b);
+            }
+        }
+        Ok((buckets, ow, oh))
+    }
+
     /// Physical shot-noise & detector-correlation audit for Phase 0 Gate 0.
     /// Splits fractions into even/odd temporal halves `(T_even, T_odd)` to
     /// cancel static specimen signal and illumination gradients, then measures:

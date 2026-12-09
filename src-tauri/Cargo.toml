@@ -289,3 +289,7 @@ required-features = ["pro"]
 [[example]]
 name = "denoise_phase0"
 required-features = ["pro"]
+
+[[example]]
+name = "denoise_phase1"
+required-features = ["pro"]

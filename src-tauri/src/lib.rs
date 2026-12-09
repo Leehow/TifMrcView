@@ -20,6 +20,10 @@ pub mod ctf_gpu;
 pub mod denoise_gpu;
 #[cfg(feature = "pro")]
 pub mod denoise_learn;
+#[cfg(feature = "pro")]
+pub mod denoise_m1;
+#[cfg(feature = "pro")]
+pub mod denoise_sym;
 pub mod edition;
 #[cfg_attr(not(all(feature = "desktop", feature = "pro")), allow(dead_code))]
 mod documents;
