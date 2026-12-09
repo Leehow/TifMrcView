@@ -221,6 +221,12 @@ pub struct Dataset {
     /// Per-section cumulative pre-exposure (`PriorRecordDose` in `.mdoc`), e⁻/Å².
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_doses: Vec<Option<f64>>,
+    /// Partner tilt-series stack (`*b.st` / `*a.st`) when part of a dual-axis pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_partner: Option<String>,
+    /// Fitted 3D affine registration (`Axis B → Axis A`) from dual-axis combination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_registration: Option<super::dual::DualRegistration>,
 }
 
 /// Where the dataset of a stack is kept: `2_tomograms/<stem>.tomo.json` of
@@ -244,11 +250,21 @@ impl Dataset {
                 d.stack = stack.into();
             }
             if d.version <= VERSION && d.angles.len() == sections {
+                if d.dual_partner.is_none() {
+                    if let Some(pair) = super::dual::detect_pair(Path::new(stack)) {
+                        let p = if pair.axis_a == Path::new(stack) { pair.axis_b } else { pair.axis_a };
+                        d.dual_partner = Some(p.to_string_lossy().into_owned());
+                    }
+                }
                 return Ok(d);
             }
             eprintln!("tomo: {} does not match the stack, starting over", file.display());
         }
         let meta = geometry::metadata(stack, sections).unwrap_or_default();
+        let dual_partner = super::dual::detect_pair(Path::new(stack)).map(|pair| {
+            let p = if pair.axis_a == Path::new(stack) { pair.axis_b } else { pair.axis_a };
+            p.to_string_lossy().into_owned()
+        });
         Ok(Dataset {
             version: VERSION,
             stack: stack.into(),
@@ -256,7 +272,11 @@ impl Dataset {
             odd: sibling(stack, "odd"),
             angles: meta.angles,
             axis_hint: meta.axis,
-            optics: Optics { pixel_a: pixel_a.or(meta.pixel_a), ..Default::default() },
+            optics: Optics {
+                pixel_a: pixel_a.or(meta.pixel_a),
+                kv: meta.kv.unwrap_or_else(|| Optics::default().kv),
+                ..Default::default()
+            },
             alignment: None,
             ctf: None,
             tomograms: Vec::new(),
@@ -270,6 +290,8 @@ impl Dataset {
             fine_aligned: None,
             doses: meta.doses,
             prior_doses: meta.prior_doses,
+            dual_partner,
+            dual_registration: None,
         })
     }
 

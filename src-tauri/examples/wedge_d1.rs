@@ -676,6 +676,19 @@ fn main() -> Result<()> {
                 }
             }
         }
+        if let Ok(v) = std::env::var("TMV_D1_ADAPTIVE_STOP") {
+            prod_base.adaptive_stop = v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false");
+        }
+        if let Ok(v) = std::env::var("TMV_D1_DUAL_AXIS") {
+            let parts: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse::<f32>().ok()).collect();
+            if parts.len() == 3 {
+                prod_base.dual_axis = Some(wedge::SecondAxis {
+                    min_tilt: parts[0],
+                    max_tilt: parts[1],
+                    azimuth_deg: parts[2],
+                });
+            }
+        }
         for &seed in &seeds {
             let mut pcfg = prod_base.clone();
             pcfg.seed = seed;

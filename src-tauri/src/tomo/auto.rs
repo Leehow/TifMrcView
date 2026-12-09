@@ -131,7 +131,7 @@ impl Purpose {
         }
     }
     /// Output voxel size aimed at, Å.
-    fn voxel(self) -> f64 {
+    pub(crate) fn voxel(self) -> f64 {
         match self {
             Purpose::Sta => 4.5,
             p if p.steps().clear() => 9.0,
@@ -1077,7 +1077,13 @@ fn specimen_extent_masked(vol: &[f32], w: usize, h: usize, z: usize, valid_xz: O
     if peak < (quiet + 4.0 * spread).max(quiet * 1.35) {
         return (z / 4, 3 * z / 4);
     }
-    let cut = (quiet + 3.5 * spread).max(quiet * 1.30);
+    // Require runs to rise above both the quiet noise floor AND 4% of peak excess variance
+    // (20% of peak amplitude), so high-contrast stained sections / gold fiducials cannot let
+    // distant ±65° backprojection fan rays inflate a thin slab to the full probe depth, while
+    // multi-layer hollow specimens (e.g. vesicles at 25% of gold peak variance) stay intact.
+    let cut = (quiet + 3.5 * spread)
+        .max(quiet * 1.30)
+        .max(quiet + 0.04 * (peak - quiet));
     // Runs above the cut, as (first, one past the last); one or two
     // sections alone are not a structure (the level is smoothed over five).
     let mut runs: Vec<(usize, usize)> = vec![];
@@ -1207,6 +1213,37 @@ mod tests {
         let (lo, hi) = super::specimen_extent(&vol, w, h, z);
         assert!((33..=39).contains(&lo), "expected lo near 36, got {lo}");
         assert!((89..=96).contains(&hi), "expected hi near 92, got {hi}");
+    }
+
+    #[test]
+    fn specimen_extent_rejects_distant_backprojection_rays_on_high_contrast_thin_slab() {
+        // High-contrast 150 nm stained plastic section centered at z=46..54 (amp 1.0) with deep
+        // valleys (amp 0.06) and distant backprojection fan-out artifacts (amp 0.14, ~2% variance
+        // of peak) at z=0..22 and z=78..96. Must isolate the thin slab instead of spanning 0..96.
+        let (w, h, z) = (64usize, 64usize, 96usize);
+        let mut seed = 134u64;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 1000) as f32 / 1000.0 - 0.5
+        };
+        let mut vol = vec![0f32; w * h * z];
+        for k in 0..z {
+            let amp = if (46..=54).contains(&k) {
+                1.0
+            } else if k < 22 || k >= 78 {
+                0.14
+            } else {
+                0.06
+            };
+            for i in 0..w * h {
+                vol[k * w * h + i] = noise() * amp;
+            }
+        }
+        let (lo, hi) = super::specimen_extent(&vol, w, h, z);
+        assert!((43..=48).contains(&lo), "expected lo near 46, got {lo}");
+        assert!((53..=58).contains(&hi), "expected hi near 54, got {hi}");
     }
 
     /// Real-dataset Z-range & leveling check (read-only on input dataset).

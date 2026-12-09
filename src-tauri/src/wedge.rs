@@ -209,6 +209,54 @@ pub struct Geometry {
     pub min_tilt: Option<f32>,
 }
 
+/// Second tilt axis of a dual-axis tomogram expressed in Axis A's coordinate frame,
+/// reducing the missing wedge to a compact 3D missing cone/pyramid along the beam axis.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SecondAxis {
+    /// Most negative tilt of Axis B (degrees, e.g. `-65.0`).
+    pub min_tilt: f32,
+    /// Most positive tilt of Axis B (degrees, e.g. `+65.0`).
+    pub max_tilt: f32,
+    /// In-plane rotation of Axis B relative to Axis A (degrees, typically ~`90.0`).
+    pub azimuth_deg: f32,
+}
+
+impl SecondAxis {
+    pub(crate) fn check(&self) -> Result<()> {
+        if !(10.0..=89.0).contains(&self.max_tilt) || !(-89.0..=-10.0).contains(&self.min_tilt) {
+            bail!("第二轴倾转范围应在 ±10° 到 ±89° 之间");
+        }
+        if !self.azimuth_deg.is_finite() {
+            bail!("第二轴旋转角无效");
+        }
+        Ok(())
+    }
+
+    /// 1 for Fourier components measured by Axis B (`azimuth_deg` rotated in the plane
+    /// perpendicular to `g.beam`), 0 outside, with exact Nyquist Hermitian symmetry.
+    pub(crate) fn mask_on(&self, n: usize, g: &Geometry) -> Vec<f32> {
+        let (lo, hi) = (self.min_tilt as f64 - 1e-6, self.max_tilt as f64 + 1e-6);
+        let (sa, ca) = (self.azimuth_deg as f64).to_radians().sin_cos();
+        let f = |i: usize| if i <= n / 2 { i as f64 } else { i as f64 - n as f64 };
+        let across = g.across();
+        let mut out = vec![0f32; n * n * n];
+        out.par_chunks_mut(n * n).enumerate().for_each(|(z, plane)| {
+            for (i, m) in plane.iter_mut().enumerate() {
+                let k = [f(i % n), f(i / n), f(z)];
+                let (mut b, mut a) = (k[g.beam], k[across] * ca + k[g.tilt] * sa);
+                if a < 0.0 || (a == 0.0 && b < 0.0) {
+                    (b, a) = (-b, -a);
+                }
+                let angle = if a == 0.0 && b == 0.0 { 0.0 } else { b.atan2(a).to_degrees() };
+                *m = if (lo..=hi).contains(&angle) { 1.0 } else { 0.0 };
+            }
+        });
+        symmetrize_mask(&mut out, n);
+        out
+    }
+}
+
 impl Geometry {
     pub(crate) fn check(&self) -> Result<()> {
         if self.beam > 2 || self.tilt > 2 || self.beam == self.tilt {
@@ -2345,11 +2393,49 @@ pub(crate) fn build_ctf_amp_mask(
 /// matching [`fill_wedge_low`] identically so fine training has zero train/test mismatch and
 /// actively sharpens the `0.05..0.12` transition band instead of learning an identity shortcut).
 pub(crate) fn build_keep_mask(n: usize, g: &Geometry, tilts: &[f32], kind: MaskKind, known_low: f32) -> Vec<f32> {
+    build_keep_mask_dual(n, g, tilts, kind, known_low, None)
+}
+
+/// Builds the 3D unshifted Fourier support mask for single-axis (`dual = None`) or
+/// dual-axis (`dual = Some(sec)`, union `M_A ∪ M_B` leaving only the 3D missing cone),
+/// smoothly blended with the coarse-pyramid Gaussian prior below `known_low`.
+pub(crate) fn build_keep_mask_dual(
+    n: usize,
+    g: &Geometry,
+    tilts: &[f32],
+    kind: MaskKind,
+    known_low: f32,
+    dual: Option<SecondAxis>,
+) -> Vec<f32> {
     let mut keep = match kind {
         MaskKind::Tilts => tilt_mask(n, g, tilts),
         MaskKind::Envelope => g.mask(n),
         MaskKind::Sphere => sphere_mask(n, g),
     };
+    if let Some(sec) = dual {
+        let mut mb = sec.mask_on(n, g);
+        if kind == MaskKind::Sphere {
+            let r2_max = (n as f64 * 0.5).powi(2) + 1e-6;
+            let f = |i: usize| if i <= n / 2 { i as f64 } else { i as f64 - n as f64 };
+            mb.par_chunks_mut(n * n).enumerate().for_each(|(z, plane)| {
+                let kz = f(z);
+                for (i, m) in plane.iter_mut().enumerate() {
+                    if *m > 0.0 {
+                        let (kx, ky) = (f(i % n), f(i / n));
+                        if kx * kx + ky * ky + kz * kz > r2_max {
+                            *m = 0.0;
+                        }
+                    }
+                }
+            });
+        }
+        keep.par_iter_mut().zip(&mb).for_each(|(a, &b)| {
+            if b > *a {
+                *a = b;
+            }
+        });
+        symmetrize_mask(&mut keep, n);
+    }
     if known_low > 0.0 {
         let f = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
         for z in 0..n {
@@ -2985,6 +3071,16 @@ pub struct TrainConfig {
     /// every step and read back once on the way to the network.
     #[serde(skip)]
     pub legacy_step: bool,
+    /// Optional second tilt axis for dual-axis tomograms (`M_dual = M_A ∪ M_B`),
+    /// seamlessly turning missing-wedge filling into 3D missing-cone filling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_axis: Option<SecondAxis>,
+    /// Band-split zero-floor EMA-WSD convergence stopping (`false` = fixed step budget;
+    /// `true` = tracks spatially-isolated cross-half missing-wedge correlation across
+    /// low and effective mid-high bands up to raw `FSC_in >= 0.143`, triggers WSD cosine
+    /// cooldown on statistical plateau, and rolls back to the best EMA checkpoint).
+    #[serde(default)]
+    pub adaptive_stop: bool,
 }
 
 fn default_n_conv() -> usize { 2 }
@@ -3056,6 +3152,8 @@ impl Default for TrainConfig {
             known_low: 0.0,
             coarse_wiener_skip: false,
             legacy_step: false,
+            dual_axis: None,
+            adaptive_stop: false,
         }
     }
 }
@@ -3617,6 +3715,183 @@ fn build_ssdu_v2_masks(
     (masks_3d, masks_2d)
 }
 
+/// Phase of the Warmup-Stable-Decay (WSD) adaptive learning rate schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsdPhase {
+    Warmup,
+    Stable,
+    Cooldown { start: usize, len: usize },
+}
+
+/// Zero-floor, band-split cross-half missing-wedge correlation measured on
+/// spatially isolated held-out validation cubes (noise floor cancels identically in
+/// expectation because even & odd half noise are statistically independent).
+#[derive(Clone, Copy, Debug)]
+struct BandEval {
+    c_lo: f32,
+    se_lo: f32,
+    c_hi: f32,
+    se_hi: f32,
+    c_all: f32,
+    se_all: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopAction {
+    Continue,
+    StartCooldown { len: usize, reason: &'static str },
+    StopNow { reason: &'static str },
+}
+
+/// Pure deterministic state machine for Band-Split Zero-Floor EMA-WSD convergence stopping.
+/// Defends against all 4 false-convergence failure modes:
+/// 1. Noise-floor masking -> zero-floor cross-half missing-wedge correlation (`BandEval`).
+/// 2. Spectral bias lag -> requires BOTH low and effective mid-high (`FSC_in >= 0.143`) bands to plateau.
+/// 3. High-LR "river valley" oscillation -> evaluates EMA teacher + triggers cosine cooldown on plateau.
+/// 4. Overfitting (ELTO / Prechelt GL) -> detects >1.5*SE drop and restores best EMA checkpoint.
+#[derive(Clone, Debug)]
+struct AdaptiveStopState {
+    phase: WsdPhase,
+    total: usize,
+    warmup: usize,
+    eval_every: usize,
+    min_stable: usize,
+    cooldown: usize,
+    patience: usize,
+    has_hi_band: bool,
+    best_lo: f32,
+    best_hi: f32,
+    best_all: f32,
+    best_step: usize,
+    flat_streak: usize,
+    overfit_streak: usize,
+}
+
+impl AdaptiveStopState {
+    fn new(total: usize, has_hi_band: bool) -> Self {
+        let warmup = (total / 40).clamp(50, 150).min(total / 4);
+        let eval_every = (total / 24).clamp(100, 250);
+        let min_stable = (total / 5).clamp(400, 1200).min(total.saturating_sub(1));
+        let cooldown = (total / 10).clamp(200, 500).min((total / 3).max(1));
+        Self {
+            phase: WsdPhase::Warmup,
+            total,
+            warmup,
+            eval_every,
+            min_stable,
+            cooldown,
+            patience: 3,
+            has_hi_band,
+            best_lo: f32::NEG_INFINITY,
+            best_hi: f32::NEG_INFINITY,
+            best_all: f32::NEG_INFINITY,
+            best_step: 0,
+            flat_streak: 0,
+            overfit_streak: 0,
+        }
+    }
+
+    fn lr_at(&mut self, step: usize, base_lr: f64, floor: f64) -> f64 {
+        if step < self.warmup && self.phase == WsdPhase::Warmup {
+            let frac = (step as f64 + 1.0) / self.warmup.max(1) as f64;
+            return base_lr * (0.1 + 0.9 * frac);
+        }
+        if self.phase == WsdPhase::Warmup {
+            self.phase = WsdPhase::Stable;
+        }
+        // Always enter final cosine cooldown when approaching the hard budget cap
+        if self.phase == WsdPhase::Stable && step + self.cooldown >= self.total {
+            let len = self.total.saturating_sub(step).max(1);
+            self.phase = WsdPhase::Cooldown { start: step, len };
+        }
+        match self.phase {
+            WsdPhase::Warmup | WsdPhase::Stable => base_lr,
+            WsdPhase::Cooldown { start, len } => {
+                let t = ((step.saturating_sub(start)) as f64 / len.max(1) as f64).clamp(0.0, 1.0);
+                base_lr * (floor + (1.0 - floor) * 0.5 * (1.0 + (std::f64::consts::PI * t).cos()))
+            }
+        }
+    }
+
+    fn is_cooldown_finished(&self, completed_steps: usize) -> bool {
+        match self.phase {
+            WsdPhase::Cooldown { start, len } => completed_steps >= start + len,
+            _ => false,
+        }
+    }
+
+    fn observe(&mut self, completed_steps: usize, ev: BandEval) -> (bool, StopAction) {
+        let mut is_new_best = false;
+        if ev.c_all.is_finite() && ev.c_all > self.best_all {
+            self.best_all = ev.c_all;
+            self.best_step = completed_steps;
+            is_new_best = true;
+        }
+        if let WsdPhase::Cooldown { start, len } = self.phase {
+            if completed_steps >= start + len {
+                return (is_new_best, StopAction::StopNow { reason: "cooldown_done" });
+            }
+            return (is_new_best, StopAction::Continue);
+        }
+        if completed_steps < self.min_stable {
+            if ev.c_lo.is_finite() {
+                self.best_lo = self.best_lo.max(ev.c_lo);
+            }
+            if ev.c_hi.is_finite() {
+                self.best_hi = self.best_hi.max(ev.c_hi);
+            }
+            return (is_new_best, StopAction::Continue);
+        }
+        // Check statistically significant improvement in EITHER band (anti-spectral-bias guard).
+        // Keep `best_lo`/`best_hi` strictly as the last *significant* improvement anchors so slow
+        // steady high-frequency climbs (+0.002/eval) accumulate across evals instead of ratcheting
+        // the goalpost away and triggering a false plateau.
+        let tol_lo = (0.003f32).max(0.5 * ev.se_lo.max(0.0));
+        let tol_hi = (0.003f32).max(0.5 * ev.se_hi.max(0.0));
+        let lo_imp = ev.c_lo.is_finite() && ev.c_lo > self.best_lo + tol_lo;
+        let hi_imp = self.has_hi_band && ev.c_hi.is_finite() && ev.c_hi > self.best_hi + tol_hi;
+        if lo_imp {
+            self.best_lo = ev.c_lo;
+        }
+        if hi_imp {
+            self.best_hi = ev.c_hi;
+        }
+
+        // Prechelt GL / ELTO overfitting guard: 2 consecutive drops > 1.5 * SE below peak.
+        let drop_thresh = 1.5 * ev.se_all.max(0.005);
+        if ev.c_all.is_finite() && self.best_all.is_finite() && ev.c_all < self.best_all - drop_thresh {
+            self.overfit_streak += 1;
+            if self.overfit_streak >= 2 {
+                let len = (self.cooldown / 2).max(100).min(self.total.saturating_sub(completed_steps));
+                if len == 0 {
+                    return (is_new_best, StopAction::StopNow { reason: "overfit_guard" });
+                }
+                self.phase = WsdPhase::Cooldown { start: completed_steps, len };
+                return (is_new_best, StopAction::StartCooldown { len, reason: "overfit_guard" });
+            }
+        } else {
+            self.overfit_streak = 0;
+        }
+
+        if lo_imp || hi_imp {
+            self.flat_streak = 0;
+            (is_new_best, StopAction::Continue)
+        } else {
+            self.flat_streak += 1;
+            if self.flat_streak >= self.patience {
+                let len = self.cooldown.min(self.total.saturating_sub(completed_steps));
+                if len == 0 {
+                    return (is_new_best, StopAction::StopNow { reason: "band_plateau" });
+                }
+                self.phase = WsdPhase::Cooldown { start: completed_steps, len };
+                (is_new_best, StopAction::StartCooldown { len, reason: "band_plateau" })
+            } else {
+                (is_new_best, StopAction::Continue)
+            }
+        }
+    }
+}
+
 /// Takes one step's loss into the running mean.
 fn track(avg: &mut f32, seen: &mut usize, lv: f32) {
     *avg += if *seen == 0 { lv - *avg } else { 0.05 * (lv - *avg) };
@@ -3665,6 +3940,9 @@ fn halves_stretch(
     progress: &mut dyn FnMut(Progress),
 ) -> Result<((Net, Option<Net>, ModuleOptimizer, LossScaler), HalvesFit)> {
     g.check()?;
+    if let Some(sec) = cfg.dual_axis {
+        sec.check()?;
+    }
     if a.n != b.n {
         bail!("两个半断层尺寸不同");
     }
@@ -3674,8 +3952,8 @@ fn halves_stretch(
         bail!("子块边长须为 {} 的倍数", 1 << cfg.levels);
     }
     let n3 = n * n * n;
-    let phys_keep = build_keep_mask(n, g, tilts, cfg.mask, 0.0);
-    let keep = build_keep_mask(n, g, tilts, cfg.mask, cfg.known_low);
+    let phys_keep = build_keep_mask_dual(n, g, tilts, cfg.mask, 0.0, cfg.dual_axis);
+    let keep = build_keep_mask_dual(n, g, tilts, cfg.mask, cfg.known_low, cfg.dual_axis);
     let rots = filter_symmetries(if cfg.oct { octahedral_symmetries(g) } else { rotations(g) }, g, cfg.drop_zkept);
     let free_count = if cfg.refill && cfg.free_turns > 0.0 { free_turn_count(n, 512 << 20) } else { 0 };
     let free_seed = cfg.seed ^ 0x0F4E_E7A1;
@@ -3734,7 +4012,7 @@ fn halves_stretch(
         &origins[..]
     };
     // Self-supervised 1D radial spectrum for Wiener FSC weighting, empirical colored refill noise, physics SkipKind::Auto/Wiener, FSC-gated SSDU_Auto, and SNR-adaptive CTF Tikhonov regularization.
-    let rad_spec: Option<RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener || (cfg.ssdu_auto && cfg.ssdu_p > 0.0) || (cfg.ctf_defocus_um > 0.0 && cfg.ctf_pixel_a > 0.0) {
+    let rad_spec: Option<RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener || (cfg.ssdu_auto && cfg.ssdu_p > 0.0) || (cfg.ctf_defocus_um > 0.0 && cfg.ctf_pixel_a > 0.0) || cfg.adaptive_stop || std::env::var("TMV_WEDGE_ADAPTIVE_STOP").as_deref() == Ok("1") {
         let (c0, s0) = dft(n, &devs[0]);
         let taper_t = Tensor::<5>::from_data(TensorData::new(taper.clone(), [1, 1, n, n, n]), &devs[0]);
         Some(RadialSpectrum::measure(&devs[0], a, b, spec_origins, n, &phys_keep, &taper_t, &c0, &s0))
@@ -3792,7 +4070,11 @@ fn halves_stretch(
             .map(|(&c, &rw)| lam_reg * (1.0 - c * c).max(0.0) * (rw / mean_rw) * avg_w)
             .collect()
     });
-    let eff_ssdu_p = resolve_ssdu_p(cfg.ssdu_p, cfg.ssdu_auto, rad_spec.as_ref().map(|rs| rs.fsc_at(0.20)));
+    let eff_ssdu_p = if cfg.dual_axis.is_some() {
+        0.0
+    } else {
+        resolve_ssdu_p(cfg.ssdu_p, cfg.ssdu_auto, rad_spec.as_ref().map(|rs| rs.fsc_at(0.20)))
+    };
     let want_ctx_2n = cfg.refill && eff_ssdu_p > 0.0 && cfg.ssdu_ctx && use_cont && !cfg.full_loss && n <= 64;
     let (ssdu_host, ssdu_ctx_2d_host): (Vec<(Vec<f32>, Vec<f32>)>, Vec<Vec<f32>>) = if cfg.refill && eff_ssdu_p > 0.0 && !cfg.full_loss {
         build_ssdu_v2_masks(n, g, tilts, cfg.mask, &keep, &phys_keep, &rad_w, cfg.known_low, cfg.omega, want_ctx_2n)
@@ -3805,23 +4087,36 @@ fn halves_stretch(
     } else {
         None
     };
-    // Optional deep-cone quadratic boost inside the missing wedge.
+    // Optional deep-cone quadratic boost inside the missing wedge / dual-axis missing cone.
     let dc_w: Vec<f32> = if cfg.deep_cone > 0.0 {
         let lo_deg = g.min_tilt.unwrap_or(-g.max_tilt);
         let hi_deg = g.max_tilt;
         let d_max = (0.5 * (lo_deg + 180.0 - hi_deg)).max(1.0);
+        let sec_info = cfg.dual_axis.map(|sec| {
+            let (sa, ca) = sec.azimuth_deg.to_radians().sin_cos();
+            let d_max_b = (0.5 * (sec.min_tilt + 180.0 - sec.max_tilt)).max(1.0);
+            (sec.min_tilt, sec.max_tilt, ca, sa, d_max_b)
+        });
         let sf = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
         let mut v = vec![1.0f32; n3];
         for z in 0..n {
             let fz = sf(z);
             for y in 0..n {
+                let fy = sf(y);
                 let row = (z * n + y) * n;
                 for x in 0..n {
                     let fx = sf(x);
                     let deg = ((fz.atan2(fx).to_degrees() + 90.0).rem_euclid(180.0)) - 90.0;
                     let ang_pos = if deg < lo_deg { deg + 180.0 } else { deg };
                     let d_edge = (ang_pos - hi_deg).abs().min((lo_deg + 180.0 - ang_pos).abs());
-                    let dn = (d_edge / d_max).clamp(0.0, 1.0);
+                    let mut dn = (d_edge / d_max).clamp(0.0, 1.0);
+                    if let Some((lo_b, hi_b, ca, sa, d_max_b)) = sec_info {
+                        let ab = fx * ca + fy * sa;
+                        let deg_b = ((fz.atan2(ab).to_degrees() + 90.0).rem_euclid(180.0)) - 90.0;
+                        let ang_b = if deg_b < lo_b { deg_b + 180.0 } else { deg_b };
+                        let d_edge_b = (ang_b - hi_b).abs().min((lo_b + 180.0 - ang_b).abs());
+                        dn = dn.min((d_edge_b / d_max_b).clamp(0.0, 1.0));
+                    }
                     v[row + x] = 1.0 + cfg.deep_cone * dn * dn;
                 }
             }
@@ -4292,6 +4587,202 @@ fn halves_stretch(
     }
     let last = span.end;
     let span_start = span.start;
+    let use_adaptive_stop = match std::env::var("TMV_WEDGE_ADAPTIVE_STOP").as_deref() {
+        Ok("1") | Ok("true") | Ok("yes") => true,
+        Ok("0") | Ok("false") | Ok("no") => false,
+        _ => cfg.adaptive_stop,
+    } && cfg.refill && !cfg.validate && span_start == 0 && total >= 400 && !rots.is_empty();
+
+    // Spatially isolated validation probes for Band-Split Zero-Floor EMA-WSD adaptive stopping.
+    let adapt_val_origins: Vec<[isize; 3]> = if use_adaptive_stop {
+        let mut cands: Vec<[isize; 3]> = if let Some(cropper) = &cont_cropper {
+            let mut vrng = Rng((cfg.seed ^ 0xA0A9_71F5) | 1);
+            let mut raw_c: Vec<([isize; 3], f64)> = (0..96)
+                .map(|_| {
+                    let o = cropper.sample(&mut vrng).map(|c| c as isize);
+                    let ca = a.cube(o, [n; 3]);
+                    let cb = b.cube(o, [n; 3]);
+                    let mut cov = 0.0f64;
+                    for i in (0..n3).step_by(8) {
+                        cov += ca[i] as f64 * cb[i] as f64;
+                    }
+                    (o, cov)
+                })
+                .collect();
+            raw_c.sort_by(|x, y| y.1.total_cmp(&x.1));
+            raw_c.into_iter().map(|(o, _)| o).collect()
+        } else {
+            origins.clone()
+        };
+        let mut chosen: Vec<[isize; 3]> = Vec::new();
+        for o in cands.drain(..) {
+            if chosen.len() >= 16 {
+                break;
+            }
+            if !chosen.iter().any(|c| (0..3).all(|ax| (o[ax] - c[ax]).unsigned_abs() < n)) {
+                chosen.push(o);
+            }
+        }
+        if chosen.len() >= 4 { chosen } else { vec![] }
+    } else {
+        vec![]
+    };
+    // Filter fixed-bank training origins so NO training cube overlaps any adaptive validation cube.
+    let origins: Vec<[isize; 3]> = if !use_cont && !adapt_val_origins.is_empty() {
+        let kept: Vec<[isize; 3]> = origins
+            .iter()
+            .copied()
+            .filter(|o| !adapt_val_origins.iter().any(|v| (0..3).all(|ax| (o[ax] - v[ax]).unsigned_abs() < n)))
+            .collect();
+        if kept.len() >= 24 { kept } else { origins }
+    } else {
+        origins
+    };
+    let (adapt_rmax, adapt_rmid, adapt_has_hi) = if !adapt_val_origins.is_empty() {
+        let mut rmax = 0.20f32;
+        if let Some(rs) = &rad_spec {
+            rmax = 0.08;
+            for step_i in 4..=35 {
+                let f = step_i as f32 * 0.01;
+                if rs.fsc_at(f) >= 0.143 {
+                    rmax = f;
+                }
+            }
+        }
+        let rmid = (0.5 * rmax).clamp(0.05, 0.10);
+        (rmax, rmid, rmax > rmid + 0.02)
+    } else {
+        (0.20, 0.08, true)
+    };
+    // Precompute validation probe pairs `(cube_even, cube_odd, rot_idx, lo_indices, hi_indices)` once.
+    let adapt_probes: Vec<(Vec<f32>, Vec<f32>, usize, Vec<usize>, Vec<usize>)> = if !adapt_val_origins.is_empty() {
+        let f_of = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
+        let fft_cpu = Fft::new(n);
+        let sp_cut = |src: &[f32]| -> Vec<f32> {
+            let mut re = src.to_vec();
+            let mut im = vec![0.0f32; n3];
+            fft3(&fft_cpu, n, &mut re, &mut im, false);
+            for i in 0..n3 {
+                let m = keep[i];
+                re[i] *= m;
+                im[i] *= m;
+            }
+            fft3(&fft_cpu, n, &mut re, &mut im, true);
+            re
+        };
+        adapt_val_origins
+            .iter()
+            .enumerate()
+            .map(|(i, &o)| {
+                let ri = (i * 5 + 1) % rots.len();
+                let r = &rots[ri];
+                let ca_rot = r.apply(&a.cube(o, [n; 3]), n);
+                let cb_rot = r.apply(&b.cube(o, [n; 3]), n);
+                let ca_cut = sp_cut(&ca_rot);
+                let cb_cut = sp_cut(&cb_rot);
+                let target_m = turn_mask(&phys_keep, n, r);
+                let (mut idx_lo, mut idx_hi) = (Vec::new(), Vec::new());
+                for idx in 0..n3 {
+                    if target_m[idx] > 0.5 && phys_keep[idx] == 0.0 {
+                        let fx = f_of(idx % n);
+                        let fy = f_of((idx / n) % n);
+                        let fz = f_of(idx / (n * n));
+                        let rad = (fx * fx + fy * fy + fz * fz).sqrt();
+                        if rad >= 0.02 && rad < adapt_rmid {
+                            idx_lo.push(idx);
+                        } else if adapt_has_hi && rad >= adapt_rmid && rad <= adapt_rmax {
+                            idx_hi.push(idx);
+                        }
+                    }
+                }
+                // Store `(cut_a_and_b_concat_inputs, raw_rot_targets_concat)`? Keep raw rotated targets!
+                let mut inp = Vec::with_capacity(2 * n3);
+                inp.extend_from_slice(&ca_cut);
+                inp.extend_from_slice(&cb_cut);
+                let mut tgt = Vec::with_capacity(2 * n3);
+                tgt.extend_from_slice(&cb_rot);
+                tgt.extend_from_slice(&ca_rot);
+                (inp, tgt, ri, idx_lo, idx_hi)
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    let eval_adapt_val = |eval_net: &Net| -> BandEval {
+        let fft_cpu = Fft::new(n);
+        let mut lo_vals = Vec::with_capacity(adapt_probes.len());
+        let mut hi_vals = Vec::with_capacity(adapt_probes.len());
+        let mut all_vals = Vec::with_capacity(adapt_probes.len());
+        for chunk in adapt_probes.chunks(2) {
+            let m2 = chunk.len() * 2;
+            let mut batch_in = Vec::with_capacity(m2 * n3);
+            for p in chunk {
+                batch_in.extend_from_slice(&p.0);
+            }
+            let x = Tensor::<5>::from_data(TensorData::new(batch_in, [m2, 1, n, n, n]), &devs[0]);
+            let pred_flat: Vec<f32> = eval_net.forward(x).into_data().convert::<f32>().try_into_vec::<f32>().unwrap_or_default();
+            if pred_flat.len() != m2 * n3 {
+                continue;
+            }
+            for (ci, p) in chunk.iter().enumerate() {
+                let mut acc_lo = [0.0f64; 3];
+                let mut acc_hi = [0.0f64; 3];
+                for half_i in 0..2 {
+                    let p_sl = &pred_flat[(ci * 2 + half_i) * n3..(ci * 2 + half_i + 1) * n3];
+                    let t_sl = &p.1[half_i * n3..(half_i + 1) * n3];
+                    let mut pr: Vec<f32> = p_sl.iter().zip(&taper).map(|(&v, &w)| v * w).collect();
+                    let mut pi = vec![0.0f32; n3];
+                    let mut tr: Vec<f32> = t_sl.iter().zip(&taper).map(|(&v, &w)| v * w).collect();
+                    let mut ti = vec![0.0f32; n3];
+                    fft3(&fft_cpu, n, &mut pr, &mut pi, false);
+                    fft3(&fft_cpu, n, &mut tr, &mut ti, false);
+                    for &idx in &p.3 {
+                        let (a0, a1, b0, b1) = (pr[idx] as f64, pi[idx] as f64, tr[idx] as f64, ti[idx] as f64);
+                        acc_lo[0] += a0 * b0 + a1 * b1;
+                        acc_lo[1] += a0 * a0 + a1 * a1;
+                        acc_lo[2] += b0 * b0 + b1 * b1;
+                    }
+                    for &idx in &p.4 {
+                        let (a0, a1, b0, b1) = (pr[idx] as f64, pi[idx] as f64, tr[idx] as f64, ti[idx] as f64);
+                        acc_hi[0] += a0 * b0 + a1 * b1;
+                        acc_hi[1] += a0 * a0 + a1 * a1;
+                        acc_hi[2] += b0 * b0 + b1 * b1;
+                    }
+                }
+                let clo = if acc_lo[1] > 1e-12 && acc_lo[2] > 1e-12 { (acc_lo[0] / (acc_lo[1] * acc_lo[2]).sqrt()) as f32 } else { 0.0 };
+                let chi = if acc_hi[1] > 1e-12 && acc_hi[2] > 1e-12 { (acc_hi[0] / (acc_hi[1] * acc_hi[2]).sqrt()) as f32 } else { clo };
+                lo_vals.push(clo);
+                hi_vals.push(chi);
+                all_vals.push(if adapt_has_hi { 0.5 * (clo + chi) } else { clo });
+            }
+        }
+        let mean_se = |xs: &[f32]| -> (f32, f32) {
+            if xs.is_empty() {
+                return (0.0, 0.0);
+            }
+            let nf = xs.len() as f64;
+            let m = xs.iter().map(|&v| v as f64).sum::<f64>() / nf;
+            let var = if xs.len() > 1 {
+                xs.iter().map(|&v| (v as f64 - m).powi(2)).sum::<f64>() / (nf - 1.0)
+            } else {
+                0.0
+            };
+            (m as f32, (var / nf).sqrt() as f32)
+        };
+        let (c_lo, se_lo) = mean_se(&lo_vals);
+        let (c_hi, se_hi) = mean_se(&hi_vals);
+        let (c_all, se_all) = mean_se(&all_vals);
+        BandEval { c_lo, se_lo, c_hi, se_hi, c_all, se_all }
+    };
+    let mut adapt_state: Option<AdaptiveStopState> = (!adapt_probes.is_empty()).then(|| {
+        let st = AdaptiveStopState::new(total, adapt_has_hi);
+        eprintln!(
+            "adaptive_stop: ENABLED total={total} probes={} r_mid={adapt_rmid:.3} r_max={adapt_rmax:.3} has_hi={adapt_has_hi} eval_every={} min_stable={} cooldown={}",
+            adapt_probes.len(), st.eval_every, st.min_stable, st.cooldown
+        );
+        st
+    });
+    let mut best_adapt_ema: Option<(f32, usize, Net)> = None;
     let mut cont_seen: Vec<[isize; 3]> = vec![];
     let mut cont_seen_cells: std::collections::HashSet<[usize; 3]> = std::collections::HashSet::new();
     let seen_q = (n / 4).max(1);
@@ -4306,7 +4797,16 @@ fn halves_stretch(
                     .map(|_| {
                         let (o, i) = match &cont_cropper {
                             Some(cropper) => {
-                                let o = if cfg.stratified { cropper.sample_stratified(&mut rng) } else { cropper.sample(&mut rng) };
+                                let mut o = if cfg.stratified { cropper.sample_stratified(&mut rng) } else { cropper.sample(&mut rng) };
+                                if !adapt_val_origins.is_empty() {
+                                    for _ in 0..8 {
+                                        let oi = o.map(|c| c as isize);
+                                        if !adapt_val_origins.iter().any(|v| (0..3).all(|ax| (oi[ax] - v[ax]).unsigned_abs() < n)) {
+                                            break;
+                                        }
+                                        o = if cfg.stratified { cropper.sample_stratified(&mut rng) } else { cropper.sample(&mut rng) };
+                                    }
+                                }
                                 if cont_seen.len() < 2048 && cont_seen_cells.insert([o[0] / seen_q, o[1] / seen_q, o[2] / seen_q]) {
                                     cont_seen.push(o.map(|c| c as isize));
                                 }
@@ -4379,11 +4879,16 @@ fn halves_stretch(
                 }
             };
             let floor = cfg.lr_min_ratio.clamp(0.0, 1.0);
-            let lr = cfg.lr * (floor + (1.0 - floor) * 0.5 * (1.0 + (std::f64::consts::PI * k_all as f64 / total.max(1) as f64).cos()));
+            let lr = match adapt_state.as_mut() {
+                Some(st) => st.lr_at(k_all, cfg.lr, floor),
+                None => cfg.lr * (floor + (1.0 - floor) * 0.5 * (1.0 + (std::f64::consts::PI * k_all as f64 / total.max(1) as f64).cos())),
+            };
             let mut t = std::time::Instant::now();
             net = scaler.step(&mut opt, lr, net, grads);
+            let completed = k_all + 1;
+            let cooldown_done = adapt_state.as_ref().is_some_and(|st| st.is_cooldown_finished(completed));
             if let Some(ema) = ema_net.as_mut() {
-                let is_last = k_all + 1 == last;
+                let is_last = completed == last || cooldown_done;
                 if k_all % 4 == 3 || is_last {
                     let k = if is_last && k_all % 4 != 3 { (k_all % 4 + 1) as i32 } else { 4 };
                     let eff_decay = cfg.ema.min(1.0 - 1.0 / ((k_all / 4 + 2) as f32));
@@ -4392,9 +4897,40 @@ fn halves_stretch(
             }
             profile::lap(&devs[0], 6, &mut t);
             profile::step_done();
-            if step % 5 == 4 || step + 1 == cfg.steps || k_all + 1 == last {
+            if step % 5 == 4 || step + 1 == cfg.steps || completed == last || cooldown_done {
                 settle(&mut pending, &mut loss_avg, &mut seen);
                 progress(Progress { iteration: it + 1, iterations: cfg.iterations, step: step + 1, steps: cfg.steps, loss: loss_avg });
+            }
+            if let Some(st) = adapt_state.as_mut() {
+                let due = completed % st.eval_every == 0 || completed == last || cooldown_done;
+                if due {
+                    let v = ema_net.as_ref().cloned().unwrap_or_else(|| net.valid());
+                    let ev = eval_adapt_val(&v);
+                    history.push((completed, ev.c_all));
+                    let (is_best, action) = st.observe(completed, ev);
+                    if is_best {
+                        best_adapt_ema = Some((ev.c_all, completed, v));
+                    }
+                    eprintln!(
+                        "adaptive_stop: step={completed}/{total} phase={:?} lr={lr:.2e} c_lo={:.4}±{:.4} c_hi={:.4}±{:.4} c_all={:.4}±{:.4} best={:.4}@{} flat={}",
+                        st.phase, ev.c_lo, ev.se_lo, ev.c_hi, ev.se_hi, ev.c_all, ev.se_all, st.best_all, st.best_step, st.flat_streak
+                    );
+                    match action {
+                        StopAction::Continue => {}
+                        StopAction::StartCooldown { len, reason } => {
+                            eprintln!("adaptive_stop: COOLDOWN start={completed} len={len} reason={reason}");
+                        }
+                        StopAction::StopNow { reason } => {
+                            let saved_pct = 100.0 * (total.saturating_sub(completed)) as f64 / total.max(1) as f64;
+                            eprintln!(
+                                "adaptive_stop: STOP reason={reason} at step={completed}/{total} (saved {saved_pct:.1}% steps) best_all={:.4}@{}",
+                                st.best_all, st.best_step
+                            );
+                            ran = completed;
+                            break 'outer;
+                        }
+                    }
+                }
             }
             if !val_picks.is_empty() && (k_all % every == every - 1 || k_all + 1 == last) {
                 let v = ema_net.as_ref().cloned().unwrap_or_else(|| net.valid());
@@ -4452,9 +4988,12 @@ fn halves_stretch(
     };
     let (val, made) = match best {
         Some((sc, at, v)) => (Some((sc, at)), v),
-        None => match &ema_net {
-            Some(ema) => (None, recalib_ema(ema.clone(), &mut rng)),
-            None => (None, net.valid()),
+        None => match best_adapt_ema {
+            Some((sc, at, v)) => (Some((sc, at)), recalib_ema(v, &mut rng)),
+            None => match &ema_net {
+                Some(ema) => (None, recalib_ema(ema.clone(), &mut rng)),
+                None => (None, net.valid()),
+            },
         },
     };
     let fit_origins = if use_cont && !cont_seen.is_empty() { cont_seen } else { origins };
@@ -4775,6 +5314,188 @@ pub fn fill_wedge_low<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigb
     out
 }
 
+/// Exact 3D low-frequency dual-axis Fourier transfer (`M_dual = 1 - (1-M_A)(1-M_B)`):
+/// adds the band-limited residual `(src - out)` strictly inside the dual-axis measured
+/// support (`keep_measured = true`, for `restore_low`) or strictly inside the dual-axis
+/// missing cone (`keep_measured = false`, for `fill_wedge_low`). Uses a 2x binned 3D FFT
+/// when `dims` exceeds 8M voxels (lossless since `half <= 0.125 < 0.25` Nyquist).
+fn apply_low_dual_3d<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf::Trim>(
+    mut out: B,
+    src_a: &[f32],
+    src_b: &[f32],
+    dims: [usize; 3],
+    tilts: &[f32],
+    sec: SecondAxis,
+    half: f32,
+    keep_measured: bool,
+) -> B {
+    let [w, h, d] = dims;
+    let (lo_a, hi_a) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+    let (lo_a, hi_a) = (lo_a as f64, hi_a as f64);
+    let (lo_b, hi_b) = (sec.min_tilt as f64, sec.max_tilt as f64);
+    let (sa, ca) = (sec.azimuth_deg as f64).to_radians().sin_cos();
+    let bin = if w.saturating_mul(h).saturating_mul(d) > 8_000_000 && w >= 16 && h >= 16 && d >= 16 { 2usize } else { 1usize };
+    let (sw, sh, sd) = if bin == 2 { (w / 2, h / 2, d / 2) } else { (w, h, d) };
+    let (px, py, pz) = (sw.next_power_of_two(), sh.next_power_of_two(), sd.next_power_of_two());
+    let mut re = vec![0f32; px * py * pz];
+    let mut im = vec![0f32; px * py * pz];
+    if bin == 1 {
+        for z in 0..d {
+            for y in 0..h {
+                let s0 = (z * h + y) * w;
+                let d0 = (z * py + y) * px;
+                for x in 0..w {
+                    let s = 0.5 * (src_a[s0 + x] + src_b[s0 + x]);
+                    let v = s - out[s0 + x];
+                    re[d0 + x] = if v.is_finite() { v } else { 0.0 };
+                }
+            }
+        }
+    } else {
+        re.par_chunks_mut(px * py).enumerate().take(sd).for_each(|(z, slab)| {
+            for y in 0..sh {
+                for x in 0..sw {
+                    let mut sum = 0.0f32;
+                    for dz in 0..2 {
+                        for dy in 0..2 {
+                            let row = ((2 * z + dz) * h + (2 * y + dy)) * w + 2 * x;
+                            for dx in 0..2 {
+                                let i = row + dx;
+                                let v = 0.5 * (src_a[i] + src_b[i]) - out[i];
+                                if v.is_finite() {
+                                    sum += v;
+                                }
+                            }
+                        }
+                    }
+                    slab[y * px + x] = sum * 0.125;
+                }
+            }
+        });
+    }
+    let (fx_plan, fy_plan, fz_plan) = (Fft::new(px), Fft::new(py), Fft::new(pz));
+    let fft3_rect = |re: &mut [f32], im: &mut [f32]| {
+        re.par_chunks_mut(px).zip(im.par_chunks_mut(px)).for_each(|(r, i)| fx_plan.run(r, i));
+        re.par_chunks_mut(px * py).zip(im.par_chunks_mut(px * py)).for_each(|(rs, is)| {
+            let (mut cr, mut ci) = (vec![0f32; py], vec![0f32; py]);
+            for x in 0..px {
+                for y in 0..py { cr[y] = rs[y * px + x]; ci[y] = is[y * px + x]; }
+                fy_plan.run(&mut cr, &mut ci);
+                for y in 0..py { rs[y * px + x] = cr[y]; is[y * px + x] = ci[y]; }
+            }
+        });
+        let xy = px * py;
+        let cols: Vec<(Vec<f32>, Vec<f32>)> = (0..xy)
+            .into_par_iter()
+            .map(|c| {
+                let mut cr: Vec<f32> = (0..pz).map(|z| re[z * xy + c]).collect();
+                let mut ci: Vec<f32> = (0..pz).map(|z| im[z * xy + c]).collect();
+                fz_plan.run(&mut cr, &mut ci);
+                (cr, ci)
+            })
+            .collect();
+        re.par_chunks_mut(xy).zip(im.par_chunks_mut(xy)).enumerate().for_each(|(z, (rs, is))| {
+            for c in 0..xy {
+                rs[c] = cols[c].0[z];
+                is[c] = cols[c].1[z];
+            }
+        });
+    };
+    fft3_rect(&mut re, &mut im);
+    let half_f64 = (half as f64).max(1e-6);
+    let sk = half_f64 / (2.0 * std::f64::consts::LN_2).sqrt();
+    let f_of = |i: usize, n: usize| (if i <= n / 2 { i as f64 } else { i as f64 - n as f64 }) / (n as f64 * bin as f64);
+    let xy = px * py;
+    re.par_chunks_mut(xy).zip(im.par_chunks_mut(xy)).enumerate().for_each(|(z, (rs, is))| {
+        let kz = f_of(z, pz);
+        for y in 0..py {
+            let ky = f_of(y, py);
+            let row = y * px;
+            for x in 0..px {
+                let kx = f_of(x, px);
+                let r2 = kx * kx + ky * ky + kz * kz;
+                let g = if keep_measured {
+                    (-r2 / (2.0 * sk * sk)).exp()
+                } else {
+                    let ratio2 = r2 / (half_f64 * half_f64);
+                    (-std::f64::consts::LN_2 * ratio2 * ratio2).exp()
+                };
+                let w_meas = if r2 == 0.0 {
+                    1.0
+                } else {
+                    let (mut a1, mut b1) = (kx, kz);
+                    if a1 < 0.0 || (a1 == 0.0 && b1 < 0.0) { (a1, b1) = (-a1, -b1); }
+                    let wa = if a1 == 0.0 && b1 == 0.0 { 1.0 } else { smooth_wedge_weight(b1.atan2(a1).to_degrees(), lo_a, hi_a, 2.0) };
+                    let (mut a2, mut b2) = (kx * ca + ky * sa, kz);
+                    if a2 < 0.0 || (a2 == 0.0 && b2 < 0.0) { (a2, b2) = (-a2, -b2); }
+                    let wb = if a2 == 0.0 && b2 == 0.0 { 1.0 } else { smooth_wedge_weight(b2.atan2(a2).to_degrees(), lo_b, hi_b, 2.0) };
+                    1.0 - (1.0 - wa) * (1.0 - wb)
+                };
+                let m = (g * if keep_measured { w_meas } else { 1.0 - w_meas }) as f32;
+                rs[row + x] *= m;
+                is[row + x] = -is[row + x] * m;
+            }
+        }
+    });
+    fft3_rect(&mut re, &mut im);
+    let inv = 1.0 / (px * py * pz) as f32;
+    if bin == 1 {
+        out.par_chunks_mut(w * h).enumerate().for_each(|(z, slab)| {
+            for y in 0..h {
+                let s0 = (z * py + y) * px;
+                let d0 = y * w;
+                for x in 0..w {
+                    slab[d0 + x] += re[s0 + x] * inv;
+                }
+            }
+        });
+    } else {
+        let mut small_corr = crate::bigbuf::Buf::zeros(sw * sh * sd);
+        small_corr.par_chunks_mut(sw * sh).enumerate().for_each(|(z, slab)| {
+            for y in 0..sh {
+                let s0 = (z * py + y) * px;
+                let d0 = y * sw;
+                for x in 0..sw {
+                    slab[d0 + x] = re[s0 + x] * inv;
+                }
+            }
+        });
+        let up = upsample_trilinear_buf(&small_corr, [sw, sh, sd], dims);
+        out.par_iter_mut().zip(&up[..]).for_each(|(o, &u)| *o += u);
+    }
+    out.trim();
+    out
+}
+
+pub fn restore_low_dual<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf::Trim>(
+    out: B,
+    even: &[f32],
+    odd: &[f32],
+    dims: [usize; 3],
+    tilts: &[f32],
+    half: f32,
+    dual: Option<SecondAxis>,
+) -> B {
+    match dual {
+        Some(sec) => apply_low_dual_3d(out, even, odd, dims, tilts, sec, half, true),
+        None => restore_low(out, even, odd, dims, tilts, half),
+    }
+}
+
+pub fn fill_wedge_low_dual<B: std::ops::DerefMut<Target = [f32]> + Sync + crate::bigbuf::Trim>(
+    out: B,
+    prior: &[f32],
+    dims: [usize; 3],
+    tilts: &[f32],
+    half: f32,
+    dual: Option<SecondAxis>,
+) -> B {
+    match dual {
+        Some(sec) => apply_low_dual_3d(out, prior, prior, dims, tilts, sec, half, false),
+        None => fill_wedge_low(out, prior, dims, tilts, half),
+    }
+}
+
 /// For a reconstruction pipeline with even/odd half tomograms (same layout
 /// as `train_and_apply`; `tilts` = the tilt angles used, degrees): denoises
 /// and fills the wedge in one network, and returns the mean of its results
@@ -4902,7 +5623,7 @@ pub(crate) fn pyramid_should_recurse(dims: [usize; 3], cube: usize, depth_remain
 /// Measures the coarse missing-wedge cross-half FSC on the top-24 specimen-rich cubes
 /// using a power-of-two FFT (`pyramid_analysis_fft_size`) to pick an adaptive cutoff
 /// `f_cut` in `[0.0, 0.125]` cycles/fine-voxel (returning `0.0` to abstain if coarse consensus fails).
-fn measure_pyramid_fcut(a: &[f32], b: &[f32], small: [usize; 3], tilts: &[f32], cube: usize) -> f32 {
+fn measure_pyramid_fcut(a: &[f32], b: &[f32], small: [usize; 3], tilts: &[f32], cube: usize, dual: Option<SecondAxis>) -> f32 {
     if small.iter().any(|&d| d < 16) {
         return 0.0;
     }
@@ -4913,7 +5634,7 @@ fn measure_pyramid_fcut(a: &[f32], b: &[f32], small: [usize; 3], tilts: &[f32], 
     let win3: Vec<f32> = (0..nc3).map(|i| win1[i % nc] * win1[(i / nc) % nc] * win1[i / (nc * nc)]).collect();
     let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
     let gc = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
-    let keep_c = gc.mask(nc);
+    let keep_c = build_keep_mask_dual(nc, &gc, tilts, MaskKind::Envelope, 0.0, dual);
     let max_r = nc / 2 + 1;
     let sf = |i: usize| if i <= nc / 2 { i as f32 } else { i as f32 - nc as f32 };
     let (mut cross, mut pa, mut pb) = (vec![0.0f64; max_r], vec![0.0f64; max_r], vec![0.0f64; max_r]);
@@ -4988,6 +5709,7 @@ struct CoarseHierarchy {
     small: [usize; 3],
     f_cut: f32,
     tta: usize,
+    dual_axis: Option<SecondAxis>,
     child: Option<Box<CoarseHierarchy>>,
 }
 
@@ -5024,7 +5746,7 @@ impl CoarseHierarchy {
                     p_std.par_iter_mut().for_each(|x| *x = (*x - cmean) / cstd);
                     let up = upsample_trilinear_buf(&p_std, child.small, self.small);
                     drop(p_std);
-                    let filled = fill_wedge_low(base.v, &up, self.small, tilts, child.f_cut);
+                    let filled = fill_wedge_low_dual(base.v, &up, self.small, tilts, child.f_cut, self.dual_axis);
                     drop(up);
                     Vol { n: self.small, v: filled }
                 };
@@ -5098,7 +5820,7 @@ fn train_pyramid_coarse(
                 prior.par_iter_mut().for_each(|x| *x = (*x - cmean) / cstd);
                 let up = upsample_trilinear_buf(&prior, ch.small, small);
                 drop(prior);
-                let filled = fill_wedge_low(base.v, &up, small, tilts, fc);
+                let filled = fill_wedge_low_dual(base.v, &up, small, tilts, fc, cfg.dual_axis);
                 drop(up);
                 Vol { n: small, v: filled }
             };
@@ -5164,15 +5886,15 @@ fn train_pyramid_coarse(
     };
     let ca_out = apply_coarse(ca_in)?;
     let cb_out = apply_coarse(cb_in)?;
-    let eff_known = measure_pyramid_fcut(&ca_out, &cb_out, small, tilts, cfg.cube);
+    let eff_known = measure_pyramid_fcut(&ca_out, &cb_out, small, tilts, cfg.cube, cfg.dual_axis);
     let stage_depth = stages.len() + 1;
     stages.push(PyramidStage {
         depth: stage_depth,
         dims: small,
         cube: cfg.cube,
-        steps: coarse_total,
+        steps: coarse_fit.steps,
         train_s,
-        step_s: train_s / coarse_total.max(1) as f64,
+        step_s: train_s / coarse_fit.steps.max(1) as f64,
         f_cut_in: child_f_cut,
         f_cut_out: eff_known,
         resolved_skip: coarse_fit.resolved_skip,
@@ -5182,6 +5904,7 @@ fn train_pyramid_coarse(
         small,
         f_cut: eff_known,
         tta: cfg.tta,
+        dual_axis: cfg.dual_axis,
         child: child_hier,
     };
     Ok((hier, [ca_out, cb_out], stages))
@@ -5285,7 +6008,7 @@ pub fn train_halves_and_apply_full(
         let prior_std = crate::bigbuf::Buf::from_fn(prior_small_phys.len(), |i| (prior_small_phys[i] - mean) / std);
         let up = upsample_trilinear_buf(&prior_std, small, dims);
         drop(prior_std);
-        let filled = fill_wedge_low(base.v, &up, dims, t_use, f_cut);
+        let filled = fill_wedge_low_dual(base.v, &up, dims, t_use, f_cut, cfg.dual_axis);
         drop(up);
         Vol { n: dims, v: filled }
     };
@@ -5379,9 +6102,9 @@ pub fn train_halves_and_apply_full(
             depth: fine_depth,
             dims,
             cube: fine_cfg.cube,
-            steps: total,
+            steps: fit.steps,
             train_s: fine_train_s,
-            step_s: fine_train_s / total.max(1) as f64,
+            step_s: fine_train_s / fit.steps.max(1) as f64,
             f_cut_in: fine_cfg.known_low,
             f_cut_out: 0.0,
             resolved_skip: fit.resolved_skip,
@@ -5390,7 +6113,7 @@ pub fn train_halves_and_apply_full(
     }
     // Too small a tomogram for one box, or a cancelled map: the result
     // goes on without it.
-    fit.map = trust_map(&gpus.devs[0], &fit.net, &a, &b, &g, tilts, cfg.cube, &fit.origins).ok().flatten();
+    fit.map = trust_map_dual(&gpus.devs[0], &fit.net, &a, &b, &g, tilts, cfg.cube, &fit.origins, cfg.dual_axis).ok().flatten();
     if all_cards && !split {
         gpus = crate::multi_gpu::gpus(dev);
     }
@@ -5426,13 +6149,13 @@ pub fn train_halves_and_apply_full(
         if restore {
             // Apply linear `restore_low` independently per half so `0.5*(h0 + h1)` equals
             // `restore_low(raw_avg, even, odd)` identically while keeping halves strictly independent.
-            pred_even = restore_low(pred_even, even, even, dims, tilts, LOW_HALF);
-            pred_odd = restore_low(pred_odd, odd, odd, dims, tilts, LOW_HALF);
+            pred_even = restore_low_dual(pred_even, even, even, dims, tilts, LOW_HALF, cfg.dual_axis);
+            pred_odd = restore_low_dual(pred_odd, odd, odd, dims, tilts, LOW_HALF, cfg.dual_axis);
         }
         let raw = crate::bigbuf::Buf::from_fn(len, |i| 0.5 * (pred_even[i] + pred_odd[i]));
         let wiener = sw_fsc.as_ref().filter(|fsc| !fsc.is_empty()).map(|fsc| {
             let w = apply_self_wiener_bfactor_buf(&raw, dims, fsc, cfg.display_bfactor, cfg.ctf_pixel_a);
-            if restore { restore_low(w, even, odd, dims, tilts, LOW_HALF) } else { w }
+            if restore { restore_low_dual(w, even, odd, dims, tilts, LOW_HALF, cfg.dual_axis) } else { w }
         });
         return Ok(HalvesDual { raw, wiener, halves: Some([pred_even, pred_odd]), fit });
     }
@@ -5460,8 +6183,8 @@ pub fn train_halves_and_apply_full(
     }
     let raw_avg = out.expect("two halves");
     let wiener_raw = sw_fsc.as_ref().filter(|fsc| !fsc.is_empty()).map(|fsc| apply_self_wiener_bfactor_buf(&raw_avg, dims, fsc, cfg.display_bfactor, cfg.ctf_pixel_a));
-    let raw = if restore { restore_low(raw_avg, even, odd, dims, tilts, LOW_HALF) } else { raw_avg };
-    let wiener = wiener_raw.map(|w| if restore { restore_low(w, even, odd, dims, tilts, LOW_HALF) } else { w });
+    let raw = if restore { restore_low_dual(raw_avg, even, odd, dims, tilts, LOW_HALF, cfg.dual_axis) } else { raw_avg };
+    let wiener = wiener_raw.map(|w| if restore { restore_low_dual(w, even, odd, dims, tilts, LOW_HALF, cfg.dual_axis) } else { w });
     Ok(HalvesDual { raw, wiener, halves: None, fit })
 }
 
@@ -5885,6 +6608,11 @@ impl TrustMap {
 /// odd → even) under `MAP_TURNS` rotations.
 #[allow(clippy::too_many_arguments)]
 pub fn trust_map(dev: &Device, net: &Net, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], side: usize, trained: &[[isize; 3]]) -> Result<Option<TrustMap>> {
+    trust_map_dual(dev, net, a, b, g, tilts, side, trained, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn trust_map_dual(dev: &Device, net: &Net, a: &Vol, b: &Vol, g: &Geometry, tilts: &[f32], side: usize, trained: &[[isize; 3]], dual: Option<SecondAxis>) -> Result<Option<TrustMap>> {
     // Boxes of the largest power of two up to `side` (the training cube,
     // which may be 48): the Fourier transforms take nothing else.
     let n = if side.is_power_of_two() { side } else { side.next_power_of_two() / 2 };
@@ -5897,7 +6625,7 @@ pub fn trust_map(dev: &Device, net: &Net, a: &Vol, b: &Vol, g: &Geometry, tilts:
     let boxes: [usize; 3] = std::array::from_fn(|k| a.n[k] / n);
     let offset: [usize; 3] = std::array::from_fn(|k| (a.n[k] - boxes[k] * n) / 2);
     let spectral = Spectral::new(n, g);
-    let keep = tilt_mask(n, g, tilts);
+    let keep = build_keep_mask_dual(n, g, tilts, MaskKind::Tilts, 0.0, dual);
     let all = rotations(g);
     let turns: Vec<Rot> = (0..MAP_TURNS.min(all.len())).map(|i| all[i * all.len() / MAP_TURNS.min(all.len())]).collect();
     let f = |i: usize| if i <= n / 2 { i as f32 } else { i as f32 - n as f32 };
@@ -7951,5 +8679,128 @@ mod bench {
         assert!((h_bf(0.0) - 1.0).abs() < 1e-5, "DC must stay 1.0");
         assert!(h_bf(0.20) > h_sw(0.20) * 1.4, "submolecular band r=0.20 must be crisply boosted");
         assert!(h_bf(0.45) < 0.05, "Nyquist shot-noise band r=0.45 must stay suppressed, got {}", h_bf(0.45));
+    }
+
+    #[test]
+    fn dual_axis_mask_leaves_only_missing_cone_and_preserves_hermitian_symmetry() {
+        let n = 32usize;
+        let g = Geometry { beam: 2, tilt: 1, max_tilt: 65.0, min_tilt: Some(-65.0) };
+        let tilts: Vec<f32> = (-65..=65).step_by(2).map(|t| t as f32).collect();
+        let single = build_keep_mask(n, &g, &tilts, MaskKind::Envelope, 0.0);
+        let sec = SecondAxis { min_tilt: -65.0, max_tilt: 65.0, azimuth_deg: 90.0 };
+        let dual = build_keep_mask_dual(n, &g, &tilts, MaskKind::Envelope, 0.0, Some(sec));
+        let frac_s = single.iter().sum::<f32>() / single.len() as f32;
+        let frac_d = dual.iter().sum::<f32>() / dual.len() as f32;
+        assert!(frac_s > 0.65 && frac_s < 0.78, "single ±65° coverage unexpected: {frac_s}");
+        assert!(frac_d > 0.86 && frac_d < 0.96, "dual ±65° orthogonal coverage unexpected: {frac_d}");
+        // Pure (kx=0, ky=4, kz=6) is in Axis A's missing wedge (angle 90°), but measured by Axis B (atan2(6,4)=56.3° < 65°)!
+        let idx_b = (6 * n + 4) * n + 0;
+        assert_eq!(single[idx_b], 0.0);
+        assert_eq!(dual[idx_b], 1.0);
+        // Pure cone apex (kx=0, ky=0, kz=8) must remain 0 in BOTH!
+        let idx_cone = (8 * n + 0) * n + 0;
+        assert_eq!(dual[idx_cone], 0.0);
+        // Exact Hermitian symmetry m(k) == m(-k mod n)
+        for z in 0..n {
+            let jz = (n - z) % n;
+            for y in 0..n {
+                let jy = (n - y) % n;
+                for x in 0..n {
+                    let jx = (n - x) % n;
+                    assert_eq!(dual[(z * n + y) * n + x], dual[(jz * n + jy) * n + jx]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dual_axis_fill_wedge_low_only_touches_missing_cone() {
+        let n = 16usize;
+        let dims = [n, n, n];
+        let tilts: Vec<f32> = (-60..=60).step_by(3).map(|t| t as f32).collect();
+        let sec = SecondAxis { min_tilt: -60.0, max_tilt: 60.0, azimuth_deg: 90.0 };
+        // Build a prior containing a pure Y-Z wave inside Axis B (ky=2, kz=1 -> 26.6° measured!)
+        // AND a pure Z wave inside the missing cone (kx=0, ky=0, kz=2 -> 90° missing!).
+        let mut prior = vec![0.0f32; n * n * n];
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let p_b = (2.0 * std::f32::consts::PI * (2.0 * y as f32 + 1.0 * z as f32) / n as f32).cos();
+                    let p_cone = (2.0 * std::f32::consts::PI * (2.0 * z as f32) / n as f32).cos();
+                    prior[(z * n + y) * n + x] = p_b + p_cone;
+                }
+            }
+        }
+        let out = crate::bigbuf::Buf::zeros(n * n * n);
+        let filled = fill_wedge_low_dual(out, &prior, dims, &tilts, 0.20, Some(sec));
+        let mut re = filled.to_vec();
+        let mut im = vec![0.0f32; re.len()];
+        fft3(&Fft::new(n), n, &mut re, &mut im, false);
+        let amp_b = re[(1 * n + 2) * n + 0].hypot(im[(1 * n + 2) * n + 0]) / (n * n * n) as f32;
+        let amp_cone = re[(2 * n + 0) * n + 0].hypot(im[(2 * n + 0) * n + 0]) / (n * n * n) as f32;
+        assert!(amp_b < 0.02, "Axis B measured frequency must stay untouched, got {amp_b}");
+        assert!(amp_cone > 0.35, "Missing cone low frequency must be filled, got {amp_cone}");
+    }
+
+    #[test]
+    fn adaptive_stop_defends_against_spectral_bias_oscillation_and_overfitting() {
+        // 1) Anti-spectral-bias: low band plateaus at 0.50 early, while mid-high band keeps climbing!
+        // State machine MUST stay in Stable and NEVER stop early while c_hi is improving.
+        let mut st = AdaptiveStopState::new(6000, true);
+        let mut step = 0usize;
+        for k in 1..=10 {
+            step = k * 250;
+            let _ = st.lr_at(step - 1, 4e-4, 0.1);
+            let c_hi = 0.05 + 0.025 * k as f32;
+            let ev = BandEval { c_lo: 0.50, se_lo: 0.01, c_hi, se_hi: 0.01, c_all: 0.5 * (0.50 + c_hi), se_all: 0.01 };
+            let (_, act) = st.observe(step, ev);
+            assert_eq!(act, StopAction::Continue, "must not stop while mid-high band climbs at step {step}");
+        }
+        assert_eq!(st.phase, WsdPhase::Stable);
+
+        // 2) True plateau on BOTH bands -> triggers WSD Cooldown after patience=3 flat checks, then stops after cooldown!
+        let mut triggered = false;
+        let peak_hi = 0.30f32;
+        for k in 11..=14 {
+            step = k * 250;
+            let _ = st.lr_at(step - 1, 4e-4, 0.1);
+            let ev = BandEval { c_lo: 0.501, se_lo: 0.01, c_hi: peak_hi, se_hi: 0.01, c_all: 0.5 * (0.501 + peak_hi), se_all: 0.01 };
+            let (_, act) = st.observe(step, ev);
+            if matches!(act, StopAction::StartCooldown { reason: "band_plateau", .. }) {
+                triggered = true;
+                break;
+            }
+        }
+        assert!(triggered, "must enter WSD cooldown when both bands plateau");
+        // Verify LR decays monotonically during cooldown and stops cleanly at start+len
+        let lr_start = st.lr_at(step, 4e-4, 0.1);
+        let lr_mid = st.lr_at(step + st.cooldown / 2, 4e-4, 0.1);
+        let lr_end = st.lr_at(step + st.cooldown, 4e-4, 0.1);
+        assert!(lr_start > lr_mid && lr_mid > lr_end && (lr_end - 4e-5).abs() < 1e-6);
+        let (_, act_end) = st.observe(step + st.cooldown, BandEval { c_lo: 0.52, se_lo: 0.01, c_hi: 0.32, se_hi: 0.01, c_all: 0.42, se_all: 0.01 });
+        assert_eq!(act_end, StopAction::StopNow { reason: "cooldown_done" });
+
+        // 3) Slow steady high-frequency climb (+0.002/eval < tol=0.005) must accumulate against the
+        // anchored baseline and NEVER trigger a false plateau.
+        let mut st_slow = AdaptiveStopState::new(6000, true);
+        let _ = st_slow.lr_at(1250, 4e-4, 0.1);
+        let _ = st_slow.observe(1250, BandEval { c_lo: 0.50, se_lo: 0.01, c_hi: 0.20, se_hi: 0.01, c_all: 0.35, se_all: 0.01 });
+        for k in 1..=8 {
+            let s = 1250 + k * 250;
+            let c_hi = 0.20 + 0.003 * k as f32;
+            let (_, act) = st_slow.observe(s, BandEval { c_lo: 0.50, se_lo: 0.01, c_hi, se_hi: 0.01, c_all: 0.5 * (0.50 + c_hi), se_all: 0.01 });
+            assert_eq!(act, StopAction::Continue, "slow steady climb must not trigger false plateau at step {s}");
+        }
+
+        // 4) Overfitting guard (ELTO): two consecutive drops > 1.5*SE below best trigger overfit_guard + keep best_step!
+        let mut st2 = AdaptiveStopState::new(6000, true);
+        let _ = st2.lr_at(1250, 4e-4, 0.1);
+        let (is_b, _) = st2.observe(1250, BandEval { c_lo: 0.60, se_lo: 0.01, c_hi: 0.30, se_hi: 0.01, c_all: 0.45, se_all: 0.01 });
+        assert!(is_b && st2.best_step == 1250);
+        let (_, a1) = st2.observe(1500, BandEval { c_lo: 0.55, se_lo: 0.01, c_hi: 0.25, se_hi: 0.01, c_all: 0.40, se_all: 0.01 });
+        assert_eq!(a1, StopAction::Continue);
+        let (_, a2) = st2.observe(1750, BandEval { c_lo: 0.54, se_lo: 0.01, c_hi: 0.24, se_hi: 0.01, c_all: 0.39, se_all: 0.01 });
+        assert!(matches!(a2, StopAction::StartCooldown { reason: "overfit_guard", .. }));
+        assert_eq!(st2.best_step, 1250);
     }
 }

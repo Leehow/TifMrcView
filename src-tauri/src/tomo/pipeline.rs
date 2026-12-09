@@ -96,11 +96,29 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
     } else {
         None
     };
-    let mut sources = vec![("full", d.stack.clone())];
+    let mut sources: Vec<(&str, String, super::Alignment)> = vec![("full", d.stack.clone(), a.clone())];
     if req.halves {
         match (&d.even, &d.odd) {
-            (Some(e), Some(o)) => sources.extend([("even", e.clone()), ("odd", o.clone())]),
-            _ => bail!("没有奇偶帧半叠层（运动校正时生成），无法重构两半"),
+            (Some(e), Some(o)) => sources.extend([("even", e.clone(), a.clone()), ("odd", o.clone(), a.clone())]),
+            _ => {
+                // Non-movie tilt series (e.g. CCD/dual-axis `.st`): split alternating sorted tilts
+                // into independent even/odd half stacks so N2N, Self-Wiener, and missing-cone
+                // filling have genuinely noise-independent half tomograms.
+                let mut usable: Vec<usize> = a.views.iter().enumerate().filter(|(_, v)| !v.excluded).map(|(i, _)| i).collect();
+                if usable.len() < 16 {
+                    bail!("没有奇偶帧半叠层（运动校正时生成），且可用倾角不足 16 个，无法重构两半");
+                }
+                usable.sort_by(|&i, &j| a.views[i].refined().total_cmp(&a.views[j].refined()));
+                let (mut a_even, mut a_odd) = (a.clone(), a.clone());
+                for (rank, &idx) in usable.iter().enumerate() {
+                    if rank % 2 == 1 {
+                        a_even.views[idx].excluded = true;
+                    } else {
+                        a_odd.views[idx].excluded = true;
+                    }
+                }
+                sources.extend([("even", d.stack.clone(), a_even), ("odd", d.stack.clone(), a_odd)]);
+            }
         }
     }
     // The method is in the name, so WBP and SIRT of the same data both stay.
@@ -119,18 +137,18 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
     let tag = format!("{method}_b{}{}{}", req.bin, if three_d { "_ctf3d" } else if flip.is_some() { "_flip" } else { "" }, req.label.as_ref().map_or(String::new(), |l| format!("_{l}")));
     let mut made: Vec<Tomogram> = Vec::new();
     let mut backend = String::new();
-    for (kind, src) in sources {
+    for (kind, src, align_use) in sources {
         check_cancel()?;
         let img = open(&src)?;
         let px = pixel_a(d, &img);
-        output::validate(&img, &a, req.bin)?;
-        let stage = format!("重构 {}", match kind { "even" => "偶数帧半", "odd" => "奇数帧半", _ => "全部" });
+        output::validate(&img, &align_use, req.bin)?;
+        let stage = format!("重构 {}", match kind { "even" => "偶数半", "odd" => "奇数半", _ => "全部" });
         // The look companion (and its halves) is made to look at: `3_clean`.
         let step = if req.label.as_deref() == Some(super::auto::LOOK_LABEL) { crate::project_dirs::CLEAN } else { crate::project_dirs::TOMOGRAMS };
         let path = output_path(d, step, &if kind == "full" { tag.clone() } else { format!("{tag}_{kind}") });
-        let (stack, w, h, angles) = output::aligned(&img, &a, req.bin, 0, 0, &|i, n| progress(&format!("{stage}：对齐叠层"), i, n))?;
+        let (stack, w, h, angles) = output::aligned(&img, &align_use, req.bin, 0, 0, &|i, n| progress(&format!("{stage}：对齐叠层"), i, n))?;
         let mut out = output::VolumeFile::create(&path, [w, h, req.params.thickness], px * req.bin as f64)?;
-        let how = Build { alignment: &a, bin: req.bin, params: &req.params, ctf: flip.as_ref().map(|c| (c, &d.optics, px)), ctf_3d: three_d };
+        let how = Build { alignment: &align_use, bin: req.bin, params: &req.params, ctf: flip.as_ref().map(|c| (c, &d.optics, px)), ctf_3d: three_d };
         // The middle section shows in the workspace as its rows are made.
         let mid = req.params.thickness / 2;
         crate::live::begin(&format!("{stage}：中间层"), w, h);

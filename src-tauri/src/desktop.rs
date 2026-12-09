@@ -2132,7 +2132,17 @@ async fn tomo_denoise(app: AppHandle, req: TomoStepReq<crate::tomo::pipeline::De
 async fn tomo_auto(app: AppHandle, req: TomoStepReq<crate::tomo::auto::AutoReq>, compute_id: Option<String>) -> CmdResult<serde_json::Value> {
     tomo_step(app, req, compute_id, |d, s, p| {
         let Some((dev, _)) = crate::ctf_gpu::device() else { anyhow::bail!("没有可用 GPU") };
-        crate::ctf_gpu::guarded(|| crate::tomo::auto::run(dev, d, s, p))?
+        if let Some(pair) = crate::tomo::dual::detect_pair(std::path::Path::new(&d.stack)) {
+            let a_str = pair.axis_a.to_string_lossy().into_owned();
+            let b_str = pair.axis_b.to_string_lossy().into_owned();
+            let (_, mut da) = tomo_open(&a_str)?;
+            let (_, mut db) = tomo_open(&b_str)?;
+            let r = crate::ctf_gpu::guarded(|| crate::tomo::dual::run_dual_auto(dev, &mut da, &mut db, s, p))??;
+            *d = da;
+            return Ok(serde_json::to_value(&r)?);
+        }
+        let r = crate::ctf_gpu::guarded(|| crate::tomo::auto::run(dev, d, s, p))??;
+        Ok(serde_json::to_value(&r)?)
     }).await
 }
 

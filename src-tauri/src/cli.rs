@@ -630,6 +630,28 @@ fn tomo(o: &Opts) -> Result<Value> {
     }
     let (dev, backend) = device();
     let req = auto::AutoReq { pixel_a: pixel, purpose, fresh: o.flag("fresh"), membranes: o.flag("membranes") };
+    if let Some(pair) = crate::tomo::dual::detect_pair(Path::new(&d.stack)) {
+        let a_str = pair.axis_a.to_string_lossy().into_owned();
+        let b_str = pair.axis_b.to_string_lossy().into_owned();
+        let img_a = crate::tomo::pipeline::open(&a_str)?;
+        let px_a = require_pixel("tomo", &a_str, &img_a, pixel)?;
+        let mut da = Dataset::open(&img_a.info().path, img_a.info().size_z, Some(px_a))?;
+        drop(img_a);
+        let img_b = crate::tomo::pipeline::open(&b_str)?;
+        let px_b = require_pixel("tomo", &b_str, &img_b, pixel)?;
+        let mut db = Dataset::open(&img_b.info().path, img_b.info().size_z, Some(px_b))?;
+        drop(img_b);
+        let r = crate::ctf_gpu::guarded(|| crate::tomo::dual::run_dual_auto(dev, &mut da, &mut db, &req, &report))??;
+        progress.done();
+        let mut v = serde_json::to_value(&r)?;
+        if let Value::Object(o) = &mut v {
+            o.remove("ms");
+        }
+        v["backend"] = json!(backend);
+        v["dualAxis"] = json!(true);
+        v["dataset"] = json!(crate::tomo::dataset::path_for(&da.stack));
+        return Ok(v);
+    }
     let r = crate::ctf_gpu::guarded(|| auto::run(dev, &mut d, &req, &report))??;
     progress.done();
     let mut v = serde_json::to_value(&r)?;

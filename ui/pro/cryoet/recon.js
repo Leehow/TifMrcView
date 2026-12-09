@@ -32,7 +32,7 @@
     $("rc-flip").disabled = !d?.ctf;
     if (!d?.ctf) $("rc-flip").checked = false;
     syncCtf3d();
-    const halves = !!(d?.even && d?.odd);
+    const halves = !!((d?.even && d?.odd) || (d?.angles?.length ?? 0) >= 16);
     $("rc-halves").disabled = !halves;
     $("rc-halves").checked = halves;
     list(d);
@@ -45,7 +45,7 @@
     for (const t of d?.tomograms ?? []) {
       const row = document.createElement("div");
       row.className = "al-row";
-      const kinds = { full: "断层", even: "偶数帧半", odd: "奇数帧半", denoised: "去噪", wedge: "缺失楔补偿" };
+      const kinds = { full: "断层", dual: "双轴合并", even: "偶数半", odd: "奇数半", denoised: "去噪", wedge: "缺失楔/锥补偿" };
       row.innerHTML = `<span class="dim"></span><button class="small">打开</button>`;
       row.firstChild.textContent = `${kinds[t.kind] || t.kind} · ${t.method.toUpperCase()} · bin ${t.bin} · Z ${t.thickness}${t.phaseFlipped ? " · 相位翻转" : ""} · ${W.name(t.path)}`;
       row.lastChild.onclick = () => openPath(t.path);

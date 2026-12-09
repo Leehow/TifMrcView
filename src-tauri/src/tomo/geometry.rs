@@ -19,6 +19,9 @@ pub struct Metadata {
     /// Cumulative pre-exposure before each section (`PriorRecordDose` in SerialEM mdoc), e⁻/Å².
     #[serde(default)]
     pub prior_doses: Vec<Option<f64>>,
+    /// Accelerating voltage (kV) when recorded in `.mdoc` or MRC header labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv: Option<f64>,
 }
 
 /// Cumulative mid-exposure dose (e⁻/Å²) per section from per-tilt exposure
@@ -109,6 +112,7 @@ pub fn parse_mdoc(text: &str) -> Result<Metadata> {
                 }
             }
             "PixelSpacing" if m.pixel_a.is_none() => m.pixel_a = v.filter(|v| *v > 0.0),
+            "Voltage" if m.kv.is_none() => m.kv = v.filter(|v| (50.0..=500.0).contains(v)),
             _ => {}
         }
     }
@@ -148,6 +152,20 @@ pub fn metadata(path: &str, nz: usize) -> Result<Metadata> {
     }
     if let Some(a) = crate::ctf::tilt_angles(path, nz) {
         m.angles = a;
+    }
+    if let Some(h) = crate::formats::mrc::read_tilt_header(p) {
+        if m.angles.is_empty() && h.angles.len() == nz {
+            m.angles = h.angles;
+        }
+        if m.axis.is_none() {
+            m.axis = h.axis;
+        }
+        if m.pixel_a.is_none() {
+            m.pixel_a = h.pixel_a;
+        }
+        if m.kv.is_none() {
+            m.kv = h.kv;
+        }
     }
     if !m.angles.is_empty() && m.angles.len() != nz {
         bail!("倾转角数与叠层不一致");

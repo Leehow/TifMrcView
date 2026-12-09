@@ -10,6 +10,7 @@ pub mod correlation_gpu;
 pub mod ctf;
 pub mod dataset;
 pub mod deconv;
+pub mod dual;
 pub mod export;
 pub mod geometry;
 pub mod model;

@@ -73,6 +73,9 @@ pub struct Series {
     /// Binning of the tomogram shown on the card (`result`, else `quick`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bin: Option<usize>,
+    /// Second axis stack path (`*b.st`) when this series is a dual-axis tilt pair.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dual_stack: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -153,11 +156,13 @@ pub fn scan(folder: &str) -> Result<Session> {
     let known = notes(&root);
     let mut series: Vec<Series> = vec![];
     let ext = |p: &Path| p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    // Tilt series lying in the folder: a stack with its angles beside it.
+    // Tilt series lying in the folder: a stack with its angles beside it OR embedded in its SerialEM header.
     let mut stacks: BTreeMap<String, PathBuf> = BTreeMap::new();
     for f in files.iter().filter(|f| ["mrc", "st", "mrcs"].contains(&ext(f).as_str()) && !crate::project_dirs::is_helper(f)) {
         let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let angles = ["rawtlt", "tlt", "mdoc"].iter().any(|e| f.with_extension(e).exists()) || Path::new(&format!("{}.mdoc", f.display())).exists();
+        let angles = ["rawtlt", "tlt", "mdoc"].iter().any(|e| f.with_extension(e).exists())
+            || Path::new(&format!("{}.mdoc", f.display())).exists()
+            || crate::formats::mrc::has_embedded_tilts(f);
         if angles {
             if let Some(old)=stacks.insert(stem.clone(),f.clone()){if old!=*f {bail!("发现同名倾转叠层 {stem}：{} 和 {}，请缩小采集范围",old.display(),f.display());}}
         }
@@ -187,10 +192,28 @@ pub fn scan(folder: &str) -> Result<Session> {
         }
         series.push(s);
     }
+    let mut consumed_b: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for (_stem, f) in &stacks {
+        if let Some(pair) = super::dual::detect_pair(f) {
+            if pair.axis_a == *f {
+                consumed_b.insert(pair.axis_b);
+            }
+        }
+    }
     for (name, f) in stacks {
-        let mut s = blank(name, None, text(&f));
-        fill(&mut s);
-        series.push(s);
+        if consumed_b.contains(&f) {
+            continue;
+        }
+        if let Some(pair) = super::dual::detect_pair(&f).filter(|p| p.axis_a == f) {
+            let mut s = blank(pair.base_name, None, text(&pair.axis_a));
+            s.dual_stack = Some(text(&pair.axis_b));
+            fill(&mut s);
+            series.push(s);
+        } else {
+            let mut s = blank(name, None, text(&f));
+            fill(&mut s);
+            series.push(s);
+        }
     }
     series.sort_by(|a, b| crate::formats::sequence::natural_cmp(&a.name, &b.name));
     for s in &mut series {
@@ -202,7 +225,7 @@ pub fn scan(folder: &str) -> Result<Session> {
 }
 
 fn blank(name: String, mdoc: Option<String>, stack: String) -> Series {
-    Series { name, mdoc, stack, stage: Stage::Movies, movies: 0, corrected: 0, views: 0, left_out: 0, verdict: None, take: None, chosen: true, residual: None, quality: None, small: None, aligned: None, quick: None, result: None, done: vec![], error: None, note: None, pixel_a: None, size: None, bin: None }
+    Series { name, mdoc, stack, stage: Stage::Movies, movies: 0, corrected: 0, views: 0, left_out: 0, verdict: None, take: None, chosen: true, residual: None, quality: None, small: None, aligned: None, quick: None, result: None, done: vec![], error: None, note: None, pixel_a: None, size: None, bin: None, dual_stack: None }
 }
 
 /// What the dataset of an existing stack says about it.
@@ -535,6 +558,10 @@ pub fn prepare(dev: &burn::tensor::Device, folder: &str, only: &[String], progre
             return Ok(None);
         }
         let req = auto::AutoReq { pixel_a: None, purpose: auto::Purpose::Survey, fresh: false, membranes: false };
+        if let Some(ref stack_b) = s.dual_stack {
+            let mut db = dataset(stack_b)?;
+            return Ok(crate::ctf_gpu::guarded(|| super::dual::run_dual_auto(dev, &mut d, &mut db, &req, progress))??.note);
+        }
         Ok(crate::ctf_gpu::guarded(|| auto::run(dev, &mut d, &req, progress))??.note)
     })
 }
@@ -561,6 +588,10 @@ pub fn finish(dev: &burn::tensor::Device, folder: &str, purpose: auto::Purpose, 
             }
         }
         let req = auto::AutoReq { pixel_a: None, purpose, fresh: false, membranes: false };
+        if let Some(ref stack_b) = s.dual_stack {
+            let mut db = dataset(stack_b)?;
+            return Ok(crate::ctf_gpu::guarded(|| super::dual::run_dual_auto(dev, &mut d, &mut db, &req, progress))??.note);
+        }
         Ok(crate::ctf_gpu::guarded(|| auto::run(dev, &mut d, &req, progress))??.note)
     })
 }
