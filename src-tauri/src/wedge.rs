@@ -3715,33 +3715,91 @@ fn build_ssdu_v2_masks(
     (masks_3d, masks_2d)
 }
 
-/// Phase of the Warmup-Stable-Decay (WSD) adaptive learning rate schedule.
+/// Phase of the Warmup-Stable-Decay + Post-Anneal Hold (WSD-H) adaptive learning rate schedule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WsdPhase {
     Warmup,
     Stable,
     Cooldown { start: usize, len: usize },
+    HoldMin { entered: usize, flat_min: usize },
 }
 
-/// Zero-floor, band-split cross-half missing-wedge correlation measured on
-/// spatially isolated held-out validation cubes (noise floor cancels identically in
-/// expectation because even & odd half noise are statistically independent).
+/// Consistent parser for `TMV_WEDGE_ADAPTIVE_STOP` shared by both `rad_spec` and training setup.
+fn adaptive_stop_env(cfg: &TrainConfig) -> bool {
+    match std::env::var("TMV_WEDGE_ADAPTIVE_STOP").as_deref() {
+        Ok("1") | Ok("true") | Ok("yes") | Ok("TRUE") | Ok("YES") => true,
+        Ok("0") | Ok("false") | Ok("no") | Ok("FALSE") | Ok("NO") => false,
+        _ => cfg.adaptive_stop,
+    }
+}
+
+/// One-sided 90% Student-t quantile `t_{df, 0.90}` for upper-confidence-bound plateau testing.
+#[inline]
+fn t_crit_90(df: usize) -> f64 {
+    match df {
+        0 => 3.078,
+        1 => 3.078,
+        2 => 1.886,
+        3 => 1.638,
+        4 => 1.533,
+        5 => 1.476,
+        6 => 1.440,
+        7 => 1.415,
+        8 => 1.397,
+        9 => 1.383,
+        10 => 1.372,
+        11..=14 => 1.350,
+        15..=20 => 1.330,
+        _ => 1.295,
+    }
+}
+
+/// Shell-normalized, zero-floor cross-half missing-wedge FSC across active science bands
+/// (aligned with Held FRC `b0..b3`) measured on refill-matched, strictly input-excluded,
+/// Fourier-eroded probe blocks.
 #[derive(Clone, Debug)]
 struct BandEval {
-    c_lo: f32,
-    se_lo: f32,
-    c_hi: f32,
-    se_hi: f32,
+    valid: bool,
+    band_names: Vec<&'static str>,
+    band_means: Vec<f32>,
+    band_ses: Vec<f32>,
+    /// `[band_idx][block_idx]` shell-normalized FSC per spatial block for paired tests & tail slopes.
+    band_probes: Vec<Vec<f32>>,
     c_all: f32,
     se_all: f32,
-    lo_probes: Vec<f32>,
-    hi_probes: Vec<f32>,
     all_probes: Vec<f32>,
+}
+
+impl BandEval {
+    fn invalid() -> Self {
+        Self {
+            valid: false,
+            band_names: vec![],
+            band_means: vec![],
+            band_ses: vec![],
+            band_probes: vec![],
+            c_all: f32::NAN,
+            se_all: f32::NAN,
+            all_probes: vec![],
+        }
+    }
+
+    fn summary_str(&self) -> String {
+        if !self.valid || self.band_names.is_empty() {
+            return "INVALID".into();
+        }
+        self.band_names
+            .iter()
+            .zip(&self.band_means)
+            .zip(&self.band_ses)
+            .map(|((&name, &m), &se)| format!("{name}={m:.4}±{se:.4}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 fn paired_diff_mean_se(cur: &[f32], anchor: &[f32], cur_mean: f32, anchor_mean: f32, fallback_se: f32) -> (f32, f32) {
     if cur.len() == anchor.len() && cur.len() >= 2 {
-        let nf = cur.len() as f64;
         let mut diffs = Vec::with_capacity(cur.len());
         let mut sum = 0.0f64;
         for (&a, &b) in cur.iter().zip(anchor) {
@@ -3757,26 +3815,68 @@ fn paired_diff_mean_se(cur: &[f32], anchor: &[f32], cur_mean: f32, anchor_mean: 
             let var = diffs.iter().map(|&d| (d - m).powi(2)).sum::<f64>() / (k - 1.0);
             return (m as f32, (var / k).sqrt() as f32);
         }
-        let _ = nf;
     }
     (cur_mean - anchor_mean, fallback_se)
+}
+
+/// Computes per-block OLS linear slope across a rolling window `hist` of `(step, value)` points
+/// and returns `(mean_slope_per_step, inter_block_se_per_step, df)`.
+fn tail_window_slope_se(hist: &[(usize, BandEval)], band_idx: usize) -> Option<(f64, f64, usize)> {
+    let w = hist.len();
+    if w < 3 {
+        return None;
+    }
+    let k = hist.last()?.1.band_probes.get(band_idx)?.len();
+    if k < 2 {
+        return None;
+    }
+    if hist.iter().any(|(_, e)| !e.valid || e.band_probes.get(band_idx).is_none_or(|p| p.len() != k)) {
+        return None;
+    }
+    let ts: Vec<f64> = hist.iter().map(|(s, _)| *s as f64).collect();
+    let t_mean = ts.iter().sum::<f64>() / w as f64;
+    let sxx: f64 = ts.iter().map(|&t| (t - t_mean).powi(2)).sum();
+    if sxx <= 1e-6 {
+        return None;
+    }
+    let mut slopes = Vec::with_capacity(k);
+    for blk in 0..k {
+        let ys: Vec<f64> = hist.iter().map(|(_, e)| e.band_probes[band_idx][blk] as f64).collect();
+        if ys.iter().any(|y| !y.is_finite()) {
+            continue;
+        }
+        let y_mean = ys.iter().sum::<f64>() / w as f64;
+        let sxy: f64 = ts.iter().zip(&ys).map(|(&t, &y)| (t - t_mean) * (y - y_mean)).sum();
+        slopes.push(sxy / sxx);
+    }
+    if slopes.len() < 2 {
+        return None;
+    }
+    let nf = slopes.len() as f64;
+    let mean_s = slopes.iter().sum::<f64>() / nf;
+    let var_s = slopes.iter().map(|&s| (s - mean_s).powi(2)).sum::<f64>() / (nf - 1.0);
+    Some((mean_s, (var_s / nf).sqrt(), slopes.len() - 1))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopAction {
     Continue,
     StartCooldown { len: usize, reason: &'static str },
+    EnterHoldMin,
     StopNow { reason: &'static str },
 }
 
-/// Pure deterministic state machine for Band-Split Zero-Floor EMA-WSD convergence stopping.
-/// Defends against all 4 false-convergence failure modes:
-/// 1. Noise-floor masking -> zero-floor cross-half missing-wedge correlation (`BandEval`).
-/// 2. Spectral bias lag -> requires BOTH low and effective mid-high (`FSC_in >= 0.143`) bands to plateau.
-/// 3. Inter-cube heterogeneity -> uses PAIRED per-probe differences `SE_paired(c_t - c_ref)` so bright
-///    particle cubes vs quiet ice cubes never inflate the significance threshold and blind real gains.
-/// 4. High-LR "river valley" oscillation & overfitting (Prechelt GL / ELTO) -> evaluates EMA teacher,
-///    triggers WSD cosine cooldown (12.5% budget) on plateau, and guards against paired drops.
+/// Pure deterministic state machine for Tripartite Consensus v3 Band-Split Zero-Floor EMA-WSD-H
+/// convergence stopping. Resolves all P0/P1 failure modes:
+/// 1. Right-direction statistical testing: computes 90% Student-t UPPER confidence bound `U_b` on
+///    remaining-horizon gain from tail-window per-block OLS slopes (`W = 4` evals); noisy/wide SE
+///    keeps training ("insufficient info") instead of falsely triggering convergence.
+/// 2. Multi-band protection: ALL active shell-normalized bands (`b0..b3`) must certify `U_b < δ_b`
+///    simultaneously (no low/high averaging cancellation).
+/// 3. Proportional cooldown (`L_c = max(0.45·t_p, 0.22·total)`) + post-anneal `HoldMin` verification:
+///    keeps evaluating through cooldown and extends at `lr_min` if any band is still gaining!
+/// 4. Final post-cooldown EMA delivered by default; rolls back to `best_adapt_ema` ONLY on confirmed
+///    catastrophic paired degradation (`final - best < -max(0.006, 2.5·SE)`).
 #[derive(Clone, Debug)]
 struct AdaptiveStopState {
     phase: WsdPhase,
@@ -3784,49 +3884,46 @@ struct AdaptiveStopState {
     warmup: usize,
     eval_every: usize,
     min_stable: usize,
-    cooldown: usize,
+    min_cooldown: usize,
+    tail_window: usize,
     patience: usize,
-    has_hi_band: bool,
-    best_lo: f32,
-    best_hi: f32,
     best_all: f32,
-    ref_lo_probes: Vec<f32>,
-    ref_hi_probes: Vec<f32>,
     best_all_probes: Vec<f32>,
-    last_d_lo: (f32, f32),
-    last_d_hi: (f32, f32),
     best_step: usize,
     flat_streak: usize,
     overfit_streak: usize,
+    history: Vec<(usize, BandEval)>,
+    last_max_ucb: f32,
 }
 
 impl AdaptiveStopState {
-    fn new(total: usize, has_hi_band: bool) -> Self {
+    fn new(total: usize) -> Self {
         let warmup = (total / 40).clamp(50, 150).min(total / 4);
         let eval_every = (total / 24).clamp(100, 250);
         let min_stable = (total / 5).clamp(400, 1200).min(total.saturating_sub(1));
-        let cooldown = (total / 8).clamp(250, 750).min((total / 3).max(1));
+        let min_cooldown = ((total as f64 * 0.22).round() as usize).clamp(300, 1400).min((total / 2).max(1));
         Self {
             phase: WsdPhase::Warmup,
             total,
             warmup,
             eval_every,
             min_stable,
-            cooldown,
-            patience: 3,
-            has_hi_band,
-            best_lo: f32::NEG_INFINITY,
-            best_hi: f32::NEG_INFINITY,
+            min_cooldown,
+            tail_window: 4,
+            patience: 2,
             best_all: f32::NEG_INFINITY,
-            ref_lo_probes: Vec::new(),
-            ref_hi_probes: Vec::new(),
             best_all_probes: Vec::new(),
-            last_d_lo: (0.0, 0.0),
-            last_d_hi: (0.0, 0.0),
             best_step: 0,
             flat_streak: 0,
             overfit_streak: 0,
+            history: Vec::new(),
+            last_max_ucb: f32::NAN,
         }
+    }
+
+    fn proportional_cooldown(&self, plateau_step: usize) -> usize {
+        let prop = (0.45 * plateau_step as f64).round() as usize;
+        prop.max(self.min_cooldown).min(self.total.saturating_sub(plateau_step))
     }
 
     fn lr_at(&mut self, step: usize, base_lr: f64, floor: f64) -> f64 {
@@ -3837,8 +3934,8 @@ impl AdaptiveStopState {
         if self.phase == WsdPhase::Warmup {
             self.phase = WsdPhase::Stable;
         }
-        // Always enter final cosine cooldown when approaching the hard budget cap
-        if self.phase == WsdPhase::Stable && step + self.cooldown >= self.total {
+        // Always reserve at least `min_cooldown` cosine annealing before the hard budget cap.
+        if self.phase == WsdPhase::Stable && step + self.min_cooldown >= self.total {
             let len = self.total.saturating_sub(step).max(1);
             self.phase = WsdPhase::Cooldown { start: step, len };
         }
@@ -3848,79 +3945,112 @@ impl AdaptiveStopState {
                 let t = ((step.saturating_sub(start)) as f64 / len.max(1) as f64).clamp(0.0, 1.0);
                 base_lr * (floor + (1.0 - floor) * 0.5 * (1.0 + (std::f64::consts::PI * t).cos()))
             }
+            WsdPhase::HoldMin { .. } => base_lr * floor,
         }
     }
 
-    fn is_cooldown_finished(&self, completed_steps: usize) -> bool {
+    fn is_cooldown_boundary(&self, completed_steps: usize) -> bool {
         match self.phase {
-            WsdPhase::Cooldown { start, len } => completed_steps >= start + len,
+            WsdPhase::Cooldown { start, len } => completed_steps == start + len,
             _ => false,
         }
     }
 
+    /// True ONLY if `final_ev` shows confirmed catastrophic paired degradation below historical best.
+    fn should_rollback_to_best(&self, final_step: usize, final_ev: &BandEval) -> bool {
+        if !final_ev.valid || !self.best_all.is_finite() || self.best_step == 0 || self.best_step >= final_step {
+            return false;
+        }
+        let (d, se) = paired_diff_mean_se(&final_ev.all_probes, &self.best_all_probes, final_ev.c_all, self.best_all, final_ev.se_all);
+        let thresh = (0.006f32).max(2.5 * se.max(0.0));
+        d < -thresh
+    }
+
     fn observe(&mut self, completed_steps: usize, ev: BandEval) -> (bool, StopAction) {
+        if !ev.valid || !ev.c_all.is_finite() || ev.band_means.is_empty() {
+            // Invalid / NaN eval never updates best, streaks, or stopping decisions.
+            return (false, StopAction::Continue);
+        }
         let mut is_new_best = false;
-        if ev.c_all.is_finite() && ev.c_all > self.best_all {
+        if ev.c_all > self.best_all {
             self.best_all = ev.c_all;
             self.best_all_probes = ev.all_probes.clone();
             self.best_step = completed_steps;
             is_new_best = true;
         }
-        if let WsdPhase::Cooldown { start, len } = self.phase {
-            if completed_steps >= start + len {
-                return (is_new_best, StopAction::StopNow { reason: "cooldown_done" });
-            }
-            return (is_new_best, StopAction::Continue);
+        let prev_ev = self.history.last().map(|(_, e)| e.clone());
+        self.history.push((completed_steps, ev.clone()));
+        if self.history.len() > 12 {
+            self.history.remove(0);
         }
+
+        // Helper: check if ANY active band still improved noticeably since the previous eval.
+        let any_band_still_gaining = |cur: &BandEval, prev: Option<&BandEval>, delta: f32| -> bool {
+            let Some(p) = prev else { return true };
+            if p.band_means.len() != cur.band_means.len() {
+                return true;
+            }
+            for b in 0..cur.band_means.len() {
+                let (d, se) = paired_diff_mean_se(
+                    &cur.band_probes[b],
+                    &p.band_probes[b],
+                    cur.band_means[b],
+                    p.band_means[b],
+                    cur.band_ses[b],
+                );
+                // Right-direction UCB: if d + 1.0*SE > delta, annealing is still actively unlocking gains
+                // (or uncertainty is too wide to stop early).
+                if d + 1.0 * se.max(0.0) > delta {
+                    return true;
+                }
+            }
+            false
+        };
+
+        // Post-anneal handling for Cooldown & HoldMin phases: NEVER blindly stop if lr_min is still climbing!
+        match self.phase {
+            WsdPhase::Cooldown { start, len } => {
+                if completed_steps >= start + len {
+                    if completed_steps >= self.total {
+                        return (is_new_best, StopAction::StopNow { reason: "budget_done" });
+                    }
+                    if any_band_still_gaining(&ev, prev_ev.as_ref(), 0.003) {
+                        self.phase = WsdPhase::HoldMin { entered: completed_steps, flat_min: 0 };
+                        return (is_new_best, StopAction::EnterHoldMin);
+                    }
+                    return (is_new_best, StopAction::StopNow { reason: "cooldown_settled" });
+                }
+                return (is_new_best, StopAction::Continue);
+            }
+            WsdPhase::HoldMin { entered, flat_min } => {
+                if completed_steps >= self.total {
+                    return (is_new_best, StopAction::StopNow { reason: "budget_done" });
+                }
+                if any_band_still_gaining(&ev, prev_ev.as_ref(), 0.003) {
+                    self.phase = WsdPhase::HoldMin { entered, flat_min: 0 };
+                    return (is_new_best, StopAction::Continue);
+                }
+                let next_flat = flat_min + 1;
+                self.phase = WsdPhase::HoldMin { entered, flat_min: next_flat };
+                if next_flat >= 1 {
+                    return (is_new_best, StopAction::StopNow { reason: "hold_min_settled" });
+                }
+                return (is_new_best, StopAction::Continue);
+            }
+            WsdPhase::Warmup | WsdPhase::Stable => {}
+        }
+
         if completed_steps < self.min_stable {
-            if ev.c_lo.is_finite() && ev.c_lo >= self.best_lo {
-                self.best_lo = ev.c_lo;
-                self.ref_lo_probes = ev.lo_probes;
-            }
-            if ev.c_hi.is_finite() && ev.c_hi >= self.best_hi {
-                self.best_hi = ev.c_hi;
-                self.ref_hi_probes = ev.hi_probes;
-            }
             return (is_new_best, StopAction::Continue);
         }
-        // Paired per-probe difference t-criterion eliminates inter-cube biological heterogeneity.
-        let (d_lo, se_d_lo) = if self.best_lo.is_finite() {
-            paired_diff_mean_se(&ev.lo_probes, &self.ref_lo_probes, ev.c_lo, self.best_lo, ev.se_lo)
-        } else {
-            (f32::INFINITY, 0.0)
-        };
-        let (d_hi, se_d_hi) = if self.best_hi.is_finite() {
-            paired_diff_mean_se(&ev.hi_probes, &self.ref_hi_probes, ev.c_hi, self.best_hi, ev.se_hi)
-        } else {
-            (f32::INFINITY, 0.0)
-        };
-        self.last_d_lo = (d_lo, se_d_lo);
-        self.last_d_hi = (d_hi, se_d_hi);
 
-        let tol_lo = (0.002f32).max(1.0 * se_d_lo.max(0.0));
-        let tol_hi = (0.002f32).max(1.0 * se_d_hi.max(0.0));
-        let lo_imp = ev.c_lo.is_finite() && d_lo > tol_lo;
-        let hi_imp = self.has_hi_band && ev.c_hi.is_finite() && d_hi > tol_hi;
-        if lo_imp {
-            self.best_lo = ev.c_lo;
-            self.ref_lo_probes = ev.lo_probes;
-        }
-        if hi_imp {
-            self.best_hi = ev.c_hi;
-            self.ref_hi_probes = ev.hi_probes;
-        }
-
-        // Paired Prechelt GL / ELTO overfitting guard: 2 consecutive significant drops below peak.
-        let (d_all, se_d_all) = if self.best_all.is_finite() {
-            paired_diff_mean_se(&ev.all_probes, &self.best_all_probes, ev.c_all, self.best_all, ev.se_all)
-        } else {
-            (0.0, 0.0)
-        };
-        let drop_thresh = (0.004f32).max(1.8 * se_d_all.max(0.0));
-        if ev.c_all.is_finite() && self.best_all.is_finite() && d_all < -drop_thresh {
+        // Conservative paired Prechelt GL / ELTO overfitting guard: 2 consecutive large paired drops.
+        let (d_all, se_d_all) = paired_diff_mean_se(&ev.all_probes, &self.best_all_probes, ev.c_all, self.best_all, ev.se_all);
+        let drop_thresh = (0.008f32).max(2.5 * se_d_all.max(0.0));
+        if d_all < -drop_thresh {
             self.overfit_streak += 1;
             if self.overfit_streak >= 2 {
-                let len = (self.cooldown / 2).max(150).min(self.total.saturating_sub(completed_steps));
+                let len = (self.min_cooldown / 2).max(200).min(self.total.saturating_sub(completed_steps));
                 if len == 0 {
                     return (is_new_best, StopAction::StopNow { reason: "overfit_guard" });
                 }
@@ -3931,22 +4061,47 @@ impl AdaptiveStopState {
             self.overfit_streak = 0;
         }
 
-        if lo_imp || hi_imp {
-            self.flat_streak = 0;
-            (is_new_best, StopAction::Continue)
-        } else {
+        // Right-direction tail-window UCB plateau check across ALL active bands simultaneously.
+        if self.history.len() < self.tail_window {
+            return (is_new_best, StopAction::Continue);
+        }
+        let win = &self.history[self.history.len() - self.tail_window..];
+        let h_eff = (self.total.saturating_sub(completed_steps)).min(2000).max(self.eval_every) as f64;
+        const DELTA_GAIN: f64 = 0.0045;
+        const MAX_HORIZON_SE: f64 = 0.015;
+        let mut all_bands_flat = true;
+        let mut max_ucb = f64::NEG_INFINITY;
+        for b in 0..ev.band_means.len() {
+            let Some((mean_s, se_s, df)) = tail_window_slope_se(win, b) else {
+                all_bands_flat = false;
+                max_ucb = f64::INFINITY;
+                break;
+            };
+            let t90 = t_crit_90(df);
+            let ucb = (mean_s + t90 * se_s) * h_eff;
+            let se_h = se_s * h_eff;
+            max_ucb = max_ucb.max(ucb);
+            // Both UCB < delta AND horizon SE reasonably tight (noisy SE => keep training!).
+            if !(ucb < DELTA_GAIN && se_h < MAX_HORIZON_SE) {
+                all_bands_flat = false;
+            }
+        }
+        self.last_max_ucb = if max_ucb.is_finite() { max_ucb as f32 } else { f32::NAN };
+
+        if all_bands_flat {
             self.flat_streak += 1;
             if self.flat_streak >= self.patience {
-                let len = self.cooldown.min(self.total.saturating_sub(completed_steps));
+                let len = self.proportional_cooldown(completed_steps);
                 if len == 0 {
                     return (is_new_best, StopAction::StopNow { reason: "band_plateau" });
                 }
                 self.phase = WsdPhase::Cooldown { start: completed_steps, len };
-                (is_new_best, StopAction::StartCooldown { len, reason: "band_plateau" })
-            } else {
-                (is_new_best, StopAction::Continue)
+                return (is_new_best, StopAction::StartCooldown { len, reason: "band_plateau" });
             }
+        } else {
+            self.flat_streak = 0;
         }
+        (is_new_best, StopAction::Continue)
     }
 }
 
@@ -4070,7 +4225,7 @@ fn halves_stretch(
         &origins[..]
     };
     // Self-supervised 1D radial spectrum for Wiener FSC weighting, empirical colored refill noise, physics SkipKind::Auto/Wiener, FSC-gated SSDU_Auto, and SNR-adaptive CTF Tikhonov regularization.
-    let rad_spec: Option<RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener || (cfg.ssdu_auto && cfg.ssdu_p > 0.0) || (cfg.ctf_defocus_um > 0.0 && cfg.ctf_pixel_a > 0.0) || cfg.adaptive_stop || std::env::var("TMV_WEDGE_ADAPTIVE_STOP").as_deref() == Ok("1") {
+    let rad_spec: Option<RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener || (cfg.ssdu_auto && cfg.ssdu_p > 0.0) || (cfg.ctf_defocus_um > 0.0 && cfg.ctf_pixel_a > 0.0) || adaptive_stop_env(cfg) {
         let (c0, s0) = dft(n, &devs[0]);
         let taper_t = Tensor::<5>::from_data(TensorData::new(taper.clone(), [1, 1, n, n, n]), &devs[0]);
         Some(RadialSpectrum::measure(&devs[0], a, b, spec_origins, n, &phys_keep, &taper_t, &c0, &s0))
@@ -4216,6 +4371,142 @@ fn halves_stretch(
             _ => count_m,
         };
         (n3 as f32 * sum_m_amp2).max(1e-6)
+    };
+    // Select adaptive-stop validation probes and perform any spatial holdout filtering BEFORE
+    // materializing `orig` / `per_card.bank` so bank indices match filtered `origins` 1-to-1
+    // (fixes P0-3 index-mismatch & training-set hollowing).
+    let total_budget_planned = cfg.iterations * cfg.steps;
+    let use_adaptive_stop = adaptive_stop_env(cfg)
+        && cfg.refill
+        && !cfg.validate
+        && span.start == 0
+        && span.end == total_budget_planned
+        && total_budget_planned >= 400
+        && !rots.is_empty();
+    let adapt_pad_r: usize = if want_ctx_2n { n + n / 2 } else { n };
+    let (adapt_val_origins, adapt_spatial_disjoint, adapt_excl_box, origins): (
+        Vec<[isize; 3]>,
+        bool,
+        Option<([isize; 3], [isize; 3])>,
+        Vec<[isize; 3]>,
+    ) = if use_adaptive_stop {
+        let centered_cov = |o: [isize; 3]| -> f64 {
+            let ca = a.cube(o, [n; 3]);
+            let cb = b.cube(o, [n; 3]);
+            let (mut sa, mut sb, mut cnt) = (0.0f64, 0.0f64, 0usize);
+            for i in (0..n3).step_by(8) {
+                sa += ca[i] as f64;
+                sb += cb[i] as f64;
+                cnt += 1;
+            }
+            let (ma, mb) = (sa / cnt.max(1) as f64, sb / cnt.max(1) as f64);
+            let mut cov = 0.0f64;
+            for i in (0..n3).step_by(8) {
+                cov += (ca[i] as f64 - ma) * (cb[i] as f64 - mb);
+            }
+            cov / cnt.max(1) as f64
+        };
+        if let Some(cropper) = &cont_cropper {
+            let mut vrng = Rng((cfg.seed ^ 0xA0A9_71F5) | 1);
+            let mut raw_c: Vec<([isize; 3], f64)> = (0..128)
+                .map(|_| {
+                    let o = cropper.sample(&mut vrng).map(|c| c as isize);
+                    (o, centered_cov(o))
+                })
+                .collect();
+            raw_c.sort_by(|x, y| x.1.total_cmp(&y.1));
+            // Restrict to 50th..95th percentile so probes represent typical specimen tissue, not top-tail outliers.
+            let p50 = raw_c.len() / 2;
+            let p95 = ((raw_c.len() * 95) / 100).max(p50 + 1).min(raw_c.len());
+            let pool = &raw_c[p50..p95];
+            // Try a single compact cluster around the 75th-percentile anchor and measure excluded origin fraction.
+            let anchor = pool[pool.len() / 2].0;
+            let step_h = (n / 2).max(1) as isize;
+            let mut cluster: Vec<[isize; 3]> = Vec::new();
+            let dz_opts: &[isize] = if a.n[2] >= 2 * n { &[0, step_h] } else { &[0] };
+            for &dz in dz_opts {
+                for &dy in &[0, step_h] {
+                    for &dx in &[0, step_h] {
+                        let o = [
+                            (anchor[0] + dx).clamp(0, a.n[0].saturating_sub(n) as isize),
+                            (anchor[1] + dy).clamp(0, a.n[1].saturating_sub(n) as isize),
+                            (anchor[2] + dz).clamp(0, a.n[2].saturating_sub(n) as isize),
+                        ];
+                        if !cluster.contains(&o) {
+                            cluster.push(o);
+                        }
+                    }
+                }
+            }
+            let mut bmin = [isize::MAX; 3];
+            let mut bmax = [isize::MIN; 3];
+            for o in &cluster {
+                for ax in 0..3 {
+                    bmin[ax] = bmin[ax].min(o[ax]);
+                    bmax[ax] = bmax[ax].max(o[ax]);
+                }
+            }
+            let excl_frac: f64 = (0..3)
+                .map(|ax| {
+                    let valid_span = (a.n[ax].saturating_sub(n) + 1).max(1) as f64;
+                    let excl_span = ((bmax[ax] - bmin[ax]) as f64 + 2.0 * adapt_pad_r as f64).min(valid_span);
+                    excl_span / valid_span
+                })
+                .product();
+            if cluster.len() >= 4 && excl_frac <= 0.15 {
+                let pad = adapt_pad_r as isize;
+                let ex_lo = [bmin[0] - pad, bmin[1] - pad, bmin[2] - pad];
+                let ex_hi = [bmax[0] + pad, bmax[1] + pad, bmax[2] + pad];
+                (cluster, true, Some((ex_lo, ex_hi)), origins)
+            } else {
+                // Volume too thin/small for <=15% spatial exclusion: keep 100% of training volume intact
+                // and pick 8 stratified probes across 50th..95th percentile (zero-floor via cross-half independence).
+                let want = 8usize.min(pool.len());
+                let mut strat = Vec::with_capacity(want);
+                for j in 0..want {
+                    let idx = (j * pool.len()) / want.max(1);
+                    strat.push(pool[idx].0);
+                }
+                (strat, false, None, origins)
+            }
+        } else {
+            // Fixed bank (`!use_cont`): score origins by centered covariance and avoid bank hollowing!
+            let mut scored: Vec<([isize; 3], f64)> = origins.iter().map(|&o| (o, centered_cov(o))).collect();
+            scored.sort_by(|x, y| x.1.total_cmp(&y.1));
+            let p50 = scored.len() / 2;
+            let p95 = ((scored.len() * 95) / 100).max(p50 + 1).min(scored.len());
+            let pool = &scored[p50..p95];
+            let anchor = pool[pool.len() / 2].0;
+            // Pick 6 closest pool origins to anchor (1 compact cluster) so exclusion footprint is minimized.
+            let mut by_dist: Vec<([isize; 3], i64)> = pool
+                .iter()
+                .map(|&(o, _)| {
+                    let d2 = (0..3).map(|ax| (o[ax] - anchor[ax]) as i64).map(|v| v * v).sum::<i64>();
+                    (o, d2)
+                })
+                .collect();
+            by_dist.sort_by_key(|x| x.1);
+            let cluster: Vec<[isize; 3]> = by_dist.into_iter().take(6).map(|x| x.0).collect();
+            let kept: Vec<[isize; 3]> = origins
+                .iter()
+                .copied()
+                .filter(|o| !cluster.iter().any(|v| (0..3).all(|ax| (o[ax] - v[ax]).unsigned_abs() < n)))
+                .collect();
+            if cluster.len() >= 4 && kept.len() * 100 >= origins.len() * 82 && kept.len() >= 32 {
+                (cluster, true, None, kept)
+            } else {
+                // Keep 100% of fixed bank intact (avoid hollowing small coarse volumes like 231×239×120).
+                let want = 8usize.min(pool.len());
+                let mut strat = Vec::with_capacity(want);
+                for j in 0..want {
+                    let idx = (j * pool.len()) / want.max(1);
+                    strat.push(pool[idx].0);
+                }
+                (strat, false, None, origins)
+            }
+        }
+    } else {
+        (vec![], false, None, origins)
     };
     let orig: [Vec<Vec<f32>>; 2] = if use_cont {
         [vec![], vec![]]
@@ -4645,78 +4936,239 @@ fn halves_stretch(
     }
     let last = span.end;
     let span_start = span.start;
-    let use_adaptive_stop = match std::env::var("TMV_WEDGE_ADAPTIVE_STOP").as_deref() {
-        Ok("1") | Ok("true") | Ok("yes") => true,
-        Ok("0") | Ok("false") | Ok("no") => false,
-        _ => cfg.adaptive_stop,
-    } && cfg.refill && !cfg.validate && span_start == 0 && total >= 400 && !rots.is_empty();
 
-    // Spatially isolated validation probes for Band-Split Zero-Floor EMA-WSD adaptive stopping.
-    let adapt_val_origins: Vec<[isize; 3]> = if use_adaptive_stop {
-        let mut cands: Vec<[isize; 3]> = if let Some(cropper) = &cont_cropper {
-            let mut vrng = Rng((cfg.seed ^ 0xA0A9_71F5) | 1);
-            let mut raw_c: Vec<([isize; 3], f64)> = (0..256)
-                .map(|_| {
-                    let o = cropper.sample(&mut vrng).map(|c| c as isize);
-                    let ca = a.cube(o, [n; 3]);
-                    let cb = b.cube(o, [n; 3]);
-                    let mut cov = 0.0f64;
-                    for i in (0..n3).step_by(8) {
-                        cov += ca[i] as f64 * cb[i] as f64;
-                    }
-                    (o, cov)
-                })
-                .collect();
-            raw_c.sort_by(|x, y| y.1.total_cmp(&x.1));
-            raw_c.into_iter().map(|(o, _)| o).collect()
-        } else {
-            origins.clone()
-        };
-        let mut chosen: Vec<[isize; 3]> = Vec::new();
-        for o in cands.drain(..) {
-            if chosen.len() >= 16 {
-                break;
-            }
-            if !chosen.iter().any(|c| (0..3).all(|ax| (o[ax] - c[ax]).unsigned_abs() < n)) {
-                chosen.push(o);
-            }
-        }
-        if chosen.len() >= 4 { chosen } else { vec![] }
-    } else {
-        vec![]
-    };
-    // Filter fixed-bank training origins so NO training cube overlaps any adaptive validation cube.
-    let origins: Vec<[isize; 3]> = if !use_cont && !adapt_val_origins.is_empty() {
-        let kept: Vec<[isize; 3]> = origins
-            .iter()
-            .copied()
-            .filter(|o| !adapt_val_origins.iter().any(|v| (0..3).all(|ax| (o[ax] - v[ax]).unsigned_abs() < n)))
-            .collect();
-        if kept.len() >= 24 { kept } else { origins }
-    } else {
-        origins
-    };
-    let (adapt_rmax, adapt_rmid, adapt_has_hi) = if !adapt_val_origins.is_empty() {
+    // Determine effective `rmax` via FIRST sustained drop below 0.143 (2 consecutive shells < 0.143,
+    // up to 0.45) so noise spikes never inflate the band and high-res bin2/bin1 b3 (0.20..0.45) is covered.
+    let adapt_rmax: f32 = if !adapt_val_origins.is_empty() {
         let mut rmax = 0.20f32;
         if let Some(rs) = &rad_spec {
+            let mut low_run = 0usize;
             rmax = 0.08;
-            for step_i in 4..=35 {
+            for step_i in 4..=45 {
                 let f = step_i as f32 * 0.01;
                 if rs.fsc_at(f) >= 0.143 {
                     rmax = f;
+                    low_run = 0;
+                } else {
+                    low_run += 1;
+                    if low_run >= 2 && step_i >= 10 {
+                        break;
+                    }
                 }
             }
         }
-        let rmid = (0.5 * rmax).clamp(0.05, 0.10);
-        (rmax, rmid, rmax > rmid + 0.02)
+        rmax.clamp(0.08, 0.45)
     } else {
-        (0.20, 0.08, true)
+        0.20
     };
-    // Precompute validation probe pairs `(cube_even, cube_odd, rot_idx, lo_indices, hi_indices)` once.
-    let adapt_probes: Vec<(Vec<f32>, Vec<f32>, usize, Vec<usize>, Vec<usize>)> = if !adapt_val_origins.is_empty() {
+
+    // Strict input-excluded missing-wedge mask (`keep < 0.05` — excludes Stage-1 `known_low`!) with
+    // Fourier-domain boundary erosion (2 voxels for r>=0.08, 1 voxel for r<0.08) to prevent spatial
+    // Hann taper sidelobe leakage from the measured wedge into probe scoring.
+    struct AdaptBandSpec {
+        name: &'static str,
+        lo: f32,
+        hi: f32,
+    }
+    struct AdaptProbe {
+        raw_a: Vec<f32>,
+        raw_b: Vec<f32>,
+        rots_idx: Vec<usize>,
+        /// For each `(rot_slot, band_idx)`: `Vec<(voxel_idx, shell_bin)>` strictly inside eroded missing wedge.
+        band_voxels: Vec<Vec<Vec<(usize, usize)>>>,
+        /// Precomputed tapered target FFT `(re, im)` at `band_voxels`? Full FFT per `(rot_slot, half)` stored compactly
+        /// ONLY at the unique active Fourier indices `uniq_idx` so eval never recomputes target FFTs!
+        uniq_idx: Vec<Vec<usize>>,
+        /// `[rot_slot][half_i]` where `half_i=0` is target `b_rot` (predicting odd from even), `half_i=1` is `a_rot`.
+        tgt_fft: Vec<[[Vec<(f32, f32)>; 2]; 1]>,
+    }
+
+    let (adapt_band_names, adapt_probes): (Vec<&'static str>, Vec<AdaptProbe>) = if !adapt_val_origins.is_empty() {
         let f_of = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
+        let idx3 = |x: usize, y: usize, z: usize| (z * n + y) * n + x;
+        let wrap = |c: isize| ((c % n as isize) + n as isize) as usize % n;
+        let mut eroded_miss = vec![false; n3];
+        for z in 0..n {
+            let fz = f_of(z);
+            for y in 0..n {
+                let fy = f_of(y);
+                for x in 0..n {
+                    let i = idx3(x, y, z);
+                    if keep[i] >= 0.05 {
+                        continue;
+                    }
+                    let fx = f_of(x);
+                    let rad = (fx * fx + fy * fy + fz * fz).sqrt();
+                    let er: isize = if rad >= 0.08 { 2 } else { 1 };
+                    let mut ok = true;
+                    for d in 1..=er {
+                        if keep[idx3(wrap(x as isize + d), y, z)] >= 0.05
+                            || keep[idx3(wrap(x as isize - d), y, z)] >= 0.05
+                            || keep[idx3(x, wrap(y as isize + d), z)] >= 0.05
+                            || keep[idx3(x, wrap(y as isize - d), z)] >= 0.05
+                            || keep[idx3(x, y, wrap(z as isize + d))] >= 0.05
+                            || keep[idx3(x, y, wrap(z as isize - d))] >= 0.05
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    eroded_miss[i] = ok;
+                }
+            }
+        }
+        let f_min = if cfg.known_low > 0.0 {
+            (cfg.known_low + 2.0 / n as f32).max(0.02)
+        } else {
+            0.02
+        };
+        let raw_specs = [
+            AdaptBandSpec { name: "b0", lo: f_min.max(0.02), hi: 0.05 },
+            AdaptBandSpec { name: "b1", lo: f_min.max(0.05), hi: 0.10 },
+            AdaptBandSpec { name: "b2", lo: f_min.max(0.10), hi: 0.20 },
+            AdaptBandSpec { name: "b3", lo: f_min.max(0.20), hi: adapt_rmax + 0.005 },
+        ];
+        let mut active_specs: Vec<AdaptBandSpec> = raw_specs
+            .into_iter()
+            .filter(|s| s.hi > s.lo + 0.01 && s.lo < adapt_rmax)
+            .collect();
+        if active_specs.is_empty() {
+            active_specs.push(AdaptBandSpec { name: "b_all", lo: f_min.min(0.02), hi: adapt_rmax.max(0.08) });
+        }
+
+        // Precompute eroded target voxel lists for 2 diverse rotations per probe block.
         let fft_cpu = Fft::new(n);
-        let sp_cut = |src: &[f32]| -> Vec<f32> {
+        let rots_per_block = if rots.len() >= 2 { 2 } else { 1 };
+        let build_rot_lists = |ri: usize, specs: &[AdaptBandSpec], erode: bool| -> Vec<Vec<(usize, usize)>> {
+            let tm = turn_mask(&phys_keep, n, &rots[ri]);
+            let mut per_band = vec![Vec::<(usize, usize)>::new(); specs.len()];
+            for z in 0..n {
+                let fz = f_of(z);
+                for y in 0..n {
+                    let fy = f_of(y);
+                    for x in 0..n {
+                        let i = idx3(x, y, z);
+                        if erode {
+                            if !eroded_miss[i] || tm[i] <= 0.95 {
+                                continue;
+                            }
+                            if tm[idx3(wrap(x as isize + 1), y, z)] <= 0.5
+                                || tm[idx3(wrap(x as isize - 1), y, z)] <= 0.5
+                                || tm[idx3(x, wrap(y as isize + 1), z)] <= 0.5
+                                || tm[idx3(x, wrap(y as isize - 1), z)] <= 0.5
+                                || tm[idx3(x, y, wrap(z as isize + 1))] <= 0.5
+                                || tm[idx3(x, y, wrap(z as isize - 1))] <= 0.5
+                            {
+                                continue;
+                            }
+                        } else if keep[i] >= 0.05 || tm[i] <= 0.5 {
+                            continue;
+                        }
+                        let fx = f_of(x);
+                        let rad = (fx * fx + fy * fy + fz * fz).sqrt();
+                        let sbin = (rad * n as f32).round().clamp(1.0, (n / 2) as f32) as usize;
+                        for (bi, spec) in specs.iter().enumerate() {
+                            if rad >= spec.lo && rad < spec.hi {
+                                per_band[bi].push((i, sbin));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            per_band
+        };
+
+        // Filter out any candidate band that has < 12 eroded missing-wedge voxels on the first rotation.
+        let sample_lists = build_rot_lists(1 % rots.len(), &active_specs, true);
+        let kept_band_idx: Vec<usize> = sample_lists
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.len() >= 12)
+            .map(|(i, _)| i)
+            .collect();
+        let use_erode = !kept_band_idx.is_empty();
+        if kept_band_idx.is_empty() {
+            // Ultra-narrow missing wedge fallback: drop erosion for the lone fallback band.
+            active_specs = vec![AdaptBandSpec { name: "b_all", lo: f_min.min(0.02), hi: adapt_rmax.max(0.08) }];
+        } else {
+            active_specs = kept_band_idx
+                .iter()
+                .map(|&i| AdaptBandSpec {
+                    name: active_specs[i].name,
+                    lo: active_specs[i].lo,
+                    hi: active_specs[i].hi,
+                })
+                .collect();
+        }
+        let band_names: Vec<&'static str> = active_specs.iter().map(|s| s.name).collect();
+
+        let probes: Vec<AdaptProbe> = adapt_val_origins
+            .iter()
+            .enumerate()
+            .map(|(i, &o)| {
+                let raw_a = a.cube(o, [n; 3]);
+                let raw_b = b.cube(o, [n; 3]);
+                let mut rots_idx = Vec::with_capacity(rots_per_block);
+                for rslot in 0..rots_per_block {
+                    rots_idx.push((i * 5 + 1 + rslot * (rots.len() / 2).max(1)) % rots.len());
+                }
+                let mut band_voxels = Vec::with_capacity(rots_per_block);
+                let mut uniq_idx = Vec::with_capacity(rots_per_block);
+                let mut tgt_fft = Vec::with_capacity(rots_per_block);
+                for &ri in &rots_idx {
+                    let lists = build_rot_lists(ri, &active_specs, use_erode);
+                    let mut uniq: Vec<usize> = lists.iter().flat_map(|v| v.iter().map(|&(idx, _)| idx)).collect();
+                    uniq.sort_unstable();
+                    uniq.dedup();
+                    let r = &rots[ri];
+                    let ca_rot = r.apply(&raw_a, n);
+                    let cb_rot = r.apply(&raw_b, n);
+                    let mut pair_fft = [Vec::new(), Vec::new()];
+                    for (hi, src) in [cb_rot, ca_rot].into_iter().enumerate() {
+                        let mut tr: Vec<f32> = src.iter().zip(&taper).map(|(&v, &w)| v * w).collect();
+                        let mut ti = vec![0.0f32; n3];
+                        fft3(&fft_cpu, n, &mut tr, &mut ti, false);
+                        pair_fft[hi] = uniq.iter().map(|&idx| (tr[idx], ti[idx])).collect();
+                    }
+                    band_voxels.push(lists);
+                    uniq_idx.push(uniq);
+                    tgt_fft.push([pair_fft]);
+                }
+                AdaptProbe { raw_a, raw_b, rots_idx, band_voxels, uniq_idx, tgt_fft }
+            })
+            .collect();
+        (band_names, probes)
+    } else {
+        (vec![], vec![])
+    };
+
+    // Refill-matched, shell-normalized multi-band probe evaluator (zero OOD double-wedge drift,
+    // precomputed target FFTs, exact leave-one-block-out jackknife SE).
+    let eval_adapt_val = |eval_net: &Net| -> BandEval {
+        if adapt_probes.is_empty() || adapt_band_names.is_empty() {
+            return BandEval::invalid();
+        }
+        let nb = adapt_band_names.len();
+        let kp = adapt_probes.len();
+        let fft_cpu = Fft::new(n);
+        let sp_fill_cpu = |raw: &[f32], pred: &[f32]| -> Vec<f32> {
+            let mut rr = raw.to_vec();
+            let mut ri = vec![0.0f32; n3];
+            let mut pr = pred.to_vec();
+            let mut pi = vec![0.0f32; n3];
+            fft3(&fft_cpu, n, &mut rr, &mut ri, false);
+            fft3(&fft_cpu, n, &mut pr, &mut pi, false);
+            for i in 0..n3 {
+                let k = keep[i];
+                let m = 1.0 - k;
+                rr[i] = k * rr[i] + m * pr[i];
+                ri[i] = k * ri[i] + m * pi[i];
+            }
+            fft3(&fft_cpu, n, &mut rr, &mut ri, true);
+            rr
+        };
+        let sp_cut_cpu = |src: &[f32]| -> Vec<f32> {
             let mut re = src.to_vec();
             let mut im = vec![0.0f32; n3];
             fft3(&fft_cpu, n, &mut re, &mut im, false);
@@ -4728,119 +5180,172 @@ fn halves_stretch(
             fft3(&fft_cpu, n, &mut re, &mut im, true);
             re
         };
-        adapt_val_origins
-            .iter()
-            .enumerate()
-            .map(|(i, &o)| {
-                let ri = (i * 5 + 1) % rots.len();
+
+        // Step 1: Refill each probe's own physical missing wedge with `eval_net` (deterministic,
+        // zero noise) so rotated+cut probe inputs match the exact training refill distribution!
+        let mut filled_probes: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(kp);
+        for chunk in adapt_probes.chunks(2) {
+            let m2 = chunk.len() * 2;
+            let mut raw_batch = Vec::with_capacity(m2 * n3);
+            for p in chunk {
+                raw_batch.extend_from_slice(&p.raw_a);
+                raw_batch.extend_from_slice(&p.raw_b);
+            }
+            let x = Tensor::<5>::from_data(TensorData::new(raw_batch, [m2, 1, n, n, n]), &devs[0]);
+            let pred_flat: Vec<f32> = match eval_net.forward(x).into_data().convert::<f32>().try_into_vec::<f32>() {
+                Ok(v) if v.len() == m2 * n3 => v,
+                _ => return BandEval::invalid(),
+            };
+            for (ci, p) in chunk.iter().enumerate() {
+                let fa = sp_fill_cpu(&p.raw_a, &pred_flat[(ci * 2) * n3..(ci * 2 + 1) * n3]);
+                let fb = sp_fill_cpu(&p.raw_b, &pred_flat[(ci * 2 + 1) * n3..(ci * 2 + 2) * n3]);
+                filled_probes.push((fa, fb));
+            }
+        }
+
+        // Step 2: Rotate + cut filled probes and evaluate shell-normalized FSC per spatial block & band.
+        let nshells = n / 2 + 1;
+        // Per-block shell accumulators `[block][band][shell]` -> `[cross, pa, pb]`.
+        let mut blk_acc = vec![vec![vec![[0.0f64; 3]; nshells]; nb]; kp];
+        for (pi, p) in adapt_probes.iter().enumerate() {
+            let (fa, fb) = &filled_probes[pi];
+            let nr_p = p.rots_idx.len();
+            let m2 = nr_p * 2;
+            let mut cut_batch = Vec::with_capacity(m2 * n3);
+            for &ri in &p.rots_idx {
                 let r = &rots[ri];
-                let ca_rot = r.apply(&a.cube(o, [n; 3]), n);
-                let cb_rot = r.apply(&b.cube(o, [n; 3]), n);
-                let ca_cut = sp_cut(&ca_rot);
-                let cb_cut = sp_cut(&cb_rot);
-                let target_m = turn_mask(&phys_keep, n, r);
-                let (mut idx_lo, mut idx_hi) = (Vec::new(), Vec::new());
-                for idx in 0..n3 {
-                    if target_m[idx] > 0.5 && phys_keep[idx] == 0.0 {
-                        let fx = f_of(idx % n);
-                        let fy = f_of((idx / n) % n);
-                        let fz = f_of(idx / (n * n));
-                        let rad = (fx * fx + fy * fy + fz * fz).sqrt();
-                        if rad >= 0.02 && rad < adapt_rmid {
-                            idx_lo.push(idx);
-                        } else if adapt_has_hi && rad >= adapt_rmid && rad <= adapt_rmax {
-                            idx_hi.push(idx);
+                cut_batch.extend_from_slice(&sp_cut_cpu(&r.apply(fa, n)));
+                cut_batch.extend_from_slice(&sp_cut_cpu(&r.apply(fb, n)));
+            }
+            let x = Tensor::<5>::from_data(TensorData::new(cut_batch, [m2, 1, n, n, n]), &devs[0]);
+            let pred_flat: Vec<f32> = match eval_net.forward(x).into_data().convert::<f32>().try_into_vec::<f32>() {
+                Ok(v) if v.len() == m2 * n3 => v,
+                _ => return BandEval::invalid(),
+            };
+            for rslot in 0..nr_p {
+                let uniq = &p.uniq_idx[rslot];
+                for half_i in 0..2 {
+                    let p_sl = &pred_flat[(rslot * 2 + half_i) * n3..(rslot * 2 + half_i + 1) * n3];
+                    let mut pr: Vec<f32> = p_sl.iter().zip(&taper).map(|(&v, &w)| v * w).collect();
+                    let mut pi_im = vec![0.0f32; n3];
+                    fft3(&fft_cpu, n, &mut pr, &mut pi_im, false);
+                    let tgt_vec = &p.tgt_fft[rslot][0][half_i];
+                    for bi in 0..nb {
+                        for &(vidx, sbin) in &p.band_voxels[rslot][bi] {
+                            if let Ok(pos) = uniq.binary_search(&vidx) {
+                                let (a0, a1) = (pr[vidx] as f64, pi_im[vidx] as f64);
+                                let (b0, b1) = (tgt_vec[pos].0 as f64, tgt_vec[pos].1 as f64);
+                                let acc = &mut blk_acc[pi][bi][sbin];
+                                acc[0] += a0 * b0 + a1 * b1;
+                                acc[1] += a0 * a0 + a1 * a1;
+                                acc[2] += b0 * b0 + b1 * b1;
+                            }
                         }
                     }
                 }
-                // Store `(cut_a_and_b_concat_inputs, raw_rot_targets_concat)`? Keep raw rotated targets!
-                let mut inp = Vec::with_capacity(2 * n3);
-                inp.extend_from_slice(&ca_cut);
-                inp.extend_from_slice(&cb_cut);
-                let mut tgt = Vec::with_capacity(2 * n3);
-                tgt.extend_from_slice(&cb_rot);
-                tgt.extend_from_slice(&ca_rot);
-                (inp, tgt, ri, idx_lo, idx_hi)
-            })
-            .collect()
-    } else {
-        vec![]
-    };
-    let eval_adapt_val = |eval_net: &Net| -> BandEval {
-        let fft_cpu = Fft::new(n);
-        let mut lo_vals = Vec::with_capacity(adapt_probes.len());
-        let mut hi_vals = Vec::with_capacity(adapt_probes.len());
-        let mut all_vals = Vec::with_capacity(adapt_probes.len());
-        for chunk in adapt_probes.chunks(2) {
-            let m2 = chunk.len() * 2;
-            let mut batch_in = Vec::with_capacity(m2 * n3);
-            for p in chunk {
-                batch_in.extend_from_slice(&p.0);
-            }
-            let x = Tensor::<5>::from_data(TensorData::new(batch_in, [m2, 1, n, n, n]), &devs[0]);
-            let pred_flat: Vec<f32> = eval_net.forward(x).into_data().convert::<f32>().try_into_vec::<f32>().unwrap_or_default();
-            if pred_flat.len() != m2 * n3 {
-                continue;
-            }
-            for (ci, p) in chunk.iter().enumerate() {
-                let mut acc_lo = [0.0f64; 3];
-                let mut acc_hi = [0.0f64; 3];
-                for half_i in 0..2 {
-                    let p_sl = &pred_flat[(ci * 2 + half_i) * n3..(ci * 2 + half_i + 1) * n3];
-                    let t_sl = &p.1[half_i * n3..(half_i + 1) * n3];
-                    let mut pr: Vec<f32> = p_sl.iter().zip(&taper).map(|(&v, &w)| v * w).collect();
-                    let mut pi = vec![0.0f32; n3];
-                    let mut tr: Vec<f32> = t_sl.iter().zip(&taper).map(|(&v, &w)| v * w).collect();
-                    let mut ti = vec![0.0f32; n3];
-                    fft3(&fft_cpu, n, &mut pr, &mut pi, false);
-                    fft3(&fft_cpu, n, &mut tr, &mut ti, false);
-                    for &idx in &p.3 {
-                        let (a0, a1, b0, b1) = (pr[idx] as f64, pi[idx] as f64, tr[idx] as f64, ti[idx] as f64);
-                        acc_lo[0] += a0 * b0 + a1 * b1;
-                        acc_lo[1] += a0 * a0 + a1 * a1;
-                        acc_lo[2] += b0 * b0 + b1 * b1;
-                    }
-                    for &idx in &p.4 {
-                        let (a0, a1, b0, b1) = (pr[idx] as f64, pi[idx] as f64, tr[idx] as f64, ti[idx] as f64);
-                        acc_hi[0] += a0 * b0 + a1 * b1;
-                        acc_hi[1] += a0 * a0 + a1 * a1;
-                        acc_hi[2] += b0 * b0 + b1 * b1;
-                    }
-                }
-                let clo = if acc_lo[1] > 1e-12 && acc_lo[2] > 1e-12 { (acc_lo[0] / (acc_lo[1] * acc_lo[2]).sqrt()) as f32 } else { 0.0 };
-                let chi = if acc_hi[1] > 1e-12 && acc_hi[2] > 1e-12 { (acc_hi[0] / (acc_hi[1] * acc_hi[2]).sqrt()) as f32 } else { clo };
-                lo_vals.push(clo);
-                hi_vals.push(chi);
-                all_vals.push(if adapt_has_hi { 0.5 * (clo + chi) } else { clo });
             }
         }
-        let mean_se = |xs: &[f32]| -> (f32, f32) {
-            if xs.is_empty() {
-                return (0.0, 0.0);
+
+        // Convert per-block shell accumulators into shell-normalized band FSC (equal weight per shell s!).
+        let shell_band_fsc = |shells: &[[f64; 3]]| -> Option<f32> {
+            let mut sum = 0.0f64;
+            let mut cnt = 0usize;
+            for acc in shells {
+                if acc[1] > 1e-12 && acc[2] > 1e-12 {
+                    sum += acc[0] / (acc[1] * acc[2]).sqrt();
+                    cnt += 1;
+                }
             }
-            let nf = xs.len() as f64;
-            let m = xs.iter().map(|&v| v as f64).sum::<f64>() / nf;
-            let var = if xs.len() > 1 {
-                xs.iter().map(|&v| (v as f64 - m).powi(2)).sum::<f64>() / (nf - 1.0)
+            (cnt > 0).then(|| (sum / cnt as f64) as f32)
+        };
+
+        let mut band_means = Vec::with_capacity(nb);
+        let mut band_ses = Vec::with_capacity(nb);
+        let mut band_probes = vec![Vec::<f32>::with_capacity(kp); nb];
+        for bi in 0..nb {
+            for pi in 0..kp {
+                let Some(v) = shell_band_fsc(&blk_acc[pi][bi]) else {
+                    return BandEval::invalid();
+                };
+                band_probes[bi].push(v);
+            }
+            // Global pooled shell-normalized FSC + leave-one-block-out jackknife SE.
+            let mut tot_sh = vec![[0.0f64; 3]; nshells];
+            for pi in 0..kp {
+                for s in 0..nshells {
+                    for c in 0..3 {
+                        tot_sh[s][c] += blk_acc[pi][bi][s][c];
+                    }
+                }
+            }
+            let Some(pooled) = shell_band_fsc(&tot_sh) else {
+                return BandEval::invalid();
+            };
+            let mut jk = Vec::with_capacity(kp);
+            if kp >= 2 {
+                for drop_i in 0..kp {
+                    let mut loo_sh = tot_sh.clone();
+                    for s in 0..nshells {
+                        for c in 0..3 {
+                            loo_sh[s][c] -= blk_acc[drop_i][bi][s][c];
+                        }
+                    }
+                    if let Some(v) = shell_band_fsc(&loo_sh) {
+                        jk.push(v as f64);
+                    }
+                }
+            }
+            let se = if jk.len() >= 2 {
+                let nf = jk.len() as f64;
+                let jm = jk.iter().sum::<f64>() / nf;
+                let jvar = ((nf - 1.0) / nf) * jk.iter().map(|&v| (v - jm).powi(2)).sum::<f64>();
+                jvar.max(0.0).sqrt() as f32
             } else {
                 0.0
             };
-            (m as f32, (var / nf).sqrt() as f32)
+            band_means.push(pooled);
+            band_ses.push(se);
+        }
+
+        let mut all_probes = Vec::with_capacity(kp);
+        for pi in 0..kp {
+            let s: f32 = (0..nb).map(|bi| band_probes[bi][pi]).sum::<f32>() / nb as f32;
+            all_probes.push(s);
+        }
+        let c_all = band_means.iter().sum::<f32>() / nb as f32;
+        let se_all = if kp >= 2 {
+            let nf = kp as f64;
+            let m = all_probes.iter().map(|&v| v as f64).sum::<f64>() / nf;
+            let var = all_probes.iter().map(|&v| (v as f64 - m).powi(2)).sum::<f64>() / (nf - 1.0);
+            (var / nf).sqrt() as f32
+        } else {
+            0.0
         };
-        let (c_lo, se_lo) = mean_se(&lo_vals);
-        let (c_hi, se_hi) = mean_se(&hi_vals);
-        let (c_all, se_all) = mean_se(&all_vals);
-        BandEval { c_lo, se_lo, c_hi, se_hi, c_all, se_all, lo_probes: lo_vals, hi_probes: hi_vals, all_probes: all_vals }
+        BandEval {
+            valid: true,
+            band_names: adapt_band_names.clone(),
+            band_means,
+            band_ses,
+            band_probes,
+            c_all,
+            se_all,
+            all_probes,
+        }
     };
+
     let mut adapt_state: Option<AdaptiveStopState> = (!adapt_probes.is_empty()).then(|| {
-        let st = AdaptiveStopState::new(total, adapt_has_hi);
+        let st = AdaptiveStopState::new(total);
         eprintln!(
-            "adaptive_stop: ENABLED total={total} probes={} r_mid={adapt_rmid:.3} r_max={adapt_rmax:.3} has_hi={adapt_has_hi} eval_every={} min_stable={} cooldown={}",
-            adapt_probes.len(), st.eval_every, st.min_stable, st.cooldown
+            "adaptive_stop: ENABLED v3 total={total} probes={} spatial_disjoint={adapt_spatial_disjoint} train_origins={} bands={:?} r_max={adapt_rmax:.3} f_known={:.3} eval_every={} min_stable={} min_cooldown={}",
+            adapt_probes.len(), origins.len(), adapt_band_names, cfg.known_low, st.eval_every, st.min_stable, st.min_cooldown
         );
         st
     });
     let mut best_adapt_ema: Option<(f32, usize, Net)> = None;
+    let mut last_adapt_ev: Option<(usize, BandEval)> = None;
+    let mut cont_rejected = 0usize;
+    let mut cont_leaked = 0usize;
+    let mut cont_sampled = 0usize;
     let mut cont_seen: Vec<[isize; 3]> = vec![];
     let mut cont_seen_cells: std::collections::HashSet<[usize; 3]> = std::collections::HashSet::new();
     let seen_q = (n / 4).max(1);
@@ -4856,13 +5361,21 @@ fn halves_stretch(
                         let (o, i) = match &cont_cropper {
                             Some(cropper) => {
                                 let mut o = if cfg.stratified { cropper.sample_stratified(&mut rng) } else { cropper.sample(&mut rng) };
-                                if !adapt_val_origins.is_empty() {
-                                    for _ in 0..8 {
+                                if let Some((ex_lo, ex_hi)) = adapt_excl_box {
+                                    cont_sampled += 1;
+                                    let mut ok = false;
+                                    for _ in 0..32 {
                                         let oi = o.map(|c| c as isize);
-                                        if !adapt_val_origins.iter().any(|v| (0..3).all(|ax| (oi[ax] - v[ax]).unsigned_abs() < n)) {
+                                        let in_box = (0..3).all(|ax| oi[ax] >= ex_lo[ax] && oi[ax] <= ex_hi[ax]);
+                                        if !in_box {
+                                            ok = true;
                                             break;
                                         }
+                                        cont_rejected += 1;
                                         o = if cfg.stratified { cropper.sample_stratified(&mut rng) } else { cropper.sample(&mut rng) };
+                                    }
+                                    if !ok {
+                                        cont_leaked += 1;
                                     }
                                 }
                                 if cont_seen.len() < 2048 && cont_seen_cells.insert([o[0] / seen_q, o[1] / seen_q, o[2] / seen_q]) {
@@ -4944,9 +5457,9 @@ fn halves_stretch(
             let mut t = std::time::Instant::now();
             net = scaler.step(&mut opt, lr, net, grads);
             let completed = k_all + 1;
-            let cooldown_done = adapt_state.as_ref().is_some_and(|st| st.is_cooldown_finished(completed));
+            let cooldown_boundary = adapt_state.as_ref().is_some_and(|st| st.is_cooldown_boundary(completed));
             if let Some(ema) = ema_net.as_mut() {
-                let is_last = completed == last || cooldown_done;
+                let is_last = completed == last || cooldown_boundary;
                 if k_all % 4 == 3 || is_last {
                     let k = if is_last && k_all % 4 != 3 { (k_all % 4 + 1) as i32 } else { 4 };
                     let eff_decay = cfg.ema.min(1.0 - 1.0 / ((k_all / 4 + 2) as f32));
@@ -4955,34 +5468,43 @@ fn halves_stretch(
             }
             profile::lap(&devs[0], 6, &mut t);
             profile::step_done();
-            if step % 5 == 4 || step + 1 == cfg.steps || completed == last || cooldown_done {
+            if step % 5 == 4 || step + 1 == cfg.steps || completed == last || cooldown_boundary {
                 settle(&mut pending, &mut loss_avg, &mut seen);
                 progress(Progress { iteration: it + 1, iterations: cfg.iterations, step: step + 1, steps: cfg.steps, loss: loss_avg });
             }
             if let Some(st) = adapt_state.as_mut() {
-                let due = completed % st.eval_every == 0 || completed == last || cooldown_done;
+                let due = completed % st.eval_every == 0 || completed == last || cooldown_boundary;
                 if due {
-                    let v = ema_net.as_ref().cloned().unwrap_or_else(|| net.valid());
+                    // Use `.valid()` (NOT `.clone()`) to deep-clone Burn BatchNorm `RunningState`
+                    // without Arc<Mutex> aliasing against the live EMA teacher.
+                    let v = ema_net.as_ref().map(|e| e.valid()).unwrap_or_else(|| net.valid());
                     let ev = eval_adapt_val(&v);
-                    let (c_lo, se_lo, c_hi, se_hi, c_all, se_all) = (ev.c_lo, ev.se_lo, ev.c_hi, ev.se_hi, ev.c_all, ev.se_all);
-                    history.push((completed, c_all));
+                    let band_str = ev.summary_str();
+                    let (c_all, se_all) = (ev.c_all, ev.se_all);
+                    if ev.valid && c_all.is_finite() {
+                        history.push((completed, c_all));
+                        last_adapt_ev = Some((completed, ev.clone()));
+                    }
                     let (is_best, action) = st.observe(completed, ev);
                     if is_best {
                         best_adapt_ema = Some((c_all, completed, v));
                     }
                     eprintln!(
-                        "adaptive_stop: step={completed}/{total} phase={:?} lr={lr:.2e} c_lo={c_lo:.4}±{se_lo:.4} c_hi={c_hi:.4}±{se_hi:.4} c_all={c_all:.4}±{se_all:.4} d_lo={:+.4}±{:.4} d_hi={:+.4}±{:.4} best={:.4}@{} flat={}",
-                        st.phase, st.last_d_lo.0, st.last_d_lo.1, st.last_d_hi.0, st.last_d_hi.1, st.best_all, st.best_step, st.flat_streak
+                        "adaptive_stop: step={completed}/{total} phase={:?} lr={lr:.2e} {band_str} c_all={c_all:.4}±{se_all:.4} max_ucb={:.4} best={:.4}@{} flat={}",
+                        st.phase, st.last_max_ucb, st.best_all, st.best_step, st.flat_streak
                     );
                     match action {
                         StopAction::Continue => {}
                         StopAction::StartCooldown { len, reason } => {
                             eprintln!("adaptive_stop: COOLDOWN start={completed} len={len} reason={reason}");
                         }
+                        StopAction::EnterHoldMin => {
+                            eprintln!("adaptive_stop: HOLD_MIN entered={completed} (annealing still gaining at lr_min!)");
+                        }
                         StopAction::StopNow { reason } => {
                             let saved_pct = 100.0 * (total.saturating_sub(completed)) as f64 / total.max(1) as f64;
                             eprintln!(
-                                "adaptive_stop: STOP reason={reason} at step={completed}/{total} (saved {saved_pct:.1}% steps) best_all={:.4}@{}",
+                                "adaptive_stop: STOP reason={reason} at step={completed}/{total} (saved {saved_pct:.1}% steps) best_all={:.4}@{} cont_rej={cont_rejected}/{cont_sampled} leaked={cont_leaked}",
                                 st.best_all, st.best_step
                             );
                             ran = completed;
@@ -5047,10 +5569,27 @@ fn halves_stretch(
     };
     let (val, made) = match best {
         Some((sc, at, v)) => (Some((sc, at)), v),
-        None => match best_adapt_ema {
-            Some((sc, at, v)) => (Some((sc, at)), recalib_ema(v, &mut rng)),
-            None => match &ema_net {
-                Some(ema) => (None, recalib_ema(ema.clone(), &mut rng)),
+        None => match (&adapt_state, &last_adapt_ev, best_adapt_ema) {
+            (Some(st), Some((f_step, f_ev)), Some((b_sc, b_at, b_net))) if st.should_rollback_to_best(*f_step, f_ev) => {
+                eprintln!(
+                    "adaptive_stop: DELIVER selected_by=rollback_best selected_step={b_at} best={b_sc:.4} final={:.4}@{f_step}",
+                    f_ev.c_all
+                );
+                (Some((b_sc, b_at)), recalib_ema(b_net, &mut rng))
+            }
+            (Some(st), Some((f_step, f_ev)), _) => {
+                eprintln!(
+                    "adaptive_stop: DELIVER selected_by=final_ema selected_step={f_step} final={:.4} best={:.4}@{}",
+                    f_ev.c_all, st.best_all, st.best_step
+                );
+                let final_net = match &ema_net {
+                    Some(ema) => recalib_ema(ema.valid(), &mut rng),
+                    None => net.valid(),
+                };
+                (Some((f_ev.c_all, *f_step)), final_net)
+            }
+            _ => match &ema_net {
+                Some(ema) => (None, recalib_ema(ema.valid(), &mut rng)),
                 None => (None, net.valid()),
             },
         },
@@ -6095,7 +6634,7 @@ pub fn train_halves_and_apply_full(
         };
         // No early stop and no pick of the best in this part: it hands on
         // the network and optimiser state as they are.
-        let part = TrainConfig { validate: false, patience: 0, ..fine_cfg.clone() };
+        let part = TrainConfig { validate: false, patience: 0, adaptive_stop: false, ..fine_cfg.clone() };
         let (state, fit) = halves_stretch(&[dev.clone()], &va, &vb, &gv, check.tilts, &part, None, 0..first, &mut progress)?;
         let mut results = vec![];
         for vol in [va, vb] {
@@ -8802,76 +9341,116 @@ mod bench {
     }
 
     #[test]
-    fn adaptive_stop_defends_against_spectral_bias_oscillation_and_overfitting() {
-        let mk = |c_lo: f32, se_lo: f32, c_hi: f32, se_hi: f32, c_all: f32, se_all: f32| BandEval {
-            c_lo, se_lo, c_hi, se_hi, c_all, se_all,
-            lo_probes: vec![], hi_probes: vec![], all_probes: vec![],
+    fn adaptive_stop_defends_against_spectral_bias_noisy_se_post_anneal_and_bad_rollback() {
+        let mk_blocks = |b0_p: Vec<f32>, b3_p: Vec<f32>| -> BandEval {
+            let k = b0_p.len();
+            let mean_se = |xs: &[f32]| -> (f32, f32) {
+                let nf = xs.len() as f64;
+                let m = xs.iter().map(|&v| v as f64).sum::<f64>() / nf;
+                let var = xs.iter().map(|&v| (v as f64 - m).powi(2)).sum::<f64>() / (nf - 1.0).max(1.0);
+                (m as f32, (var / nf).sqrt() as f32)
+            };
+            let (m0, s0) = mean_se(&b0_p);
+            let (m3, s3) = mean_se(&b3_p);
+            let all_p: Vec<f32> = b0_p.iter().zip(&b3_p).map(|(a, b)| 0.5 * (a + b)).collect();
+            let (ma, sa) = mean_se(&all_p);
+            assert!(k >= 2);
+            BandEval {
+                valid: true,
+                band_names: vec!["b0", "b3"],
+                band_means: vec![m0, m3],
+                band_ses: vec![s0, s3],
+                band_probes: vec![b0_p, b3_p],
+                c_all: ma,
+                se_all: sa,
+                all_probes: all_p,
+            }
         };
-        // 1) Anti-spectral-bias: low band plateaus at 0.50 early, while mid-high band keeps climbing!
-        // State machine MUST stay in Stable and NEVER stop early while c_hi is improving.
-        let mut st = AdaptiveStopState::new(6000, true);
+
+        // 1) Anti-spectral-bias: b0 plateaus immediately at 0.60 across 6 heterogeneous blocks,
+        // while b3 climbs +0.008/eval. State machine MUST stay in Stable and NEVER stop!
+        let mut st = AdaptiveStopState::new(6000);
+        let base0 = [0.40f32, 0.50, 0.58, 0.65, 0.72, 0.78];
+        let base3 = [0.05f32, 0.10, 0.15, 0.20, 0.25, 0.30];
         let mut step = 0usize;
         for k in 1..=10 {
             step = k * 250;
             let _ = st.lr_at(step - 1, 4e-4, 0.1);
-            let c_hi = 0.05 + 0.025 * k as f32;
-            let ev = mk(0.50, 0.01, c_hi, 0.01, 0.5 * (0.50 + c_hi), 0.01);
-            let (_, act) = st.observe(step, ev);
-            assert_eq!(act, StopAction::Continue, "must not stop while mid-high band climbs at step {step}");
+            let b0: Vec<f32> = base0.to_vec();
+            let b3: Vec<f32> = base3.iter().map(|&v| v + 0.008 * k as f32).collect();
+            let (_, act) = st.observe(step, mk_blocks(b0, b3));
+            assert_eq!(act, StopAction::Continue, "must not stop while b3 climbs at step {step}");
         }
         assert_eq!(st.phase, WsdPhase::Stable);
 
-        // 2) True plateau on BOTH bands -> triggers WSD Cooldown after patience=3 flat checks, then stops after cooldown!
-        let mut triggered = false;
-        let peak_hi = 0.30f32;
-        for k in 11..=14 {
+        // 2) Right-direction SE test (Astra P0): zero mean slope, HUGE contradictory per-block noise
+        // (half blocks +0.03, half -0.03 -> huge SE). Old rule falsely stopped; v3 UCB MUST keep training!
+        let mut st_noisy = AdaptiveStopState::new(6000);
+        for k in 1..=10 {
+            let s = k * 250;
+            let _ = st_noisy.lr_at(s - 1, 4e-4, 0.1);
+            let b0 = vec![0.50; 6];
+            let drift = if k % 2 == 0 { 0.025 } else { -0.025 };
+            let b3 = vec![
+                0.20 + drift * k as f32 * 0.2,
+                0.20 - drift * k as f32 * 0.2,
+                0.20 + drift * k as f32 * 0.2,
+                0.20 - drift * k as f32 * 0.2,
+                0.20 + drift * k as f32 * 0.2,
+                0.20 - drift * k as f32 * 0.2,
+            ];
+            let (_, act) = st_noisy.observe(s, mk_blocks(b0, b3));
+            assert_eq!(act, StopAction::Continue, "noisy/uncertain SE must NEVER trigger plateau at step {s}");
+        }
+
+        // 3) True multi-band plateau -> proportional cooldown (>= 22% budget) -> HoldMin extension if
+        // lr_min annealing STILL improves b3 -> clean hold_min_settled stop once settled!
+        let mut triggered_len = 0usize;
+        for k in 11..=16 {
             step = k * 250;
             let _ = st.lr_at(step - 1, 4e-4, 0.1);
-            let ev = mk(0.501, 0.01, peak_hi, 0.01, 0.5 * (0.501 + peak_hi), 0.01);
-            let (_, act) = st.observe(step, ev);
-            if matches!(act, StopAction::StartCooldown { reason: "band_plateau", .. }) {
-                triggered = true;
+            let b0 = base0.to_vec();
+            let b3: Vec<f32> = base3.iter().map(|&v| v + 0.080).collect();
+            let (_, act) = st.observe(step, mk_blocks(b0, b3));
+            if let StopAction::StartCooldown { len, reason } = act {
+                assert_eq!(reason, "band_plateau");
+                assert!(len >= 1320, "proportional cooldown must be >= 22% of 6000 (1320), got {len}");
+                triggered_len = len;
                 break;
             }
         }
-        assert!(triggered, "must enter WSD cooldown when both bands plateau");
-        // Verify LR decays monotonically during cooldown and stops cleanly at start+len
-        let lr_start = st.lr_at(step, 4e-4, 0.1);
-        let lr_mid = st.lr_at(step + st.cooldown / 2, 4e-4, 0.1);
-        let lr_end = st.lr_at(step + st.cooldown, 4e-4, 0.1);
-        assert!(lr_start > lr_mid && lr_mid > lr_end && (lr_end - 4e-5).abs() < 1e-6);
-        let (_, act_end) = st.observe(step + st.cooldown, mk(0.52, 0.01, 0.32, 0.01, 0.42, 0.01));
-        assert_eq!(act_end, StopAction::StopNow { reason: "cooldown_done" });
+        assert!(triggered_len > 0, "must enter proportional cooldown when all bands certify UCB < delta");
+        let cd_end = step + triggered_len;
+        let lr_mid = st.lr_at(step + triggered_len / 2, 4e-4, 0.1);
+        let lr_end = st.lr_at(cd_end, 4e-4, 0.1);
+        assert!(lr_mid > lr_end && (lr_end - 4e-5).abs() < 1e-6);
+        // Simulate annealing STILL boosting b3 by +0.012 right at cooldown end -> MUST enter HoldMin!
+        let ev_pre = mk_blocks(base0.to_vec(), base3.iter().map(|&v| v + 0.090).collect());
+        let (_, a_mid) = st.observe(cd_end - 250, ev_pre);
+        assert_eq!(a_mid, StopAction::Continue);
+        let ev_cd_end = mk_blocks(base0.to_vec(), base3.iter().map(|&v| v + 0.102).collect());
+        let (_, a_hold) = st.observe(cd_end, ev_cd_end.clone());
+        assert_eq!(a_hold, StopAction::EnterHoldMin, "must extend into HoldMin when lr_min is still gaining!");
+        // Next eval flat at lr_min -> stops cleanly!
+        let ev_settled = mk_blocks(base0.to_vec(), base3.iter().map(|&v| v + 0.1025).collect());
+        let (_, a_stop) = st.observe(cd_end + 250, ev_settled.clone());
+        assert_eq!(a_stop, StopAction::StopNow { reason: "hold_min_settled" });
 
-        // 3) Paired per-probe heterogeneity cancellation: 5 heterogeneous cubes (0.30..0.90, huge
-        // unpaired SE ~0.10!) all climb uniformly by +0.008/eval. Unpaired SE would falsely stop,
-        // while paired per-probe differences cancel cube variance and MUST keep training!
-        let mut st_het = AdaptiveStopState::new(4000, true);
-        let base_lo = [0.30f32, 0.55, 0.70, 0.85, 0.92];
-        let base_hi = [0.10f32, 0.25, 0.40, 0.55, 0.75];
-        for k in 1..=10 {
-            let s = k * 166;
-            let _ = st_het.lr_at(s - 1, 4e-4, 0.1);
-            let lo_p: Vec<f32> = base_lo.iter().map(|&v| v + 0.008 * k as f32).collect();
-            let hi_p: Vec<f32> = base_hi.iter().map(|&v| v).collect();
-            let all_p: Vec<f32> = lo_p.iter().zip(&hi_p).map(|(a, b)| 0.5 * (a + b)).collect();
-            let c_lo = lo_p.iter().sum::<f32>() / 5.0;
-            let c_hi = hi_p.iter().sum::<f32>() / 5.0;
-            let c_all = all_p.iter().sum::<f32>() / 5.0;
-            let ev = BandEval { c_lo, se_lo: 0.11, c_hi, se_hi: 0.11, c_all, se_all: 0.11, lo_probes: lo_p, hi_probes: hi_p, all_probes: all_p };
-            let (_, act) = st_het.observe(s, ev);
-            assert_eq!(act, StopAction::Continue, "paired test must cancel inter-cube SE at step {s}");
-        }
+        // 4) Default final-EMA delivery (P1-5): tiny 0.0010 dip MUST NOT roll back cooldown,
+        // while catastrophic -0.025 drop at a later step MUST trigger rollback!
+        let ev_tiny_dip = mk_blocks(base0.to_vec(), base3.iter().map(|&v| v + 0.1005).collect());
+        assert!(!st.should_rollback_to_best(cd_end + 500, &ev_tiny_dip), "0.0010 noise must NOT roll back cooldown!");
+        let ev_crash = mk_blocks(base0.iter().map(|&v| v - 0.03).collect(), base3.iter().map(|&v| v + 0.07).collect());
+        assert!(st.should_rollback_to_best(cd_end + 500, &ev_crash), "catastrophic -0.03 drop must roll back to best!");
 
-        // 4) Overfitting guard (ELTO): two consecutive drops below peak trigger overfit_guard + keep best_step!
-        let mut st2 = AdaptiveStopState::new(6000, true);
+        // 5) Overfitting guard (ELTO): two consecutive large paired drops trigger overfit_guard.
+        let mut st2 = AdaptiveStopState::new(6000);
         let _ = st2.lr_at(1250, 4e-4, 0.1);
-        let (is_b, _) = st2.observe(1250, mk(0.60, 0.01, 0.30, 0.01, 0.45, 0.01));
+        let (is_b, _) = st2.observe(1250, mk_blocks(vec![0.60; 6], vec![0.30; 6]));
         assert!(is_b && st2.best_step == 1250);
-        let (_, a1) = st2.observe(1500, mk(0.55, 0.01, 0.25, 0.01, 0.40, 0.01));
+        let (_, a1) = st2.observe(1500, mk_blocks(vec![0.54; 6], vec![0.24; 6]));
         assert_eq!(a1, StopAction::Continue);
-        let (_, a2) = st2.observe(1750, mk(0.54, 0.01, 0.24, 0.01, 0.39, 0.01));
+        let (_, a2) = st2.observe(1750, mk_blocks(vec![0.53; 6], vec![0.23; 6]));
         assert!(matches!(a2, StopAction::StartCooldown { reason: "overfit_guard", .. }));
-        assert_eq!(st2.best_step, 1250);
     }
 }
