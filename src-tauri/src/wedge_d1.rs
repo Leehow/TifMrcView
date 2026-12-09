@@ -2569,25 +2569,39 @@ pub fn wbp_placed(
 ) -> Result<Vec<f32>> {
     let data: Vec<f32> = set.iter().flat_map(|&v| views[v * w * h..(v + 1) * w * h].iter().copied()).collect();
     let a: Vec<f64> = set.iter().map(|&v| angles[v]).collect();
-    let g = recon::Geometry::new(w, z, &a, z_offset)?;
-    let p = recon::Params { thickness: z, z_offset, y_slope, ..Default::default() };
-    let mut yzx = vec![0f32; h * z * w];
+    // Match `tomo::pipeline::sheared`: reconstruct `z + 2*half` sections and shear each Y row
+    // by `starts[y]` so `y_slope` actually levels tilted cryo-FIB lamellae along Y and matches
+    // `quality::HeldViews::unslope` identically.
+    let (half, starts) = if y_slope != 0.0 {
+        crate::tomo::quality::slope_rows(h, y_slope)
+    } else {
+        (0, vec![0isize; h])
+    };
+    let z_full = z + 2 * half;
+    let g = recon::Geometry::new(w, z_full, &a, z_offset)?;
+    let p = recon::Params { thickness: z_full, z_offset, y_slope: 0.0, ..Default::default() };
+    let mut out = vec![0f32; z * h * w];
     recon::reconstruct(
         &recon::Views { data: &data, w, h, views: set.len() },
         &g,
         &p,
         &mut |y0, k, slab| {
-            yzx[y0 * z * w..(y0 + k) * z * w].copy_from_slice(&slab);
+            for r in 0..k {
+                let y = y0 + r;
+                let s = starts[y];
+                for kz in 0..z {
+                    let src_k = kz as isize + s;
+                    if src_k >= 0 && (src_k as usize) < z_full {
+                        let sk = src_k as usize;
+                        out[(kz * h + y) * w..(kz * h + y + 1) * w]
+                            .copy_from_slice(&slab[(r * z_full + sk) * w..(r * z_full + sk + 1) * w]);
+                    }
+                }
+            }
             Ok(())
         },
         &|_, _| {},
     )?;
-    let mut out = vec![0f32; yzx.len()];
-    for y in 0..h {
-        for k in 0..z {
-            out[(k * h + y) * w..(k * h + y + 1) * w].copy_from_slice(&yzx[(y * z + k) * w..(y * z + k + 1) * w]);
-        }
-    }
     Ok(out)
 }
 
