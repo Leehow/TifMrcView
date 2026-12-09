@@ -534,7 +534,7 @@ pub fn prepare(dev: &burn::tensor::Device, folder: &str, only: &[String], progre
         if !d.take.unwrap_or(d.verdict.as_ref().is_none_or(|v| v.usable)) {
             return Ok(None);
         }
-        let req = auto::AutoReq { pixel_a: None, purpose: auto::Purpose::Survey, fresh: false, membranes: false };
+        let req = auto::AutoReq { pixel_a: None, purpose: auto::Purpose::Survey, fresh: false, membranes: false, denoise_model: None };
         Ok(crate::ctf_gpu::guarded(|| auto::run(dev, &mut d, &req, progress))??.note)
     })
 }
@@ -560,7 +560,7 @@ pub fn finish(dev: &burn::tensor::Device, folder: &str, purpose: auto::Purpose, 
                 return Ok(Some("程序判断这个序列不能用，已跳过；仍要重构就再点一次「重构勾选序列」".into()));
             }
         }
-        let req = auto::AutoReq { pixel_a: None, purpose, fresh: false, membranes: false };
+        let req = auto::AutoReq { pixel_a: None, purpose, fresh: false, membranes: false, denoise_model: None };
         Ok(crate::ctf_gpu::guarded(|| auto::run(dev, &mut d, &req, progress))??.note)
     })
 }

@@ -23,7 +23,7 @@
     <div class="al-row cs-controls">
       <div class="cs-purpose-box" role="group" aria-label="重构时要做的处理">
         <label class="cs-use"><input type="checkbox" data-step="fineAlign"><span><b>精对齐</b><span>多试几种对齐方式，自动去掉对不齐的倾角（会标出来，可以改回）</span></span></label>
-        <label class="cs-use"><input type="checkbox" data-step="denoise"><span><b>N2N 降噪</b><span>去掉噪点，结构更干净（有电影数据时效果最好）</span></span></label>
+        <label class="cs-use"><input type="checkbox" data-step="denoise"><span><b>IcoSym-3D 降噪</b><span>零相位三维自监督降噪（68k 参数），去噪同时保留膜和晶格细节</span></span></label>
         <label class="cs-use"><input type="checkbox" data-step="wedge"><span><b>去缺失楔</b><span>减轻上下方向的拉长和模糊；比较慢（台式机 GPU 每个序列约 20 分钟，更慢的电脑会更久），但一定做完</span></span></label>
         <label class="cs-use"><input type="checkbox" data-step="flatten"><span><b>自动展平</b><span>把斜着的薄片转平，翻层时整层都在样品里</span></span></label>
       </div>
@@ -445,7 +445,7 @@
   // the fast tomogram). Order and settings stay the program's choice.
   // Subtomogram averaging is not asked here: its part of the panel makes
   // what it needs itself.
-  const STEP_NAMES = { fineAlign: "精对齐", denoise: "N2N 降噪", wedge: "去缺失楔", flatten: "自动展平" };
+  const STEP_NAMES = { fineAlign: "精对齐", denoise: "IcoSym-3D 降噪", wedge: "去缺失楔", flatten: "自动展平" };
   let steps = { fineAlign: false, denoise: false, wedge: false, flatten: false, bin: null };
   try { Object.assign(steps, pref.get("cryo-steps", {}) || {}); } catch {}
   const boxes = [...host.querySelectorAll(".cs-purpose-box input[data-step]")];

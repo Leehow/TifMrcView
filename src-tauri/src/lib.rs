@@ -117,6 +117,10 @@ pub mod sta;
 #[cfg(feature = "pro")]
 pub mod cli;
 
+/// Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`tmv mcp`).
+#[cfg(feature = "pro")]
+pub mod mcp;
+
 #[cfg(feature = "pro")]
 pub mod remote_agent;
 

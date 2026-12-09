@@ -26,7 +26,13 @@
 //! raw independent folds, eliminating high-frequency spatial-mask harmonic leakage
 //! beyond the true statistical information limit of the specimen.
 
-use anyhow::{bail, Result};
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{bail, Context, Result};
 use burn::module::{Module, Param};
 use burn::nn::conv::{Conv3d, Conv3dConfig};
 use burn::nn::{Initializer, PaddingConfig3d};
@@ -44,8 +50,57 @@ use crate::denoise_m1::{
     standardize_folds, LossMode, NUM_BANDS,
 };
 use crate::denoise_sym::NUM_SCALES;
+use crate::formats::mrc::MrcSource;
+use crate::image::{OpenImage, Source};
 use crate::tomo::physics::fft3_rect;
 use crate::wedge::{dft, dft3, spectral_error, Vol};
+
+/// Architecture identifier shared across `.icosym` bundles and `model_store`.
+pub const ICOSYM_ARCH: &str = "tmv-denoise-icosym3d-v2";
+
+/// Set to stop running `IcoSym-3D` training or full-volume inference.
+pub static CANCEL: AtomicBool = AtomicBool::new(false);
+static CANCEL_EPOCH: AtomicU64 = AtomicU64::new(0);
+static NEXT_MODEL_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Active in-memory `IcoSym-3D` model shared by Desktop Pro previews, exports,
+/// and cross-tomogram zero-shot inference.
+pub static MODEL: Mutex<Option<Arc<ActiveIcoSym>>> = Mutex::new(None);
+
+pub fn cancel() {
+    CANCEL.store(true, Ordering::SeqCst);
+    CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+pub fn clear_cancel() {
+    CANCEL.store(false, Ordering::SeqCst);
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveIcoSym {
+    pub model: TrainedIcoSym,
+    pub source: String,
+    pub has_halves: bool,
+    pub rh_guard: bool,
+    pub model_id: u64,
+}
+
+pub fn new_active_model(model: TrainedIcoSym, source: String, has_halves: bool, rh_guard: bool) -> Arc<ActiveIcoSym> {
+    Arc::new(ActiveIcoSym {
+        model,
+        source,
+        has_halves,
+        rh_guard,
+        model_id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed),
+    })
+}
+
+pub fn set_active_model(model: TrainedIcoSym, source: String, has_halves: bool, rh_guard: bool) -> Arc<ActiveIcoSym> {
+    let active = new_active_model(model, source, has_halves, rh_guard);
+    *MODEL.lock().unwrap() = Some(active.clone());
+    active
+}
 
 /// Compact 14-tap strictly centrosymmetric zero-phase `3×3×3` kernel bank:
 /// center `(0,0,0)` + all 13 hemispherical antipodal pairs covering all 3D axes,
@@ -148,7 +203,7 @@ impl Default for IcoSymConfig {
             cube: 64,
             width: 16,
             count: 96,
-            steps: 200,
+            steps: 150,
             batch: 2,
             lr: 2.5e-3,
             weight_decay: 1e-4,
@@ -165,7 +220,24 @@ impl Default for IcoSymConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+impl IcoSymConfig {
+    /// Picks production `IcoSym-3D v2` hyperparameters adapted safely to volume dimensions.
+    pub fn for_dims(dims: [usize; 3], steps: usize, tilt_range: [f32; 2]) -> Self {
+        let min_d = dims[0].min(dims[1]).min(dims[2]);
+        let cube = if min_d >= 64 { 64 } else if min_d >= 32 { 32 } else { 16 };
+        let steps = steps.clamp(10, 2000);
+        let val_every = (steps / 3).clamp(10, 50);
+        Self {
+            cube,
+            steps,
+            val_every,
+            tilt_range,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IcoSymFitReport {
     pub k_folds: usize,
@@ -254,7 +326,10 @@ impl IcoSymNet {
             bias[off_kern + s * NUM_TAPS_FAST] = 3.5; // center tap m=0
         }
         if let Some(b) = head.bias.as_mut() {
-            let t = Tensor::<1>::from_data(TensorData::new(bias, [head_ch]), dev).require_grad();
+            let mut t = Tensor::<1>::from_data(TensorData::new(bias, [head_ch]), dev);
+            if b.is_require_grad() {
+                t = t.require_grad();
+            }
             *b = Param::initialized(b.id, t);
         }
 
@@ -857,7 +932,21 @@ fn eval_icosym_val_fullk(
 /// Trains unified `IcoSym-3D` on `K >= 2` independent folds with rotating `(K-1) -> 1`
 /// tempered-Fisher spectral risk, nested `M_0 -> M_1 -> SymKPN` warm-start, and spatial early stopping.
 pub fn train_icosym(dev: &Device, folds_raw: &[&[f32]], dims: [usize; 3], cfg: &IcoSymConfig) -> Result<TrainedIcoSym> {
+    train_icosym_with_progress(dev, folds_raw, dims, cfg, &mut |_, _, _| {})
+}
+
+/// Trains unified `IcoSym-3D` with live `(step, total_steps, loss)` progress and cancellation checks.
+pub fn train_icosym_with_progress(
+    dev: &Device,
+    folds_raw: &[&[f32]],
+    dims: [usize; 3],
+    cfg: &IcoSymConfig,
+    on_progress: &mut dyn FnMut(usize, usize, f32),
+) -> Result<TrainedIcoSym> {
     let t0 = std::time::Instant::now();
+    if CANCEL.load(Ordering::SeqCst) {
+        bail!("已取消");
+    }
     let n = cfg.cube;
     if n < 16 || n % 4 != 0 {
         bail!("IcoSym cube must be >= 16 and divisible by 4 (got {n})");
@@ -971,6 +1060,9 @@ pub fn train_icosym(dev: &Device, folds_raw: &[&[f32]], dims: [usize; 3], cfg: &
     let w_b_ad = if bsz == 1 { w_loss_ad.clone() } else { w_loss_ad.clone().repeat_dim(0, bsz) };
 
     for step in 1..=cfg.steps {
+        if CANCEL.load(Ordering::SeqCst) {
+            bail!("已取消");
+        }
         let prog = (step - 1) as f64 / cfg.steps.max(1) as f64;
         let lr = cfg.lr * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * prog).cos()));
 
@@ -1017,6 +1109,9 @@ pub fn train_icosym(dev: &Device, folds_raw: &[&[f32]], dims: [usize; 3], cfg: &
                 best_step = step;
                 best_net = cur_valid;
             }
+        }
+        if step == 1 || step % 5 == 0 || step == cfg.steps {
+            on_progress(step, cfg.steps, last_train_loss);
         }
     }
 
@@ -1111,6 +1206,17 @@ fn scatter_tile(tile: &[f32], o: [isize; 3], n: usize, dims: [usize; 3], w_tile:
 
 /// Applies trained `IcoSym-3D` to a single raw volume `[nz][h][w]`.
 pub fn apply_icosym_single(dev: &Device, model: &TrainedIcoSym, vol_raw: &[f32], dims: [usize; 3]) -> Result<Vec<f32>> {
+    apply_icosym_single_with_progress(dev, model, vol_raw, dims, &mut |_, _| {})
+}
+
+/// Applies trained `IcoSym-3D` to a single raw volume `[nz][h][w]` with tile progress and cancel support.
+pub fn apply_icosym_single_with_progress(
+    dev: &Device,
+    model: &TrainedIcoSym,
+    vol_raw: &[f32],
+    dims: [usize; 3],
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<f32>> {
     let [w, h, nz] = dims;
     let n_vox = w * h * nz;
     if vol_raw.len() != n_vox {
@@ -1128,11 +1234,12 @@ pub fn apply_icosym_single(dev: &Device, model: &TrainedIcoSym, vol_raw: &[f32],
     let ys = tile_starts(h, n, stride);
     let zs = tile_starts(nz, n, stride);
 
+    let net = model.net.clone().to_device(dev);
     let (c0, s0) = dft(n, dev);
     let s0_neg = s0.clone().neg();
     let masks_dev = Tensor::<5>::from_data(TensorData::new(build_subband_masks(n), [1, NUM_BANDS, n, n, n]), dev);
     let kbank_dev = build_fast_sym_kernel_bank(dev);
-    let n_steer = model.net.n_steer();
+    let n_steer = net.n_steer();
     let in_scale_dev = Tensor::<5>::from_data(TensorData::new(model.input_scale.to_vec(), [1, NUM_BANDS, 1, 1, 1]), dev);
     let w_tile = overlap_weight_3d(n, overlap / 2 + 2);
 
@@ -1141,18 +1248,25 @@ pub fn apply_icosym_single(dev: &Device, model: &TrainedIcoSym, vol_raw: &[f32],
     let mut origins = Vec::with_capacity(xs.len() * ys.len() * zs.len());
     for &oz in &zs { for &oy in &ys { for &ox in &xs { origins.push([ox, oy, oz]); } } }
 
+    let total = origins.len().max(1);
+    let mut done = 0usize;
     for chunk in origins.chunks(2) {
+        if CANCEL.load(Ordering::SeqCst) {
+            bail!("已取消");
+        }
         let bs = chunk.len();
         let mut flat = Vec::with_capacity(bs * n3);
         for &o in chunk { flat.extend_from_slice(&vol.cube(o, [n; 3])); }
         let t_in = Tensor::<4>::from_data(TensorData::new(flat, [bs, n, n, n]), dev);
         let bands = decompose_subbands(t_in, &masks_dev, &c0, &s0, &s0_neg);
         let bas = compute_fast_sym_basis(&bands, &kbank_dev, n_steer);
-        let pred = model.net.forward_from_precomp(&bands, &bas, &in_scale_dev).reshape([bs, n3]);
+        let pred = net.forward_from_precomp(&bands, &bas, &in_scale_dev).reshape([bs, n3]);
         let pred_vec: Vec<f32> = pred.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
         for (bi, &o) in chunk.iter().enumerate() {
             scatter_tile(&pred_vec[bi * n3..(bi + 1) * n3], o, n, dims, &w_tile, &mut acc, &mut wsum);
         }
+        done += bs;
+        on_progress(done, total);
     }
 
     Ok((0..n_vox)
@@ -1172,6 +1286,18 @@ pub fn apply_icosym_full_dose(
     dims: [usize; 3],
     mode: IcoSymInferMode,
 ) -> Result<Vec<f32>> {
+    apply_icosym_full_dose_with_progress(dev, model, folds_raw, dims, mode, &mut |_, _| {})
+}
+
+/// Applies trained `IcoSym-3D` to `K >= 2` folds with progress and cancel support.
+pub fn apply_icosym_full_dose_with_progress(
+    dev: &Device,
+    model: &TrainedIcoSym,
+    folds_raw: &[&[f32]],
+    dims: [usize; 3],
+    mode: IcoSymInferMode,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<f32>> {
     let k = folds_raw.len();
     if k < 2 { bail!("apply_icosym_full_dose requires K >= 2 folds"); }
     let [w, h, nz] = dims;
@@ -1183,7 +1309,7 @@ pub fn apply_icosym_full_dose(
         .collect();
 
     match mode {
-        IcoSymInferMode::SinglePassFull => apply_icosym_single(dev, model, &full_raw, dims),
+        IcoSymInferMode::SinglePassFull => apply_icosym_single_with_progress(dev, model, &full_raw, dims, on_progress),
         IcoSymInferMode::RawFoldAvg => {
             let inv_km1 = 1.0 / (k - 1) as f32;
             let mut acc = vec![0.0f64; n_vox];
@@ -1192,7 +1318,9 @@ pub fn apply_icosym_full_dose(
                     .into_par_iter()
                     .map(|i| (full_raw[i] * k as f32 - folds_raw[j][i]) * inv_km1)
                     .collect();
-                let den = apply_icosym_single(dev, model, &loo, dims)?;
+                let den = apply_icosym_single_with_progress(dev, model, &loo, dims, &mut |d, t| {
+                    on_progress(j * t + d, k * t);
+                })?;
                 acc.par_iter_mut().zip(den.par_iter()).for_each(|(a, &d)| *a += d as f64 * inv_k as f64);
             }
             Ok(acc.into_iter().map(|v| v as f32).collect())
@@ -1215,21 +1343,27 @@ pub fn apply_icosym_full_dose(
             let ys = tile_starts(h, n, stride);
             let zs = tile_starts(nz, n, stride);
 
+            let net = model.net.clone().to_device(dev);
             let (c0, s0) = dft(n, dev);
             let s0_neg = s0.clone().neg();
             let masks_dev = Tensor::<5>::from_data(TensorData::new(build_subband_masks(n), [1, NUM_BANDS, n, n, n]), dev);
             let kbank_dev = build_fast_sym_kernel_bank(dev);
-            let n_steer = model.net.n_steer();
+            let n_steer = net.n_steer();
             let in_scale_dev = Tensor::<5>::from_data(TensorData::new(model.input_scale.to_vec(), [1, NUM_BANDS, 1, 1, 1]), dev);
             let w_tile = overlap_weight_3d(n, overlap / 2 + 2);
 
             let mut acc = vec![0.0f64; n_vox];
             let mut wsum = vec![0.0f64; n_vox];
             let inv_km1 = 1.0 / (k - 1) as f32;
+            let total = (xs.len() * ys.len() * zs.len()).max(1);
+            let mut done = 0usize;
 
             for &oz in &zs {
                 for &oy in &ys {
                     for &ox in &xs {
+                        if CANCEL.load(Ordering::SeqCst) {
+                            bail!("已取消");
+                        }
                         let o = [ox, oy, oz];
                         let mut fold_flat = Vec::with_capacity(k * n3);
                         for f in &folds_norm {
@@ -1249,7 +1383,7 @@ pub fn apply_icosym_full_dose(
                             let bf = bands_f.clone().narrow(0, j0, ck);
                             let bsum = if ck == 1 { bands_sum.clone() } else { bands_sum.clone().repeat_dim(0, ck) };
                             let bl = (bsum - bf.clone()) * inv_km1;
-                            let (g_ico, g_sym, alpha, p_k) = model.net.forward_params(&bl, &in_scale_dev);
+                            let (g_ico, g_sym, alpha, p_k) = net.forward_params(&bl, &in_scale_dev);
                             let bas_f = compute_fast_sym_basis(&bf, &kbank_dev, n_steer);
                             let pred_c = IcoSymNet::apply_params(&g_ico, &g_sym, &alpha, &p_k, &bf, &bas_f).sum_dim(0);
                             pred_sum = Some(match pred_sum {
@@ -1261,6 +1395,8 @@ pub fn apply_icosym_full_dose(
                         let pred_avg = pred_sum.unwrap().reshape([n3]) * inv_k;
                         let tile: Vec<f32> = pred_avg.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
                         scatter_tile(&tile, o, n, dims, &w_tile, &mut acc, &mut wsum);
+                        done += 1;
+                        on_progress(done, total);
                     }
                 }
             }
@@ -1356,8 +1492,19 @@ pub fn apply_icosym_zeroshot_single(
     dims: [usize; 3],
     recalibrate_bands: bool,
 ) -> Result<Vec<f32>> {
+    apply_icosym_zeroshot_single_with_progress(dev, model, vol_raw, dims, recalibrate_bands, &mut |_, _| {})
+}
+
+pub fn apply_icosym_zeroshot_single_with_progress(
+    dev: &Device,
+    model: &TrainedIcoSym,
+    vol_raw: &[f32],
+    dims: [usize; 3],
+    recalibrate_bands: bool,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<f32>> {
     let adapted = adapt_icosym_for_target(dev, model, vol_raw, dims, recalibrate_bands)?;
-    apply_icosym_single(dev, &adapted, vol_raw, dims)
+    apply_icosym_single_with_progress(dev, &adapted, vol_raw, dims, on_progress)
 }
 
 /// Zero-shot cross-tomogram inference on an unseen multi-fold tomogram (`SinglePassFull` or `CrossFold`).
@@ -1369,6 +1516,18 @@ pub fn apply_icosym_zeroshot(
     mode: IcoSymInferMode,
     recalibrate_bands: bool,
 ) -> Result<Vec<f32>> {
+    apply_icosym_zeroshot_with_progress(dev, model, folds_raw, dims, mode, recalibrate_bands, &mut |_, _| {})
+}
+
+pub fn apply_icosym_zeroshot_with_progress(
+    dev: &Device,
+    model: &TrainedIcoSym,
+    folds_raw: &[&[f32]],
+    dims: [usize; 3],
+    mode: IcoSymInferMode,
+    recalibrate_bands: bool,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<f32>> {
     let k = folds_raw.len();
     if k == 0 { bail!("apply_icosym_zeroshot requires >= 1 fold"); }
     let n_vox = dims[0] * dims[1] * dims[2];
@@ -1379,10 +1538,435 @@ pub fn apply_icosym_zeroshot(
         .collect();
     let adapted = adapt_icosym_for_target(dev, model, &full_raw, dims, recalibrate_bands)?;
     if k == 1 || mode == IcoSymInferMode::SinglePassFull {
-        apply_icosym_single(dev, &adapted, &full_raw, dims)
+        apply_icosym_single_with_progress(dev, &adapted, &full_raw, dims, on_progress)
     } else {
-        apply_icosym_full_dose(dev, &adapted, folds_raw, dims, mode)
+        apply_icosym_full_dose_with_progress(dev, &adapted, folds_raw, dims, mode, on_progress)
     }
+}
+
+/// Splits a single 3D volume `[w, h, nz]` (`nz >= 16`) into two disjoint self-supervised
+/// pseudo-folds when true even/odd half tomograms are unavailable:
+/// - `nz >= 32`: zero-phase Z-interleaved split (`even[k] = vol[2k]`,
+///   `odd[k] = 0.5*(vol[2k-1] + vol[2k+1])`), keeping non-negative Z transfer `cos(pi*f_k) >= 0`
+///   across the entire Nyquist band; inference then adapts band RMS back to full `[w, h, nz]`.
+/// - `16 <= nz < 32`: adjacent-slice shift pair `(vol[0..nz-1], vol[1..nz])`.
+pub fn split_single_volume_for_self_supervised(vol: &[f32], dims: [usize; 3]) -> Result<(Vec<f32>, Vec<f32>, [usize; 3])> {
+    let [w, h, nz] = dims;
+    let plane = w * h;
+    if vol.len() != plane * nz {
+        bail!("体数据长度 {} 与维度 {:?} 不匹配", vol.len(), dims);
+    }
+    if nz < 16 {
+        bail!("IcoSym-3D 三维降噪需要至少 16 层的体数据（当前 {} 层）；二维图像请使用 N2V / NLM", nz);
+    }
+    if nz >= 32 {
+        let nh = nz / 2;
+        let mut even = vec![0.0f32; plane * nh];
+        let mut odd = vec![0.0f32; plane * nh];
+        for k in 0..nh {
+            let ze = 2 * k;
+            let dst = k * plane;
+            even[dst..dst + plane].copy_from_slice(&vol[ze * plane..(ze + 1) * plane]);
+            let o_prev = if ze > 0 { Some(ze - 1) } else { None };
+            let o_next = if ze + 1 < nz { Some(ze + 1) } else { None };
+            match (o_prev, o_next) {
+                (Some(a), Some(b)) => {
+                    let sa = &vol[a * plane..(a + 1) * plane];
+                    let sb = &vol[b * plane..(b + 1) * plane];
+                    odd[dst..dst + plane]
+                        .par_iter_mut()
+                        .enumerate()
+                        .for_each(|(i, o)| *o = 0.5 * (sa[i] + sb[i]));
+                }
+                (Some(a), None) | (None, Some(a)) => {
+                    odd[dst..dst + plane].copy_from_slice(&vol[a * plane..(a + 1) * plane]);
+                }
+                (None, None) => unreachable!(),
+            }
+        }
+        Ok((even, odd, [w, h, nh]))
+    } else {
+        let na = nz - 1;
+        let a = vol[..na * plane].to_vec();
+        let b = vol[plane..nz * plane].to_vec();
+        Ok((a, b, [w, h, na]))
+    }
+}
+
+/// Auto-discovers sibling `<stem>_even.<ext>` and `<stem>_odd.<ext>` half tomograms beside `path`.
+pub fn discover_sibling_halves(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let parent = path.parent()?;
+    let stem = path.file_stem()?.to_str()?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mrc");
+    // Avoid matching if the input itself is already an even or odd half.
+    if stem.ends_with("_even") || stem.ends_with("_odd") {
+        return None;
+    }
+    let even = parent.join(format!("{stem}_even.{ext}"));
+    let odd = parent.join(format!("{stem}_odd.{ext}"));
+    if even.is_file() && odd.is_file() {
+        return Some((even, odd));
+    }
+    None
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IcoSymBundleMeta {
+    pub schema: u32,
+    pub architecture: String,
+    pub cfg: IcoSymConfig,
+    pub k_folds: usize,
+    pub mean: f32,
+    pub std: f32,
+    pub band_rms: Vec<f32>,
+    pub band_g_m0: Vec<f32>,
+    pub input_scale: Vec<f32>,
+    pub report: IcoSymFitReport,
+    pub source: String,
+    pub has_halves: bool,
+    pub rh_guard: bool,
+}
+
+impl IcoSymBundleMeta {
+    pub fn from_active(active: &ActiveIcoSym) -> Self {
+        let m = &active.model;
+        Self {
+            schema: 1,
+            architecture: ICOSYM_ARCH.into(),
+            cfg: m.cfg.clone(),
+            k_folds: m.k_folds,
+            mean: m.mean,
+            std: m.std,
+            band_rms: m.band_rms.to_vec(),
+            band_g_m0: m.band_g_m0.to_vec(),
+            input_scale: m.input_scale.to_vec(),
+            report: m.report.clone(),
+            source: active.source.clone(),
+            has_halves: active.has_halves,
+            rh_guard: active.rh_guard,
+        }
+    }
+
+    pub fn validate(&self) -> Result<([f32; NUM_BANDS], [f32; NUM_BANDS], [f32; NUM_BANDS])> {
+        if self.schema != 1 || self.architecture != ICOSYM_ARCH {
+            bail!("不兼容的 IcoSym-3D 模型版本或结构：{}", self.architecture);
+        }
+        if !self.mean.is_finite() || !self.std.is_finite() || self.std <= 0.0 {
+            bail!("IcoSym-3D 模型归一化参数无效");
+        }
+        if self.cfg.cube < 16 || self.cfg.cube % 4 != 0 || !(8..=64).contains(&self.cfg.width) {
+            bail!("IcoSym-3D 模型超参数无效");
+        }
+        let to_arr = |v: &[f32], name: &str| -> Result<[f32; NUM_BANDS]> {
+            if v.len() != NUM_BANDS || !v.iter().all(|x| x.is_finite()) {
+                bail!("IcoSym-3D 模型 {name} 维度或数值无效");
+            }
+            let mut a = [0.0f32; NUM_BANDS];
+            a.copy_from_slice(v);
+            Ok(a)
+        };
+        Ok((
+            to_arr(&self.band_rms, "band_rms")?,
+            to_arr(&self.band_g_m0, "band_g_m0")?,
+            to_arr(&self.input_scale, "input_scale")?,
+        ))
+    }
+}
+
+struct TempScratch(PathBuf);
+impl TempScratch {
+    fn new(prefix: &str) -> Result<Self> {
+        for _ in 0..32 {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{}-{id}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("无法创建临时目录")
+    }
+}
+impl Drop for TempScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Saves a trained `IcoSym-3D` model as a single portable `~0.27 MB` `.icosym` archive
+/// (`meta.json` + `weights.safetensors`) for cross-tomogram & cross-detector zero-shot reuse.
+pub fn save_icosym_bundle(active: &ActiveIcoSym, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let scratch = TempScratch::new("tmv-icosym-save")?;
+    let wpath = scratch.0.join("weights.safetensors");
+    crate::model_store::save_network(&active.model.net, &wpath)?;
+    let wbytes = fs::read(&wpath)?;
+    let meta = IcoSymBundleMeta::from_active(active);
+    let mbytes = serde_json::to_vec_pretty(&meta)?;
+
+    let part = path.with_extension("icosym.part");
+    let file = File::create(&part).with_context(|| format!("无法创建模型文件：{}", path.display()))?;
+    let mut zw = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    zw.start_file("meta.json", opts)?;
+    zw.write_all(&mbytes)?;
+    zw.start_file("weights.safetensors", opts)?;
+    zw.write_all(&wbytes)?;
+    zw.finish()?;
+    fs::rename(&part, path)?;
+    Ok(())
+}
+
+/// Loads a portable `.icosym` archive (or a `model_store` `model.json` pointing to a sibling
+/// `.safetensors` file) into an `ActiveIcoSym` ready for ~2s Zero-Shot inference on any device.
+pub fn load_icosym_bundle(dev: &Device, path: &Path) -> Result<ActiveIcoSym> {
+    if !path.is_file() {
+        bail!("找不到 IcoSym-3D 模型文件：{}", path.display());
+    }
+    // Also support loading directly from a `.tmv-models/.../icosym/.../model.json` record.
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+        let rec: crate::model_store::Record = serde_json::from_reader(File::open(path)?)?;
+        if rec.architecture != ICOSYM_ARCH {
+            bail!("不是兼容的 IcoSym-3D 模型记录：{}", rec.architecture);
+        }
+        let meta: IcoSymBundleMeta = serde_json::from_value(rec.parameters["model"].clone())?;
+        let (band_rms, band_g_m0, input_scale) = meta.validate()?;
+        let wpath = path.parent().unwrap_or(Path::new(".")).join(&rec.payload);
+        let mut net = IcoSymNet::new(meta.cfg.width, &band_g_m0, meta.cfg.deep_context, dev);
+        crate::model_store::load_network(&mut net, &wpath)?;
+        let trained = TrainedIcoSym {
+            net,
+            cfg: meta.cfg,
+            k_folds: meta.k_folds,
+            mean: meta.mean,
+            std: meta.std,
+            band_rms,
+            band_g_m0,
+            input_scale,
+            report: meta.report,
+        };
+        return Ok((*new_active_model(trained, meta.source, meta.has_halves, meta.rh_guard)).clone());
+    }
+
+    let file = File::open(path).with_context(|| format!("无法打开模型文件：{}", path.display()))?;
+    let mut zr = zip::ZipArchive::new(file).with_context(|| format!("{} 不是有效的 .icosym 模型文件", path.display()))?;
+    let meta: IcoSymBundleMeta = {
+        let mut mf = zr.by_name("meta.json").context("模型缺少 meta.json")?;
+        let mut s = String::new();
+        mf.read_to_string(&mut s)?;
+        serde_json::from_str(&s)?
+    };
+    let (band_rms, band_g_m0, input_scale) = meta.validate()?;
+    let scratch = TempScratch::new("tmv-icosym-load")?;
+    let wpath = scratch.0.join("weights.safetensors");
+    {
+        let mut wf = zr.by_name("weights.safetensors").context("模型缺少 weights.safetensors")?;
+        let mut out = File::create(&wpath)?;
+        std::io::copy(&mut wf, &mut out)?;
+        out.flush()?;
+    }
+    let mut net = IcoSymNet::new(meta.cfg.width, &band_g_m0, meta.cfg.deep_context, dev);
+    crate::model_store::load_network(&mut net, &wpath)?;
+    let trained = TrainedIcoSym {
+        net,
+        cfg: meta.cfg,
+        k_folds: meta.k_folds,
+        mean: meta.mean,
+        std: meta.std,
+        band_rms,
+        band_g_m0,
+        input_scale,
+        report: meta.report,
+    };
+    Ok((*new_active_model(trained, meta.source, meta.has_halves, meta.rh_guard)).clone())
+}
+
+#[derive(PartialEq)]
+struct CacheKey {
+    c: usize,
+    t: usize,
+    model_id: u64,
+    rh_guard: bool,
+    device: String,
+}
+
+/// Disk-backed full-volume `IcoSym-3D` cache attached to an `OpenImage`, enabling instant
+/// Z-slice scrubbing, live blend-ratio dragging, and zero-recompute MRC export.
+pub(crate) struct Filtered {
+    source: MrcSource,
+    _scratch: TempScratch,
+    key: CacheKey,
+    pub backend: &'static str,
+}
+
+impl Filtered {
+    pub fn plane(&self, z: usize) -> Result<Vec<f32>> {
+        if z >= self.source.info().size_z {
+            bail!("层号超出范围");
+        }
+        let page = self.source.read_page(z)?;
+        let p = &page[0];
+        Ok((0..p.w * p.h).map(|i| p.data.get_f64(i) as f32).collect())
+    }
+}
+
+/// Reads an entire 3D volume `[w, h, nz]` (X fastest) from an `OpenImage`.
+pub fn read_open_volume(img: &OpenImage, c: usize, t: usize) -> Result<(Vec<f32>, [usize; 3])> {
+    let info = img.info();
+    let (w, h, nz) = (info.width, info.height, info.size_z);
+    let len = w
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(nz))
+        .ok_or_else(|| anyhow::anyhow!("体数据尺寸过大"))?;
+    let mut vol = Vec::new();
+    vol.try_reserve_exact(len)?;
+    for z in 0..nz {
+        if CANCEL.load(Ordering::SeqCst) || img.cancelled.load(Ordering::SeqCst) {
+            bail!("已取消");
+        }
+        let plane = crate::denoise::input(img, c, z, t, 0)?;
+        if plane.iter().any(|v| !v.is_finite()) {
+            bail!("输入体数据包含非有限数值");
+        }
+        vol.extend_from_slice(&plane);
+    }
+    Ok((vol, [w, h, nz]))
+}
+
+/// Computes full-volume `IcoSym-3D` inference once per `(image, c, t, model_id, rh_guard)`
+/// and caches it on disk for interactive Z-slice comparison and export.
+pub(crate) fn prepare(img: &OpenImage, c: usize, t: usize, rh_guard: bool, device: &str) -> Result<Arc<Filtered>> {
+    let info = img.info();
+    if info.is_rgb || info.size_z < 2 || c >= info.size_c || t >= info.size_t {
+        bail!("IcoSym-3D 需要至少两层的灰度三维体数据及有效的通道、时间点");
+    }
+    let Some(active) = MODEL.lock().unwrap().clone() else {
+        bail!("请先点击「训练 IcoSym-3D」或「加载模型」(.icosym)");
+    };
+    let epoch = CANCEL_EPOCH.load(Ordering::SeqCst);
+    let check = || -> Result<()> {
+        if CANCEL_EPOCH.load(Ordering::SeqCst) != epoch || img.cancelled.load(Ordering::SeqCst) {
+            bail!("已取消");
+        }
+        Ok(())
+    };
+    let key = CacheKey {
+        c,
+        t,
+        model_id: active.model_id,
+        rh_guard,
+        device: device.to_string(),
+    };
+    let mut cached = img
+        .denoise_icosym
+        .lock()
+        .map_err(|_| anyhow::anyhow!("IcoSym-3D 缓存不可用"))?;
+    check()?;
+    if let Some(result) = cached.as_ref().filter(|r| r.key == key) {
+        return Ok(result.clone());
+    }
+
+    clear_cancel();
+    let (vol, dims) = read_open_volume(img, c, t)?;
+    check()?;
+
+    // If sibling even/odd half tomograms exist beside this file, load them for zero-bias
+    // CrossFold inference and/or 3.5σ RH-FSC guard.
+    let halves = discover_sibling_halves(Path::new(&info.path)).and_then(|(ep, op)| {
+        let open_half = |p: &Path| -> Option<Vec<f32>> {
+            let src = crate::formats::open(p).ok()?;
+            let hi = src.info().clone();
+            if [hi.width, hi.height, hi.size_z] != dims {
+                return None;
+            }
+            let h_img = OpenImage::new(0, src, 0);
+            read_open_volume(&h_img, 0, 0).ok().map(|(v, _)| v)
+        };
+        Some((open_half(&ep)?, open_half(&op)?))
+    });
+
+    let same_source = active.source == info.name || active.source == info.path;
+    let infer_on = |dev: &Device| -> Result<Vec<f32>> {
+        let mut out = if let Some((ref ev, ref od)) = halves {
+            if same_source && active.has_halves {
+                apply_icosym_full_dose(dev, &active.model, &[ev.as_slice(), od.as_slice()], dims, IcoSymInferMode::CrossFold)?
+            } else {
+                apply_icosym_zeroshot(dev, &active.model, &[ev.as_slice(), od.as_slice()], dims, IcoSymInferMode::SinglePassFull, true)?
+            }
+        } else {
+            apply_icosym_zeroshot_single(dev, &active.model, &vol, dims, true)?
+        };
+        if rh_guard {
+            if let Some((ref ev, ref od)) = halves {
+                let (guarded, _) = apply_rh_fsc_guard(&out, &[ev.as_slice(), od.as_slice()], dims, active.model.cfg.tilt_range, 32)?;
+                out = guarded;
+            }
+        }
+        Ok(out)
+    };
+
+    let (filtered, backend): (Vec<f32>, &'static str) = if device == "cpu" {
+        (infer_on(&Device::flex())?, "IcoSym-3D (CPU)")
+    } else {
+        let (out, b) = crate::classify::on_device(|dev| crate::ctf_gpu::guarded(|| infer_on(dev))?)?;
+        let label = match b {
+            "Metal" => "IcoSym-3D Metal",
+            "CUDA" => "IcoSym-3D CUDA",
+            "Vulkan" => "IcoSym-3D Vulkan",
+            "DX12" => "IcoSym-3D DX12",
+            _ => "IcoSym-3D (CPU)",
+        };
+        crate::compute::report("IcoSym-3D 三维降噪", b, None);
+        (out, label)
+    };
+    check()?;
+
+    let [w, h, nz] = dims;
+    let len = w * h * nz;
+    let scratch = TempScratch::new("tmv-icosym-cache")?;
+    let output = scratch.0.join("filtered.mrc");
+    let (mut lo, mut hi, mut mean, mut m2) = (f32::INFINITY, f32::NEG_INFINITY, 0f64, 0f64);
+    for (i, &v) in filtered.iter().enumerate() {
+        lo = lo.min(v);
+        hi = hi.max(v);
+        let delta = v as f64 - mean;
+        mean += delta / (i + 1) as f64;
+        m2 += delta * (v as f64 - mean);
+    }
+    let mut writer = BufWriter::new(File::create(&output)?);
+    writer.write_all(&crate::align::mrc_header(
+        w,
+        h,
+        nz,
+        crate::align::pixel_a(info),
+        [lo, hi, mean as f32, (m2 / len.max(1) as f64).sqrt() as f32],
+        "TifMrcView: IcoSym-3D zero-phase denoiser",
+    ))?;
+    for plane in filtered.chunks(w * h) {
+        check()?;
+        let mut bytes = Vec::with_capacity(plane.len() * 4);
+        for v in plane {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        writer.write_all(&bytes)?;
+    }
+    writer.flush()?;
+    drop(writer);
+    drop(filtered);
+    check()?;
+    let source = MrcSource::open(&output)?;
+    let result = Arc::new(Filtered {
+        source,
+        _scratch: scratch,
+        key,
+        backend,
+    });
+    *cached = Some(result.clone());
+    Ok(result)
 }
 
 /// Diagnostic report returned by `apply_rh_fsc_guard`.
@@ -1811,5 +2395,37 @@ mod tests {
         let std_out = (out_zs.iter().map(|&v| (v as f64 - mean_in).powi(2)).sum::<f64>() / n_vox as f64).sqrt();
         let ratio = std_out / std_in.max(1e-12);
         assert!(ratio < 0.05, "zeroshot pure-noise null ratio {ratio:.4} >= 5%");
+    }
+
+    #[test]
+    fn icosym_bundle_roundtrip_and_single_volume_split() {
+        let dev = Device::flex();
+        let dims = [24, 24, 32];
+        let n_vox = 24 * 24 * 32;
+        let mut rng = Rng(7777);
+        let vol: Vec<f32> = (0..n_vox).map(|i| {
+            let x = (i % 24) as f64;
+            let y = ((i / 24) % 24) as f64;
+            let z = (i / (24 * 24)) as f64;
+            let t = std::f64::consts::TAU / 24.0;
+            ((x * t).sin() * (y * t).cos() + (z * t * 0.5).cos()) as f32 + gauss(&mut rng) * 0.4
+        }).collect();
+        let (ev, od, sdims) = split_single_volume_for_self_supervised(&vol, dims).unwrap();
+        assert_eq!(sdims, [24, 24, 16]);
+        let cfg = IcoSymConfig::for_dims(sdims, 10, [-60.0, 60.0]);
+        let model = train_icosym(&dev, &[ev.as_slice(), od.as_slice()], sdims, &cfg).unwrap();
+        let active = new_active_model(model, "unit_test.mrc".into(), false, false);
+        let expected = apply_icosym_zeroshot_single(&dev, &active.model, &vol, dims, true).unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bpath = tmp.path().join("model.icosym");
+        save_icosym_bundle(&active, &bpath).unwrap();
+        let bytes = fs::metadata(&bpath).unwrap().len();
+        assert!(bytes > 100_000 && bytes < 500_000, "unexpected .icosym size {bytes} bytes");
+        let loaded = load_icosym_bundle(&dev, &bpath).unwrap();
+        assert_eq!(loaded.source, "unit_test.mrc");
+        let got = apply_icosym_zeroshot_single(&dev, &loaded.model, &vol, dims, true).unwrap();
+        let max_err = expected.iter().zip(&got).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err < 1e-5, "bundle roundtrip diff {max_err}");
     }
 }

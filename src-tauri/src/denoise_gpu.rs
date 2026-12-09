@@ -70,7 +70,7 @@ mod tests {
         let (_, noisy) = phantom(w, h, 0.3);
         let sigma = denoise::noise_sigma(&noisy, w, h);
         for (method, strength) in [(Method::Nlm, 0.8)] {
-            let p = Params { method, strength, iterations: 8, patch: 1, search: 4, slab: 0, device: String::new() };
+            let p = Params { method, strength, iterations: 8, patch: 1, search: 4, slab: 0, device: String::new(), rh_guard: false };
             let gpu = filter(&dev, &noisy, w, h, &p, sigma);
             let (cpu, _) = denoise::filter(noisy.clone(), w, h, &Params { device: "cpu".into(), ..p.clone() }, sigma).unwrap();
             // Patch sums differ within `patch` of the border (padding vs repeated sums).

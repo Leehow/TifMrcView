@@ -11,6 +11,7 @@
 
   // Strength slider per method: [label, min, max, step, default, hint].
   const METHODS = {
+    icosym: ["混合比例（1 = 全用去噪结果）", 0, 1, 0.05, 1, "IcoSym-3D（68k 零相位三维自监督 / 零样本）：自动利用同目录 _even/_odd 或单断层 Z 交错训练，也可加载 0.27 MB .icosym 权重 2 秒零样本推理"],
     nlm: ["h（× 噪声 σ）", 0.2, 3, 0.05, 0.8, "非局部均值：按邻域块的相似度加权平均，保留纹理和膜；越大越平滑"],
     diffusion: ["边缘阈值 K（× 噪声 σ）", 0.5, 8, 0.1, 2, "各向异性扩散：沿边缘平滑、不跨边缘；越大越平滑"],
     nad3d: ["K（× 体数据标准差 SD）", 0.02, 5, 0.02, 0.1, "内置三维 NAD：三维边缘增强非线性各向异性扩散（NAD / EED），联合处理 XYZ；K 越大越平滑；无需安装 IMOD"],
@@ -22,7 +23,7 @@
   const btn = document.createElement("button");
   btn.id = "btn-denoise";
   btn.className = "toggle";
-  btn.title = "降噪：NLM、二维 Perona–Malik、内置 NAD 3D、Gaussian、Median、Noise2Void / Noise2Noise，预览对比后另存为 32 位浮点 MRC";
+  btn.title = "降噪：IcoSym-3D（零相位三维/零样本）、NLM、二维 Perona–Malik、内置 NAD 3D、Gaussian、Median、Noise2Void / Noise2Noise，预览对比后另存为 32 位浮点 MRC";
   btn.innerHTML = '<svg viewBox="0 0 24 24"><path d="M3 12c1.5-3 2.5 3 4 0s2.5-5 4 0"/><path d="M13 12c2-1.6 6-1.6 8 0"/><path d="M12 4v16" stroke-dasharray="2 2"/></svg>';
   btn.disabled = true;
   $("btn-3d") ? $("btn-3d").before(btn) : $("quickbar").append(btn);
@@ -39,17 +40,27 @@
     <div class="al-opts">
       <label class="al-wide">方法
         <select id="dn-method">
+          <option value="icosym">IcoSym-3D（零相位三维 / 2秒零样本，推荐）</option>
           <option value="nlm">非局部均值（Non-Local Means / NLM）</option>
           <option value="diffusion">二维各向异性扩散（Perona–Malik）</option>
           <option value="nad3d">三维非线性各向异性扩散（NAD 3D / EED）</option>
           <option value="gaussian">高斯滤波（Gaussian）</option>
           <option value="median">中值滤波（Median）</option>
-          <option value="learned">自监督降噪（Noise2Void / Noise2Noise）</option>
+          <option value="learned">自监督降噪（Noise2Void / Noise2Noise 2D）</option>
         </select>
       </label>
       <label class="al-wide"><span id="dn-slabel">强度</span>
         <span class="dn-slider"><input type="range" id="dn-strength" /><output id="dn-sval"></output></span>
       </label>
+      <label class="dn-icosym">训练步数 <select id="dn-ico-steps" title="IcoSym-3D 仅 68k 参数，默认 150 步在 GPU 上约 35–40 秒"><option>100</option><option selected>150</option><option>250</option><option>400</option></select></label>
+      <label class="al-check al-wide dn-icosym" title="检测到同目录 _even/_odd 半断层时，使用 3.5σ Rosenthal–Henderson 原始 FSC 信息极限做频谱护栏"><input type="checkbox" id="dn-ico-rh" /> 3.5σ RH-FSC 频谱护栏（有奇偶两半时生效）</label>
+      <div class="al-wide al-row dn-icosym">
+        <button id="dn-ico-train" class="small primary" title="在当前三维断层上自监督训练 IcoSym-3D（自动检测 _even/_odd 或用单断层 Z 交错）">训练 IcoSym-3D</button>
+        <button id="dn-ico-load" class="small" title="加载 0.27 MB .icosym 权重，0 步训练直接 ~2 秒跨断层/跨电镜零样本推理">加载模型…</button>
+        <button id="dn-ico-export" class="small" title="导出当前 0.27 MB .icosym 权重供其它断层或 CLI/MCP 零样本复用">导出…</button>
+      </div>
+      <span class="al-wide dn-icosym dim" id="dn-ico-model">未训练：点击「训练 IcoSym-3D」或「加载模型」(.icosym)</span>
+      <div class="al-wide dn-icosym dim" id="dn-ico-record" hidden></div>
       <label class="dn-nlm">块半径 px <select id="dn-patch" title="比较相似度用的小块大小；噪声越大可以越大"><option>1</option><option>2</option><option>3</option></select></label>
       <label class="dn-nlm">搜索半径 px <select id="dn-search" title="在多大范围里找相似的块；越大越平滑也越慢"><option>5</option><option>7</option><option>10</option><option>15</option></select></label>
       <label class="al-wide dn-learn">训练方式
@@ -102,8 +113,9 @@
     for (const el of panel.querySelectorAll(".dn-nlm")) el.hidden = m !== "nlm";
     for (const el of panel.querySelectorAll(".dn-diff")) el.hidden = m !== "diffusion" && m !== "nad3d";
     for (const el of panel.querySelectorAll(".dn-nad")) el.hidden = m !== "nad3d";
-    for (const el of panel.querySelectorAll(".dn-z")) el.hidden = m === "nad3d" || !(S.info && S.info.sizeZ > 1);
+    for (const el of panel.querySelectorAll(".dn-z")) el.hidden = m === "nad3d" || m === "icosym" || !(S.info && S.info.sizeZ > 1);
     for (const el of panel.querySelectorAll(".dn-learn")) el.hidden = m !== "learned";
+    for (const el of panel.querySelectorAll(".dn-icosym")) el.hidden = m !== "icosym";
     syncMode();
   }
 
@@ -131,10 +143,13 @@
   $("dn-mode").value = P.mode || "n2v";
   $("dn-steps").value = P.steps || 1000;
   $("dn-bin").value = P.bin || 1;
+  $("dn-ico-steps").value = P.icoSteps || 150;
+  $("dn-ico-rh").checked = !!P.icoRh;
   syncMethod();
 
   const modelContext = () => ({ token: S.token, c: fftChannel(), t: S.t });
   const modelRecords = window.TifMrcViewPro.models.attach("denoise", "dn-model-record", modelContext);
+  const icoRecords = window.TifMrcViewPro.models.attach("icosym", "dn-ico-record", modelContext);
 
   async function restoreModel() {
     if (!S.info || S.axis !== "xy" || N.training || N.saving) return;
@@ -143,11 +158,13 @@
     N.restoreKey = key;
     N.restoring = true;
     N.restoreError = null;
+    N.icoRestoreError = null;
     clearPreviews();
-    const result = await modelRecords.restore(req);
-    if (result.stale || key !== N.restoreKey) return;
+    const [result, icoResult] = await Promise.all([modelRecords.restore(req), icoRecords.restore(req)]);
+    if (result.stale || icoResult.stale || key !== N.restoreKey) return;
     N.restoring = false;
     N.restoreError = result.error;
+    N.icoRestoreError = icoResult.error;
     if (result.saved) {
       const saved = result.saved, effective = saved.record.parameters.effective;
       for (const [id, v] of [["dn-mode", effective.mode], ["dn-bin", effective.bin], ["dn-slab", effective.slab], ["dn-steps", effective.config.steps]]) window.TifMrcViewPro.models.setValue(id, v);
@@ -157,6 +174,14 @@
       N.frames = effective.mode === "frames";
       $("dn-model").textContent = `已自动恢复：${N.model}`;
       store();
+      clearPreviews();
+      requestRender();
+    }
+    if (icoResult.saved) {
+      const s = icoResult.saved.summary || {};
+      N.icoModel = `${s.params || 68233} 参数 · ${s.steps || 150} 步 · ${s.hasHalves ? "奇偶两半" : "单断层 Z-交错"}`;
+      N.icoToken = req.token;
+      $("dn-ico-model").textContent = `已自动恢复：${N.icoModel}`;
       clearPreviews();
       requestRender();
     }
@@ -174,6 +199,8 @@
     P.mode = $("dn-mode").value;
     P.steps = +$("dn-steps").value;
     P.bin = +$("dn-bin").value;
+    P.icoSteps = +$("dn-ico-steps").value;
+    P.icoRh = $("dn-ico-rh").checked;
     pref.set("denoise-params", P);
   }
 
@@ -185,8 +212,9 @@
       iterations: P.iterations,
       patch: P.patch,
       search: P.search,
-      slab: method !== "nad3d" && S.info && S.info.sizeZ > 1 ? P.slab : 0,
+      slab: method !== "nad3d" && method !== "icosym" && S.info && S.info.sizeZ > 1 ? P.slab : 0,
       device: "auto",
+      rhGuard: method === "icosym" && $("dn-ico-rh").checked,
     };
   }
 
@@ -199,7 +227,7 @@
     $("dn-sval").textContent = (+$("dn-strength").value).toFixed(step < 1 ? 2 : 0);
     store();
   });
-  for (const id of ["dn-patch", "dn-search", "dn-iter", "dn-slab", "dn-preview", "dn-steps", "dn-bin"]) $(id).addEventListener("change", store);
+  for (const id of ["dn-patch", "dn-search", "dn-iter", "dn-slab", "dn-preview", "dn-steps", "dn-bin", "dn-ico-steps", "dn-ico-rh"]) $(id).addEventListener("change", store);
   $("dn-mode").addEventListener("change", () => {
     syncMode();
     // Frame halves of counting-mode movies are too sparse at full resolution.
@@ -257,6 +285,79 @@
     }
   }
   $("dn-train").addEventListener("click", train);
+
+  async function trainIcoSym() {
+    if (N.restoring) { status("正在读取已保存的模型…"); return; }
+    if (N.training) {
+      invoke("denoise_cancel");
+      return;
+    }
+    if (!S.info) return;
+    if (S.info.sizeZ < 16) {
+      $("dn-ico-model").textContent = `当前仅 ${S.info.sizeZ} 层；IcoSym-3D 需 ≥16 层三维体数据（二维图请用 N2V / NLM）`;
+      return;
+    }
+    const req = { token: S.token, c: fftChannel(), t: S.t, steps: +$("dn-ico-steps").value, rhGuard: $("dn-ico-rh").checked };
+    const un = await T.event.listen("denoise-train", (ev) => {
+      const { step, steps, loss } = ev.payload;
+      $("dn-ico-model").textContent = `IcoSym-3D 训练中 ${step}/${steps} · 损失 ${loss.toPrecision(3)}`;
+    });
+    N.training = true;
+    $("dn-ico-train").textContent = "取消";
+    $("dn-ico-load").disabled = $("dn-ico-export").disabled = true;
+    $("dn-ico-model").textContent = "正在读取三维体数据并初始化 25 频段…";
+    try {
+      const r = await invoke("denoise_icosym_train", { req });
+      if (req.token === S.token && req.c === fftChannel() && req.t === S.t) icoRecords.show(r.persistence);
+      N.icoModel = `${r.params} 参数 · ${r.steps} 步 · ${r.hasHalves ? "奇偶两半" : "单断层 Z-交错"} · ${r.seconds.toFixed(1)} s · ${r.backend}`;
+      N.icoToken = req.token;
+      $("dn-ico-model").textContent = `已训练：${N.icoModel}`;
+      clearPreviews();
+      requestRender();
+    } catch (e) {
+      $("dn-ico-model").textContent = String(e).includes("已取消") ? "已取消训练" : "训练失败：" + e;
+    } finally {
+      un();
+      N.training = false;
+      $("dn-ico-train").textContent = "训练 IcoSym-3D";
+      $("dn-ico-load").disabled = $("dn-ico-export").disabled = false;
+      clearPreviews();
+    }
+  }
+
+  async function loadIcoSym() {
+    if (N.training || N.saving) return;
+    const path = await invoke("pick_icosym_model", { dir: saveDir() }).catch(() => null);
+    if (!path) return;
+    try {
+      const r = await invoke("denoise_icosym_load", { path, token: S.token ?? null });
+      N.icoModel = `零样本 ${r.params} 参数（来源：${r.source}）`;
+      N.icoToken = null;
+      $("dn-ico-model").textContent = `已加载：${N.icoModel} · 0 步训练直接推理`;
+      clearPreviews();
+      requestRender();
+    } catch (e) {
+      $("dn-ico-model").textContent = "加载失败：" + e;
+    }
+  }
+
+  async function exportIcoSym() {
+    if (N.training || N.saving || !S.info) return;
+    const stem = S.info.name.replace(/\.[^.]+$/, "");
+    const path = await invoke("pick_save_path", { dir: saveDir(), name: `${stem}_icosym.icosym`, filter: "IcoSym-3D 模型", exts: ["icosym"] });
+    if (!path) return;
+    setSaveDir(dirname(path));
+    try {
+      await invoke("denoise_icosym_export", { path });
+      toast(`已导出 0.27 MB IcoSym-3D 模型：${path.split(/[\\/]/).pop()}`);
+    } catch (e) {
+      status("导出模型失败：" + e);
+    }
+  }
+
+  $("dn-ico-train").addEventListener("click", trainIcoSym);
+  $("dn-ico-load").addEventListener("click", loadIcoSym);
+  $("dn-ico-export").addEventListener("click", exportIcoSym);
   $("dn-split").addEventListener("input", () => {
     store();
     draw();
@@ -343,8 +444,16 @@
     if (N.busy || key === N.key) return;
     const generation = N.generation;
     N.busy = true;
-    $("dn-cancel-preview").hidden = req.params.method !== "nad3d";
-    status(req.params.method === "nad3d" ? "内置 NAD 3D：正在处理整个体，完成后可逐层对比…" : `第 ${S.z + 1} 层预览计算中…`);
+    const fullVol = req.params.method === "nad3d" || req.params.method === "icosym";
+    $("dn-cancel-preview").hidden = !fullVol;
+    if (fullVol) $("dn-cancel-preview").textContent = req.params.method === "icosym" ? "取消 IcoSym-3D 计算" : "取消 NAD 3D 计算";
+    status(
+      req.params.method === "icosym"
+        ? "IcoSym-3D：正在处理三维体数据（完成后翻层与混合零开销）…"
+        : req.params.method === "nad3d"
+          ? "内置 NAD 3D：正在处理整个体，完成后可逐层对比…"
+          : `第 ${S.z + 1} 层预览计算中…`,
+    );
     try {
       const res = { ...parse(await invoke("denoise_preview", { req })), z: req.z, t: req.t, c: req.c, token: req.token };
       if (req.token !== S.token || generation !== N.generation) return;
@@ -585,6 +694,7 @@
     syncMode();
     if ($("dn-mode").value !== before) $("dn-bin").value = 1;
     if (N.model) $("dn-model").textContent = (N.modelToken === S.token ? "已训练：" + N.model : `已训练（在另一张图上）：${N.model}\n数据类型不同时效果可能较差，最好在这张图上重新训练`);
+    if (N.icoModel) $("dn-ico-model").textContent = (N.icoToken === S.token ? "已训练：" + N.icoModel : `零样本就绪（~2s 跨断层复用）：${N.icoModel}`);
   }
 
   // Enable in the XY view (not for RGB pictures); recompute the preview a
@@ -610,7 +720,7 @@
   $("dn-cancel-preview").addEventListener("click", () => {
     const req = previewReq();
     if (req) N.key = previewKey(req);
-    status("已取消 NAD 3D 计算");
+    status(params().method === "icosym" ? "已取消 IcoSym-3D 计算" : "已取消 NAD 3D 计算");
     invoke("denoise_cancel");
   });
 })();

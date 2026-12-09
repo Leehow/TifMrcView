@@ -33,7 +33,8 @@ const HELP: &str = r#"tmv — TifMrcView Pro command line (no window needed)
 USAGE
   tmv run <path>                 Detect what <path> is and run the right command
   tmv tomo <tilt-series|.mdoc>   One-click cryo-ET reconstruction
-        [--for display|sta|survey | --steps align,n2n,wedge,flat,binN] [--pixel Å]
+        [--for display|sta|survey | --steps align,icosym,n2n,wedge,flat,binN]
+        [--denoise icosym|n2n] [--denoise-model model.icosym] [--pixel Å]
                                  (--pixel is needed when the file does not say its pixel size)
   tmv sta <tilt-series|tomogram> [MORE …]
                                  Subtomogram averaging: makes the cards, then STOPS
@@ -48,17 +49,25 @@ USAGE
         [--dose e/Å²] [--gain file] [--fresh]
   tmv ctf <folder>               CTF of every micrograph (movies are motion corrected)
         [--pixel Å] [--kv kV] [--dose e/Å²] [--gain file] [--fresh]
-  tmv denoise <image|stack>      Self-supervised denoising → <name>_denoised.mrc
-  tmv info                       Version, GPU and models found
+  tmv denoise <image|stack|tomogram> [MORE …]
+                                 3D zero-phase IcoSym-3D (default for 3D) or 2D N2V/NLM/NAD3D
+        [--method auto|icosym|n2v|nad3d|nlm|diffusion|gaussian|median]
+        [--even file --odd file] [--model model.icosym] [--save-model out.icosym]
+        [--steps N] [--rh-guard] [--infer cross|full|avg] [--no-recal] [--no-halves]
+        [--strength F] [--iterations N] [--out file.mrc]
+  tmv inspect <image|stack>      Print dimensions, pixel size, noise stats & half-map hints
+  tmv info                       Version, GPU, denoising methods and models found
   tmv setup [--membrane membrain.ckpt] [--sam]
                                  Remember the MemBrain-seg model; download SAM 2.1
+  tmv mcp                        Run Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
 
   Every choice is made automatically, as in the app. --for picks what the
   tomogram is for: display (default: clearest picture, denoised, missing
   wedge filled; --membranes also segments membranes), sta (subtomogram averaging:
   full detail + RELION 5 folder), survey (quick look). --steps instead
   runs only the ticked steps of the app's 「三维重构」 (any of align =
-  fine alignment, n2n = Noise2Noise, wedge = missing wedge, flat = lay the
+  fine alignment, icosym = IcoSym-3D 68k zero-phase 3D denoiser, n2n = legacy
+  2D Noise2Noise, wedge = missing wedge, flat = lay the
   specimen flat; none = fast; bin1..bin16 = the binning instead of
   the program's choice).
 
@@ -131,24 +140,32 @@ OUTPUT
 /// Exit status when the user must choose before the command can go on.
 const NEEDS_CHOICE: i32 = 2;
 
+/// Initializes thread pools and bundled CUDA libraries once per process.
+pub(crate) fn init_runtime() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        crate::resources::configure_threads();
+        use_bundled_cuda();
+        // Whoever picks a card with CUDA_VISIBLE_DEVICES (the usual way on shared
+        // servers) gets that card: only CUDA honours it, Vulkan would not.
+        // CUDA also comes first wherever the NVIDIA driver is loaded: on an
+        // RTX 3090 server it segmented membranes 1.7x faster than Vulkan
+        // (3.3 vs 5.5 s per window). The CPU stays the fallback.
+        let nvidia = Path::new("/dev/nvidiactl").exists() || Path::new("/dev/dxg").exists();
+        // CUDA numbers the cards as nvidia-smi does (`multi_gpu` matches them
+        // to its free memory and locks by number).
+        if std::env::var_os("CUDA_DEVICE_ORDER").is_none() {
+            std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
+        }
+        if (nvidia || std::env::var_os("CUDA_VISIBLE_DEVICES").is_some()) && std::env::var_os("TMV_GPU").is_none() {
+            std::env::set_var("TMV_GPU", "cuda");
+        }
+    });
+}
+
 /// Runs the tool with `args` (without the program name); returns the exit status.
 pub fn main(args: Vec<String>) -> i32 {
-    crate::resources::configure_threads();
-    use_bundled_cuda();
-    // Whoever picks a card with CUDA_VISIBLE_DEVICES (the usual way on shared
-    // servers) gets that card: only CUDA honours it, Vulkan would not.
-    // CUDA also comes first wherever the NVIDIA driver is loaded: on an
-    // RTX 3090 server it segmented membranes 1.7x faster than Vulkan
-    // (3.3 vs 5.5 s per window). The CPU stays the fallback.
-    let nvidia = Path::new("/dev/nvidiactl").exists() || Path::new("/dev/dxg").exists();
-    // CUDA numbers the cards as nvidia-smi does (`multi_gpu` matches them
-    // to its free memory and locks by number).
-    if std::env::var_os("CUDA_DEVICE_ORDER").is_none() {
-        std::env::set_var("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-    }
-    if (nvidia || std::env::var_os("CUDA_VISIBLE_DEVICES").is_some()) && std::env::var_os("TMV_GPU").is_none() {
-        std::env::set_var("TMV_GPU", "cuda");
-    }
+    init_runtime();
     let Some(cmd) = args.first().map(String::as_str) else {
         print!("{HELP}");
         return 0;
@@ -161,6 +178,9 @@ pub fn main(args: Vec<String>) -> i32 {
         println!("tmv {VERSION}");
         return 0;
     }
+    if cmd == "mcp" {
+        return crate::mcp::serve_stdio();
+    }
     if args[1..].iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         print!("{HELP}");
         return 0;
@@ -169,7 +189,7 @@ pub fn main(args: Vec<String>) -> i32 {
         Ok(o) => o,
         Err(e) => return fail(cmd, &e, None),
     };
-    if cmd != "sta" {
+    if !matches!(cmd, "sta" | "denoise") {
         if let Some(extra) = opts.more.first() {
             return fail(cmd, &anyhow!("unexpected argument `{extra}` (one input at a time)"), result_file(cmd, &opts));
         }
@@ -177,18 +197,7 @@ pub fn main(args: Vec<String>) -> i32 {
     let started = Instant::now();
     // Held until this job ends.
     let _turn = if matches!(cmd, "run" | "tomo" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise") { gpu_turn() } else { None };
-    let result = match cmd {
-        "run" => run(&opts),
-        "tomo" => tomo(&opts),
-        "sta" => sta(&opts),
-        "membranes" | "membrane" => membranes(&opts),
-        "spa" => spa(&opts),
-        "ctf" => ctf(&opts),
-        "denoise" => denoise(&opts),
-        "info" => info(),
-        "setup" => setup(&opts),
-        other => Err(anyhow!("unknown command `{other}` (see tmv --help)")),
-    };
+    let result = dispatch(cmd, &opts);
     match result {
         Ok(mut v) => {
             let status = if v.get("needsChoice").and_then(Value::as_bool) == Some(true) { NEEDS_CHOICE } else { 0 };
@@ -206,6 +215,47 @@ pub fn main(args: Vec<String>) -> i32 {
         }
         Err(e) => fail(cmd, &e, result_file(cmd, &opts)),
     }
+}
+
+fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
+    match cmd {
+        "run" => run(opts),
+        "tomo" => tomo(opts),
+        "sta" => sta(opts),
+        "membranes" | "membrane" => membranes(opts),
+        "spa" => spa(opts),
+        "ctf" => ctf(opts),
+        "denoise" => denoise(opts),
+        "inspect" => inspect(opts),
+        "info" => info(),
+        "setup" => setup(opts),
+        other => Err(anyhow!("unknown command `{other}` (see tmv --help)")),
+    }
+}
+
+/// Runs a `tmv` command in-process for `tmv mcp` without writing anything to stdout.
+pub(crate) fn exec_for_mcp(cmd: &str, args: &[String]) -> Result<Value> {
+    init_runtime();
+    let opts = Opts::parse(args)?;
+    if !matches!(cmd, "sta" | "denoise") {
+        if let Some(extra) = opts.more.first() {
+            bail!("unexpected argument `{extra}` (one input at a time)");
+        }
+    }
+    let started = Instant::now();
+    let _turn = if matches!(cmd, "run" | "tomo" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise") { gpu_turn() } else { None };
+    let mut v = dispatch(cmd, &opts)?;
+    let status_ok = v.get("needsChoice").and_then(Value::as_bool) != Some(true);
+    if let Value::Object(o) = &mut v {
+        let mut head = serde_json::Map::new();
+        head.insert("ok".into(), json!(status_ok));
+        head.insert("command".into(), json!(o.remove("command").unwrap_or_else(|| json!(cmd))));
+        head.insert("version".into(), json!(VERSION));
+        head.insert("seconds".into(), json!((started.elapsed().as_secs_f64() * 10.0).round() / 10.0));
+        head.extend(std::mem::take(o));
+        v = Value::Object(head);
+    }
+    Ok(v)
 }
 
 fn fail(cmd: &str, e: &anyhow::Error, file: Option<PathBuf>) -> i32 {
@@ -282,7 +332,7 @@ struct Opts {
 
 impl Opts {
     fn parse(args: &[String]) -> Result<Opts> {
-        const FLAGS: [&str; 6] = ["--sam", "--fresh", "--auto", "--kinds", "--membranes", "--only"];
+        const FLAGS: [&str; 9] = ["--sam", "--fresh", "--auto", "--kinds", "--membranes", "--only", "--rh-guard", "--no-recal", "--no-halves"];
         let mut o = Opts::default();
         let mut it = args.iter().peekable();
         while let Some(a) = it.next() {
@@ -577,11 +627,26 @@ fn tomo(o: &Opts) -> Result<Value> {
         "survey" | "quick" => auto::Purpose::Survey,
         p => bail!("--for {p}: use display, sta or survey"),
     };
-    // --steps align,n2n,wedge,flat (or none): the steps of 「三维重构」 instead.
-    let purpose = match o.get("steps") {
+    // --steps align,icosym,n2n,wedge,flat (or none): the steps of 「三维重构」 instead.
+    let mut purpose = match o.get("steps") {
         Some(list) => auto::Purpose::Custom(auto::Steps::parse(list)?),
         None => purpose,
     };
+    if let Some(dm) = o.get("denoise") {
+        let method = match dm {
+            "icosym" | "icosym3d" | "icosym-3d" => auto::DenoiseMethod::IcoSym,
+            "n2n" | "noise2noise" => auto::DenoiseMethod::N2n,
+            other => bail!("--denoise {other}: use icosym or n2n"),
+        };
+        let mut st = purpose.steps();
+        st.denoise = true;
+        st.denoise_method = method;
+        purpose = auto::Purpose::Custom(st);
+    }
+    let denoise_model = o
+        .get("denoise-model")
+        .map(|p| std::fs::canonicalize(p).with_context(|| format!("--denoise-model {p}: not found")).map(|p| p.to_string_lossy().into_owned()))
+        .transpose()?;
     let pixel = o.number("pixel")?;
     let progress = Progress::new();
     let report = |s: &str, i: usize, n: usize| progress.report(s, i, n);
@@ -629,7 +694,7 @@ fn tomo(o: &Opts) -> Result<Value> {
         eprintln!("note: no MemBrain-seg model set, membranes are skipped (tmv setup --membrane <file.ckpt>)");
     }
     let (dev, backend) = device();
-    let req = auto::AutoReq { pixel_a: pixel, purpose, fresh: o.flag("fresh"), membranes: o.flag("membranes") };
+    let req = auto::AutoReq { pixel_a: pixel, purpose, fresh: o.flag("fresh"), membranes: o.flag("membranes"), denoise_model };
     let r = crate::ctf_gpu::guarded(|| auto::run(dev, &mut d, &req, &report))??;
     progress.done();
     let mut v = serde_json::to_value(&r)?;
@@ -1392,38 +1457,353 @@ fn spa(o: &Opts) -> Result<Value> {
     }))
 }
 
-/// `tmv denoise`: Noise2Void trained on the image itself, then every slice
-/// denoised by it (as the app's 自监督 mode).
-fn denoise(o: &Opts) -> Result<Value> {
-    use crate::denoise_learn::{self as dl, Learned, Mode, MODEL};
+/// `tmv inspect`: fast metadata, pixel size, noise σ, correlation, and half-map check.
+fn inspect(o: &Opts) -> Result<Value> {
     let input = o.input()?;
     let img = open_image(input)?;
     let info = img.info().clone();
     let (w, h, nz) = (info.width, info.height, info.size_z);
-    let progress = Progress::new();
-    // At most 16 slices and about 64 M pixels, spread over the stack.
-    let most = (64_000_000 / (w * h).max(1)).clamp(1, 16);
-    let k = nz.min(most);
-    let pairs: Vec<(Vec<f32>, Option<Vec<f32>>)> = (0..k).map(|i| Ok((crate::denoise::input(&img, 0, i * nz / k, 0, 0)?, None))).collect::<Result<_>>()?;
-    let corr = crate::denoise::noise_correlation(&pairs[0].0, w, h);
-    let cfg = dl::TrainConfig::default();
-    let ((net, mean, std, loss), backend) = crate::classify::on_device(|dev| {
-        crate::ctf_gpu::guarded(|| dl::train(dev, &pairs, w, h, Mode::N2v, &cfg, |s, n, _| progress.report("训练降噪网络", s, n)))?
-    })?;
-    *MODEL.lock().unwrap() = Some(std::sync::Arc::new(Learned { net, mode: Mode::N2v, mean, std, loss, source: info.name.clone(), bin: 1 }));
+    let mid = crate::denoise::input(&img, 0, nz / 2, 0, 0)?;
+    let sigma = crate::denoise::noise_sigma(&mid, w, h);
+    let corr = crate::denoise::noise_correlation(&mid, w, h);
+    let px = crate::tomo::output::pixel_a(&img);
+    let halves = crate::denoise_icosym::discover_sibling_halves(Path::new(input))
+        .map(|(e, o)| json!([e.to_string_lossy(), o.to_string_lossy()]));
+    let is_tilt_series = has_tilts(input, nz);
+    let recommended = if is_tilt_series {
+        "tomo"
+    } else if nz >= 16 {
+        "icosym"
+    } else {
+        "n2v"
+    };
+    Ok(json!({
+        "path": input,
+        "dims": [w, h, nz],
+        "channels": info.size_c,
+        "timepoints": info.size_t,
+        "pixelA": if px > 0.0 && (px - 1.0).abs() > 1e-6 { json!(px) } else { Value::Null },
+        "isRgb": info.is_rgb,
+        "noiseSigma": sigma,
+        "noiseCorrelation": corr,
+        "hasTilts": is_tilt_series,
+        "siblingHalves": halves,
+        "recommended": recommended,
+    }))
+}
+
+fn default_denoise_out(input: &str, suffix: &str) -> String {
     let p = Path::new(input);
     let stem = p.file_stem().unwrap_or_default().to_string_lossy();
     let stem = stem.strip_suffix(".ome").unwrap_or(&stem);
-    let out = p.with_file_name(format!("{stem}_denoised.mrc")).to_string_lossy().into_owned();
-    let params: crate::denoise::Params = serde_json::from_value(json!({ "method": "learned", "strength": 1.0 }))?;
-    let req = crate::denoise::SaveReq { token: 1, zs: vec![], c: 0, t: 0, path: out.clone(), params };
-    crate::denoise::save(&img, &req, &|i, n| progress.report("降噪", i, n))?;
-    progress.done();
-    let mut v = json!({ "output": out, "slices": nz, "trainedOn": k, "loss": loss, "backend": backend, "open": out });
-    if corr.abs() > 0.15 {
-        v["warning"] = json!(format!("noise is correlated between neighbouring pixels ({corr:+.2}): the data was probably filtered or interpolated, so self-supervised denoising helps less"));
+    p.with_file_name(format!("{stem}_{suffix}.mrc")).to_string_lossy().into_owned()
+}
+
+fn resolve_abs_out(path: &str) -> Result<String> {
+    let p = Path::new(path);
+    let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir()?.join(p) };
+    Ok(abs.to_string_lossy().into_owned())
+}
+
+fn parse_usize_opt(o: &Opts, key: &str) -> Result<Option<usize>> {
+    o.get(key)
+        .map(|s| s.parse::<usize>().ok().filter(|&v| v > 0).with_context(|| format!("--{key}: `{s}` is not a positive integer")))
+        .transpose()
+}
+
+/// `tmv denoise`: unified 3D zero-phase `IcoSym-3D` (self-supervised or ~2s zero-shot,
+/// single or batch), 2D `N2V`, or classical filters (`nad3d`, `nlm`, `diffusion`, `gaussian`, `median`).
+fn denoise(o: &Opts) -> Result<Value> {
+    let input = o.input()?;
+    let mut all_inputs = vec![input.to_string()];
+    all_inputs.extend(o.more.iter().cloned());
+
+    let first_img = open_image(&all_inputs[0])?;
+    let info0 = first_img.info().clone();
+    let nz0 = info0.size_z;
+    let has_ico_flags = o.get("model").is_some() || o.get("save-model").is_some() || o.get("even").is_some() || o.get("odd").is_some() || o.flag("rh-guard");
+    let raw_method = o.get("method").unwrap_or("auto").to_ascii_lowercase();
+    let method = match raw_method.as_str() {
+        "auto" => if has_ico_flags || nz0 >= 16 { "icosym" } else { "n2v" },
+        "icosym" | "icosym3d" | "icosym-3d" => "icosym",
+        "n2v" | "learned" => "n2v",
+        "nad3d" | "nlm" | "diffusion" | "gaussian" | "median" => raw_method.as_str(),
+        other => bail!("--method {other}: use auto, icosym, n2v, nad3d, nlm, diffusion, gaussian, or median"),
+    };
+
+    if method == "icosym" {
+        return denoise_icosym_cli(o, &all_inputs);
     }
-    Ok(v)
+    if all_inputs.len() > 1 {
+        bail!("batch multiple inputs are supported for --method icosym (got --method {method})");
+    }
+
+    if method == "n2v" {
+        use crate::denoise_learn::{self as dl, Learned, Mode, MODEL};
+        let (w, h, nz) = (info0.width, info0.height, info0.size_z);
+        let progress = Progress::new();
+        let most = (64_000_000 / (w * h).max(1)).clamp(1, 16);
+        let k = nz.min(most);
+        let pairs: Vec<(Vec<f32>, Option<Vec<f32>>)> = (0..k).map(|i| Ok((crate::denoise::input(&first_img, 0, i * nz / k, 0, 0)?, None))).collect::<Result<_>>()?;
+        let corr = crate::denoise::noise_correlation(&pairs[0].0, w, h);
+        let mut cfg = dl::TrainConfig::default();
+        if let Some(steps) = parse_usize_opt(o, "steps")? {
+            cfg.steps = steps.clamp(20, 20000);
+        }
+        let ((net, mean, std, loss), backend) = crate::classify::on_device(|dev| {
+            crate::ctf_gpu::guarded(|| dl::train(dev, &pairs, w, h, Mode::N2v, &cfg, |s, n, _| progress.report("训练降噪网络", s, n)))?
+        })?;
+        *MODEL.lock().unwrap() = Some(std::sync::Arc::new(Learned { net, mode: Mode::N2v, mean, std, loss, source: info0.name.clone(), bin: 1 }));
+        let out = match o.get("out") {
+            Some(p) => resolve_abs_out(p)?,
+            None => default_denoise_out(input, "denoised"),
+        };
+        let strength = o.number("strength")?.unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+        let params: crate::denoise::Params = serde_json::from_value(json!({ "method": "learned", "strength": strength }))?;
+        let req = crate::denoise::SaveReq { token: 1, zs: vec![], c: 0, t: 0, path: out.clone(), params };
+        crate::denoise::save(&first_img, &req, &|i, n| progress.report("降噪", i, n))?;
+        progress.done();
+        let mut v = json!({ "method": "n2v", "output": out, "dims": [w, h, nz], "slices": nz, "trainedOn": k, "loss": loss, "backend": backend, "open": out });
+        if corr.abs() > 0.15 {
+            v["warning"] = json!(format!("noise is correlated between neighbouring pixels ({corr:+.2}): the data was probably filtered or interpolated, so self-supervised denoising helps less"));
+        }
+        return Ok(v);
+    }
+
+    // Classical filters: nad3d, nlm, diffusion, gaussian, median
+    let progress = Progress::new();
+    let default_strength = match method {
+        "nad3d" => 0.1,
+        "nlm" => 0.8,
+        "diffusion" => 2.0,
+        _ => 1.0,
+    };
+    let strength = o.number("strength")?.unwrap_or(default_strength) as f32;
+    let iterations = parse_usize_opt(o, "iterations")?.unwrap_or(10);
+    let patch = parse_usize_opt(o, "patch")?.unwrap_or(1);
+    let search = parse_usize_opt(o, "search")?.unwrap_or(7);
+    let slab = o.get("slab").map(|s| s.parse::<usize>().context("--slab must be an integer")).transpose()?.unwrap_or(0);
+    let out = match o.get("out") {
+        Some(p) => resolve_abs_out(p)?,
+        None => default_denoise_out(input, &format!("denoised_{method}")),
+    };
+    let params: crate::denoise::Params = serde_json::from_value(json!({
+        "method": method,
+        "strength": strength,
+        "iterations": iterations,
+        "patch": patch,
+        "search": search,
+        "slab": slab,
+        "device": "auto",
+    }))?;
+    let req = crate::denoise::SaveReq { token: 1, zs: vec![], c: 0, t: 0, path: out.clone(), params };
+    let backend = crate::denoise::save(&first_img, &req, &|i, n| progress.report("降噪", i, n))?;
+    progress.done();
+    Ok(json!({
+        "method": method,
+        "output": out,
+        "dims": [info0.width, info0.height, info0.size_z],
+        "strength": strength,
+        "backend": backend,
+        "open": out,
+    }))
+}
+
+fn denoise_icosym_cli(o: &Opts, inputs: &[String]) -> Result<Value> {
+    use crate::denoise_icosym as ico;
+    ico::clear_cancel();
+    let progress = Progress::new();
+    let (dev, backend) = device();
+    let steps = parse_usize_opt(o, "steps")?.unwrap_or(150);
+    let rh_guard = o.flag("rh-guard");
+    let recal = !o.flag("no-recal");
+    let no_halves = o.flag("no-halves");
+    let strength = o.number("strength")?.unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+    let infer_mode = match o.get("infer").unwrap_or("cross") {
+        "cross" | "cross_fold" => ico::IcoSymInferMode::CrossFold,
+        "full" | "single" | "1x" => ico::IcoSymInferMode::SinglePassFull,
+        "avg" | "raw" => ico::IcoSymInferMode::RawFoldAvg,
+        m => bail!("--infer {m}: use cross, full, or avg"),
+    };
+    if inputs.len() > 1 && o.get("out").is_some() {
+        bail!("--out cannot be combined with multiple input files");
+    }
+    if (o.get("even").is_some()) != (o.get("odd").is_some()) {
+        bail!("pass both --even and --odd together");
+    }
+    if inputs.len() > 1 && o.get("even").is_some() {
+        bail!("--even/--odd only applies to a single input; for batches place <stem>_even/_odd beside each file or use --model");
+    }
+
+    let mut active: Option<ico::ActiveIcoSym> = match o.get("model") {
+        Some(mp) => {
+            let abs = std::fs::canonicalize(mp).with_context(|| format!("--model {mp}: not found"))?;
+            Some(ico::load_icosym_bundle(dev, &abs)?)
+        }
+        None => None,
+    };
+    let model_used_path = o.get("model").map(|p| std::fs::canonicalize(p).map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_string()));
+    let mut model_saved_path: Option<String> = None;
+    let mut results: Vec<Value> = Vec::with_capacity(inputs.len());
+
+    for (idx, path) in inputs.iter().enumerate() {
+        let img = open_image(path)?;
+        let info = img.info().clone();
+        let dims = [info.width, info.height, info.size_z];
+        let px = crate::tomo::output::pixel_a(&img);
+        if dims[2] < 16 {
+            bail!("{path}: IcoSym-3D requires a 3D volume with >= 16 Z slices (got {})", dims[2]);
+        }
+        let (vol, _) = ico::read_open_volume(&img, 0, 0)?;
+
+        let halves_paths = if no_halves {
+            None
+        } else if idx == 0 && o.get("even").is_some() {
+            Some((
+                std::fs::canonicalize(o.get("even").unwrap()).context("--even file not found")?,
+                std::fs::canonicalize(o.get("odd").unwrap()).context("--odd file not found")?,
+            ))
+        } else {
+            ico::discover_sibling_halves(Path::new(path))
+        };
+        let halves_vols: Option<(Vec<f32>, Vec<f32>)> = if let Some((ref ep, ref op)) = halves_paths {
+            let load_h = |p: &Path| -> Result<Vec<f32>> {
+                let hi = open_image(&p.to_string_lossy())?;
+                let d = [hi.info().width, hi.info().height, hi.info().size_z];
+                if d != dims {
+                    bail!("half volume {} dims {:?} != main dims {:?}", p.display(), d, dims);
+                }
+                Ok(ico::read_open_volume(&hi, 0, 0)?.0)
+            };
+            Some((load_h(ep)?, load_h(op)?))
+        } else {
+            None
+        };
+
+        let mode_label;
+        let mut train_sec = 0.0f64;
+        let mut loss = None;
+        let trained_here = active.is_none();
+        if active.is_none() {
+            let t0 = Instant::now();
+            let (ev, od, tdims, has_halves) = if let Some((ref ev, ref od)) = halves_vols {
+                (ev.clone(), od.clone(), dims, true)
+            } else {
+                let (a, b, sd) = ico::split_single_volume_for_self_supervised(&vol, dims)?;
+                (a, b, sd, false)
+            };
+            let cfg = ico::IcoSymConfig::for_dims(tdims, steps, [-60.0, 60.0]);
+            let model = crate::ctf_gpu::guarded(|| {
+                ico::train_icosym_with_progress(dev, &[ev.as_slice(), od.as_slice()], tdims, &cfg, &mut |s, n, _| {
+                    progress.report("IcoSym-3D 训练", s, n);
+                })
+            })??;
+            train_sec = t0.elapsed().as_secs_f64();
+            loss = Some(model.report.best_val_loss);
+            let act = (*ico::new_active_model(model, info.name.clone(), has_halves, rh_guard)).clone();
+            if let Some(sp) = o.get("save-model") {
+                let abs_sp = resolve_abs_out(sp)?;
+                ico::save_icosym_bundle(&act, Path::new(&abs_sp))?;
+                model_saved_path = Some(abs_sp);
+            }
+            active = Some(act);
+        }
+        let act = active.as_ref().unwrap();
+        let t_inf = Instant::now();
+        let mut denoised = if !trained_here {
+            mode_label = if recal { "zeroshot-recal" } else { "zeroshot-raw" };
+            crate::ctf_gpu::guarded(|| {
+                if let Some((ref ev, ref od)) = halves_vols {
+                    let m = if o.get("infer").is_some() { infer_mode } else { ico::IcoSymInferMode::SinglePassFull };
+                    ico::apply_icosym_zeroshot_with_progress(dev, &act.model, &[ev.as_slice(), od.as_slice()], dims, m, recal, &mut |d, t| {
+                        progress.report("IcoSym-3D 零样本推理", d, t);
+                    })
+                } else {
+                    ico::apply_icosym_zeroshot_single_with_progress(dev, &act.model, &vol, dims, recal, &mut |d, t| {
+                        progress.report("IcoSym-3D 零样本推理", d, t);
+                    })
+                }
+            })??
+        } else if let Some((ref ev, ref od)) = halves_vols {
+            mode_label = "self-supervised-halves";
+            crate::ctf_gpu::guarded(|| {
+                ico::apply_icosym_full_dose_with_progress(dev, &act.model, &[ev.as_slice(), od.as_slice()], dims, infer_mode, &mut |d, t| {
+                    progress.report("IcoSym-3D 推理", d, t);
+                })
+            })??
+        } else {
+            mode_label = "self-supervised-single-zsplit";
+            crate::ctf_gpu::guarded(|| {
+                ico::apply_icosym_zeroshot_single_with_progress(dev, &act.model, &vol, dims, true, &mut |d, t| {
+                    progress.report("IcoSym-3D 推理", d, t);
+                })
+            })??
+        };
+        let infer_sec = t_inf.elapsed().as_secs_f64();
+
+        let mut rh_json = Value::Null;
+        if rh_guard {
+            if let Some((ref ev, ref od)) = halves_vols {
+                let (g, rep) = ico::apply_rh_fsc_guard(&denoised, &[ev.as_slice(), od.as_slice()], dims, act.model.cfg.tilt_range, 32)?;
+                denoised = g;
+                rh_json = json!({
+                    "cutoffCyc": (rep.cutoff_cyc * 1000.0).round() / 1000.0,
+                    "meanGainLoMid": (rep.mean_gain_lo_mid * 1000.0).round() / 1000.0,
+                    "meanGainHi": (rep.mean_gain_hi * 1000.0).round() / 1000.0,
+                });
+            }
+        }
+        if strength < 1.0 {
+            use rayon::prelude::*;
+            denoised.par_iter_mut().zip(&vol).for_each(|(o, &x)| *o = strength * *o + (1.0 - strength) * x);
+        }
+
+        let out = match o.get("out") {
+            Some(p) => resolve_abs_out(p)?,
+            None => default_denoise_out(path, "icosym"),
+        };
+        crate::tomo::output::write_mrc(&out, &denoised, dims, px, false)?;
+        let mut item = json!({
+            "input": path,
+            "output": out,
+            "open": out,
+            "dims": dims,
+            "mode": mode_label,
+            "params": act.model.report.param_count,
+            "trainSeconds": (train_sec * 10.0).round() / 10.0,
+            "inferSeconds": (infer_sec * 10.0).round() / 10.0,
+            "hasHalves": halves_vols.is_some(),
+        });
+        if let Some(l) = loss {
+            item["loss"] = json!(l);
+        }
+        if !rh_json.is_null() {
+            item["rhGuard"] = rh_json;
+        }
+        results.push(item);
+    }
+    progress.done();
+
+    if results.len() == 1 {
+        let mut v = results.remove(0);
+        if let Value::Object(m) = &mut v {
+            m.insert("method".into(), json!("icosym"));
+            m.insert("backend".into(), json!(backend));
+            if let Some(ref p) = model_used_path { m.insert("modelUsed".into(), json!(p)); }
+            if let Some(ref p) = model_saved_path { m.insert("modelSaved".into(), json!(p)); }
+        }
+        Ok(v)
+    } else {
+        Ok(json!({
+            "method": "icosym",
+            "backend": backend,
+            "count": results.len(),
+            "modelUsed": model_used_path,
+            "modelSaved": model_saved_path,
+            "results": results,
+            "open": results[0]["output"],
+        }))
+    }
 }
 
 /// `tmv info`: what this server offers.
@@ -1436,6 +1816,8 @@ fn info() -> Result<Value> {
         "gpu": gpu,
         "card": card,
         "cudaPath": std::env::var("CUDA_PATH").ok(),
+        "denoiseMethods": ["icosym", "n2v", "nad3d", "nlm", "diffusion", "gaussian", "median"],
+        "mcp": true,
         "membraneModel": crate::membrane::model_path(),
         "samModel": crate::sam::model_path().filter(|p| p.is_file()),
         "threads": rayon::current_num_threads(),

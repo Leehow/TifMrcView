@@ -929,6 +929,10 @@ async fn trained_model_restore(window: WebviewWindow, app: AppHandle, token: u64
             match model {
                 crate::trained_models::Model::Wedge(m) => *crate::wedge::MODEL.lock().unwrap() = Some(Arc::new(m)),
                 crate::trained_models::Model::Denoise(m) => *crate::denoise_learn::MODEL.lock().unwrap() = Some(Arc::new(m)),
+                crate::trained_models::Model::IcoSym(m) => {
+                    *crate::denoise_icosym::MODEL.lock().unwrap() = Some(Arc::new(m));
+                    *img.denoise_icosym.lock().unwrap() = None;
+                }
                 crate::trained_models::Model::Unet(m) => labels_entry(&state, token).map_err(anyhow::Error::msg)?.lock().unwrap().unet = Some(Arc::new(m)),
                 crate::trained_models::Model::Classifier(m) => labels_entry(&state, token).map_err(anyhow::Error::msg)?.lock().unwrap().classifier = Some(Arc::new(m)),
             }
@@ -2245,6 +2249,7 @@ fn tomo_cancel() {
     use std::sync::atomic::Ordering;
     crate::tomo::CANCEL.store(true, Ordering::SeqCst);
     crate::denoise_learn::CANCEL.store(true, Ordering::SeqCst);
+    crate::denoise_icosym::cancel();
     crate::wedge::CANCEL.store(true, Ordering::SeqCst);
     crate::ctf::CANCEL.store(true, Ordering::SeqCst);
     // A pass over a folder also corrects movies.
@@ -2263,6 +2268,7 @@ impl TomoJob {
         // Everything `tomo_cancel` raises: a stop of the last job must not stop this one.
         crate::tomo::CANCEL.store(false, Ordering::SeqCst);
         crate::denoise_learn::CANCEL.store(false, Ordering::SeqCst);
+        crate::denoise_icosym::clear_cancel();
         crate::wedge::CANCEL.store(false, Ordering::SeqCst);
         crate::ctf::CANCEL.store(false, Ordering::SeqCst);
         Ok(Self)
@@ -3192,7 +3198,10 @@ fn denoise_cancel() {
     crate::denoise_nad::cancel();
     crate::denoise::CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
     #[cfg(feature = "pro")]
-    crate::denoise_learn::CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        crate::denoise_learn::CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::denoise_icosym::cancel();
+    }
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -3330,6 +3339,216 @@ async fn denoise_train(app: AppHandle, req: DenoiseTrainReq, compute_id: Option<
         })
         .await
     }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IcoSymTrainReq {
+    token: u64,
+    c: usize,
+    t: usize,
+    #[serde(default = "default_icosym_steps")]
+    steps: usize,
+    #[serde(default)]
+    rh_guard: bool,
+    #[serde(default)]
+    even_path: Option<String>,
+    #[serde(default)]
+    odd_path: Option<String>,
+}
+
+fn default_icosym_steps() -> usize {
+    150
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IcoSymTrained {
+    params: usize,
+    steps: usize,
+    loss: f32,
+    has_halves: bool,
+    rh_guard: bool,
+    source: String,
+    backend: String,
+    seconds: f32,
+    #[cfg(feature = "pro")]
+    persistence: crate::trained_models::Persistence,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IcoSymModelInfo {
+    params: usize,
+    steps: usize,
+    source: String,
+    has_halves: bool,
+    rh_guard: bool,
+    path: String,
+}
+
+/// Trains unified zero-phase `IcoSym-3D` (68k params) on the open 3D tomogram;
+/// auto-discovers sibling `_even/_odd` halves when available, else uses exact
+/// zero-phase Z-interleaved self-supervision.
+#[tauri::command]
+async fn denoise_icosym_train(app: AppHandle, req: IcoSymTrainReq, compute_id: Option<String>) -> CmdResult<IcoSymTrained> {
+    #[cfg(not(feature = "pro"))]
+    {
+        let _ = (app, req, compute_id);
+        pro_only()
+    }
+    #[cfg(feature = "pro")]
+    {
+        use crate::denoise_icosym as ico;
+        let img = current(&app.state::<AppState>(), req.token)?;
+        ico::clear_cancel();
+        local_compute(app.clone(), compute_id, move || {
+            let started = std::time::Instant::now();
+            let info = img.info().clone();
+            if info.is_rgb || info.size_z < 16 {
+                anyhow::bail!("IcoSym-3D 三维降噪需要至少 16 层的灰度三维体数据（当前 {} 层）", info.size_z);
+            }
+            let (vol, dims) = ico::read_open_volume(&img, req.c, req.t)?;
+            let halves_paths = match (req.even_path.as_deref(), req.odd_path.as_deref()) {
+                (Some(e), Some(o)) if !e.is_empty() && !o.is_empty() => Some((PathBuf::from(e), PathBuf::from(o))),
+                _ => ico::discover_sibling_halves(Path::new(&info.path)),
+            };
+            let (ev, od, train_dims, has_halves) = if let Some((ep, op)) = halves_paths {
+                let open_h = |p: &Path| -> anyhow::Result<Vec<f32>> {
+                    let src = crate::formats::open(p)?;
+                    let hi = src.info().clone();
+                    if [hi.width, hi.height, hi.size_z] != dims {
+                        anyhow::bail!("奇偶半断层尺寸与主断层不一致");
+                    }
+                    let h_img = crate::image::OpenImage::new(0, src, 0);
+                    Ok(ico::read_open_volume(&h_img, 0, 0)?.0)
+                };
+                (open_h(&ep)?, open_h(&op)?, dims, true)
+            } else {
+                let (a, b, sdims) = ico::split_single_volume_for_self_supervised(&vol, dims)?;
+                (a, b, sdims, false)
+            };
+            drop(vol);
+
+            let cfg = ico::IcoSymConfig::for_dims(train_dims, req.steps.clamp(20, 2000), [-60.0, 60.0]);
+            let session = crate::model_store::Session::start(
+                &img,
+                "icosym",
+                req.c,
+                req.t,
+                crate::trained_models::ICOSYM,
+                serde_json::json!({
+                    "requested": req,
+                    "effective": { "config": cfg, "hasHalves": has_halves, "rhGuard": req.rh_guard, "dims": dims, "trainDims": train_dims }
+                }),
+            )?;
+            let app2 = app.clone();
+            let (trained, backend) = crate::classify::on_device(|dev| {
+                crate::ctf_gpu::guarded(|| {
+                    ico::train_icosym_with_progress(dev, &[ev.as_slice(), od.as_slice()], train_dims, &cfg, &mut |step, steps, loss| {
+                        let _ = app2.emit("denoise-train", serde_json::json!({ "step": step, "steps": steps, "loss": loss }));
+                    })
+                })?
+            })?;
+            let params = trained.report.param_count;
+            let loss = trained.report.best_val_loss;
+            let active = ico::set_active_model(trained, info.name.clone(), has_halves, req.rh_guard);
+            *img.denoise_icosym.lock().unwrap() = None;
+            let persistence = crate::trained_models::Persistence::from_result(crate::trained_models::save_icosym(
+                &session,
+                &active,
+                true,
+                serde_json::json!({ "step": cfg.steps, "totalSteps": cfg.steps }),
+                backend,
+            ));
+            let out = IcoSymTrained {
+                params,
+                steps: cfg.steps,
+                loss,
+                has_halves,
+                rh_guard: req.rh_guard,
+                source: info.name.clone(),
+                backend: backend.to_string(),
+                seconds: started.elapsed().as_secs_f32(),
+                persistence,
+            };
+            crate::compute::report("IcoSym-3D 三维训练", backend, None);
+            Ok(out)
+        })
+        .await
+    }
+}
+
+/// Loads a portable `0.27 MB` `.icosym` model (or `.tmv-models/.../model.json`) into
+/// memory for instant ~2s Zero-Shot inference on any open 3D tomogram.
+#[tauri::command]
+async fn denoise_icosym_load(app: AppHandle, path: String, token: Option<u64>) -> CmdResult<IcoSymModelInfo> {
+    #[cfg(not(feature = "pro"))]
+    {
+        let _ = (app, path, token);
+        pro_only()
+    }
+    #[cfg(feature = "pro")]
+    {
+        blocking(move || {
+            let dev = burn::tensor::Device::flex();
+            let loaded = crate::denoise_icosym::load_icosym_bundle(&dev, Path::new(&path))?;
+            let info = IcoSymModelInfo {
+                params: loaded.model.report.param_count,
+                steps: loaded.model.cfg.steps,
+                source: loaded.source.clone(),
+                has_halves: loaded.has_halves,
+                rh_guard: loaded.rh_guard,
+                path: path.clone(),
+            };
+            let active = Arc::new(loaded);
+            *crate::denoise_icosym::MODEL.lock().unwrap() = Some(active);
+            if let Some(tok) = token {
+                if let Ok(img) = current(&app.state::<AppState>(), tok) {
+                    *img.denoise_icosym.lock().unwrap() = None;
+                }
+            }
+            Ok(info)
+        })
+        .await
+    }
+}
+
+/// Exports the active in-memory `IcoSym-3D` model to a portable single-file `.icosym` archive.
+#[tauri::command]
+async fn denoise_icosym_export(app: AppHandle, path: String) -> CmdResult<String> {
+    #[cfg(not(feature = "pro"))]
+    {
+        let _ = (app, path);
+        pro_only()
+    }
+    #[cfg(feature = "pro")]
+    {
+        {
+            let state = app.state::<AppState>();
+            if !state.save_paths.allowed(&path) {
+                return Err(format!("不允许写入：{path}"));
+            }
+        }
+        blocking(move || {
+            let Some(active) = crate::denoise_icosym::MODEL.lock().unwrap().clone() else {
+                anyhow::bail!("当前没有可导出的 IcoSym-3D 模型，请先训练或加载模型");
+            };
+            crate::denoise_icosym::save_icosym_bundle(&active, Path::new(&path))?;
+            Ok(path)
+        })
+        .await
+    }
+}
+
+#[tauri::command]
+async fn pick_icosym_model(app: AppHandle, dir: String) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    let mut dialog = app.dialog().file().add_filter("IcoSym-3D 模型", &["icosym", "json"]);
+    if !dir.is_empty() {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.blocking_pick_file().and_then(|f| f.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -4117,6 +4336,10 @@ pub fn run() {
             denoise_save,
             denoise_cancel,
             denoise_train,
+            denoise_icosym_train,
+            denoise_icosym_load,
+            denoise_icosym_export,
+            pick_icosym_model,
             wedge_detect,
             wedge_train,
             wedge_preview,

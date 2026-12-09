@@ -270,6 +270,7 @@ mod tests {
             search: 7,
             slab: 0,
             device: "cpu".into(),
+            rh_guard: false,
         }
     }
 
