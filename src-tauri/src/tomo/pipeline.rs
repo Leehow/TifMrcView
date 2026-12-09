@@ -647,6 +647,41 @@ pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
     }
 }
 
+/// Populates network-embedded Forward `|CTF(s)|` amplitude loss parameters from dataset
+/// optics/CTF when the source tomogram was reconstructed with phase flipping (`src.phase_flipped`)
+/// and the caller did not provide an explicit `ctf_defocus_um` override. Coarse binning tiers
+/// (e.g. `bin4`) whose Nyquist lies below the first CTF peak automatically skip CTF modulation.
+pub(crate) fn apply_dataset_ctf(cfg: &mut crate::wedge::TrainConfig, d: &Dataset, src: &Tomogram, px: f64) {
+    if cfg.display_bfactor > 0.0 && cfg.ctf_pixel_a <= 0.0 && px.is_finite() && px > 0.0 {
+        cfg.ctf_pixel_a = px as f32;
+    }
+    if !src.phase_flipped || cfg.ctf_defocus_um > 0.0 || !px.is_finite() || px <= 0.0 {
+        return;
+    }
+    let Some(ctf) = d.ctf.as_ref() else { return };
+    let mut dfs: Vec<f64> = ctf
+        .tilts
+        .iter()
+        .map(|t| 0.5 * (t.df1 + t.df2) * 1e-4)
+        .filter(|v| v.is_finite() && *v > 0.05 && *v < 30.0)
+        .collect();
+    if dfs.is_empty() {
+        return;
+    }
+    dfs.sort_by(f64::total_cmp);
+    cfg.ctf_defocus_um = dfs[dfs.len() / 2] as f32;
+    cfg.ctf_pixel_a = px as f32;
+    if d.optics.kv.is_finite() && d.optics.kv > 0.0 {
+        cfg.ctf_kv = d.optics.kv as f32;
+    }
+    if d.optics.cs_mm.is_finite() && d.optics.cs_mm >= 0.0 {
+        cfg.ctf_cs_mm = d.optics.cs_mm as f32;
+    }
+    if d.optics.amplitude.is_finite() && (0.0..1.0).contains(&d.optics.amplitude) {
+        cfg.ctf_amp_contrast = d.optics.amplitude as f32;
+    }
+}
+
 /// Memory of the card the training runs on, MB.
 pub fn card_mb() -> Option<u64> {
     let cards = crate::resources::discover();
@@ -866,7 +901,12 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
                 bail!("两半体积与原始重构的尺寸或像素标定不一致，不能训练缺失楔补偿");
             }
             let tilts: Vec<f32> = used.iter().map(|&t| t as f32).collect();
-            let cfg = req.cfg.clone().unwrap_or_else(|| halves_config(card_mb()));
+            let mut cfg = req.cfg.clone().unwrap_or_else(|| halves_config(card_mb()));
+            if req.cfg.is_none() {
+                apply_dataset_ctf(&mut cfg, d, &src, px);
+            } else if cfg.display_bfactor > 0.0 && cfg.ctf_pixel_a <= 0.0 && px.is_finite() && px > 0.0 {
+                cfg.ctf_pixel_a = px as f32;
+            }
             let prefer_wiener = req.self_wiener || cfg.self_wiener;
             let method = if cfg.refill { "halves-refill" } else if cfg.equivariant > 0.0 { "icecream" } else { "halves" };
             // The check on views kept back: part of the step, however long
@@ -1287,5 +1327,36 @@ mod wedge_acceptance {
             assert!(d.tomograms.iter().any(|t| t.method == "halves-refill-wiener"));
             assert_eq!(d.tomograms.last().unwrap().method, "halves-refill");
         }
+    }
+
+    #[test]
+    fn apply_dataset_ctf_populates_only_for_phase_flipped_tomograms() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = Dataset::open(&dir.path().join("s.mrc").to_string_lossy(), 3, Some(5.4)).unwrap();
+        d.optics = super::super::dataset::Optics { kv: 300.0, cs_mm: 2.7, amplitude: 0.07, pixel_a: Some(5.4) };
+        d.ctf = Some(super::super::dataset::Ctf {
+            gradient: 1,
+            tilts: vec![
+                super::super::dataset::TiltCtf { z: 0, df1: 38_000.0, df2: 38_400.0, angle: 0.0, fit_res: 10.0, score: 0.5, estimated: false },
+                super::super::dataset::TiltCtf { z: 1, df1: 39_500.0, df2: 39_700.0, angle: 0.0, fit_res: 10.0, score: 0.5, estimated: false },
+                super::super::dataset::TiltCtf { z: 2, df1: 41_000.0, df2: 41_200.0, angle: 0.0, fit_res: 10.0, score: 0.5, estimated: false },
+            ],
+        });
+        let mut src = Tomogram {
+            path: "t.mrc".into(), kind: "full".into(), bin: 1, thickness: 480, method: "wbp+ctf3d".into(),
+            phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None,
+        };
+        let mut cfg = halves_config(Some(24_000));
+        apply_dataset_ctf(&mut cfg, &d, &src, 5.4);
+        assert_eq!(cfg.ctf_defocus_um, 0.0, "non-phase-flipped tomogram must not enable forward |CTF| loss");
+
+        src.phase_flipped = true;
+        apply_dataset_ctf(&mut cfg, &d, &src, 5.4);
+        assert!((cfg.ctf_defocus_um - 3.96).abs() < 1e-3, "got {}", cfg.ctf_defocus_um);
+        assert!((cfg.ctf_pixel_a - 5.4).abs() < 1e-4);
+        assert!((cfg.ctf_kv - 300.0).abs() < 1e-3);
+        assert!((cfg.ctf_cs_mm - 2.7).abs() < 1e-3);
+        assert!((cfg.ctf_amp_contrast - 0.07).abs() < 1e-4);
+        assert!((cfg.ctf_reg - 0.04).abs() < 1e-4);
     }
 }

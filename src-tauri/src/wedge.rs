@@ -2205,6 +2205,80 @@ fn known_low_gauss(r2: f32, known_low: f32) -> f32 {
     if g < 0.35 { 0.0 } else { g }
 }
 
+/// Relativistic electron wavelength in Å for accelerating voltage `kv` (kV), matching `tomo::ctf`.
+#[inline]
+fn electron_wavelength_a(kv: f64) -> f64 {
+    let v = (kv * 1000.0).max(1.0);
+    12.2639 / (v * (1.0 + 0.97845e-6 * v)).sqrt()
+}
+
+/// Builds the 3D unshifted isotropic forward `|CTF(s)|` amplitude envelope (`[0, 1]`) for
+/// `3D-CTF` phase-flipped tomograms, with RELION/IsoNet2-style `--ctf_intact_first_peak`
+/// clamping (`1.0` below the first CTF peak so low-frequency structure is never attenuated)
+/// and a 3-point slab-thickness defocus quadrature (`df ± 0.05 µm`, weights `0.25/0.50/0.25`).
+///
+/// Returns `None` when CTF modeling is disabled (`defocus_um <= 0` or `pixel_a <= 0`) or
+/// when the entire Nyquist sphere lies below the first CTF peak (`min >= 0.99`, e.g. `bin4`).
+pub(crate) fn build_ctf_amp_mask(
+    n: usize,
+    defocus_um: f32,
+    pixel_a: f32,
+    kv: f32,
+    cs_mm: f32,
+    amp_contrast: f32,
+) -> Option<Vec<f32>> {
+    if defocus_um <= 0.0 || pixel_a <= 0.0 || n < 8 {
+        return None;
+    }
+    let lam = electron_wavelength_a(kv as f64);
+    let cs = (cs_mm as f64).max(0.0) * 1e7; // mm -> Å
+    let w_amp = (amp_contrast as f64).clamp(0.0, 0.99);
+    let phi = w_amp.asin();
+    let chi_peak = std::f64::consts::FRAC_PI_2 - phi;
+    let df0 = defocus_um as f64 * 1e4; // µm -> Å
+    let px = pixel_a as f64;
+    let sf = |i: usize| (if i <= n / 2 { i as f64 } else { i as f64 - n as f64 }) / (n as f64 * px);
+    let quad: [(f64, f64); 3] = [(-500.0, 0.25), (0.0, 0.50), (500.0, 0.25)];
+
+    let mut mask = vec![1.0f32; n * n * n];
+    let s2_nyq = (0.5 / px) * (0.5 / px) + 1e-12;
+    let mut min_v = 1.0f32;
+    for z in 0..n {
+        let fz = sf(z);
+        for y in 0..n {
+            let fy = sf(y);
+            let row = (z * n + y) * n;
+            for x in 0..n {
+                let fx = sf(x);
+                let s2 = fx * fx + fy * fy + fz * fz;
+                let chi0 = std::f64::consts::PI * lam * df0 * s2
+                    - 0.5 * std::f64::consts::PI * cs * lam * lam * lam * s2 * s2;
+                let val = if chi0 <= chi_peak {
+                    1.0f32
+                } else {
+                    let mut acc = 0.0f64;
+                    for &(ddf, wt) in &quad {
+                        let df = (df0 + ddf).max(100.0);
+                        let chi = std::f64::consts::PI * lam * df * s2
+                            - 0.5 * std::f64::consts::PI * cs * lam * lam * lam * s2 * s2;
+                        acc += wt * (chi + phi).sin().abs();
+                    }
+                    acc.clamp(0.0, 1.0) as f32
+                };
+                mask[row + x] = val;
+                if s2 <= s2_nyq {
+                    min_v = min_v.min(val);
+                }
+            }
+        }
+    }
+    if min_v >= 0.99 {
+        return None;
+    }
+    symmetrize_mask(&mut mask, n);
+    Some(mask)
+}
+
 /// Builds the 3D unshifted Fourier support mask for `kind`, smoothly blended inside the
 /// missing wedge with the coarse-pyramid Gaussian prior profile (`0.5` at `|f| = known_low`,
 /// matching [`fill_wedge_low`] identically so fine training has zero train/test mismatch and
@@ -2811,6 +2885,32 @@ pub struct TrainConfig {
     /// high-frequency amplitudes; enable for cleaner visual presentation.
     #[serde(default)]
     pub self_wiener: bool,
+    /// Optional forward `|CTF(s)|` amplitude-restoration defocus in µm (`0.0` = disabled).
+    /// Set on `3D-CTF` phase-flipped tomograms together with `ctf_pixel_a` so the network
+    /// predicts CTF-amplitude-restored volumes via differentiable forward `|CTF(s)|` loss
+    /// without Wiener noise blowup or ringing.
+    #[serde(default)]
+    pub ctf_defocus_um: f32,
+    /// Physical voxel size in Å for `ctf_defocus_um` and `display_bfactor` (`0.0` = unset).
+    #[serde(default)]
+    pub ctf_pixel_a: f32,
+    /// Microscope accelerating voltage in kV for forward `|CTF(s)|` modeling (default `300.0`).
+    #[serde(default = "default_ctf_kv")]
+    pub ctf_kv: f32,
+    /// Spherical aberration Cs in mm for forward `|CTF(s)|` modeling (default `2.7`).
+    #[serde(default = "default_ctf_cs_mm")]
+    pub ctf_cs_mm: f32,
+    /// Amplitude contrast fraction for forward `|CTF(s)|` modeling (default `0.07`).
+    #[serde(default = "default_ctf_amp_contrast")]
+    pub ctf_amp_contrast: f32,
+    /// Tikhonov stabilizer `λ_reg * (1 - |CTF(s)|²) * |F(pred)|²` preventing zero-shell
+    /// hallucination rings when forward `|CTF(s)|` loss is active (default `0.04`).
+    #[serde(default = "default_ctf_reg")]
+    pub ctf_reg: f32,
+    /// Optional FSC-gated display-only B-factor boost in Å² applied strictly to the
+    /// `Self-Wiener` display companion (`0.0` = pure Gaussian Self-Wiener; never touches `raw`).
+    #[serde(default)]
+    pub display_bfactor: f32,
     /// Internal: radius (cycles/voxel) already filled in the missing wedge by a coarse pyramid stage;
     /// kept separate from `phys_keep` so `RadialSpectrum` and `SSDU-tilt v2` only trust physical tilts.
     #[serde(skip)]
@@ -2831,6 +2931,10 @@ fn default_slope() -> f32 { 0.1 }
 fn default_lr_min_ratio() -> f64 { 0.1 }
 fn default_tta() -> usize { 1 }
 fn default_pyramid_max_depth() -> usize { 3 }
+fn default_ctf_kv() -> f32 { 300.0 }
+fn default_ctf_cs_mm() -> f32 { 2.7 }
+fn default_ctf_amp_contrast() -> f32 { 0.07 }
+fn default_ctf_reg() -> f32 { 0.04 }
 
 impl Default for TrainConfig {
     fn default() -> Self {
@@ -2881,6 +2985,13 @@ impl Default for TrainConfig {
             pyramid_max_depth: 3,
             pyramid: false,
             self_wiener: false,
+            ctf_defocus_um: 0.0,
+            ctf_pixel_a: 0.0,
+            ctf_kv: 300.0,
+            ctf_cs_mm: 2.7,
+            ctf_amp_contrast: 0.07,
+            ctf_reg: 0.04,
+            display_bfactor: 0.0,
             known_low: 0.0,
             coarse_wiener_skip: false,
             legacy_step: false,
@@ -3278,6 +3389,12 @@ struct HalvesCard {
     ctx_low_ball_3d: Option<Tensor<4>>,
     /// Optional `2n`-resolution 2D `(kz, kx)` Nyquist-symmetrized SSDU holdout masks `[1, 2n, 1, 2n]`.
     ssdu_ctx_2d: Vec<Tensor<4>>,
+    /// Optional isotropic forward `|CTF(s)|` amplitude envelope `[1, n, n, n]` (non-autodiff for refill).
+    ctf_amp0: Option<Tensor<4>>,
+    /// Optional isotropic forward `|CTF(s)|` amplitude envelope `[1, n, n, n]` (autodiff for student loss).
+    ctf_amp_ad: Option<Tensor<4>>,
+    /// Optional isotropic Tikhonov zero-shell regularizer `λ_reg * (1 - |CTF|²) * avg_w` `[1, n, n, n]`.
+    ctf_reg_w: Option<Tensor<4>>,
 }
 
 /// One refill mini-batch slice handed to a card.
@@ -3567,6 +3684,30 @@ fn halves_stretch(
         Some(rs) if cfg.freq_weight != 0.0 => rs.spectral_weight_cube(cfg.freq_weight).0,
         _ => vec![1.0; n3],
     };
+    let ctf_amp_host: Option<Vec<f32>> = build_ctf_amp_mask(
+        n,
+        cfg.ctf_defocus_um,
+        cfg.ctf_pixel_a,
+        cfg.ctf_kv,
+        cfg.ctf_cs_mm,
+        cfg.ctf_amp_contrast,
+    );
+    let ctf_reg_w_host: Option<Vec<f32>> = ctf_amp_host.as_ref().map(|ca| {
+        let mean_rw = (rad_w.iter().sum::<f32>() / n3.max(1) as f32).max(1e-12);
+        let phys_cnt = phys_keep.iter().filter(|&&k| k > 0.0).count().max(1) as f32;
+        let avg_w = (1.0 + cfg.omega) / phys_cnt;
+        let lam_reg = cfg.ctf_reg.max(0.0);
+        let min_c = ca.iter().copied().fold(1.0f32, f32::min);
+        let mean_c = ca.iter().sum::<f32>() / n3.max(1) as f32;
+        eprintln!(
+            "wedge ctf_amp: ACTIVE n={n} df={:.3}um px={:.2}A kv={:.0} cs={:.2}mm W={:.3} reg={:.3} |C| min={min_c:.3} mean={mean_c:.3}",
+            cfg.ctf_defocus_um, cfg.ctf_pixel_a, cfg.ctf_kv, cfg.ctf_cs_mm, cfg.ctf_amp_contrast, lam_reg
+        );
+        ca.iter()
+            .zip(&rad_w)
+            .map(|(&c, &rw)| lam_reg * (1.0 - c * c).max(0.0) * (rw / mean_rw) * avg_w)
+            .collect()
+    });
     let eff_ssdu_p = resolve_ssdu_p(cfg.ssdu_p, cfg.ssdu_auto, rad_spec.as_ref().map(|rs| rs.fsc_at(0.20)));
     let want_ctx_2n = cfg.refill && eff_ssdu_p > 0.0 && cfg.ssdu_ctx && use_cont && !cfg.full_loss && n <= 64;
     let (ssdu_host, ssdu_ctx_2d_host): (Vec<(Vec<f32>, Vec<f32>)>, Vec<Vec<f32>>) = if cfg.refill && eff_ssdu_p > 0.0 && !cfg.full_loss {
@@ -3723,6 +3864,9 @@ fn halves_stretch(
                 ctx_dft,
                 ctx_low_ball_3d,
                 ssdu_ctx_2d,
+                ctf_amp0: ctf_amp_host.as_ref().map(|v| Tensor::<4>::from_data(TensorData::new(v.clone(), [1, n, n, n]), dev)),
+                ctf_amp_ad: ctf_amp_host.as_ref().map(|v| Tensor::<4>::from_data(TensorData::new(v.clone(), [1, n, n, n]), ad)),
+                ctf_reg_w: ctf_reg_w_host.as_ref().map(|v| Tensor::<4>::from_data(TensorData::new(v.clone(), [1, n, n, n]), ad)),
             }
         })
         .collect();
@@ -3944,9 +4088,17 @@ fn halves_stretch(
                 } else {
                     x.clone()
                 };
-                let guess = match teacher {
+                let guess_raw = match teacher {
                     Some(ema) => ema.forward(x_refill),
                     None => net.valid().forward(x_refill),
+                };
+                // When forward `|CTF(s)|` loss is active, `guess_raw` is CTF-amplitude-restored;
+                // re-modulate by `|CTF(s)|` before splicing into `x`'s missing wedge so rotated
+                // refilled cubes have uniform `|CTF(s)| * X` everywhere (zero train/test mismatch).
+                let guess = if let Some(ctf0) = &pc.ctf_amp0 {
+                    spectral_cut(guess_raw.reshape([mm, n, n, n]), &pc.c0, &pc.s0, ctf0).reshape([mm, 1, n, n, n])
+                } else {
+                    guess_raw
                 };
                 profile::lap(&devs[k], 1, &mut t);
                 let dx_re = x_re.clone().narrow(0, 0, m) - x_re.clone().narrow(0, m, m);
@@ -3967,9 +4119,17 @@ fn halves_stretch(
                 } else {
                     x.clone()
                 };
-                let guess = match teacher {
+                let guess_raw = match teacher {
                     Some(ema) => ema.forward(x_refill),
                     None => net.valid().forward(x_refill),
+                };
+                // When forward `|CTF(s)|` loss is active, `guess_raw` is CTF-amplitude-restored;
+                // re-modulate by `|CTF(s)|` before splicing into `x`'s missing wedge so rotated
+                // refilled cubes have uniform `|CTF(s)| * X` everywhere (zero train/test mismatch).
+                let guess = if let Some(ctf0) = &pc.ctf_amp0 {
+                    spectral_cut(guess_raw.reshape([mm, n, n, n]), &pc.c0, &pc.s0, ctf0).reshape([mm, 1, n, n, n])
+                } else {
+                    guess_raw
                 };
                 profile::lap(&devs[k], 1, &mut t);
                 // Noise of one half: what the halves disagree on; the guess has
@@ -3985,7 +4145,13 @@ fn halves_stretch(
             profile::lap(&devs[k], 3, &mut t);
             (inp, tgt)
         };
-        let mut error = (net.forward(input.autodiff()) - target.autodiff()) * pc.taper.clone().repeat_dim(0, mm) * x_inv_std.autodiff();
+        let pred = net.forward(input.autodiff());
+        let pred_for_tgt = if let Some(ctf_ad) = &pc.ctf_amp_ad {
+            spectral_cut(pred.clone().reshape([mm, n, n, n]), &pc.c, &pc.s, ctf_ad).reshape([mm, 1, n, n, n])
+        } else {
+            pred.clone()
+        };
+        let mut spatial_w = pc.taper.clone().repeat_dim(0, mm) * x_inv_std.autodiff();
         if let Some(mv) = &spec_mask {
             let m_half = match &pc.mask_store {
                 Some(ms) => Tensor::cat(part.picks.iter().map(|&(o, _, _)| ms.crop(o)).collect(), 0),
@@ -3998,9 +4164,10 @@ fn halves_stretch(
             let m_rot = if part.ssdu_idx.is_some() { m_both.clamp(0.0, 1.0) } else { turn_batch(&m_both).clamp(0.0, 1.0) };
             let w_soft = m_rot * 0.85 + 0.15;
             let w_sq = (w_soft.clone() / w_soft.mean().clamp_min(1e-6).unsqueeze::<5>()).sqrt();
-            error = error * w_sq.autodiff();
+            spatial_w = spatial_w * w_sq.autodiff();
         }
-        let loss = if cfg.full_loss {
+        let error = (pred_for_tgt - target.autodiff()) * spatial_w.clone();
+        let mut loss = if cfg.full_loss {
             error.powf_scalar(2.0).sum() / (mm * n3) as f32
         } else {
             let w = match part.ssdu_idx {
@@ -4009,6 +4176,13 @@ fn halves_stretch(
             };
             spectral_error(error, &pc.c, &pc.s, w) / (mm as f32 * norm1)
         };
+        if let Some(reg_w) = &pc.ctf_reg_w {
+            if cfg.ctf_reg > 0.0 {
+                let pred_w = pred * spatial_w;
+                let reg_loss = spectral_error(pred_w, &pc.c, &pc.s, reg_w.clone().repeat_dim(0, mm)) / (mm as f32 * norm1);
+                loss = loss + reg_loss;
+            }
+        }
         profile::lap(&devs[k], 4, &mut t);
         loss
     };
@@ -4825,10 +4999,12 @@ fn train_pyramid_coarse(
             if x.is_finite() { (x - cmean) / cstd } else { 0.0 }
         }),
     };
+    let next_ctf_px = if cfg.ctf_pixel_a > 0.0 { cfg.ctf_pixel_a * 2.0 } else { 0.0 };
     let mut stages = Vec::new();
     let (child_hier, child_f_cut, ca_in, cb_in) = if pyramid_should_recurse(small, cfg.cube, depth_remaining.saturating_sub(1)) {
         eprintln!("pyramid: recursing from {small:?} (depth_remaining={})", depth_remaining - 1);
-        let (ch, [pa, pb], ch_stages) = train_pyramid_coarse(dev, &ba, &bb, small, tilts, cfg, depth_remaining - 1, progress)?;
+        let child_parent_cfg = TrainConfig { ctf_pixel_a: next_ctf_px, ..cfg.clone() };
+        let (ch, [pa, pb], ch_stages) = train_pyramid_coarse(dev, &ba, &bb, small, tilts, &child_parent_cfg, depth_remaining - 1, progress)?;
         stages.extend(ch_stages);
         let fc = ch.f_cut;
         let (va, vb) = if fc > 0.0 {
@@ -4880,6 +5056,9 @@ fn train_pyramid_coarse(
         ssdu_p: if is_coarsest_leaf { 0.0 } else { cfg.ssdu_p },
         deep_cone: if is_coarsest_leaf { cfg.deep_cone.max(1.5) } else { cfg.deep_cone },
         coarse_wiener_skip: !is_coarsest_leaf,
+        // Each 2x-binned coarse stage has 2x larger physical voxel size; `build_ctf_amp_mask`
+        // automatically skips stages whose Nyquist lies below the first CTF peak (e.g. bin4).
+        ctf_pixel_a: next_ctf_px,
         validate: false,
         patience: 0,
         ..cfg.clone()
@@ -5168,7 +5347,7 @@ pub fn train_halves_and_apply_full(
         }
         let raw = crate::bigbuf::Buf::from_fn(len, |i| 0.5 * (pred_even[i] + pred_odd[i]));
         let wiener = sw_fsc.as_ref().filter(|fsc| !fsc.is_empty()).map(|fsc| {
-            let w = apply_self_wiener_buf(&raw, dims, fsc);
+            let w = apply_self_wiener_bfactor_buf(&raw, dims, fsc, cfg.display_bfactor, cfg.ctf_pixel_a);
             if restore { restore_low(w, even, odd, dims, tilts, LOW_HALF) } else { w }
         });
         return Ok(HalvesDual { raw, wiener, halves: Some([pred_even, pred_odd]), fit });
@@ -5196,7 +5375,7 @@ pub fn train_halves_and_apply_full(
         }
     }
     let raw_avg = out.expect("two halves");
-    let wiener_raw = sw_fsc.as_ref().filter(|fsc| !fsc.is_empty()).map(|fsc| apply_self_wiener_buf(&raw_avg, dims, fsc));
+    let wiener_raw = sw_fsc.as_ref().filter(|fsc| !fsc.is_empty()).map(|fsc| apply_self_wiener_bfactor_buf(&raw_avg, dims, fsc, cfg.display_bfactor, cfg.ctf_pixel_a));
     let raw = if restore { restore_low(raw_avg, even, odd, dims, tilts, LOW_HALF) } else { raw_avg };
     let wiener = wiener_raw.map(|w| if restore { restore_low(w, even, odd, dims, tilts, LOW_HALF) } else { w });
     Ok(HalvesDual { raw, wiener, halves: None, fit })
@@ -5433,13 +5612,9 @@ fn reflect_idx(i: isize, dim: usize) -> usize {
     if m < dim { m } else { (period as usize) - m }
 }
 
-/// Applies the zero-parameter, strictly non-negative, radially unimodal Gaussian
-/// Self-Wiener display filter using 3-axis separable convolution with mirror boundaries.
-/// Peak extra RAM is `< (rad + 2) * w * h * 4` bytes (safe for `1.7 GB bin1`),
-/// with zero tile seams and mathematically zero Gibbs ringing on high-contrast gold beads.
-fn apply_self_wiener_into(src: &[f32], dst: &mut [f32], dims: [usize; 3], fsc_curve: &[f32]) {
+/// 3-axis separable mirror-boundary Gaussian blur (`O(rad * w * h)` working RAM).
+fn gaussian_3d_separable(src: &[f32], dst: &mut [f32], dims: [usize; 3], sigma: f32) {
     let [w, h, d] = dims;
-    let sigma = fit_self_wiener_sigma(fsc_curve);
     if sigma <= 1e-4 || w.min(h).min(d) < 4 {
         dst.copy_from_slice(src);
         return;
@@ -5458,7 +5633,6 @@ fn apply_self_wiener_into(src: &[f32], dst: &mut [f32], dims: [usize; 3], fsc_cu
         *v /= ksum;
     }
     let plane = w * h;
-    // Pass 1 & 2 (X then Y) per Z-slice in parallel, writing X+Y smoothed planes into `dst`.
     dst.par_chunks_mut(plane).enumerate().for_each(|(z, out_plane)| {
         let in_plane = &src[z * plane..(z + 1) * plane];
         let mut tmp_x = vec![0.0f32; plane];
@@ -5486,8 +5660,6 @@ fn apply_self_wiener_into(src: &[f32], dst: &mut [f32], dims: [usize; 3], fsc_cu
             }
         }
     });
-    // Pass 3 (along Z) in-place over `dst` using a compact sliding ring buffer of `rad + 1`
-    // pre-smoothed XY slices (`O(rad * w * h)` RAM, safe for 1.7 GB full-res tomograms).
     let mut saved: Vec<Vec<f32>> = (0..rad + 1).map(|_| vec![0.0f32; plane]).collect();
     let mut out_slice = vec![0.0f32; plane];
     for z in 0..d {
@@ -5506,11 +5678,65 @@ fn apply_self_wiener_into(src: &[f32], dst: &mut [f32], dims: [usize; 3], fsc_cu
     }
 }
 
+/// Computes `(sigma_mid, alpha)` for FSC-gated display-only B-factor sharpening:
+/// `H(r) = G(r; σ_sw) * (1 + α * (1 - G(r; σ_mid)))` — preserves DC (`1.0`), smoothly boosts
+/// the FSC-verified submolecular band (`FSC_out >= 0.143`) without amplifying Nyquist noise
+/// or introducing Gibbs ringing on gold beads.
+pub(crate) fn self_wiener_bfactor_params(fsc_curve: &[f32], sigma_sw: f32, display_bfactor: f32, pixel_a: f32) -> Option<(f32, f32)> {
+    if display_bfactor <= 0.0 || pixel_a <= 0.0 || sigma_sw <= 1e-4 || fsc_curve.is_empty() {
+        return None;
+    }
+    let nb = fsc_curve.len();
+    let dr = SELF_WIENER_RMAX / nb as f32;
+    let mut mono_f = 1.0f32;
+    let mut r_res = 0.12f32;
+    for i in 0..nb {
+        let r = (i as f32 + 0.5) * dr;
+        mono_f = mono_f.min(fsc_curve[i].clamp(0.0, 1.0));
+        if r >= 0.04 && mono_f >= 0.143 {
+            r_res = r;
+        }
+    }
+    let r_res = r_res.clamp(0.10, 0.36);
+    let sigma_mid = (0.38 / r_res).clamp(1.5, 6.0).max(sigma_sw * 1.8);
+    let g_res = (-2.0 * std::f32::consts::PI * std::f32::consts::PI * sigma_sw * sigma_sw * r_res * r_res).exp();
+    let max_comp = ((1.0 / g_res.max(0.12)) - 1.0).clamp(0.0, 1.5);
+    let alpha = ((display_bfactor / 150.0) * max_comp).clamp(0.0, 1.35);
+    (alpha > 1e-3).then_some((sigma_mid, alpha))
+}
+
+/// Applies the zero-parameter, strictly non-negative, radially unimodal Gaussian
+/// Self-Wiener display filter (with optional FSC-gated display B-factor boost) using
+/// 3-axis separable convolution with mirror boundaries (`O(rad · w · h)` RAM, zero Gibbs ringing).
+fn apply_self_wiener_into_ex(src: &[f32], dst: &mut [f32], dims: [usize; 3], fsc_curve: &[f32], display_bfactor: f32, pixel_a: f32) {
+    let sigma = fit_self_wiener_sigma(fsc_curve);
+    gaussian_3d_separable(src, dst, dims, sigma);
+    if let Some((sigma_mid, alpha)) = self_wiener_bfactor_params(fsc_curve, sigma, display_bfactor, pixel_a) {
+        let mut lo = crate::bigbuf::Buf::zeros(dst.len());
+        gaussian_3d_separable(dst, &mut lo, dims, sigma_mid);
+        dst.par_iter_mut().zip(&lo[..]).for_each(|(v, &l)| *v = *v + alpha * (*v - l));
+        lo.trim();
+        eprintln!(
+            "self_wiener_bfactor: B={display_bfactor:.1}A^2 px={pixel_a:.2}A sigma_sw={sigma:.3} sigma_mid={sigma_mid:.3} alpha={alpha:.3}"
+        );
+    }
+}
+
+fn apply_self_wiener_into(src: &[f32], dst: &mut [f32], dims: [usize; 3], fsc_curve: &[f32]) {
+    apply_self_wiener_into_ex(src, dst, dims, fsc_curve, 0.0, 0.0);
+}
+
 /// Applies the zero-parameter, Gibbs-ringing-free unimodal Gaussian Self-Wiener display filter
 /// fitted from `FSC_out(r)` to a `bigbuf::Buf` volume (`O(rad · w · h)` working RAM).
 pub fn apply_self_wiener_buf(vol: &crate::bigbuf::Buf, dims: [usize; 3], fsc_curve: &[f32]) -> crate::bigbuf::Buf {
+    apply_self_wiener_bfactor_buf(vol, dims, fsc_curve, 0.0, 0.0)
+}
+
+/// Like [`apply_self_wiener_buf`], adding optional FSC-gated display-only B-factor sharpening
+/// (`display_bfactor > 0.0`, `pixel_a > 0.0`). Never modifies the scientific `raw` volume.
+pub fn apply_self_wiener_bfactor_buf(vol: &crate::bigbuf::Buf, dims: [usize; 3], fsc_curve: &[f32], display_bfactor: f32, pixel_a: f32) -> crate::bigbuf::Buf {
     let mut out = crate::bigbuf::Buf::zeros(vol.len());
-    apply_self_wiener_into(vol, &mut out, dims, fsc_curve);
+    apply_self_wiener_into_ex(vol, &mut out, dims, fsc_curve, display_bfactor, pixel_a);
     out.trim();
     out
 }
@@ -7577,5 +7803,44 @@ mod bench {
             let g = known_low_gauss(r * r, fc);
             assert!(g == 0.0 || g >= 0.35, "ill-posed tail weight g={g} at r={r}");
         }
+    }
+
+    #[test]
+    fn ctf_amp_mask_clamps_first_peak_tracks_zeros_and_skips_coarse_bin4() {
+        // Coarse bin4 (21.6 A/px, Nyquist = 43.2 A) is below the ~39.5 A first CTF peak at 3.96 um
+        // -> must auto-skip (None) with zero overhead!
+        assert!(build_ctf_amp_mask(64, 3.96, 21.6, 300.0, 2.7, 0.07).is_none());
+        // Fine bin1 (5.4 A/px, Nyquist = 10.8 A) at 3.96 um:
+        let m = build_ctf_amp_mask(64, 3.96, 5.4, 300.0, 2.7, 0.07).expect("active on bin1");
+        assert_eq!(m.len(), 64 * 64 * 64);
+        // DC and low frequencies below first peak (r <= 0.12 -> >= 45 A) must be clamped to 1.0!
+        assert!((m[0] - 1.0).abs() < 1e-6);
+        assert!((m[6] - 1.0).abs() < 1e-6); // r = 6/64 = 0.09375 -> 57.6 A
+        // Near first CTF zero (~27.2 A -> r ≈ 0.198 -> bin 12..13): amplitude must dip sharply (< 0.20)
+        let z1 = m[12].min(m[13]);
+        assert!(z1 < 0.20, "expected deep dip at 1st CTF zero (~27 A), got {z1}");
+        // Near 2nd CTF peak (~22.5 A -> r ≈ 0.240 -> bin 15..16): amplitude must recover strongly (> 0.85)
+        let p2 = m[15].max(m[16]);
+        assert!(p2 > 0.85, "expected strong 2nd CTF lobe recovery (~22.5 A), got {p2}");
+        // Bounded in [0, 1] everywhere
+        assert!(m.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
+    }
+
+    #[test]
+    fn self_wiener_bfactor_boosts_verified_band_preserves_dc_and_suppresses_nyquist() {
+        // Synthetic FSC_out(r): high below r=0.25, near 0 above r=0.35
+        let fsc: Vec<f32> = (0..40)
+            .map(|i| {
+                let r = (i as f32 + 0.5) * (0.52 / 40.0);
+                (-((r / 0.22).powi(3))).exp()
+            })
+            .collect();
+        let sigma = fit_self_wiener_sigma(&fsc);
+        let (sigma_mid, alpha) = self_wiener_bfactor_params(&fsc, sigma, 150.0, 5.4).expect("active B-factor");
+        let h_sw = |r: f32| (-2.0 * std::f32::consts::PI * std::f32::consts::PI * sigma * sigma * r * r).exp();
+        let h_bf = |r: f32| h_sw(r) * (1.0 + alpha * (1.0 - (-2.0 * std::f32::consts::PI * std::f32::consts::PI * sigma_mid * sigma_mid * r * r).exp()));
+        assert!((h_bf(0.0) - 1.0).abs() < 1e-5, "DC must stay 1.0");
+        assert!(h_bf(0.20) > h_sw(0.20) * 1.4, "submolecular band r=0.20 must be crisply boosted");
+        assert!(h_bf(0.45) < 0.05, "Nyquist shot-noise band r=0.45 must stay suppressed, got {}", h_bf(0.45));
     }
 }

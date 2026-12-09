@@ -607,6 +607,47 @@ fn main() -> Result<()> {
         if let Ok(v) = std::env::var("TMV_D1_NORM") {
             prod_base.norm = wedge::NormKind::parse(&v)?;
         }
+        if let Ok(v) = std::env::var("TMV_D1_CTF_DEFOCUS_UM") {
+            if let Ok(df) = v.trim().parse::<f32>() {
+                prod_base.ctf_defocus_um = df;
+                if df > 0.0 && prod_base.ctf_pixel_a <= 0.0 {
+                    prod_base.ctf_pixel_a = d.pixel_a as f32;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_CTF_PIXEL_A") {
+            if let Ok(px) = v.trim().parse::<f32>() {
+                prod_base.ctf_pixel_a = px;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_CTF_KV") {
+            if let Ok(kv) = v.trim().parse::<f32>() {
+                prod_base.ctf_kv = kv;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_CTF_CS_MM") {
+            if let Ok(cs) = v.trim().parse::<f32>() {
+                prod_base.ctf_cs_mm = cs;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_CTF_AMP") {
+            if let Ok(ac) = v.trim().parse::<f32>() {
+                prod_base.ctf_amp_contrast = ac;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_CTF_REG") {
+            if let Ok(reg) = v.trim().parse::<f32>() {
+                prod_base.ctf_reg = reg;
+            }
+        }
+        if let Ok(v) = std::env::var("TMV_D1_DISPLAY_BFACTOR") {
+            if let Ok(bf) = v.trim().parse::<f32>() {
+                prod_base.display_bfactor = bf;
+                if bf > 0.0 && prod_base.ctf_pixel_a <= 0.0 {
+                    prod_base.ctf_pixel_a = d.pixel_a as f32;
+                }
+            }
+        }
         for &seed in &seeds {
             let mut pcfg = prod_base.clone();
             pcfg.seed = seed;
