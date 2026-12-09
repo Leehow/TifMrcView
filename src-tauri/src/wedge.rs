@@ -2212,13 +2212,68 @@ fn electron_wavelength_a(kv: f64) -> f64 {
     12.2639 / (v * (1.0 + 0.97845e-6 * v)).sqrt()
 }
 
+/// Maximum normalized frequency `r_z1 = pixel_a / d_zero1` (cycles/voxel) at which forward
+/// `|CTF(s)|` amplitude loss activates. Requiring `r_z1 <= 0.42` guarantees that the first CTF
+/// zero lies strictly inside Nyquist (`0.50`) with a genuine second CTF lobe present to restore,
+/// preventing Nyquist-rim noise amplification when Zero #1 sits on or outside Nyquist (e.g.
+/// binned lamellae at `13–15 Å/px` where `r_z1 = 0.51–0.60`).
+pub(crate) const CTF_AMP_MAX_R_Z1: f32 = 0.42;
+
+/// Exact first-zero wavelength `d_z1` (Å) of the isotropic electron CTF
+/// `chi(s) + phi = pi * lam * df * s^2 - 0.5 * pi * Cs * lam^3 * s^4 + asin(W) = pi`.
+/// Returns `f32::INFINITY` if inputs are non-positive or no positive zero exists.
+pub(crate) fn ctf_first_zero_a(defocus_um: f32, kv: f32, cs_mm: f32, amp_contrast: f32) -> f32 {
+    if !defocus_um.is_finite() || defocus_um <= 0.0 || !kv.is_finite() || kv <= 0.0 {
+        return f32::INFINITY;
+    }
+    let lam = electron_wavelength_a(kv as f64);
+    let cs = (cs_mm as f64).max(0.0) * 1e7; // mm -> Å
+    let w_amp = (amp_contrast as f64).clamp(0.0, 0.99);
+    let phi = w_amp.asin();
+    let a = 0.5 * std::f64::consts::PI * cs * lam * lam * lam;
+    let b = std::f64::consts::PI * lam * (defocus_um as f64 * 1e4);
+    let c = std::f64::consts::PI - phi;
+    if b <= 0.0 || c <= 0.0 {
+        return f32::INFINITY;
+    }
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        return f32::INFINITY;
+    }
+    let u = (2.0 * c) / (b + disc.sqrt()); // smallest positive s^2 root (Å^-2)
+    if u <= 0.0 || !u.is_finite() {
+        f32::INFINITY
+    } else {
+        (1.0 / u.sqrt()) as f32
+    }
+}
+
+/// Computes SNR-adaptive Tikhonov regularization `lam_eff` for CTF-zero stabilization from the
+/// measured half-map FSC at the first CTF peak (`r_p1 ≈ 0.707 * r_z1`, where `|CTF| = 1.0`).
+/// High/moderate-SNR tomograms (`fsc_p1 >= 0.25`) keep `base_reg` unchanged (`0.04`); thick
+/// low-SNR cellular lamellae smoothly ramp regularization up to `5x` (`0.20`) so inverting
+/// attenuated CTF zeros never amplifies Nyquist shot noise.
+pub(crate) fn adaptive_ctf_reg(base_reg: f32, fsc_p1: Option<f32>) -> f32 {
+    let base = base_reg.max(0.0);
+    if base <= 0.0 {
+        return 0.0;
+    }
+    match fsc_p1 {
+        Some(f) if f.is_finite() && f < 0.25 => base * (0.25 / f.clamp(0.05, 0.25)),
+        _ => base,
+    }
+}
+
 /// Builds the 3D unshifted isotropic forward `|CTF(s)|` amplitude envelope (`[0, 1]`) for
 /// `3D-CTF` phase-flipped tomograms, with RELION/IsoNet2-style `--ctf_intact_first_peak`
-/// clamping (`1.0` below the first CTF peak so low-frequency structure is never attenuated)
-/// and a 3-point slab-thickness defocus quadrature (`df ± 0.05 µm`, weights `0.25/0.50/0.25`).
+/// clamping (`1.0` below the first CTF peak so low-frequency structure is never attenuated),
+/// a 3-point slab-thickness defocus quadrature (`df ± 0.05 µm`, weights `0.25/0.50/0.25`), and
+/// unity clamping outside the inscribed Nyquist sphere (`|f| > 0.5 / pixel_a`) so 3D cube
+/// corners never introduce phantom zeros or wasted regularization.
 ///
-/// Returns `None` when CTF modeling is disabled (`defocus_um <= 0` or `pixel_a <= 0`) or
-/// when the entire Nyquist sphere lies below the first CTF peak (`min >= 0.99`, e.g. `bin4`).
+/// Returns `None` when CTF modeling is disabled (`defocus_um <= 0` or `pixel_a <= 0`), when the
+/// first CTF zero lies too close to or outside Nyquist (`pixel_a / d_z1 > 0.42`, leaving no
+/// 2nd CTF lobe inside Nyquist to restore), or when the Nyquist sphere sits below the 1st peak.
 pub(crate) fn build_ctf_amp_mask(
     n: usize,
     defocus_um: f32,
@@ -2228,6 +2283,10 @@ pub(crate) fn build_ctf_amp_mask(
     amp_contrast: f32,
 ) -> Option<Vec<f32>> {
     if defocus_um <= 0.0 || pixel_a <= 0.0 || n < 8 {
+        return None;
+    }
+    let d_z1 = ctf_first_zero_a(defocus_um, kv, cs_mm, amp_contrast);
+    if !d_z1.is_finite() || (pixel_a / d_z1) > CTF_AMP_MAX_R_Z1 {
         return None;
     }
     let lam = electron_wavelength_a(kv as f64);
@@ -2251,6 +2310,10 @@ pub(crate) fn build_ctf_amp_mask(
             for x in 0..n {
                 let fx = sf(x);
                 let s2 = fx * fx + fy * fy + fz * fz;
+                if s2 > s2_nyq {
+                    mask[row + x] = 1.0;
+                    continue;
+                }
                 let chi0 = std::f64::consts::PI * lam * df0 * s2
                     - 0.5 * std::f64::consts::PI * cs * lam * lam * lam * s2 * s2;
                 let val = if chi0 <= chi_peak {
@@ -2266,9 +2329,7 @@ pub(crate) fn build_ctf_amp_mask(
                     acc.clamp(0.0, 1.0) as f32
                 };
                 mask[row + x] = val;
-                if s2 <= s2_nyq {
-                    min_v = min_v.min(val);
-                }
+                min_v = min_v.min(val);
             }
         }
     }
@@ -3672,8 +3733,8 @@ fn halves_stretch(
     } else {
         &origins[..]
     };
-    // Self-supervised 1D radial spectrum for Wiener FSC weighting, empirical colored refill noise, physics SkipKind::Auto/Wiener, and/or FSC-gated SSDU_Auto.
-    let rad_spec: Option<RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener || (cfg.ssdu_auto && cfg.ssdu_p > 0.0) {
+    // Self-supervised 1D radial spectrum for Wiener FSC weighting, empirical colored refill noise, physics SkipKind::Auto/Wiener, FSC-gated SSDU_Auto, and SNR-adaptive CTF Tikhonov regularization.
+    let rad_spec: Option<RadialSpectrum> = if cfg.freq_weight != 0.0 || cfg.color_noise || cfg.skip == SkipKind::Auto || cfg.skip == SkipKind::Wiener || (cfg.ssdu_auto && cfg.ssdu_p > 0.0) || (cfg.ctf_defocus_um > 0.0 && cfg.ctf_pixel_a > 0.0) {
         let (c0, s0) = dft(n, &devs[0]);
         let taper_t = Tensor::<5>::from_data(TensorData::new(taper.clone(), [1, 1, n, n, n]), &devs[0]);
         Some(RadialSpectrum::measure(&devs[0], a, b, spec_origins, n, &phys_keep, &taper_t, &c0, &s0))
@@ -3684,6 +3745,12 @@ fn halves_stretch(
         Some(rs) if cfg.freq_weight != 0.0 => rs.spectral_weight_cube(cfg.freq_weight).0,
         _ => vec![1.0; n3],
     };
+    let ctf_d_z1 = ctf_first_zero_a(cfg.ctf_defocus_um, cfg.ctf_kv, cfg.ctf_cs_mm, cfg.ctf_amp_contrast);
+    let ctf_r_z1 = if ctf_d_z1.is_finite() && cfg.ctf_pixel_a > 0.0 {
+        cfg.ctf_pixel_a / ctf_d_z1
+    } else {
+        f32::INFINITY
+    };
     let ctf_amp_host: Option<Vec<f32>> = build_ctf_amp_mask(
         n,
         cfg.ctf_defocus_um,
@@ -3692,16 +3759,33 @@ fn halves_stretch(
         cfg.ctf_cs_mm,
         cfg.ctf_amp_contrast,
     );
+    if ctf_amp_host.is_none() && cfg.ctf_defocus_um > 0.0 && cfg.ctf_pixel_a > 0.0 {
+        eprintln!(
+            "wedge ctf_amp: SKIPPED n={n} df={:.3}um px={:.2}A d_z1={:.2}A r_z1={:.3} > {:.2} (no 2nd CTF lobe inside Nyquist)",
+            cfg.ctf_defocus_um, cfg.ctf_pixel_a, ctf_d_z1, ctf_r_z1, CTF_AMP_MAX_R_Z1
+        );
+    }
     let ctf_reg_w_host: Option<Vec<f32>> = ctf_amp_host.as_ref().map(|ca| {
         let mean_rw = (rad_w.iter().sum::<f32>() / n3.max(1) as f32).max(1e-12);
         let phys_cnt = phys_keep.iter().filter(|&&k| k > 0.0).count().max(1) as f32;
         let avg_w = (1.0 + cfg.omega) / phys_cnt;
-        let lam_reg = cfg.ctf_reg.max(0.0);
+        let r_p1 = (std::f32::consts::FRAC_1_SQRT_2 * ctf_r_z1).clamp(0.04, 0.42);
+        let fsc_p1 = rad_spec.as_ref().map(|rs| rs.fsc_at(r_p1));
+        let lam_reg = adaptive_ctf_reg(cfg.ctf_reg, fsc_p1);
         let min_c = ca.iter().copied().fold(1.0f32, f32::min);
         let mean_c = ca.iter().sum::<f32>() / n3.max(1) as f32;
         eprintln!(
-            "wedge ctf_amp: ACTIVE n={n} df={:.3}um px={:.2}A kv={:.0} cs={:.2}mm W={:.3} reg={:.3} |C| min={min_c:.3} mean={mean_c:.3}",
-            cfg.ctf_defocus_um, cfg.ctf_pixel_a, cfg.ctf_kv, cfg.ctf_cs_mm, cfg.ctf_amp_contrast, lam_reg
+            "wedge ctf_amp: ACTIVE n={n} df={:.3}um px={:.2}A d_z1={:.2}A r_z1={:.3} fsc_p1={:.3} kv={:.0} cs={:.2}mm W={:.3} reg={:.3} (base={:.3}) |C| min={min_c:.3} mean={mean_c:.3}",
+            cfg.ctf_defocus_um,
+            cfg.ctf_pixel_a,
+            ctf_d_z1,
+            ctf_r_z1,
+            fsc_p1.unwrap_or(-1.0),
+            cfg.ctf_kv,
+            cfg.ctf_cs_mm,
+            cfg.ctf_amp_contrast,
+            lam_reg,
+            cfg.ctf_reg
         );
         ca.iter()
             .zip(&rad_w)
@@ -7806,24 +7890,49 @@ mod bench {
     }
 
     #[test]
-    fn ctf_amp_mask_clamps_first_peak_tracks_zeros_and_skips_coarse_bin4() {
-        // Coarse bin4 (21.6 A/px, Nyquist = 43.2 A) is below the ~39.5 A first CTF peak at 3.96 um
-        // -> must auto-skip (None) with zero overhead!
+    fn ctf_amp_mask_clamps_first_peak_tracks_zeros_and_enforces_nyquist_guard() {
+        // Coarse bin4 (21.6 A/px) and binned lamellae whose 1st CTF zero sits on/outside Nyquist
+        // (EMPIAR-10988: 13.48 A/px, df=3.50 um -> r_z1=0.508; Nav43: 15.25 A/px, df=3.26 um -> r_z1=0.595;
+        // EMPIAR-10045 coarse stage: 17.36 A/px, df=3.66 um -> r_z1=0.640) must auto-skip (None)!
         assert!(build_ctf_amp_mask(64, 3.96, 21.6, 300.0, 2.7, 0.07).is_none());
+        assert!(build_ctf_amp_mask(64, 3.50, 13.48, 300.0, 2.7, 0.07).is_none());
+        assert!(build_ctf_amp_mask(64, 3.26, 15.25, 300.0, 2.7, 0.07).is_none());
+        assert!(build_ctf_amp_mask(64, 3.66, 17.36, 300.0, 2.7, 0.07).is_none());
+        // Valid Nyquist-interior 2nd-lobe regimes must activate:
+        // EMPIAR-10045 fine (8.68 A/px, df=3.66 um -> r_z1=0.320) and TS_01 bin2 (10.8 A/px, df=3.96/3.46/4.46 um)
+        assert!(build_ctf_amp_mask(64, 3.66, 8.68, 300.0, 2.7, 0.07).is_some());
+        assert!(build_ctf_amp_mask(64, 3.96, 10.8, 300.0, 2.7, 0.07).is_some());
+        assert!(build_ctf_amp_mask(64, 3.46, 10.8, 300.0, 2.7, 0.07).is_some());
+        assert!(build_ctf_amp_mask(64, 4.46, 10.8, 300.0, 2.7, 0.07).is_some());
         // Fine bin1 (5.4 A/px, Nyquist = 10.8 A) at 3.96 um:
+        let d_z1 = ctf_first_zero_a(3.96, 300.0, 2.7, 0.07);
+        assert!((d_z1 - 28.24).abs() < 0.2, "unexpected d_z1={d_z1}");
         let m = build_ctf_amp_mask(64, 3.96, 5.4, 300.0, 2.7, 0.07).expect("active on bin1");
         assert_eq!(m.len(), 64 * 64 * 64);
         // DC and low frequencies below first peak (r <= 0.12 -> >= 45 A) must be clamped to 1.0!
         assert!((m[0] - 1.0).abs() < 1e-6);
         assert!((m[6] - 1.0).abs() < 1e-6); // r = 6/64 = 0.09375 -> 57.6 A
-        // Near first CTF zero (~27.2 A -> r ≈ 0.198 -> bin 12..13): amplitude must dip sharply (< 0.20)
+        // Near first CTF zero (~28.2 A -> r ≈ 0.191 -> bin 12..13): amplitude must dip sharply (< 0.20)
         let z1 = m[12].min(m[13]);
-        assert!(z1 < 0.20, "expected deep dip at 1st CTF zero (~27 A), got {z1}");
-        // Near 2nd CTF peak (~22.5 A -> r ≈ 0.240 -> bin 15..16): amplitude must recover strongly (> 0.85)
+        assert!(z1 < 0.20, "expected deep dip at 1st CTF zero (~28.2 A), got {z1}");
+        // Near 2nd CTF peak (~23.1 A -> r ≈ 0.234 -> bin 15..16): amplitude must recover strongly (> 0.85)
         let p2 = m[15].max(m[16]);
-        assert!(p2 > 0.85, "expected strong 2nd CTF lobe recovery (~22.5 A), got {p2}");
+        assert!(p2 > 0.85, "expected strong 2nd CTF lobe recovery (~23.1 A), got {p2}");
+        // 3D cube corner outside inscribed Nyquist sphere (fx=fy=fz=0.5 -> |f|=0.866) must be clamped to 1.0!
+        let corner = m[(32 * 64 + 32) * 64 + 32];
+        assert!((corner - 1.0).abs() < 1e-6, "cube corner outside Nyquist must be 1.0, got {corner}");
         // Bounded in [0, 1] everywhere
         assert!(m.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)));
+    }
+
+    #[test]
+    fn adaptive_ctf_reg_keeps_high_snr_unchanged_and_ramps_low_snr() {
+        assert!((adaptive_ctf_reg(0.04, Some(0.32)) - 0.04).abs() < 1e-6);
+        assert!((adaptive_ctf_reg(0.04, Some(0.25)) - 0.04).abs() < 1e-6);
+        assert!((adaptive_ctf_reg(0.04, None) - 0.04).abs() < 1e-6);
+        assert!((adaptive_ctf_reg(0.04, Some(0.125)) - 0.08).abs() < 1e-6);
+        assert!((adaptive_ctf_reg(0.04, Some(0.02)) - 0.20).abs() < 1e-6);
+        assert_eq!(adaptive_ctf_reg(0.0, Some(0.05)), 0.0);
     }
 
     #[test]

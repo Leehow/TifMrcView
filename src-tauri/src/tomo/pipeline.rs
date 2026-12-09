@@ -649,8 +649,10 @@ pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
 
 /// Populates network-embedded Forward `|CTF(s)|` amplitude loss parameters from dataset
 /// optics/CTF when the source tomogram was reconstructed with phase flipping (`src.phase_flipped`)
-/// and the caller did not provide an explicit `ctf_defocus_um` override. Coarse binning tiers
-/// (e.g. `bin4`) whose Nyquist lies below the first CTF peak automatically skip CTF modulation.
+/// and the caller did not provide an explicit `ctf_defocus_um` override. Automatically skips when:
+/// 1. The first CTF zero does not sit strictly inside Nyquist (`pixel_a / d_zero1 > 0.42`, so no
+///    2nd CTF lobe exists inside Nyquist to restore), OR
+/// 2. Measured Thon-ring `fit_res` fails to reach the first CTF zero (`median_fit_res > 1.15 * d_zero1`).
 pub(crate) fn apply_dataset_ctf(cfg: &mut crate::wedge::TrainConfig, d: &Dataset, src: &Tomogram, px: f64) {
     if cfg.display_bfactor > 0.0 && cfg.ctf_pixel_a <= 0.0 && px.is_finite() && px > 0.0 {
         cfg.ctf_pixel_a = px as f32;
@@ -669,17 +671,36 @@ pub(crate) fn apply_dataset_ctf(cfg: &mut crate::wedge::TrainConfig, d: &Dataset
         return;
     }
     dfs.sort_by(f64::total_cmp);
-    cfg.ctf_defocus_um = dfs[dfs.len() / 2] as f32;
+    let df_um = dfs[dfs.len() / 2] as f32;
+    let kv = if d.optics.kv.is_finite() && d.optics.kv > 0.0 { d.optics.kv as f32 } else { cfg.ctf_kv };
+    let cs_mm = if d.optics.cs_mm.is_finite() && d.optics.cs_mm >= 0.0 { d.optics.cs_mm as f32 } else { cfg.ctf_cs_mm };
+    let amp = if d.optics.amplitude.is_finite() && (0.0..1.0).contains(&d.optics.amplitude) {
+        d.optics.amplitude as f32
+    } else {
+        cfg.ctf_amp_contrast
+    };
+    let d_z1 = crate::wedge::ctf_first_zero_a(df_um, kv, cs_mm, amp);
+    if !d_z1.is_finite() || (px as f32) / d_z1 > crate::wedge::CTF_AMP_MAX_R_Z1 {
+        return;
+    }
+    let mut fits: Vec<f64> = ctf
+        .tilts
+        .iter()
+        .filter(|t| !t.estimated && t.fit_res.is_finite() && t.fit_res > 0.0 && t.fit_res < 500.0)
+        .map(|t| t.fit_res)
+        .collect();
+    if !fits.is_empty() {
+        fits.sort_by(f64::total_cmp);
+        let med_fit_res = fits[fits.len() / 2] as f32;
+        if med_fit_res > 1.15 * d_z1 {
+            return;
+        }
+    }
+    cfg.ctf_defocus_um = df_um;
     cfg.ctf_pixel_a = px as f32;
-    if d.optics.kv.is_finite() && d.optics.kv > 0.0 {
-        cfg.ctf_kv = d.optics.kv as f32;
-    }
-    if d.optics.cs_mm.is_finite() && d.optics.cs_mm >= 0.0 {
-        cfg.ctf_cs_mm = d.optics.cs_mm as f32;
-    }
-    if d.optics.amplitude.is_finite() && (0.0..1.0).contains(&d.optics.amplitude) {
-        cfg.ctf_amp_contrast = d.optics.amplitude as f32;
-    }
+    cfg.ctf_kv = kv;
+    cfg.ctf_cs_mm = cs_mm;
+    cfg.ctf_amp_contrast = amp;
 }
 
 /// Memory of the card the training runs on, MB.
@@ -1358,5 +1379,20 @@ mod wedge_acceptance {
         assert!((cfg.ctf_cs_mm - 2.7).abs() < 1e-3);
         assert!((cfg.ctf_amp_contrast - 0.07).abs() < 1e-4);
         assert!((cfg.ctf_reg - 0.04).abs() < 1e-4);
+
+        // Binned lamella (13.48 A/px at 3.96 um -> r_z1 = 0.477 > 0.42) must auto-skip CTF loss
+        // while still propagating pixel_a if display_bfactor is enabled.
+        let mut cfg_coarse = halves_config(Some(24_000));
+        cfg_coarse.display_bfactor = 150.0;
+        apply_dataset_ctf(&mut cfg_coarse, &d, &src, 13.48);
+        assert_eq!(cfg_coarse.ctf_defocus_um, 0.0, "r_z1 > 0.42 must skip forward |CTF| loss");
+        assert!((cfg_coarse.ctf_pixel_a - 13.48).abs() < 1e-3, "display_bfactor still needs pixel_a");
+
+        // Thick low-SNR lamella whose Thon-ring fit died before Zero #1 (fit_res = 42 A > 1.15 * 28.2 A)
+        // must auto-skip forward |CTF| loss even at fine bin1 sampling (5.4 A/px)!
+        d.ctf.as_mut().unwrap().tilts.iter_mut().for_each(|t| t.fit_res = 42.0);
+        let mut cfg_poor_fit = halves_config(Some(24_000));
+        apply_dataset_ctf(&mut cfg_poor_fit, &d, &src, 5.4);
+        assert_eq!(cfg_poor_fit.ctf_defocus_um, 0.0, "poor Thon-ring fit_res must skip forward |CTF| loss");
     }
 }
