@@ -1276,6 +1276,115 @@ pub fn apply_icosym_full_dose(
     }
 }
 
+/// Adapts a trained `IcoSym-3D` model's global `(mean, std)` and (optionally) 25-band RMS
+/// input normalization to an unseen target tomogram in `< 0.1 s` for zero-shot inference.
+fn adapt_icosym_for_target(
+    dev: &Device,
+    model: &TrainedIcoSym,
+    target_vol: &[f32],
+    dims: [usize; 3],
+    recalibrate_bands: bool,
+) -> Result<TrainedIcoSym> {
+    let n_vox = dims[0] * dims[1] * dims[2];
+    if target_vol.len() != n_vox {
+        bail!("target volume length {} != expected {n_vox}", target_vol.len());
+    }
+    let t_mean = target_vol.par_iter().map(|&v| v as f64).sum::<f64>() / n_vox.max(1) as f64;
+    let t_var = target_vol
+        .par_iter()
+        .map(|&v| {
+            let d = v as f64 - t_mean;
+            d * d
+        })
+        .sum::<f64>()
+        / n_vox.max(1) as f64;
+    let t_std = t_var.sqrt().max(1e-6) as f32;
+    let t_mean = t_mean as f32;
+
+    let mut adapted = model.clone();
+    adapted.mean = t_mean;
+    adapted.std = t_std;
+
+    if recalibrate_bands {
+        let inv_std = 1.0 / t_std;
+        let norm_v: Vec<f32> = target_vol.par_iter().map(|&x| (x - t_mean) * inv_std).collect();
+        let vol = Vol { n: dims, v: norm_v.into() };
+        let n = model.cfg.cube;
+        let n3 = n * n * n;
+        let [w, h, nz] = dims;
+        // Sample up to 6 deterministic interior cubes spanning the target volume (< 0.1 s).
+        let xs = [w / 4, w / 2, (3 * w) / 4];
+        let ys = [h / 3, (2 * h) / 3];
+        let cz = (nz as isize - n as isize) / 2;
+        let mut origins = Vec::with_capacity(6);
+        for &cy in &ys {
+            for &cx in &xs {
+                let ox = (cx as isize - (n / 2) as isize).clamp(0, (w as isize - n as isize).max(0));
+                let oy = (cy as isize - (n / 2) as isize).clamp(0, (h as isize - n as isize).max(0));
+                origins.push([ox, oy, cz]);
+            }
+        }
+        let (c0, s0) = dft(n, dev);
+        let s0_neg = s0.clone().neg();
+        let masks_dev = Tensor::<5>::from_data(TensorData::new(build_subband_masks(n), [1, NUM_BANDS, n, n, n]), dev);
+        let mut sum_p = [0.0f64; NUM_BANDS];
+        for chunk in origins.chunks(2) {
+            let bs = chunk.len();
+            let mut flat = Vec::with_capacity(bs * n3);
+            for &o in chunk { flat.extend_from_slice(&vol.cube(o, [n; 3])); }
+            let t_in = Tensor::<4>::from_data(TensorData::new(flat, [bs, n, n, n]), dev);
+            let bands = decompose_subbands(t_in, &masks_dev, &c0, &s0, &s0_neg);
+            let p = (bands.clone() * bands).reshape([bs, NUM_BANDS, n3]).sum_dim(2).sum_dim(0).reshape([NUM_BANDS]);
+            let pv: Vec<f32> = p.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+            for b in 0..NUM_BANDS { sum_p[b] += pv[b] as f64; }
+        }
+        let denom = (origins.len() * n3).max(1) as f64;
+        for b in 0..NUM_BANDS {
+            let rms_b = (sum_p[b] / denom).sqrt().max(1e-4) as f32;
+            adapted.band_rms[b] = rms_b;
+            adapted.input_scale[b] = 1.0 / rms_b;
+        }
+    }
+    Ok(adapted)
+}
+
+/// Zero-shot cross-tomogram inference on a SINGLE unseen full-dose volume (no even/odd split needed!).
+pub fn apply_icosym_zeroshot_single(
+    dev: &Device,
+    model: &TrainedIcoSym,
+    vol_raw: &[f32],
+    dims: [usize; 3],
+    recalibrate_bands: bool,
+) -> Result<Vec<f32>> {
+    let adapted = adapt_icosym_for_target(dev, model, vol_raw, dims, recalibrate_bands)?;
+    apply_icosym_single(dev, &adapted, vol_raw, dims)
+}
+
+/// Zero-shot cross-tomogram inference on an unseen multi-fold tomogram (`SinglePassFull` or `CrossFold`).
+pub fn apply_icosym_zeroshot(
+    dev: &Device,
+    model: &TrainedIcoSym,
+    folds_raw: &[&[f32]],
+    dims: [usize; 3],
+    mode: IcoSymInferMode,
+    recalibrate_bands: bool,
+) -> Result<Vec<f32>> {
+    let k = folds_raw.len();
+    if k == 0 { bail!("apply_icosym_zeroshot requires >= 1 fold"); }
+    let n_vox = dims[0] * dims[1] * dims[2];
+    let inv_k = 1.0 / k as f32;
+    let full_raw: Vec<f32> = (0..n_vox)
+        .into_par_iter()
+        .map(|i| folds_raw.iter().map(|f| f[i]).sum::<f32>() * inv_k)
+        .collect();
+    let adapted = adapt_icosym_for_target(dev, model, &full_raw, dims, recalibrate_bands)?;
+    if k == 1 || mode == IcoSymInferMode::SinglePassFull {
+        apply_icosym_single(dev, &adapted, &full_raw, dims)
+    } else {
+        apply_icosym_full_dose(dev, &adapted, folds_raw, dims, mode)
+    }
+}
+
 /// Diagnostic report returned by `apply_rh_fsc_guard`.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1628,5 +1737,79 @@ mod tests {
         assert!(corr_lo > 0.97, "expected low-freq signal preserved (>0.97), got {corr_lo:.4}");
         assert!(rem_hi < 0.05, "expected fake high-freq harmonic suppressed (<0.05), got {rem_hi:.4}");
         let _ = gb;
+    }
+
+    #[test]
+    fn icosym_zeroshot_affine_invariance_and_pure_noise_null() {
+        let dev = Device::flex();
+        let dims = [24, 24, 24];
+        let n_vox = 24 * 24 * 24;
+        let mut rng = Rng(2026);
+        let mut sig = vec![0.0f32; n_vox];
+        for z in 0..24 {
+            for y in 0..24 {
+                for x in 0..24 {
+                    let i = (z * 24 + y) * 24 + x;
+                    let t = std::f64::consts::TAU / 24.0;
+                    sig[i] = ((x as f64 * t).sin() * (y as f64 * t).cos() + (z as f64 * 2.0 * t).cos()) as f32;
+                }
+            }
+        }
+        let src_a: Vec<f32> = (0..n_vox).map(|i| sig[i] + gauss(&mut rng) * 0.5).collect();
+        let src_b: Vec<f32> = (0..n_vox).map(|i| sig[i] + gauss(&mut rng) * 0.5).collect();
+        let cfg = IcoSymConfig {
+            cube: 16,
+            width: 8,
+            count: 8,
+            steps: 10,
+            batch: 2,
+            val_every: 5,
+            fullk_val: true,
+            snr_precond: false,
+            deep_context: false,
+            ..Default::default()
+        };
+        let model = train_icosym(&dev, &[src_a.as_slice(), src_b.as_slice()], dims, &cfg).unwrap();
+
+        // Exact affine intensity equivariance (`y = 10 * x + 37.5`) under both raw-RMS and recal-RMS zero-shot.
+        let tgt_x: Vec<f32> = (0..n_vox).map(|i| 0.7 * sig[i] + gauss(&mut rng) * 0.4).collect();
+        let tgt_y: Vec<f32> = tgt_x.iter().map(|&v| 10.0 * v + 37.5).collect();
+        for recal in [false, true] {
+            let ox = apply_icosym_zeroshot_single(&dev, &model, &tgt_x, dims, recal).unwrap();
+            let oy = apply_icosym_zeroshot_single(&dev, &model, &tgt_y, dims, recal).unwrap();
+            let max_err = ox
+                .iter()
+                .zip(&oy)
+                .map(|(&a, &b)| (a - (b - 37.5) / 10.0).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-3, "zeroshot affine equivariance error {max_err} (recal={recal})");
+        }
+
+        // Pure-noise model applied zero-shot to an unseen rescaled pure-noise volume stays < 5% RMS.
+        let n0: Vec<f32> = (0..n_vox).map(|_| gauss(&mut rng)).collect();
+        let n1: Vec<f32> = (0..n_vox).map(|_| gauss(&mut rng)).collect();
+        let null_model = train_icosym(&dev, &[n0.as_slice(), n1.as_slice()], dims, &cfg).unwrap();
+        let unseen_a: Vec<f32> = (0..n_vox).map(|_| 5.0 * gauss(&mut rng) - 12.0).collect();
+        let unseen_b: Vec<f32> = (0..n_vox).map(|_| 5.0 * gauss(&mut rng) - 12.0).collect();
+        let out_zs = apply_icosym_zeroshot(
+            &dev,
+            &null_model,
+            &[unseen_a.as_slice(), unseen_b.as_slice()],
+            dims,
+            IcoSymInferMode::CrossFold,
+            true,
+        )
+        .unwrap();
+        let mean_in = unseen_a.iter().zip(&unseen_b).map(|(&a, &b)| 0.5 * (a as f64 + b as f64)).sum::<f64>() / n_vox as f64;
+        let std_in = (unseen_a
+            .iter()
+            .zip(&unseen_b)
+            .map(|(&a, &b)| (0.5 * (a as f64 + b as f64) - mean_in).powi(2))
+            .sum::<f64>()
+            / n_vox as f64)
+            .sqrt();
+        let std_out = (out_zs.iter().map(|&v| (v as f64 - mean_in).powi(2)).sum::<f64>() / n_vox as f64).sqrt();
+        let ratio = std_out / std_in.max(1e-12);
+        assert!(ratio < 0.05, "zeroshot pure-noise null ratio {ratio:.4} >= 5%");
     }
 }

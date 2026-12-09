@@ -43,8 +43,8 @@ use serde::{Deserialize, Serialize};
 
 use tifmrcview_lib::conv_grad::adamw;
 use tifmrcview_lib::denoise_icosym::{
-    apply_icosym_full_dose, apply_icosym_single, apply_rh_fsc_guard, train_icosym, IcoSymConfig,
-    IcoSymInferMode,
+    apply_icosym_full_dose, apply_icosym_single, apply_icosym_zeroshot,
+    apply_icosym_zeroshot_single, apply_rh_fsc_guard, train_icosym, IcoSymConfig, IcoSymInferMode,
 };
 use tifmrcview_lib::denoise_learn::{fit, Fitting, Img, Learned, Mode, TrainConfig as N2nConfig};
 use tifmrcview_lib::denoise_m1::{
@@ -148,6 +148,20 @@ fn main() -> Result<()> {
             let nz = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(96);
             let steps = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(150);
             run_multi_bench(Path::new(tomo), bin, nz, steps)
+        }
+        "zeroshot_bench" => {
+            let nav_dir = args.get(2).context("missing <nav_2_tomograms_dir>")?;
+            let ts01 = args.get(3).context("missing <ts01.tomo.json>")?;
+            let steps = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(150);
+            run_zeroshot_bench(Path::new(nav_dir), Path::new(ts01), steps)
+        }
+        "export_fine_slices" => {
+            let out_dir = args.get(2).context("missing <out_dir>")?;
+            let ts01 = args.get(3).context("missing <ts01.tomo.json>")?;
+            let nav40 = args.get(4).context("missing <nav40.tomo.json>")?;
+            let nav42 = args.get(5).context("missing <nav42.tomo.json>")?;
+            let steps = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(150);
+            run_export_fine_slices(Path::new(out_dir), Path::new(ts01), Path::new(nav40), Path::new(nav42), steps)
         }
         other => bail!("unknown mode {other:?}"),
     }
@@ -1733,5 +1747,272 @@ fn run_multi_bench(tomo_json: &Path, bin: usize, nz: usize, steps: usize) -> Res
     eval_row("IcoSym-3D (1xFull)", &ico_1x, Some(&ico_e), Some(&ico_o), ico.report.elapsed_sec)?;
     eval_row("Wedge3D on Raw", &wedge_raw, None, None, twr_s)?;
     eval_row("Wedge3D on IcoSym", &wedge_ico, None, None, twi_s)?;
+    Ok(())
+}
+
+/// Trains a standard `3D-UNet` (`base=16, levels=3`) and returns the trained `Net` so it can be
+/// applied fairly in zero-shot cross-tomogram tests alongside `IcoSym-3D`.
+fn train_unet3d_model(dev: &Device, folds_raw: &[&[f32]], dims: [usize; 3], steps: usize, seed: u64) -> Result<(Unet3d, f64)> {
+    let t0 = Instant::now();
+    let (folds, _, _) = standardize_folds(folds_raw, dims)?;
+    let k_folds = folds.len();
+    let n = 64usize;
+    let n3 = n * n * n;
+    let ad = dev.clone().autodiff();
+    ad.seed(seed);
+    let arch = NetArch { norm: NormKind::None, n_conv: 2, slope: 0.1, resblock: false, skip: SkipKind::Off, max_ch: 128 };
+    let mut net = Unet3d::new_with_arch(16, 3, arch, &ad);
+    let mut opt = adamw(1e-4);
+    let taper_ad = Tensor::<5>::from_data(TensorData::new(build_taper_3d(n, 6), [1, 1, n, n, n]), &ad);
+    let mut rng = Rng(seed | 1);
+    let pick_ax = |rng: &mut Rng, len: usize, ax: usize| -> isize {
+        if len <= n { return (len as isize - n as isize) / 2; }
+        let m = if ax < 2 { (len / 16).min((len - n) / 2) } else { 0 };
+        (m + rng.below(len - n - 2 * m + 1)) as isize
+    };
+    let origins: Vec<[isize; 3]> = (0..96).map(|_| [pick_ax(&mut rng, dims[0], 0), pick_ax(&mut rng, dims[1], 1), pick_ax(&mut rng, dims[2], 2)]).collect();
+    let bsz = 2usize;
+    let inv_km1 = 1.0 / (k_folds - 1) as f32;
+    for step in 1..=steps {
+        let prog = (step - 1) as f64 / steps.max(1) as f64;
+        let lr = 1e-3 * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * prog).cos()));
+        let mut inp_flat = Vec::with_capacity(bsz * n3);
+        let mut tgt_flat = Vec::with_capacity(bsz * n3);
+        for bi in 0..bsz {
+            let o = origins[rng.below(origins.len())];
+            let k_tgt = (step + bi) % k_folds;
+            let mut inp = vec![0.0f32; n3];
+            let mut tgt = vec![0.0f32; n3];
+            for (fi, fv) in folds.iter().enumerate() {
+                let c = fv.cube(o, [n; 3]);
+                if fi == k_tgt { tgt = c; } else {
+                    for (d, &v) in inp.iter_mut().zip(&c) { *d += v * inv_km1; }
+                }
+            }
+            inp_flat.extend_from_slice(&inp);
+            tgt_flat.extend_from_slice(&tgt);
+        }
+        let x = Tensor::<5>::from_data(TensorData::new(inp_flat, [bsz, 1, n, n, n]), &ad);
+        let y = Tensor::<5>::from_data(TensorData::new(tgt_flat, [bsz, 1, n, n, n]), &ad);
+        let loss = ((net.forward(x) - y) * taper_ad.clone()).powf_scalar(2.0).mean();
+        let lv = loss.clone().into_data().convert::<f32>().try_into_vec::<f32>().unwrap()[0];
+        if lv.is_finite() {
+            let grads = GradientsParams::from_grads(loss.backward(), &net);
+            net = opt.step(lr, net, grads);
+        }
+    }
+    Ok((net.valid(), t0.elapsed().as_secs_f64()))
+}
+
+fn apply_unet3d_zeroshot(dev: &Device, net: &Unet3d, ev: &[f32], od: &[f32], dims: [usize; 3]) -> Result<(Vec<f32>, f64)> {
+    let t0 = Instant::now();
+    let (folds, mean, std) = standardize_folds(&[ev, od], dims)?;
+    let mut tick = |_: usize, _: usize| Ok(());
+    let d0: Vec<f32> = wedge::apply(dev, net, &folds[0], [0, 0, 0], dims, &mut tick)?.into_iter().map(|x| x * std + mean).collect();
+    let d1: Vec<f32> = wedge::apply(dev, net, &folds[1], [0, 0, 0], dims, &mut tick)?.into_iter().map(|x| x * std + mean).collect();
+    let full: Vec<f32> = d0.iter().zip(&d1).map(|(&a, &b)| 0.5 * (a + b)).collect();
+    Ok((full, t0.elapsed().as_secs_f64()))
+}
+
+/// 11. Cross-Tomogram & Cross-Specimen Zero-Shot Generalization Benchmark:
+///     Trains `IcoSym-3D` (68k, 0.27 MB) and `3D-UNet` (1.65M, 6.59 MB) ONCE on `NavItem_40`
+///     (and once on `TS_01`), then evaluates zero-shot (~2 s) on unseen cellular lamellae
+///     (`Nav42`, `Nav43`, `Nav34`) AND extreme cross-domain (`Nav40 -> TS_01` & `TS_01 -> Nav43`).
+fn run_zeroshot_bench(nav_dir: &Path, ts01_json: &Path, steps: usize) -> Result<()> {
+    let (dev, label) = tifmrcview_lib::classify::device();
+    println!("================ Cross-Tomogram & Cross-Specimen Zero-Shot Benchmark ({label}) ================");
+
+    struct PrepTomo {
+        name: String,
+        ld: LoadedDataset,
+        dims: [usize; 3],
+        cfg_flip: PhysicsConfig,
+        he_noise: tifmrcview_lib::tomo::physics::TiltNoisePsd,
+        wbp_e: Vec<f32>,
+        wbp_o: Vec<f32>,
+        wbp_full: Vec<f32>,
+    }
+    let prep = |name: &str, path: &Path, bin: usize| -> Result<PrepTomo> {
+        let ld = load_split_dataset(path, bin, 5)?;
+        let dims = [ld.w, ld.h, 96];
+        let g_tr = recon::Geometry::new(ld.w, 96, &ld.tr_angles, 0.0)?;
+        let mut cfg_flip = PhysicsConfig::new(ld.ds.optics.kv, ld.ds.optics.cs_mm, ld.ds.optics.amplitude, ld.px_out);
+        cfg_flip.ctf_amplitude = false; cfg_flip.highpass_cyc = 0.0;
+        let he_noise = estimate_tilt_noise(&ld.he_e, Some(&ld.he_o), ld.w, ld.h, ld.he_metas.len(), 32, NoiseMode::HalfDiffRadial, None)?;
+        let wbp_e = reconstruct_wbp_baseline(&ld.tr_e, ld.w, ld.h, &g_tr, &ld.tr_metas, &cfg_flip, true)?;
+        let wbp_o = reconstruct_wbp_baseline(&ld.tr_o, ld.w, ld.h, &g_tr, &ld.tr_metas, &cfg_flip, true)?;
+        let wbp_full: Vec<f32> = wbp_e.iter().zip(&wbp_o).map(|(&a, &b)| 0.5 * (a + b)).collect();
+        Ok(PrepTomo { name: name.to_string(), ld, dims, cfg_flip, he_noise, wbp_e, wbp_o, wbp_full })
+    };
+
+    let nav40 = prep("Nav40 (61Å)", &nav_dir.join("tomo_NavItem_40_000.tomo.json"), 8)?;
+    let nav42 = prep("Nav42 (61Å)", &nav_dir.join("tomo_NavItem_42_000.tomo.json"), 8)?;
+    let nav43 = prep("Nav43 (61Å)", &nav_dir.join("tomo_NavItem_43_000.tomo.json"), 8)?;
+    let nav34 = prep("Nav34 (61Å)", &nav_dir.join("tomo_NavItem_34_000.tomo.json"), 8)?;
+    let ts01  = prep("TS_01 (22Å)", ts01_json, 4)?;
+
+    // Train source models ONCE on Nav40 (cellular lamella) and ONCE on TS_01 (purified HIV-1 VLP)
+    let ico_cfg_40 = IcoSymConfig { cube: 64, width: 16, count: 96, steps, batch: 2, lr: 2.5e-3, loss_mode: LossMode::TemperedFisher, tilt_range: nav40.ld.tilt_range, seed: 42, ..Default::default() };
+    let ico_40 = train_icosym(&dev, &[&nav40.wbp_e, &nav40.wbp_o], nav40.dims, &ico_cfg_40)?;
+    let (u3_40, t_u3_40) = train_unet3d_model(&dev, &[&nav40.wbp_e, &nav40.wbp_o], nav40.dims, steps, 42)?;
+    println!("Trained source [Nav40]: IcoSym-3D={:.1}s (68k) | 3D-UNet={:.1}s (1.65M)", ico_40.report.elapsed_sec, t_u3_40);
+
+    let ico_cfg_ts = IcoSymConfig { cube: 64, width: 16, count: 96, steps, batch: 2, lr: 2.5e-3, loss_mode: LossMode::TemperedFisher, tilt_range: ts01.ld.tilt_range, seed: 42, ..Default::default() };
+    let ico_ts = train_icosym(&dev, &[&ts01.wbp_e, &ts01.wbp_o], ts01.dims, &ico_cfg_ts)?;
+    let (u3_ts, t_u3_ts) = train_unet3d_model(&dev, &[&ts01.wbp_e, &ts01.wbp_o], ts01.dims, steps, 42)?;
+    println!("Trained source [TS_01]: IcoSym-3D={:.1}s (68k) | 3D-UNet={:.1}s (1.65M)\n", ico_ts.report.elapsed_sec, t_u3_ts);
+
+    let eval_zs = |src_lbl: &str, ico_m: &tifmrcview_lib::denoise_icosym::TrainedIcoSym, u3_m: &Unet3d, tgt: &PrepTomo| -> Result<()> {
+        println!("--- Transfer: [{src_lbl}] -> [{}] (Zero-Shot, 0 train steps) ---", tgt.name);
+        let ho_raw = eval_heldout_tilts(&tgt.wbp_full, tgt.dims, &tgt.ld.he_full, &tgt.ld.he_metas, &tgt.he_noise, &tgt.cfg_flip, 0.0, tgt.ld.med_dtheta)?;
+        println!("  {:<32} | MSE={:.5} | FRC={:.4} (ov={:.4}, mid={:.4}, hi={:.4}) |  0.0s", "WBP+flip (Raw)", ho_raw.whitened_mse_calibrated, ho_raw.frc_overall, ho_raw.frc_overlap, ho_raw.frc_mid, ho_raw.frc_high);
+
+        let (u3_out, t_u3) = apply_unet3d_zeroshot(&dev, u3_m, &tgt.wbp_e, &tgt.wbp_o, tgt.dims)?;
+        let ho_u3 = eval_heldout_tilts(&u3_out, tgt.dims, &tgt.ld.he_full, &tgt.ld.he_metas, &tgt.he_noise, &tgt.cfg_flip, 0.0, tgt.ld.med_dtheta)?;
+        println!("  {:<32} | MSE={:.5} | FRC={:.4} (ov={:.4}, mid={:.4}, hi={:.4}) | {:4.1}s", "3D-UNet Zero-Shot (1.65M)", ho_u3.whitened_mse_calibrated, ho_u3.frc_overall, ho_u3.frc_overlap, ho_u3.frc_mid, ho_u3.frc_high, t_u3);
+
+        for &(lbl, mode, recal) in &[
+            ("IcoSym ZS 1xFull (raw-RMS)",    IcoSymInferMode::SinglePassFull, false),
+            ("IcoSym ZS 1xFull (recal-RMS)",  IcoSymInferMode::SinglePassFull, true),
+            ("IcoSym ZS Cross  (recal-RMS)",  IcoSymInferMode::CrossFold,      true),
+        ] {
+            let t0 = Instant::now();
+            let out = if mode == IcoSymInferMode::SinglePassFull {
+                apply_icosym_zeroshot_single(&dev, ico_m, &tgt.wbp_full, tgt.dims, recal)?
+            } else {
+                apply_icosym_zeroshot(&dev, ico_m, &[&tgt.wbp_e, &tgt.wbp_o], tgt.dims, mode, recal)?
+            };
+            let dt = t0.elapsed().as_secs_f64();
+            let ho = eval_heldout_tilts(&out, tgt.dims, &tgt.ld.he_full, &tgt.ld.he_metas, &tgt.he_noise, &tgt.cfg_flip, 0.0, tgt.ld.med_dtheta)?;
+            println!("  {:<32} | MSE={:.5} | FRC={:.4} (ov={:.4}, mid={:.4}, hi={:.4}) | {:4.1}s", lbl, ho.whitened_mse_calibrated, ho.frc_overall, ho.frc_overlap, ho.frc_mid, ho.frc_high, dt);
+        }
+        Ok(())
+    };
+
+    // 1. Same-session cellular lamella generalization (Nav40 -> Nav42, Nav43, Nav34)
+    eval_zs("Nav40", &ico_40, &u3_40, &nav42)?;
+    eval_zs("Nav40", &ico_40, &u3_40, &nav43)?;
+    eval_zs("Nav40", &ico_40, &u3_40, &nav34)?;
+    // 2. Extreme cross-specimen / cross-detector / cross-pixel-size transfer!
+    eval_zs("Nav40 (Cell 61Å)", &ico_40, &u3_40, &ts01)?;
+    eval_zs("TS_01 (HIV  22Å)", &ico_ts, &u3_ts, &nav43)?;
+    Ok(())
+}
+
+/// 12. Fine-Resolution Visual Slice Export:
+///     - Panel A: TS_01 bin=2 (10.80 Å/px, real Thon rings, 256×256×96): WBP, 3D-UNet, IcoSym, Wedge3D Raw/IcoSym
+///     - Panel B: NavItem_40 bin=4 (30.50 Å/px cellular membranes, 256×256×96 crop): WBP, 3D-UNet,
+///       IcoSym Per-Tomo, IcoSym Zero-Shot (from Nav42 bin=4 @ ~2s!), Wedge3D Raw/IcoSym
+fn run_export_fine_slices(out_dir: &Path, ts01_json: &Path, nav40_json: &Path, nav42_json: &Path, steps: usize) -> Result<()> {
+    let (dev, label) = tifmrcview_lib::classify::device();
+    std::fs::create_dir_all(out_dir)?;
+    println!("================ Fine-Resolution Visual Slice Export ({label}) ================");
+    let mut manifest: Vec<SliceEntry> = Vec::new();
+
+    let load_cropped = |path: &Path, bin: usize, crop: usize| -> Result<(LoadedDataset, [usize; 3], Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, tifmrcview_lib::tomo::physics::TiltNoisePsd, PhysicsConfig)> {
+        let ld = load_split_dataset(path, bin, 5)?;
+        let (wf, hf) = (ld.w, ld.h);
+        let (cw, ch, nz) = (crop.min(wf), crop.min(hf), 96usize);
+        let (x0, y0) = ((wf - cw) / 2, (hf - ch) / 2);
+        let crop_s = |stack: &[f32], nv: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; nv * cw * ch];
+            for v in 0..nv {
+                for y in 0..ch {
+                    out[(v * ch + y) * cw..(v * ch + y + 1) * cw]
+                        .copy_from_slice(&stack[(v * hf + y0 + y) * wf + x0..(v * hf + y0 + y) * wf + x0 + cw]);
+                }
+            }
+            out
+        };
+        let (nv_tr, nv_he) = (ld.tr_metas.len(), ld.he_metas.len());
+        let (tr_e, tr_o) = (crop_s(&ld.tr_e, nv_tr), crop_s(&ld.tr_o, nv_tr));
+        let (he_e, he_o) = (crop_s(&ld.he_e, nv_he), crop_s(&ld.he_o, nv_he));
+        let he_full: Vec<f32> = he_e.iter().zip(&he_o).map(|(&a, &b)| 0.5 * (a + b)).collect();
+        let dims = [cw, ch, nz];
+        let g_tr = recon::Geometry::new(cw, nz, &ld.tr_angles, 0.0)?;
+        let mut cfg_flip = PhysicsConfig::new(ld.ds.optics.kv, ld.ds.optics.cs_mm, ld.ds.optics.amplitude, ld.px_out);
+        cfg_flip.ctf_amplitude = false; cfg_flip.highpass_cyc = 0.0; cfg_flip.slab_defocus_a = 500.0;
+        let he_noise = estimate_tilt_noise(&he_e, Some(&he_o), cw, ch, nv_he, 32, NoiseMode::HalfDiffRadial, None)?;
+        let wbp_e = reconstruct_wbp_baseline(&tr_e, cw, ch, &g_tr, &ld.tr_metas, &cfg_flip, true)?;
+        let wbp_o = reconstruct_wbp_baseline(&tr_o, cw, ch, &g_tr, &ld.tr_metas, &cfg_flip, true)?;
+        let wbp_full: Vec<f32> = wbp_e.iter().zip(&wbp_o).map(|(&a, &b)| 0.5 * (a + b)).collect();
+        Ok((ld, dims, wbp_e, wbp_o, wbp_full, he_full, he_e, he_noise, cfg_flip))
+    };
+
+    // --- Panel A: TS_01 bin=2 (10.80 Å/px, real Thon rings, 256×256×96) ---
+    {
+        let (ld, dims, wbp_e, wbp_o, wbp_full, he_full, _, he_noise, cfg_flip) = load_cropped(ts01_json, 2, 256)?;
+        let [w, h, nz] = dims;
+        let tilts_f32: Vec<f32> = ld.tr_angles.iter().map(|&a| a as f32).collect();
+        let (u3_full, _, _, _) = run_unet3d_baseline(&dev, &[&wbp_e, &wbp_o], dims, steps, 42)?;
+        let ico_cfg = IcoSymConfig { cube: 64, width: 16, count: 96, steps, batch: 2, lr: 2.5e-3, loss_mode: LossMode::TemperedFisher, tilt_range: ld.tilt_range, seed: 42, ..Default::default() };
+        let ico = train_icosym(&dev, &[&wbp_e, &wbp_o], dims, &ico_cfg)?;
+        let ico_e = apply_icosym_single(&dev, &ico, &wbp_e, dims)?;
+        let ico_o = apply_icosym_single(&dev, &ico, &wbp_o, dims)?;
+        let ico_cr = apply_icosym_full_dose(&dev, &ico, &[&wbp_e, &wbp_o], dims, IcoSymInferMode::CrossFold)?;
+        let wcfg = WedgeCfg { cube: 64, count: 64, iterations: 1, steps: 120, batch: 1, base: 16, levels: 3, lr: 4e-4, seed: 42, ..Default::default() };
+        let wedge_raw = wedge::train_halves_and_apply(&dev, &wbp_e, &wbp_o, dims, &tilts_f32, &wcfg, |_| {})?;
+        let wedge_ico = wedge::train_halves_and_apply(&dev, &ico_e, &ico_o, dims, &tilts_f32, &wcfg, |_| {})?;
+
+        for (tag, vol) in [
+            ("ts01_b2_wbp", &wbp_full),
+            ("ts01_b2_unet3d", &u3_full),
+            ("ts01_b2_icosym", &ico_cr),
+            ("ts01_b2_wedge_raw", &wedge_raw),
+            ("ts01_b2_wedge_icosym", &wedge_ico),
+        ] {
+            let ho = eval_heldout_tilts(vol, dims, &he_full, &ld.he_metas, &he_noise, &cfg_flip, 0.0, ld.med_dtheta)?;
+            let (xy, xz) = save_slices(out_dir, tag, vol, dims)?;
+            manifest.push(SliceEntry {
+                name: tag.to_string(), xy_file: xy, xz_file: xz, w, h, nz, pixel_a: ld.px_out,
+                ho_mse: ho.whitened_mse_calibrated, ho_frc: ho.frc_overall, ref_cc: None, ref_fsc: None,
+            });
+            println!("  {tag:<24} | MSE={:.5} | FRC={:.4} (mid={:.4}, hi={:.4})", ho.whitened_mse_calibrated, ho.frc_overall, ho.frc_mid, ho.frc_high);
+        }
+    }
+
+    // --- Panel B: NavItem_40 bin=4 (30.50 Å/px cellular membranes, 256×256×96) + Zero-Shot from Nav42! ---
+    {
+        let (ld42, dims42, w42_e, w42_o, _, _, _, _, _) = load_cropped(nav42_json, 4, 256)?;
+        let ico_cfg42 = IcoSymConfig { cube: 64, width: 16, count: 96, steps, batch: 2, lr: 2.5e-3, loss_mode: LossMode::TemperedFisher, tilt_range: ld42.tilt_range, seed: 42, ..Default::default() };
+        let ico_from_42 = train_icosym(&dev, &[&w42_e, &w42_o], dims42, &ico_cfg42)?;
+
+        let (ld, dims, wbp_e, wbp_o, wbp_full, he_full, _, he_noise, cfg_flip) = load_cropped(nav40_json, 4, 256)?;
+        let [w, h, nz] = dims;
+        let tilts_f32: Vec<f32> = ld.tr_angles.iter().map(|&a| a as f32).collect();
+        let (u3_full, _, _, _) = run_unet3d_baseline(&dev, &[&wbp_e, &wbp_o], dims, steps, 42)?;
+        let ico_cfg = IcoSymConfig { cube: 64, width: 16, count: 96, steps, batch: 2, lr: 2.5e-3, loss_mode: LossMode::TemperedFisher, tilt_range: ld.tilt_range, seed: 42, ..Default::default() };
+        let ico = train_icosym(&dev, &[&wbp_e, &wbp_o], dims, &ico_cfg)?;
+        let ico_e = apply_icosym_single(&dev, &ico, &wbp_e, dims)?;
+        let ico_o = apply_icosym_single(&dev, &ico, &wbp_o, dims)?;
+        let ico_cr = apply_icosym_full_dose(&dev, &ico, &[&wbp_e, &wbp_o], dims, IcoSymInferMode::CrossFold)?;
+        let t_zs = Instant::now();
+        let ico_zs = apply_icosym_zeroshot_single(&dev, &ico_from_42, &wbp_full, dims, true)?;
+        let dt_zs = t_zs.elapsed().as_secs_f64();
+        println!("  [Nav42 -> Nav40 bin=4 Zero-Shot 1xFull inferred in {:.2}s]", dt_zs);
+        let wcfg = WedgeCfg { cube: 64, count: 64, iterations: 1, steps: 120, batch: 1, base: 16, levels: 3, lr: 4e-4, seed: 42, ..Default::default() };
+        let wedge_raw = wedge::train_halves_and_apply(&dev, &wbp_e, &wbp_o, dims, &tilts_f32, &wcfg, |_| {})?;
+        let wedge_ico = wedge::train_halves_and_apply(&dev, &ico_e, &ico_o, dims, &tilts_f32, &wcfg, |_| {})?;
+
+        for (tag, vol) in [
+            ("nav40_b4_wbp", &wbp_full),
+            ("nav40_b4_unet3d", &u3_full),
+            ("nav40_b4_icosym", &ico_cr),
+            ("nav40_b4_icosym_zs", &ico_zs),
+            ("nav40_b4_wedge_raw", &wedge_raw),
+            ("nav40_b4_wedge_icosym", &wedge_ico),
+        ] {
+            let ho = eval_heldout_tilts(vol, dims, &he_full, &ld.he_metas, &he_noise, &cfg_flip, 0.0, ld.med_dtheta)?;
+            let (xy, xz) = save_slices(out_dir, tag, vol, dims)?;
+            manifest.push(SliceEntry {
+                name: tag.to_string(), xy_file: xy, xz_file: xz, w, h, nz, pixel_a: ld.px_out,
+                ho_mse: ho.whitened_mse_calibrated, ho_frc: ho.frc_overall, ref_cc: None, ref_fsc: None,
+            });
+            println!("  {tag:<24} | MSE={:.5} | FRC={:.4} (mid={:.4}, hi={:.4})", ho.whitened_mse_calibrated, ho.frc_overall, ho.frc_mid, ho.frc_high);
+        }
+    }
+
+    std::fs::write(out_dir.join("manifest_fine.json"), serde_json::to_string_pretty(&manifest)?)?;
+    println!("Wrote {} entries to {}/manifest_fine.json", manifest.len(), out_dir.display());
     Ok(())
 }
