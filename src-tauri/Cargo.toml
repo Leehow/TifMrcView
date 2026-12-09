@@ -285,3 +285,7 @@ required-features = ["cli"]
 [[example]]
 name = "quick_motion"
 required-features = ["pro"]
+
+[[example]]
+name = "denoise_phase0"
+required-features = ["pro"]

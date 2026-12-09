@@ -14,6 +14,7 @@ pub mod export;
 pub mod geometry;
 pub mod model;
 pub mod output;
+pub mod physics;
 pub mod pipeline;
 pub mod quality;
 pub mod recon;
