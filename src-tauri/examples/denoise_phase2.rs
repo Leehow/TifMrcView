@@ -135,6 +135,20 @@ fn main() -> Result<()> {
             let steps = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(150);
             run_profile_one(method, Path::new(tomo), bin, nz, steps)
         }
+        "ablate_v3" => {
+            let ts01 = args.get(2).context("missing <ts01.tomo.json>")?;
+            let nav43 = args.get(3).context("missing <nav43.tomo.json>")?;
+            let cache = args.get(4).context("missing <nav43_k16_cache.bin>")?;
+            let steps = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(150);
+            run_ablate_v3(Path::new(ts01), Path::new(nav43), Path::new(cache), steps)
+        }
+        "multi_bench" => {
+            let tomo = args.get(2).context("missing <tomo.json>")?;
+            let bin = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(8);
+            let nz = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(96);
+            let steps = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(150);
+            run_multi_bench(Path::new(tomo), bin, nz, steps)
+        }
         other => bail!("unknown mode {other:?}"),
     }
 }
@@ -1479,5 +1493,245 @@ fn run_profile_one(method: &str, tomo_json: &Path, bin: usize, nz: usize, steps:
         "PROFILE | dev={label} | method={method:<12} | grid={w}x{h}x{nz} | params={params:>7} | train={train_s:5.1}s | inf1x={infer_1x_s:4.1}s | infFull={infer_full_s:4.1}s | total={:5.1}s | MSE={:.5} | FRC={:.4}",
         train_s + infer_full_s, ho.whitened_mse_calibrated, ho.frc_overall
     );
+    Ok(())
+}
+
+/// 9. Controlled H1–H4 ablation suite for `IcoSym-3D v3` across three orthogonal regimes:
+///    (A) TS_01 bin=4 (21.6 Å/px high-SNR), (B) TS_01 bin=2 (10.8 Å/px real Thon rings),
+///    and (C) NavItem_43 real Falcon 4i EER at 50% & 25% dose (K=4 vs 50%/75% disjoint 3D ref).
+fn run_ablate_v3(ts01_json: &Path, nav43_json: &Path, nav43_cache: &Path, steps: usize) -> Result<()> {
+    let (dev, label) = tifmrcview_lib::classify::device();
+    println!("================ IcoSym-3D v3 Controlled Ablation ({label}, steps={steps}) ================");
+
+    let arms: Vec<(&str, bool, bool, bool)> = vec![
+        // (name, fullk_val, snr_precond, deep_context)
+        ("v2_exact (fused cat stem)",     false, false, false),
+        ("+fullK_val",                    true,  false, false),
+        ("+fullK_val +H2 (SNR precond)",  true,  true,  false),
+        ("+fullK_val +H4 (level-3 8^3)",  true,  false, true),
+        ("+fullK_val +H2 +H4 (v3 cand)",  true,  true,  true),
+    ];
+
+    // --- Regime A: TS_01 bin=4 (21.6 Å/px) ---
+    {
+        println!("\n--- [Regime A: TS_01 bin=4 (21.60 Å/px, K=2)] ---");
+        let ld = load_split_dataset(ts01_json, 4, 5)?;
+        let (w, h, nz) = (ld.w, ld.h, 96usize);
+        let dims = [w, h, nz];
+        let g_tr = recon::Geometry::new(w, nz, &ld.tr_angles, 0.0)?;
+        let mut cfg_flip = PhysicsConfig::new(ld.ds.optics.kv, ld.ds.optics.cs_mm, ld.ds.optics.amplitude, ld.px_out);
+        cfg_flip.ctf_amplitude = false; cfg_flip.highpass_cyc = 0.0;
+        let he_noise = estimate_tilt_noise(&ld.he_e, Some(&ld.he_o), w, h, ld.he_metas.len(), 32, NoiseMode::HalfDiffRadial, None)?;
+        let wbp_e = reconstruct_wbp_baseline(&ld.tr_e, w, h, &g_tr, &ld.tr_metas, &cfg_flip, true)?;
+        let wbp_o = reconstruct_wbp_baseline(&ld.tr_o, w, h, &g_tr, &ld.tr_metas, &cfg_flip, true)?;
+        for &(name, fv, h2, h4) in &arms {
+            let cfg = IcoSymConfig {
+                cube: 64, width: 16, count: 96, steps, batch: 2, lr: 2.5e-3,
+                loss_mode: LossMode::TemperedFisher, tilt_range: ld.tilt_range, seed: 42,
+                fullk_val: fv, snr_precond: h2, deep_context: h4, ..Default::default()
+            };
+            let m = train_icosym(&dev, &[&wbp_e, &wbp_o], dims, &cfg)?;
+            let out = apply_icosym_full_dose(&dev, &m, &[&wbp_e, &wbp_o], dims, IcoSymInferMode::CrossFold)?;
+            let ho = eval_heldout_tilts(&out, dims, &ld.he_full, &ld.he_metas, &he_noise, &cfg_flip, 0.0, ld.med_dtheta)?;
+            println!(
+                "  {:<30} | p={:>6} | best={:>3} | MSE={:.5} | FRC={:.4} (ov={:.4}, mid={:.4}, hi={:.4}) | {:4.1}s",
+                name, m.report.param_count, m.report.best_step, ho.whitened_mse_calibrated,
+                ho.frc_overall, ho.frc_overlap, ho.frc_mid, ho.frc_high, m.report.elapsed_sec
+            );
+        }
+    }
+
+    // --- Regime B: TS_01 bin=2 (10.80 Å/px, real Thon rings, 256x256x96) ---
+    {
+        println!("\n--- [Regime B: TS_01 bin=2 (10.80 Å/px, Real Thon Rings, K=2)] ---");
+        let ld = load_split_dataset(ts01_json, 2, 5)?;
+        let (w_full, h_full) = (ld.w, ld.h);
+        let (cw, ch, nz) = (256usize.min(w_full), 256usize.min(h_full), 96usize);
+        let (x0, y0) = ((w_full - cw) / 2, (h_full - ch) / 2);
+        let crop_s = |stack: &[f32], nv: usize| -> Vec<f32> {
+            let mut out = vec![0.0f32; nv * cw * ch];
+            for v in 0..nv {
+                for y in 0..ch {
+                    out[(v * ch + y) * cw..(v * ch + y + 1) * cw]
+                        .copy_from_slice(&stack[(v * h_full + y0 + y) * w_full + x0..(v * h_full + y0 + y) * w_full + x0 + cw]);
+                }
+            }
+            out
+        };
+        let (nv_tr, nv_he) = (ld.tr_metas.len(), ld.he_metas.len());
+        let (tr_e, tr_o) = (crop_s(&ld.tr_e, nv_tr), crop_s(&ld.tr_o, nv_tr));
+        let (he_e, he_o) = (crop_s(&ld.he_e, nv_he), crop_s(&ld.he_o, nv_he));
+        let he_full: Vec<f32> = he_e.iter().zip(&he_o).map(|(&a, &b)| 0.5 * (a + b)).collect();
+        let dims = [cw, ch, nz];
+        let g_tr = recon::Geometry::new(cw, nz, &ld.tr_angles, 0.0)?;
+        let mut cfg_flip = PhysicsConfig::new(ld.ds.optics.kv, ld.ds.optics.cs_mm, ld.ds.optics.amplitude, ld.px_out);
+        cfg_flip.ctf_amplitude = false; cfg_flip.highpass_cyc = 0.0; cfg_flip.slab_defocus_a = 500.0;
+        let he_noise = estimate_tilt_noise(&he_e, Some(&he_o), cw, ch, nv_he, 32, NoiseMode::HalfDiffRadial, None)?;
+        let wbp_e = reconstruct_wbp_baseline(&tr_e, cw, ch, &g_tr, &ld.tr_metas, &cfg_flip, true)?;
+        let wbp_o = reconstruct_wbp_baseline(&tr_o, cw, ch, &g_tr, &ld.tr_metas, &cfg_flip, true)?;
+        for &(name, fv, h2, h4) in &arms {
+            let cfg = IcoSymConfig {
+                cube: 64, width: 16, count: 96, steps, batch: 2, lr: 2.5e-3,
+                loss_mode: LossMode::TemperedFisher, tilt_range: ld.tilt_range, seed: 42,
+                fullk_val: fv, snr_precond: h2, deep_context: h4, ..Default::default()
+            };
+            let m = train_icosym(&dev, &[&wbp_e, &wbp_o], dims, &cfg)?;
+            let out = apply_icosym_full_dose(&dev, &m, &[&wbp_e, &wbp_o], dims, IcoSymInferMode::CrossFold)?;
+            let ho = eval_heldout_tilts(&out, dims, &he_full, &ld.he_metas, &he_noise, &cfg_flip, 0.0, ld.med_dtheta)?;
+            println!(
+                "  {:<30} | p={:>6} | best={:>3} | MSE={:.5} | FRC={:.4} (ov={:.4}, mid={:.4}, hi={:.4}) | {:4.1}s",
+                name, m.report.param_count, m.report.best_step, ho.whitened_mse_calibrated,
+                ho.frc_overall, ho.frc_overlap, ho.frc_mid, ho.frc_high, m.report.elapsed_sec
+            );
+        }
+    }
+
+    // --- Regime C: NavItem_43 Real EER 50% & 25% Dose (K=4) ---
+    {
+        let ds: Dataset = serde_json::from_str(&std::fs::read_to_string(nav43_json)?)?;
+        let a = ds.alignment.as_ref().context("missing alignment")?;
+        let ctf = ds.ctf.as_ref().context("missing ctf")?;
+        let kept: Vec<&tifmrcview_lib::tomo::View> = a.views.iter().filter(|v| !v.excluded).collect();
+        let nv_all = kept.len();
+        let bin = 8usize;
+        let (w, h, nz) = (a.width / bin, a.height / bin, 96usize);
+        let dims = [w, h, nz];
+        let px_out = ds.optics.pixel_a.unwrap_or(7.626) * bin as f64;
+        let bytes = std::fs::read(nav43_cache)?;
+        let flat: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let stacks_k16: Vec<Vec<f32>> = flat.chunks(nv_all * w * h).map(|s| s.to_vec()).collect();
+        let metas_all: Vec<TiltMeta> = kept.iter().map(|v| {
+            let psi = 90.0 - (a.axis + v.rotation);
+            if let Some(f) = ctf.tilts.iter().find(|f| f.z == v.file_index) {
+                TiltMeta { angle_deg: v.refined(), df1_a: f.df1, df2_a: f.df2, angle_rad: (f.angle - psi).to_radians(), gradient: ctf.gradient, pre_dose: 0.0, tilt_dose: 0.0, transmission: 1.0 }
+            } else { TiltMeta::simple(v.refined(), 30000.0) }
+        }).collect();
+        let angles_all: Vec<f64> = metas_all.iter().map(|m| m.angle_deg).collect();
+        let (mut train_idx, mut held_idx) = (Vec::new(), Vec::new());
+        for i in 0..nv_all { if i > 0 && i + 1 < nv_all && i % 5 == 2 { held_idx.push(i); } else { train_idx.push(i); } }
+        let slice_views = |stack: &[f32], idxs: &[usize]| -> Vec<f32> {
+            let mut out = Vec::with_capacity(idxs.len() * w * h);
+            for &i in idxs { out.extend_from_slice(&stack[i * w * h..(i + 1) * w * h]); }
+            out
+        };
+        let sum_sub = |range: std::ops::Range<usize>| -> Vec<f32> {
+            let mut out = vec![0.0f32; nv_all * w * h];
+            let inv = 1.0 / (range.end - range.start) as f32;
+            for k in range { for (d, &v) in out.iter_mut().zip(&stacks_k16[k]) { *d += v * inv; } }
+            out
+        };
+        let full_e = slice_views(&sum_sub(0..8), &held_idx);
+        let full_o = slice_views(&sum_sub(8..16), &held_idx);
+        let he_full: Vec<f32> = full_e.iter().zip(&full_o).map(|(&x, &y)| 0.5 * (x + y)).collect();
+        let he_metas: Vec<TiltMeta> = held_idx.iter().map(|&i| metas_all[i].clone()).collect();
+        let tr_angles: Vec<f64> = train_idx.iter().map(|&i| angles_all[i]).collect();
+        let tr_metas: Vec<TiltMeta> = train_idx.iter().map(|&i| metas_all[i].clone()).collect();
+        let mut diffs: Vec<f64> = angles_all.windows(2).map(|x| (x[1] - x[0]).abs()).filter(|&d| d > 1e-4).collect();
+        diffs.sort_by(f64::total_cmp);
+        let med_dtheta = diffs.get(diffs.len() / 2).copied().unwrap_or(2.0);
+        let tilt_range = [tr_angles.iter().copied().fold(f64::INFINITY, f64::min) as f32, tr_angles.iter().copied().fold(f64::NEG_INFINITY, f64::max) as f32];
+        let g_tr = recon::Geometry::new(w, nz, &tr_angles, 0.0)?;
+        let mut cfg_flip = PhysicsConfig::new(ds.optics.kv, ds.optics.cs_mm, ds.optics.amplitude, px_out);
+        cfg_flip.ctf_amplitude = false; cfg_flip.highpass_cyc = 0.0;
+        let he_noise = estimate_tilt_noise(&full_e, Some(&full_o), w, h, he_metas.len(), 32, NoiseMode::HalfDiffRadial, None)?;
+
+        for &(d_lbl, n_sub) in &[("50% dose (8/16, K=4)", 8usize), ("25% dose (4/16, K=4)", 4usize)] {
+            println!("\n--- [Regime C: NavItem_43 {d_lbl}] ---");
+            let qsz = n_sub / 4;
+            let q_vols: Vec<Vec<f32>> = (0..4)
+                .map(|q| reconstruct_wbp_baseline(&slice_views(&sum_sub(q * qsz..(q + 1) * qsz), &train_idx), w, h, &g_tr, &tr_metas, &cfg_flip, true))
+                .collect::<Result<Vec<_>>>()?;
+            let q_refs: Vec<&[f32]> = q_vols.iter().map(|v| v.as_slice()).collect();
+            let ref_vol = reconstruct_wbp_baseline(&slice_views(&sum_sub(n_sub..16), &train_idx), w, h, &g_tr, &tr_metas, &cfg_flip, true)?;
+            for &(name, fv, h2, h4) in &arms {
+                let cfg = IcoSymConfig {
+                    cube: 64, width: 16, count: 96, steps, batch: 2, lr: 2.5e-3,
+                    loss_mode: LossMode::TemperedFisher, tilt_range, seed: 42,
+                    fullk_val: fv, snr_precond: h2, deep_context: h4, ..Default::default()
+                };
+                let m = train_icosym(&dev, &q_refs, dims, &cfg)?;
+                let out = apply_icosym_full_dose(&dev, &m, &q_refs, dims, IcoSymInferMode::CrossFold)?;
+                let ho = eval_heldout_tilts(&out, dims, &he_full, &he_metas, &he_noise, &cfg_flip, 0.0, med_dtheta)?;
+                let cc = pearson_cc(&out, &ref_vol);
+                let (_, _, fhi, fa) = radial_3d_fsc(&out, &ref_vol, dims);
+                println!(
+                    "  {:<30} | best={:>3} | HO_MSE={:.5} | HO_FRC={:.4} (hi={:.4}) | Ref3D CC={:.4} FSC={:.4} (hi={:.4}) | {:4.1}s",
+                    name, m.report.best_step, ho.whitened_mse_calibrated, ho.frc_overall, ho.frc_high,
+                    cc, fa, fhi, m.report.elapsed_sec
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 10. Clean multi-dataset head-to-head benchmark (`WBP`, `2D-N2N`, `3D-UNet`, `M_1`, `IcoSym-3D`,
+///     `Wedge3D Raw`, `Wedge3D on IcoSym`) on any `.tomo.json` dataset.
+fn run_multi_bench(tomo_json: &Path, bin: usize, nz: usize, steps: usize) -> Result<()> {
+    let (dev, label) = tifmrcview_lib::classify::device();
+    let ld = load_split_dataset(tomo_json, bin, 5)?;
+    let (w, h) = (ld.w, ld.h);
+    let dims = [w, h, nz];
+    println!("================ Multi-Dataset Head-to-Head ({label}) ================");
+    println!(
+        "Dataset: {} | grid={w}x{h}x{nz} | px={:.2} Å/px | train={}, held={} | tilt=[{:.1}°, {:.1}°]",
+        tomo_json.display(), ld.px_out, ld.tr_metas.len(), ld.he_metas.len(), ld.tilt_range[0], ld.tilt_range[1]
+    );
+    let g_tr = recon::Geometry::new(w, nz, &ld.tr_angles, 0.0)?;
+    let mut cfg_flip = PhysicsConfig::new(ld.ds.optics.kv, ld.ds.optics.cs_mm, ld.ds.optics.amplitude, ld.px_out);
+    cfg_flip.ctf_amplitude = false; cfg_flip.highpass_cyc = 0.0;
+    let he_noise = estimate_tilt_noise(&ld.he_e, Some(&ld.he_o), w, h, ld.he_metas.len(), 32, NoiseMode::HalfDiffRadial, None)?;
+    let wbp_e = reconstruct_wbp_baseline(&ld.tr_e, w, h, &g_tr, &ld.tr_metas, &cfg_flip, true)?;
+    let wbp_o = reconstruct_wbp_baseline(&ld.tr_o, w, h, &g_tr, &ld.tr_metas, &cfg_flip, true)?;
+    let wbp_full: Vec<f32> = wbp_e.iter().zip(&wbp_o).map(|(&a, &b)| 0.5 * (a + b)).collect();
+    let tilts_f32: Vec<f32> = ld.tr_angles.iter().map(|&a| a as f32).collect();
+
+    let (n2n_e, n2n_o, t_n2n) = run_2d_n2n(&dev, &wbp_e, &wbp_o, dims, 400)?;
+    let n2n_full: Vec<f32> = n2n_e.iter().zip(&n2n_o).map(|(&a, &b)| 0.5 * (a + b)).collect();
+    let (u3_full, u3_e, u3_o, t_u3) = run_unet3d_baseline(&dev, &[&wbp_e, &wbp_o], dims, steps, 42)?;
+    let m1_cfg = M1Config { cube: 64, width: 16, count: 96, steps, batch: 2, lr: 3e-3, loss_mode: LossMode::FisherWhitened, tilt_range: ld.tilt_range, seed: 42, ..Default::default() };
+    let m1 = train_m1(&dev, &[&wbp_e, &wbp_o], dims, &m1_cfg)?;
+    let m1_e = apply_m1_single(&dev, &m1, &wbp_e, dims, None)?;
+    let m1_o = apply_m1_single(&dev, &m1, &wbp_o, dims, None)?;
+    let m1_full = apply_m1_full_dose(&dev, &m1, &[&wbp_e, &wbp_o], dims, DoseRescaleMode::RawFoldAvg)?;
+    let ico_cfg = IcoSymConfig { cube: 64, width: 16, count: 96, steps, batch: 2, lr: 2.5e-3, loss_mode: LossMode::TemperedFisher, tilt_range: ld.tilt_range, seed: 42, ..Default::default() };
+    let ico = train_icosym(&dev, &[&wbp_e, &wbp_o], dims, &ico_cfg)?;
+    let ico_e = apply_icosym_single(&dev, &ico, &wbp_e, dims)?;
+    let ico_o = apply_icosym_single(&dev, &ico, &wbp_o, dims)?;
+    let ico_cr = apply_icosym_full_dose(&dev, &ico, &[&wbp_e, &wbp_o], dims, IcoSymInferMode::CrossFold)?;
+    let ico_1x = apply_icosym_full_dose(&dev, &ico, &[&wbp_e, &wbp_o], dims, IcoSymInferMode::SinglePassFull)?;
+    let wcfg = WedgeCfg { cube: 64, count: 64, iterations: 1, steps: 120, batch: 1, base: 16, levels: 3, lr: 4e-4, seed: 42, ..Default::default() };
+    let t_wr = Instant::now();
+    let wedge_raw = wedge::train_halves_and_apply(&dev, &wbp_e, &wbp_o, dims, &tilts_f32, &wcfg, |_| {})?;
+    let twr_s = t_wr.elapsed().as_secs_f64();
+    let t_wi = Instant::now();
+    let wedge_ico = wedge::train_halves_and_apply(&dev, &ico_e, &ico_o, dims, &tilts_f32, &wcfg, |_| {})?;
+    let twi_s = t_wi.elapsed().as_secs_f64();
+
+    let eval_row = |name: &str, vol: &[f32], de: Option<&[f32]>, do_: Option<&[f32]>, sec: f64| -> Result<()> {
+        let ho = eval_heldout_tilts(vol, dims, &ld.he_full, &ld.he_metas, &he_noise, &cfg_flip, 0.0, ld.med_dtheta)?;
+        if let (Some(e), Some(o)) = (de, do_) {
+            let cr = cref_bias_variance(&wbp_e, &wbp_o, e, o, dims, 16);
+            println!(
+                "  {:<24} | MSE={:.5} | FRC={:.4} (ov={:.4}, mid={:.4}, hi={:.4}) | CrefS={:.4} B/S={:.3} NR={:+.2}dB | {:4.1}s",
+                name, ho.whitened_mse_calibrated, ho.frc_overall, ho.frc_overlap, ho.frc_mid, ho.frc_high,
+                cr.mean_corr_true_sig, cr.total_bias_to_sig, cr.total_noise_reduction_db, sec
+            );
+        } else {
+            println!(
+                "  {:<24} | MSE={:.5} | FRC={:.4} (ov={:.4}, mid={:.4}, hi={:.4}) | {:4.1}s",
+                name, ho.whitened_mse_calibrated, ho.frc_overall, ho.frc_overlap, ho.frc_mid, ho.frc_high, sec
+            );
+        }
+        Ok(())
+    };
+    eval_row("WBP+flip (Raw)", &wbp_full, Some(&wbp_e), Some(&wbp_o), 0.0)?;
+    eval_row("2D-N2N (Metal)", &n2n_full, Some(&n2n_e), Some(&n2n_o), t_n2n)?;
+    eval_row("3D-UNet (base16)", &u3_full, Some(&u3_e), Some(&u3_o), t_u3)?;
+    eval_row("M1 Ico (88k)", &m1_full, Some(&m1_e), Some(&m1_o), m1.report.elapsed_sec)?;
+    eval_row("IcoSym-3D (Cross)", &ico_cr, Some(&ico_e), Some(&ico_o), ico.report.elapsed_sec)?;
+    eval_row("IcoSym-3D (1xFull)", &ico_1x, Some(&ico_e), Some(&ico_o), ico.report.elapsed_sec)?;
+    eval_row("Wedge3D on Raw", &wedge_raw, None, None, twr_s)?;
+    eval_row("Wedge3D on IcoSym", &wedge_ico, None, None, twi_s)?;
     Ok(())
 }
