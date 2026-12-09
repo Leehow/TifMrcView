@@ -24,6 +24,8 @@ pub mod denoise_learn;
 pub mod denoise_m1;
 #[cfg(feature = "pro")]
 pub mod denoise_sym;
+#[cfg(feature = "pro")]
+pub mod denoise_icosym;
 pub mod edition;
 #[cfg_attr(not(all(feature = "desktop", feature = "pro")), allow(dead_code))]
 mod documents;

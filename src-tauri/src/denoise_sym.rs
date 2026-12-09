@@ -664,7 +664,7 @@ fn measure_scale_stats(
             for x in &mut w { *x *= inv; }
             w
         }
-        LossMode::FisherWhitened => {
+        LossMode::FisherWhitened | LossMode::TemperedFisher => {
             let mut smooth_n = vec![0.0f32; n3];
             for z in 0..n {
                 for y in 0..n {
@@ -692,10 +692,12 @@ fn measure_scale_stats(
             obs_vals.sort_by(f32::total_cmp);
             let med_n = obs_vals.get(obs_vals.len() / 2).copied().unwrap_or(1.0).max(1e-12);
             let floor = 0.05 * med_n;
+            let tempered = cfg.loss_mode == LossMode::TemperedFisher;
             let mut w = vec![0.0f32; n3];
             for i in 0..n3 {
                 w[i] = if obs_mask[i] > 0.5 {
-                    (med_n / (smooth_n[i] + floor)).clamp(0.1, 10.0)
+                    let ratio = med_n / (smooth_n[i] + floor);
+                    if tempered { ratio.sqrt().clamp(0.25, 4.0) } else { ratio.clamp(0.1, 10.0) }
                 } else {
                     cfg.wedge_weight.max(0.0)
                 };
@@ -752,7 +754,7 @@ fn eval_sym_val(
             let err = (pred - t_tgt) * taper_dev.clone();
             let lt = match loss_mode {
                 LossMode::SpatialL2 => err.powf_scalar(2.0).mean(),
-                LossMode::ConeL2 | LossMode::FisherWhitened => spectral_error(err, c0, s0, w_loss_dev.clone()) / n6,
+                LossMode::ConeL2 | LossMode::FisherWhitened | LossMode::TemperedFisher => spectral_error(err, c0, s0, w_loss_dev.clone()) / n6,
             };
             sum += lt.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()[0] as f64;
             cnt += 1;
@@ -862,7 +864,7 @@ pub fn train_sym(dev: &Device, folds_raw: &[&[f32]], dims: [usize; 3], cfg: &Sym
         let err = (pred - t_tgt.autodiff()) * taper_ad.clone();
         let loss = match cfg.loss_mode {
             LossMode::SpatialL2 => err.powf_scalar(2.0).mean(),
-            LossMode::ConeL2 | LossMode::FisherWhitened => {
+            LossMode::ConeL2 | LossMode::FisherWhitened | LossMode::TemperedFisher => {
                 let w_b = w_loss_ad.clone().repeat_dim(0, bsz);
                 spectral_error(err, &c_ad, &s_ad, w_b) / (bsz as f32 * n6)
             }
