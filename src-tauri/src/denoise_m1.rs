@@ -343,7 +343,9 @@ pub fn rescale_gain_tensor(g_train: Tensor<5>, k_folds: usize) -> Tensor<5> {
 
 /// Decomposes a batch of non-autodiff 3D cubes `u` (`[B, n, n, n]` on `dev`) into
 /// `NUM_BANDS` exact zero-phase directional sub-bands `[B, NUM_BANDS, n, n, n]`.
-/// Computes the forward 3D DFT ONCE and runs one batched inverse 3D DFT for all 25 bands.
+/// Uses native `cubek-fft` half-spectrum 3D GPU FFT (`rfft3_cut`) per sample on Cube/Metal/CUDA
+/// for power-of-2 cubes (cutting peak FFT VRAM ~4× vs dense batched `idft3_real`), with exact
+/// dense `dft3`/`idft3_real` fallback on CPU or non-power-of-2 cubes.
 pub fn decompose_subbands(
     u: Tensor<4>,
     masks: &Tensor<5>,
@@ -352,14 +354,49 @@ pub fn decompose_subbands(
     s_neg: &Tensor<2>,
 ) -> Tensor<5> {
     let [b, n, _, _] = u.dims();
+    let use_rfft = std::env::var("TMV_NO_RFFT3_SUBBAND").map(|v| v != "1").unwrap_or(true);
+    if use_rfft && crate::conv_grad::can_rfft3_4d(&u) {
+        let masks4 = masks.clone().reshape([NUM_BANDS, n, n, n]);
+        if b == 1 {
+            let u_rep = u.repeat_dim(0, NUM_BANDS);
+            return crate::conv_grad::rfft3_cut(u_rep, &masks4).reshape([1, NUM_BANDS, n, n, n]);
+        }
+        let mut parts = Vec::with_capacity(b);
+        for bi in 0..b {
+            let u_rep = u.clone().narrow(0, bi, 1).repeat_dim(0, NUM_BANDS);
+            parts.push(crate::conv_grad::rfft3_cut(u_rep, &masks4).reshape([1, NUM_BANDS, n, n, n]));
+        }
+        return Tensor::cat(parts, 0);
+    }
     let inv_n3 = 1.0 / (n * n * n) as f32;
-    let (re, im) = dft3(u, None, c, s);
-    let re5 = re.reshape([b, 1, n, n, n]) * masks.clone();
-    let im5 = im.reshape([b, 1, n, n, n]) * masks.clone();
-    let re_flat = re5.reshape([b * NUM_BANDS, n, n, n]);
-    let im_flat = im5.reshape([b * NUM_BANDS, n, n, n]);
-    let bands = idft3_real(re_flat, im_flat, c, s_neg) * inv_n3;
-    bands.reshape([b, NUM_BANDS, n, n, n])
+    if b <= 2 {
+        let (re, im) = dft3(u, None, c, s);
+        let re5 = re.reshape([b, 1, n, n, n]) * masks.clone();
+        let im5 = im.reshape([b, 1, n, n, n]) * masks.clone();
+        let re_flat = re5.reshape([b * NUM_BANDS, n, n, n]);
+        let im_flat = im5.reshape([b * NUM_BANDS, n, n, n]);
+        let bands = idft3_real(re_flat, im_flat, c, s_neg) * inv_n3;
+        return bands.reshape([b, NUM_BANDS, n, n, n]);
+    }
+    // Chunk larger batches (e.g. K=4 inference) to cap peak dense-DFT VRAM at b <= 2.
+    let mut parts = Vec::with_capacity((b + 1) / 2);
+    let mut i0 = 0;
+    while i0 < b {
+        let ck = (b - i0).min(2);
+        let uc = u.clone().narrow(0, i0, ck);
+        let (re, im) = dft3(uc, None, c, s);
+        let re5 = re.reshape([ck, 1, n, n, n]) * masks.clone();
+        let im5 = im.reshape([ck, 1, n, n, n]) * masks.clone();
+        let bands = idft3_real(
+            re5.reshape([ck * NUM_BANDS, n, n, n]),
+            im5.reshape([ck * NUM_BANDS, n, n, n]),
+            c,
+            s_neg,
+        ) * inv_n3;
+        parts.push(bands.reshape([ck, NUM_BANDS, n, n, n]));
+        i0 += ck;
+    }
+    Tensor::cat(parts, 0)
 }
 
 /// Compact multi-scale 3D directional shrinkage gate network `g_theta` (~71k params at `width=16`).

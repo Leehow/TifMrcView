@@ -32,6 +32,8 @@ use burn::nn::conv::{Conv3d, Conv3dConfig};
 use burn::nn::{Initializer, PaddingConfig3d};
 use burn::optim::GradientsParams;
 use burn::tensor::activation::{sigmoid, softmax};
+use burn::tensor::module::conv3d as fn_conv3d;
+use burn::tensor::ops::ConvOptions;
 use burn::tensor::{Device, Tensor, TensorData};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -41,19 +43,64 @@ use crate::denoise_m1::{
     build_subband_masks, build_taper_3d, build_tilt_cone_mask, decompose_subbands,
     standardize_folds, LossMode, NUM_BANDS,
 };
-use crate::denoise_sym::{build_sym_kernel_bank, compute_sym_basis, NUM_SCALES, NUM_TAPS};
+use crate::denoise_sym::NUM_SCALES;
 use crate::tomo::physics::fft3_rect;
 use crate::wedge::{dft, dft3, spectral_error, Vol};
 
-/// Channel layout of `IcoSymNet::head`:
+/// Compact 14-tap strictly centrosymmetric zero-phase `3×3×3` kernel bank:
+/// center `(0,0,0)` + all 13 hemispherical antipodal pairs covering all 3D axes,
+/// face diagonals, and body diagonals. Applied at two physically matched dilations:
+/// - `S1` (`0.08–0.16 cyc/px`, wavelength `6–12 vox`): `dilation = 2` (`±2 vox` reach, `5×5×5` span at `3×3×3` FLOPs)
+/// - `S2` (`0.16–0.26 cyc/px`, wavelength `4–6 vox`):  `dilation = 1` (`±1 vox` reach)
+/// Low-pass `S0` uses adaptive icosahedral gate `g_ico[0]`, and Nyquist `S3` uses its 12 icosahedral bands.
+pub const NUM_TAPS_FAST: usize = 14;
+pub const NUM_STEER_SCALES: usize = 2;
+
+const FAST_SYM_OFFSETS: [[isize; 3]; NUM_TAPS_FAST] = [
+    [0, 0, 0],
+    [0, 0, 1], [0, 1, 0], [1, 0, 0],
+    [0, 1, 1], [0, 1, -1], [1, 0, 1], [1, 0, -1], [1, 1, 0], [1, -1, 0],
+    [1, 1, 1], [1, 1, -1], [1, -1, 1], [1, -1, -1],
+];
+
+/// Channel layout of `IcoSymNet::head` (`57` channels vs `125` in v1 — 2.2× smaller head & 3.3× smaller basis):
 /// - `[0..25]`      : 25 icosahedral directional shrinkage gate logits (`g_ico`)
-/// - `[25..29]`     : 4 shell shrinkage gate logits for centrosymmetric branch (`g_sym`)
-/// - `[29..33]`     : 4 per-scale convex fusion gate logits (`alpha`)
-/// - `[33..33+92]`  : 4 × 23 centrosymmetric steering softmax logits (`p_s`)
+/// - `[25..27]`     : 2 shell shrinkage gate logits for steered scales `S1, S2` (`g_sym`)
+/// - `[27..29]`     : 2 per-scale convex fusion gate logits for `S1, S2` (`alpha`)
+/// - `[29..29+28]`  : 2 × 14 centrosymmetric steering softmax logits (`p_s1`, `p_s2`)
 const OFF_GSYM: usize = NUM_BANDS;
-const OFF_ALPHA: usize = NUM_BANDS + NUM_SCALES;
-const OFF_KERN: usize = NUM_BANDS + NUM_SCALES * 2;
-const HEAD_CH: usize = OFF_KERN + NUM_SCALES * NUM_TAPS;
+const OFF_ALPHA: usize = NUM_BANDS + NUM_STEER_SCALES;
+const OFF_KERN: usize = NUM_BANDS + NUM_STEER_SCALES * 2;
+const HEAD_CH: usize = OFF_KERN + NUM_STEER_SCALES * NUM_TAPS_FAST;
+
+/// Builds the fixed non-trainable `[14, 1, 3, 3, 3]` centrosymmetric zero-phase kernel bank.
+pub fn build_fast_sym_kernel_bank(dev: &Device) -> Tensor<5> {
+    let mut w = vec![0.0f32; NUM_TAPS_FAST * 27];
+    for (m, &[dz, dy, dx]) in FAST_SYM_OFFSETS.iter().enumerate() {
+        let base = m * 27;
+        if dz == 0 && dy == 0 && dx == 0 {
+            w[base + (1 * 3 + 1) * 3 + 1] = 1.0;
+        } else {
+            let (pz, py, px) = ((1 + dz) as usize, (1 + dy) as usize, (1 + dx) as usize);
+            let (nz, ny, nx) = ((1 - dz) as usize, (1 - dy) as usize, (1 - dx) as usize);
+            w[base + (pz * 3 + py) * 3 + px] = 0.5;
+            w[base + (nz * 3 + ny) * 3 + nx] = 0.5;
+        }
+    }
+    Tensor::<5>::from_data(TensorData::new(w, [NUM_TAPS_FAST, 1, 3, 3, 3]), dev)
+}
+
+/// Computes the 2-scale multi-dilation centrosymmetric zero-phase basis `[b_s1, b_s2]`,
+/// each `[B, 14, n, n, n]` (15.2× fewer conv FLOPs and 3.3× less VRAM than 4×23 `5×5×5`).
+pub fn compute_fast_sym_basis(bands: &Tensor<5>, kbank3: &Tensor<5>) -> [Tensor<5>; NUM_STEER_SCALES] {
+    let s1 = bands.clone().narrow(1, 1, 6).sum_dim(1); // [B, 1, n, n, n]
+    let s2 = bands.clone().narrow(1, 7, 6).sum_dim(1); // [B, 1, n, n, n]
+    let opts_d2 = ConvOptions::new([1, 1, 1], [2, 2, 2], [2, 2, 2], 1);
+    let opts_d1 = ConvOptions::new([1, 1, 1], [1, 1, 1], [1, 1, 1], 1);
+    let b1 = fn_conv3d(s1, kbank3.clone(), None, opts_d2);
+    let b2 = fn_conv3d(s2, kbank3.clone(), None, opts_d1);
+    [b1, b2]
+}
 
 /// Inference mode for `IcoSym-3D`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,7 +147,7 @@ impl Default for IcoSymConfig {
             loss_mode: LossMode::TemperedFisher,
             wedge_weight: 0.25,
             bg_frac: 0.20,
-            val_every: 25,
+            val_every: 50,
             seed: 42,
             tilt_range: [-60.0, 60.0],
         }
@@ -157,9 +204,12 @@ pub struct IcoSymNet {
 
 impl IcoSymNet {
     /// Warm-starts `IcoSymNet` strictly at the 25-band directional Wiener baseline `M_0_dir`
-    /// with `alpha_s ≈ 0.047` (`logit = -3.0`), `head.weight = 0`, and center-weighted kernels.
+    /// with `alpha_s ≈ 0.119` (`logit = -2.0`), `head.weight = 0`, and center-weighted `3×3×3` kernels.
+    /// Uses a `1×1×1` pointwise stem (`50 -> width`, 27× fewer FLOPs than `3×3×3`) followed immediately
+    /// by full-resolution `3×3×3` `enc0_b`, cutting parameter count to ~68k (~9× smaller than 3D-UNet).
     pub fn new(width: usize, init_g_m0: &[f32; NUM_BANDS], dev: &Device) -> Self {
         let w = width.max(8);
+        let c1 = |ci, co| Conv3dConfig::new([ci, co], [1, 1, 1]).init(dev);
         let c3 = |ci, co| Conv3dConfig::new([ci, co], [3, 3, 3]).with_padding(PaddingConfig3d::Same).init(dev);
         let d2 = |ci, co| Conv3dConfig::new([ci, co], [2, 2, 2]).with_stride([2, 2, 2]).init(dev);
         let mut head = Conv3dConfig::new([w, HEAD_CH], [1, 1, 1])
@@ -174,17 +224,15 @@ impl IcoSymNet {
         for b in 0..NUM_BANDS {
             bias[b] = logit(init_g_m0[b]);
         }
-        // Shell-averaged warm-start for `g_sym`
-        let shell_g = [
-            init_g_m0[0],
+        // Shell-averaged warm-start for `g_sym` on steered scales S1 (`1..7`) and S2 (`7..13`).
+        let steer_g = [
             init_g_m0[1..7].iter().sum::<f32>() / 6.0,
             init_g_m0[7..13].iter().sum::<f32>() / 6.0,
-            init_g_m0[13..25].iter().sum::<f32>() / 12.0,
         ];
-        for s in 0..NUM_SCALES {
-            bias[OFF_GSYM + s] = logit(shell_g[s]);
-            bias[OFF_ALPHA + s] = -3.0; // sigmoid(-3.0) ≈ 0.047 -> starts anchored at low-variance M_1!
-            bias[OFF_KERN + s * NUM_TAPS] = 3.5; // center tap m=0
+        for s in 0..NUM_STEER_SCALES {
+            bias[OFF_GSYM + s] = logit(steer_g[s]);
+            bias[OFF_ALPHA + s] = -2.0; // sigmoid(-2.0) ≈ 0.119 -> anchored at M_0_dir with healthy gradient!
+            bias[OFF_KERN + s * NUM_TAPS_FAST] = 3.5; // center tap m=0
         }
         if let Some(b) = head.bias.as_mut() {
             let t = Tensor::<1>::from_data(TensorData::new(bias, [HEAD_CH]), dev).require_grad();
@@ -192,7 +240,7 @@ impl IcoSymNet {
         }
 
         Self {
-            enc0_a: c3(NUM_BANDS * 2, w),
+            enc0_a: c1(NUM_BANDS * 2, w),
             enc0_b: c3(w, w),
             down1: d2(w, w),
             enc1: c3(w, w),
@@ -209,7 +257,7 @@ impl IcoSymNet {
     pub fn param_count(&self) -> usize {
         let w = self.head.weight.dims()[1];
         let mut total = 0usize;
-        total += NUM_BANDS * 2 * w * 27 + w;
+        total += NUM_BANDS * 2 * w + w; // 1×1×1 pointwise stem
         total += 5 * (w * w * 27 + w);
         total += 2 * (w * w * 8 + w);
         total += 2 * (2 * w * w * 27 + w);
@@ -217,12 +265,12 @@ impl IcoSymNet {
         total
     }
 
-    /// Predicts `(g_ico [B,25,..], g_sym [B,4,..], alpha [B,4,..], p_kernels [4 x [B,23,..]])`.
+    /// Predicts `(g_ico [B,25,..], g_sym [B,2,..], alpha [B,2,..], p_kernels [2 x [B,14,..]])`.
     pub fn forward_params(
         &self,
         u_bands: &Tensor<5>,
         inv_band_rms: &Tensor<5>,
-    ) -> (Tensor<5>, Tensor<5>, Tensor<5>, [Tensor<5>; NUM_SCALES]) {
+    ) -> (Tensor<5>, Tensor<5>, Tensor<5>, [Tensor<5>; NUM_STEER_SCALES]) {
         const SLOPE: f32 = 0.1;
         let u_norm = (u_bands.clone() * inv_band_rms.clone()).clamp(-8.0, 8.0);
         let feat = Tensor::cat(vec![u_norm.clone(), u_norm.abs()], 1);
@@ -244,10 +292,10 @@ impl IcoSymNet {
 
         let logits = conv3d(&self.head, h0);
         let g_ico = sigmoid(logits.clone().narrow(1, 0, NUM_BANDS));
-        let g_sym = sigmoid(logits.clone().narrow(1, OFF_GSYM, NUM_SCALES));
-        let alpha = sigmoid(logits.clone().narrow(1, OFF_ALPHA, NUM_SCALES));
+        let g_sym = sigmoid(logits.clone().narrow(1, OFF_GSYM, NUM_STEER_SCALES));
+        let alpha = sigmoid(logits.clone().narrow(1, OFF_ALPHA, NUM_STEER_SCALES));
         let p_kernels = std::array::from_fn(|s| {
-            softmax(logits.clone().narrow(1, OFF_KERN + s * NUM_TAPS, NUM_TAPS), 1)
+            softmax(logits.clone().narrow(1, OFF_KERN + s * NUM_TAPS_FAST, NUM_TAPS_FAST), 1)
         });
         (g_ico, g_sym, alpha, p_kernels)
     }
@@ -259,33 +307,32 @@ impl IcoSymNet {
         g_ico: &Tensor<5>,
         g_sym: &Tensor<5>,
         alpha: &Tensor<5>,
-        p_kernels: &[Tensor<5>; NUM_SCALES],
+        p_kernels: &[Tensor<5>; NUM_STEER_SCALES],
         bands: &Tensor<5>,
-        basis: &[Tensor<5>; NUM_SCALES],
+        basis: &[Tensor<5>; NUM_STEER_SCALES],
     ) -> Tensor<5> {
-        let ranges = [(0usize, 1usize), (1, 6), (7, 6), (13, 12)];
-        let mut acc: Option<Tensor<5>> = None;
-        for (s, &(start, len)) in ranges.iter().enumerate() {
-            let y_ico = if len == 1 {
-                g_ico.clone().narrow(1, start, 1) * bands.clone().narrow(1, start, 1)
-            } else {
-                (g_ico.clone().narrow(1, start, len) * bands.clone().narrow(1, start, len)).sum_dim(1)
-            };
-            let y_sym = g_sym.clone().narrow(1, s, 1) * (p_kernels[s].clone() * basis[s].clone()).sum_dim(1);
-            let a = alpha.clone().narrow(1, s, 1);
-            let y_s = y_ico.clone() + a * (y_sym - y_ico);
-            acc = Some(match acc {
-                None => y_s,
-                Some(prev) => prev + y_s,
-            });
-        }
-        acc.unwrap()
+        // S0 (band 0) + S3 (bands 13..25): pure icosahedral directional zero-phase shrinkage.
+        let y0 = g_ico.clone().narrow(1, 0, 1) * bands.clone().narrow(1, 0, 1);
+        let y3 = (g_ico.clone().narrow(1, 13, 12) * bands.clone().narrow(1, 13, 12)).sum_dim(1);
+
+        // S1 (bands 1..7, dilation=2) & S2 (bands 7..13, dilation=1): SNR-adaptive convex fusion!
+        let y1_ico = (g_ico.clone().narrow(1, 1, 6) * bands.clone().narrow(1, 1, 6)).sum_dim(1);
+        let y1_sym = g_sym.clone().narrow(1, 0, 1) * (p_kernels[0].clone() * basis[0].clone()).sum_dim(1);
+        let a1 = alpha.clone().narrow(1, 0, 1);
+        let y1 = y1_ico.clone() + a1 * (y1_sym - y1_ico);
+
+        let y2_ico = (g_ico.clone().narrow(1, 7, 6) * bands.clone().narrow(1, 7, 6)).sum_dim(1);
+        let y2_sym = g_sym.clone().narrow(1, 1, 1) * (p_kernels[1].clone() * basis[1].clone()).sum_dim(1);
+        let a2 = alpha.clone().narrow(1, 1, 1);
+        let y2 = y2_ico.clone() + a2 * (y2_sym - y2_ico);
+
+        y0 + y1 + y2 + y3
     }
 
     pub fn forward_from_precomp(
         &self,
         u_bands: &Tensor<5>,
-        basis: &[Tensor<5>; NUM_SCALES],
+        basis: &[Tensor<5>; NUM_STEER_SCALES],
         inv_band_rms: &Tensor<5>,
     ) -> Tensor<5> {
         let (g_ico, g_sym, alpha, p_kernels) = self.forward_params(u_bands, inv_band_rms);
@@ -614,9 +661,9 @@ fn measure_icosym_stats(
 fn eval_icosym_val(
     dev: &Device,
     net: &IcoSymNet,
-    folds: &[Vol],
-    val_origins: &[[isize; 3]],
+    val_pairs: &[(Vec<f32>, Vec<f32>)],
     n: usize,
+    bsz: usize,
     masks_dev: &Tensor<5>,
     kbank_dev: &Tensor<5>,
     inv_rms_dev: &Tensor<5>,
@@ -627,51 +674,56 @@ fn eval_icosym_val(
     s0_neg: &Tensor<2>,
     loss_mode: LossMode,
 ) -> (f32, [f32; NUM_SCALES]) {
-    if val_origins.is_empty() {
+    if val_pairs.is_empty() {
         return (0.0, [0.0; NUM_SCALES]);
     }
-    let k = folds.len();
     let n3 = n * n * n;
     let n6 = (n3 as f32) * (n3 as f32);
-    let mut sum = 0.0f64;
-    let mut alpha_sum = [0.0f64; NUM_SCALES];
+    let bs_max = bsz.max(1);
+    let mut sum_loss = 0.0f64;
+    let mut sum_alpha = [0.0f64; NUM_STEER_SCALES];
     let mut cnt = 0usize;
-    let no_flip = [false, false, false];
-    for &o in val_origins {
-        let stride_k = if k > 2 && val_origins.len() >= 8 { 2 } else { 1 };
-        for k_tgt in (0..k).step_by(stride_k) {
-            let (inp, tgt) = extract_fold_pair(folds, o, n, k_tgt, no_flip);
-            let t_in = Tensor::<4>::from_data(TensorData::new(inp, [1, n, n, n]), dev);
-            let t_tgt = Tensor::<5>::from_data(TensorData::new(tgt, [1, 1, n, n, n]), dev);
-            let bands = decompose_subbands(t_in, masks_dev, c0, s0, s0_neg);
-            let shells = collapse_to_4_shells(&bands);
-            let bas = compute_sym_basis(&shells, kbank_dev);
-            let (g_ico, g_sym, alpha, p_k) = net.forward_params(&bands, inv_rms_dev);
-            let a_mean: Vec<f32> = alpha
-                .clone()
-                .reshape([NUM_SCALES, n3])
-                .mean_dim(1)
-                .reshape([NUM_SCALES])
-                .into_data()
-                .convert::<f32>()
-                .try_into_vec::<f32>()
-                .unwrap();
-            for s in 0..NUM_SCALES { alpha_sum[s] += a_mean[s] as f64; }
-            let pred = IcoSymNet::apply_params(&g_ico, &g_sym, &alpha, &p_k, &bands, &bas);
-            let err = (pred - t_tgt) * taper_dev.clone();
-            let lt = match loss_mode {
-                LossMode::SpatialL2 => err.powf_scalar(2.0).mean(),
-                LossMode::ConeL2 | LossMode::FisherWhitened | LossMode::TemperedFisher => {
-                    spectral_error(err, c0, s0, w_loss_dev.clone()) / n6
-                }
-            };
-            sum += lt.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()[0] as f64;
-            cnt += 1;
+    for chunk in val_pairs.chunks(bs_max) {
+        let bs = chunk.len();
+        let mut inp_flat = Vec::with_capacity(bs * n3);
+        let mut tgt_flat = Vec::with_capacity(bs * n3);
+        for (ic, tc) in chunk {
+            inp_flat.extend_from_slice(ic);
+            tgt_flat.extend_from_slice(tc);
         }
+        let t_in = Tensor::<4>::from_data(TensorData::new(inp_flat, [bs, n, n, n]), dev);
+        let t_tgt = Tensor::<5>::from_data(TensorData::new(tgt_flat, [bs, 1, n, n, n]), dev);
+        let bands = decompose_subbands(t_in, masks_dev, c0, s0, s0_neg);
+        let bas = compute_fast_sym_basis(&bands, kbank_dev);
+        let (g_ico, g_sym, alpha, p_k) = net.forward_params(&bands, inv_rms_dev);
+        let a_b = alpha
+            .clone()
+            .permute([1, 0, 2, 3, 4])
+            .reshape([NUM_STEER_SCALES, bs * n3])
+            .mean_dim(1)
+            .reshape([NUM_STEER_SCALES]);
+        let pred = IcoSymNet::apply_params(&g_ico, &g_sym, &alpha, &p_k, &bands, &bas);
+        let err = (pred - t_tgt) * taper_dev.clone();
+        let lt = match loss_mode {
+            LossMode::SpatialL2 => err.powf_scalar(2.0).mean() * (bs as f32),
+            LossMode::ConeL2 | LossMode::FisherWhitened | LossMode::TemperedFisher => {
+                let w_b = if bs == 1 { w_loss_dev.clone() } else { w_loss_dev.clone().repeat_dim(0, bs) };
+                spectral_error(err, c0, s0, w_b) / n6
+            }
+        };
+        // Pack [loss, alpha_s1, alpha_s2] into ONE 3-element GPU->CPU sync per batch to reclaim Metal VRAM!
+        let packed: Vec<f32> = Tensor::cat(vec![lt.reshape([1]), a_b], 0)
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .unwrap();
+        sum_loss += packed[0] as f64;
+        sum_alpha[0] += packed[1] as f64 * bs as f64;
+        sum_alpha[1] += packed[2] as f64 * bs as f64;
+        cnt += bs;
     }
     let denom = cnt.max(1) as f64;
-    let ma = std::array::from_fn(|s| (alpha_sum[s] / denom) as f32);
-    ((sum / denom) as f32, ma)
+    ((sum_loss / denom) as f32, [0.0, (sum_alpha[0] / denom) as f32, (sum_alpha[1] / denom) as f32, 0.0])
 }
 
 /// Trains unified `IcoSym-3D` on `K >= 2` independent folds with rotating `(K-1) -> 1`
@@ -693,7 +745,7 @@ pub fn train_icosym(dev: &Device, folds_raw: &[&[f32]], dims: [usize; 3], cfg: &
 
     let masks_host = build_subband_masks(n);
     let masks_dev = Tensor::<5>::from_data(TensorData::new(masks_host.clone(), [1, NUM_BANDS, n, n, n]), dev);
-    let kbank_dev = build_sym_kernel_bank(dev);
+    let kbank_dev = build_fast_sym_kernel_bank(dev);
     let taper_host = build_taper_3d(n, (n / 10).clamp(4, 8));
     let taper_dev = Tensor::<5>::from_data(TensorData::new(taper_host.clone(), [1, 1, n, n, n]), dev);
     let taper_ad = Tensor::<5>::from_data(TensorData::new(taper_host.clone(), [1, 1, n, n, n]), &ad);
@@ -701,6 +753,25 @@ pub fn train_icosym(dev: &Device, folds_raw: &[&[f32]], dims: [usize; 3], cfg: &
     let stats = measure_icosym_stats(
         dev, &folds, &train_origins, cfg, &masks_host, &masks_dev, &taper_host, &c0, &s0, &s0_neg,
     );
+
+    // Pre-extract stratified validation pairs ONCE (covering all folds evenly, capped at 16 pairs).
+    let no_flip = [false, false, false];
+    let val_pairs: Vec<(Vec<f32>, Vec<f32>)> = if val_origins.len() >= 8 {
+        val_origins
+            .iter()
+            .take(16)
+            .enumerate()
+            .map(|(i, &o)| extract_fold_pair(&folds, o, n, i % k_folds, no_flip))
+            .collect()
+    } else {
+        let mut vp = Vec::with_capacity(val_origins.len() * k_folds);
+        for &o in &val_origins {
+            for k_tgt in 0..k_folds {
+                vp.push(extract_fold_pair(&folds, o, n, k_tgt, no_flip));
+            }
+        }
+        vp
+    };
 
     let inv_rms_vec: Vec<f32> = stats.band_rms.iter().map(|&r| 1.0 / r.max(1e-4)).collect();
     let inv_rms_dev = Tensor::<5>::from_data(TensorData::new(inv_rms_vec.clone(), [1, NUM_BANDS, 1, 1, 1]), dev);
@@ -713,8 +784,9 @@ pub fn train_icosym(dev: &Device, folds_raw: &[&[f32]], dims: [usize; 3], cfg: &
     let param_count = net.param_count();
     let mut opt = adamw(cfg.weight_decay);
 
+    let bsz = cfg.batch.max(1);
     let (init_val, init_alpha) = eval_icosym_val(
-        dev, &net.valid(), &folds, &val_origins, n, &masks_dev, &kbank_dev,
+        dev, &net.valid(), &val_pairs, n, bsz, &masks_dev, &kbank_dev,
         &inv_rms_dev, &taper_dev, &w_loss_dev, &c0, &s0, &s0_neg, cfg.loss_mode,
     );
     let mut best_net = net.valid();
@@ -725,9 +797,9 @@ pub fn train_icosym(dev: &Device, folds_raw: &[&[f32]], dims: [usize; 3], cfg: &
 
     let n3 = n * n * n;
     let n6 = (n3 as f32) * (n3 as f32);
-    let bsz = cfg.batch.max(1);
     let mut rng = Rng((cfg.seed ^ 0xCAFE_BABE_1357_2468) | 1);
     let val_every = cfg.val_every.max(1);
+    let w_b_ad = if bsz == 1 { w_loss_ad.clone() } else { w_loss_ad.clone().repeat_dim(0, bsz) };
 
     for step in 1..=cfg.steps {
         let prog = (step - 1) as f64 / cfg.steps.max(1) as f64;
@@ -747,20 +819,19 @@ pub fn train_icosym(dev: &Device, folds_raw: &[&[f32]], dims: [usize; 3], cfg: &
         let t_tgt = Tensor::<5>::from_data(TensorData::new(tgt_flat, [bsz, 1, n, n, n]), dev);
 
         let bands_dev = decompose_subbands(t_in, &masks_dev, &c0, &s0, &s0_neg);
-        let shells_dev = collapse_to_4_shells(&bands_dev);
-        let bas_dev = compute_sym_basis(&shells_dev, &kbank_dev);
-        let bas_ad: [Tensor<5>; NUM_SCALES] = bas_dev.map(|t| t.autodiff());
+        let bas_dev = compute_fast_sym_basis(&bands_dev, &kbank_dev);
+        let bas_ad: [Tensor<5>; NUM_STEER_SCALES] = bas_dev.map(|t| t.autodiff());
 
         let pred = net.forward_from_precomp(&bands_dev.autodiff(), &bas_ad, &inv_rms_ad);
         let err = (pred - t_tgt.autodiff()) * taper_ad.clone();
         let loss = match cfg.loss_mode {
             LossMode::SpatialL2 => err.powf_scalar(2.0).mean(),
             LossMode::ConeL2 | LossMode::FisherWhitened | LossMode::TemperedFisher => {
-                let w_b = w_loss_ad.clone().repeat_dim(0, bsz);
-                spectral_error(err, &c_ad, &s_ad, w_b) / (bsz as f32 * n6)
+                spectral_error(err, &c_ad, &s_ad, w_b_ad.clone()) / (bsz as f32 * n6)
             }
         };
 
+        // Read scalar loss every step so Metal/CubeCL flushes command buffers & reclaims VRAM cleanly.
         let lv = loss.clone().into_data().convert::<f32>().try_into_vec::<f32>().unwrap()[0];
         if lv.is_finite() {
             last_train_loss = lv;
@@ -772,7 +843,7 @@ pub fn train_icosym(dev: &Device, folds_raw: &[&[f32]], dims: [usize; 3], cfg: &
         if step % val_every == 0 || step == cfg.steps {
             let cur_valid = net.valid();
             let (vl, ma) = eval_icosym_val(
-                dev, &cur_valid, &folds, &val_origins, n, &masks_dev, &kbank_dev,
+                dev, &cur_valid, &val_pairs, n, bsz, &masks_dev, &kbank_dev,
                 &inv_rms_dev, &taper_dev, &w_loss_dev, &c0, &s0, &s0_neg, cfg.loss_mode,
             );
             if vl.is_finite() && vl < best_val {
@@ -894,7 +965,7 @@ pub fn apply_icosym_single(dev: &Device, model: &TrainedIcoSym, vol_raw: &[f32],
     let (c0, s0) = dft(n, dev);
     let s0_neg = s0.clone().neg();
     let masks_dev = Tensor::<5>::from_data(TensorData::new(build_subband_masks(n), [1, NUM_BANDS, n, n, n]), dev);
-    let kbank_dev = build_sym_kernel_bank(dev);
+    let kbank_dev = build_fast_sym_kernel_bank(dev);
     let inv_rms_vec: Vec<f32> = model.band_rms.iter().map(|&r| 1.0 / r.max(1e-4)).collect();
     let inv_rms_dev = Tensor::<5>::from_data(TensorData::new(inv_rms_vec, [1, NUM_BANDS, 1, 1, 1]), dev);
     let w_tile = overlap_weight_3d(n, overlap / 2 + 2);
@@ -910,8 +981,7 @@ pub fn apply_icosym_single(dev: &Device, model: &TrainedIcoSym, vol_raw: &[f32],
         for &o in chunk { flat.extend_from_slice(&vol.cube(o, [n; 3])); }
         let t_in = Tensor::<4>::from_data(TensorData::new(flat, [bs, n, n, n]), dev);
         let bands = decompose_subbands(t_in, &masks_dev, &c0, &s0, &s0_neg);
-        let shells = collapse_to_4_shells(&bands);
-        let bas = compute_sym_basis(&shells, &kbank_dev);
+        let bas = compute_fast_sym_basis(&bands, &kbank_dev);
         let pred = model.net.forward_from_precomp(&bands, &bas, &inv_rms_dev).reshape([bs, n3]);
         let pred_vec: Vec<f32> = pred.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
         for (bi, &o) in chunk.iter().enumerate() {
@@ -970,10 +1040,6 @@ pub fn apply_icosym_full_dose(
                     Vol { n: dims, v: v.into() }
                 })
                 .collect();
-            let full_norm = Vol {
-                n: dims,
-                v: full_raw.par_iter().map(|&x| (x - model.mean) * inv_std).collect::<Vec<f32>>().into(),
-            };
 
             let n = model.cfg.cube;
             let n3 = n * n * n;
@@ -986,7 +1052,7 @@ pub fn apply_icosym_full_dose(
             let (c0, s0) = dft(n, dev);
             let s0_neg = s0.clone().neg();
             let masks_dev = Tensor::<5>::from_data(TensorData::new(build_subband_masks(n), [1, NUM_BANDS, n, n, n]), dev);
-            let kbank_dev = build_sym_kernel_bank(dev);
+            let kbank_dev = build_fast_sym_kernel_bank(dev);
             let inv_rms_vec: Vec<f32> = model.band_rms.iter().map(|&r| 1.0 / r.max(1e-4)).collect();
             let inv_rms_dev = Tensor::<5>::from_data(TensorData::new(inv_rms_vec, [1, NUM_BANDS, 1, 1, 1]), dev);
             let w_tile = overlap_weight_3d(n, overlap / 2 + 2);
@@ -999,26 +1065,34 @@ pub fn apply_icosym_full_dose(
                 for &oy in &ys {
                     for &ox in &xs {
                         let o = [ox, oy, oz];
-                        let fcubes: Vec<Vec<f32>> = folds_norm.iter().map(|f| f.cube(o, [n; 3])).collect();
-                        let full_cube = full_norm.cube(o, [n; 3]);
-                        let mut loo_flat = Vec::with_capacity(k * n3);
                         let mut fold_flat = Vec::with_capacity(k * n3);
-                        for j in 0..k {
-                            fold_flat.extend_from_slice(&fcubes[j]);
-                            for i in 0..n3 {
-                                loo_flat.push((full_cube[i] * k as f32 - fcubes[j][i]) * inv_km1);
-                            }
+                        for f in &folds_norm {
+                            fold_flat.extend_from_slice(&f.cube(o, [n; 3]));
                         }
-                        let t_loo = Tensor::<4>::from_data(TensorData::new(loo_flat, [k, n, n, n]), dev);
-                        let bands_loo = decompose_subbands(t_loo, &masks_dev, &c0, &s0, &s0_neg);
-                        let (g_ico, g_sym, alpha, p_k) = model.net.forward_params(&bands_loo, &inv_rms_dev);
-
+                        // Exact Fourier linearity: decompose the K folds ONCE, then derive
+                        // `bands(u_{-j}) = (sum_m bands(u_m) - bands(u_j)) / (K - 1)` with ZERO extra FFTs!
                         let t_f = Tensor::<4>::from_data(TensorData::new(fold_flat, [k, n, n, n]), dev);
                         let bands_f = decompose_subbands(t_f, &masks_dev, &c0, &s0, &s0_neg);
-                        let shells_f = collapse_to_4_shells(&bands_f);
-                        let bas_f = compute_sym_basis(&shells_f, &kbank_dev);
-                        let pred_k = IcoSymNet::apply_params(&g_ico, &g_sym, &alpha, &p_k, &bands_f, &bas_f);
-                        let pred_avg = pred_k.sum_dim(0).reshape([n3]) * inv_k;
+                        let bands_sum = bands_f.clone().sum_dim(0); // [1, 25, n, n, n]
+
+                        // Process folds in chunks of <= 2 to cap peak VRAM regardless of K!
+                        let mut pred_sum: Option<Tensor<5>> = None;
+                        let mut j0 = 0usize;
+                        while j0 < k {
+                            let ck = (k - j0).min(2);
+                            let bf = bands_f.clone().narrow(0, j0, ck);
+                            let bsum = if ck == 1 { bands_sum.clone() } else { bands_sum.clone().repeat_dim(0, ck) };
+                            let bl = (bsum - bf.clone()) * inv_km1;
+                            let (g_ico, g_sym, alpha, p_k) = model.net.forward_params(&bl, &inv_rms_dev);
+                            let bas_f = compute_fast_sym_basis(&bf, &kbank_dev);
+                            let pred_c = IcoSymNet::apply_params(&g_ico, &g_sym, &alpha, &p_k, &bf, &bas_f).sum_dim(0);
+                            pred_sum = Some(match pred_sum {
+                                None => pred_c,
+                                Some(prev) => prev + pred_c,
+                            });
+                            j0 += ck;
+                        }
+                        let pred_avg = pred_sum.unwrap().reshape([n3]) * inv_k;
                         let tile: Vec<f32> = pred_avg.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
                         scatter_tile(&tile, o, n, dims, &w_tile, &mut acc, &mut wsum);
                     }
@@ -1320,6 +1394,28 @@ mod tests {
         let full: Vec<f32> = (0..n_vox).map(|i| 0.25 * (folds[0][i] + folds[1][i] + folds[2][i] + folds[3][i])).collect();
         let ratio = rms(&out) / rms(&full).max(1e-12);
         assert!(ratio < 0.05, "IcoSym pure-noise null ratio {ratio:.4} >= 5%");
+
+        // Verify compact 14-tap 3×3×3 centrosymmetric kernel bank is strictly symmetric (zero-phase)
+        let kbank = build_fast_sym_kernel_bank(&dev)
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .unwrap();
+        for m in 0..NUM_TAPS_FAST {
+            let base = m * 27;
+            let mut sum = 0.0f32;
+            for z in 0..3 {
+                for y in 0..3 {
+                    for x in 0..3 {
+                        let a = kbank[base + (z * 3 + y) * 3 + x];
+                        let b = kbank[base + ((2 - z) * 3 + (2 - y)) * 3 + (2 - x)];
+                        assert!((a - b).abs() < 1e-6, "asymmetric kernel tap {m}");
+                        sum += a;
+                    }
+                }
+            }
+            assert!((sum - 1.0).abs() < 1e-6, "tap {m} sum={sum} != 1");
+        }
     }
 
     #[test]

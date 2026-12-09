@@ -1,7 +1,7 @@
 //! Phase 2 Cryo-ET Denoising Unified Architecture, Physical Validation & Visual Export Suite:
 //!
 //! 1. `icosym_bench <tomo.json> [bin=4] [nz=96] [steps=200]`
-//!    Benchmarks unified `IcoSym-3D` (~91k params, TemperedFisher + CrossFold + RH-Guard)
+//!    Benchmarks unified `IcoSym-3D` (~68k params, TemperedFisher + CrossFold + RH-Guard)
 //!    on WBP and physics-coupled `x_lin (C_i^{-1} + J_exact)` + logs learned SNR-adaptive `alpha`.
 //!
 //! 2. `rh_null <tomo.json> [bin=4] [nz=96] [steps=150]`
@@ -48,9 +48,10 @@ use tifmrcview_lib::denoise_icosym::{
 };
 use tifmrcview_lib::denoise_learn::{fit, Fitting, Img, Learned, Mode, TrainConfig as N2nConfig};
 use tifmrcview_lib::denoise_m1::{
-    apply_m1_full_dose, build_taper_3d, select_nested_lambda, standardize_folds,
+    apply_m1_full_dose, apply_m1_single, build_taper_3d, select_nested_lambda, standardize_folds,
     train_m1, DoseRescaleMode, LossMode, M1Config,
 };
+use tifmrcview_lib::denoise_sym::{apply_sym_full_dose, train_sym, SymConfig, SymInferMode};
 use tifmrcview_lib::formats;
 use tifmrcview_lib::image::OpenImage;
 use tifmrcview_lib::tomo::dataset::Dataset;
@@ -125,6 +126,14 @@ fn main() -> Result<()> {
             let cache = args.get(5).context("missing <nav43_k16_cache.bin>")?;
             let steps = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(150);
             run_export_slices(Path::new(out_dir), Path::new(ts01), Path::new(nav43), Path::new(cache), steps)
+        }
+        "profile_one" => {
+            let method = args.get(2).context("missing <method: 2dn2n|unet3d|m1|symkpn|icosym|wedge_raw|wedge_icosym>")?;
+            let tomo = args.get(3).context("missing <tomo.json>")?;
+            let bin = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(4);
+            let nz = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(96);
+            let steps = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(150);
+            run_profile_one(method, Path::new(tomo), bin, nz, steps)
         }
         other => bail!("unknown mode {other:?}"),
     }
@@ -502,8 +511,8 @@ fn run_rh_null(tomo_json: &Path, bin: usize, nz: usize, steps: usize) -> Result<
     let n_o = apply_icosym_single(&dev, &m_null, &wn2, dims)?;
     let (_, _, _, fsc_null) = radial_3d_fsc(&n_e, &n_o, dims);
     println!(
-        "[Test 1c-A Pure WBP Noise] IcoSym-3D (91k): zero_sig={} | best_step={} | out_rms/in_rms={:.2}% (RH-guard: {:.2}%) | spurious_FSC={:+.4} | RH_cutoff={:.3}",
-        m_null.report.zero_signal_detected, m_null.report.best_step,
+        "[Test 1c-A Pure WBP Noise] IcoSym-3D ({}): zero_sig={} | best_step={} | out_rms/in_rms={:.2}% (RH-guard: {:.2}%) | spurious_FSC={:+.4} | RH_cutoff={:.3}",
+        m_null.report.param_count, m_null.report.zero_signal_detected, m_null.report.best_step,
         rms(&out_null) / in_rms * 100.0, rms(&out_null_rh) / in_rms * 100.0, fsc_null, rep_null.cutoff_cyc
     );
 
@@ -1303,5 +1312,172 @@ fn run_export_slices(out_dir: &Path, ts01_json: &Path, nav43_json: &Path, nav43_
 
     std::fs::write(out_dir.join("manifest.json"), serde_json::to_string_pretty(&manifest)?)?;
     println!("Wrote {} entries to {}/manifest.json", manifest.len(), out_dir.display());
+    Ok(())
+}
+
+/// 8. Isolated single-method profiling target (wrap with `/usr/bin/time -l` for exact
+///    Peak RSS & Peak Memory Footprint per method on matched hardware & tomogram).
+fn run_profile_one(method: &str, tomo_json: &Path, bin: usize, nz: usize, steps: usize) -> Result<()> {
+    let (dev, label) = tifmrcview_lib::classify::device();
+    let ld = load_split_dataset(tomo_json, bin, 5)?;
+    let (w, h) = (ld.w, ld.h);
+    let dims = [w, h, nz];
+    let g_tr = recon::Geometry::new(w, nz, &ld.tr_angles, 0.0)?;
+    let mut cfg_flip = PhysicsConfig::new(ld.ds.optics.kv, ld.ds.optics.cs_mm, ld.ds.optics.amplitude, ld.px_out);
+    cfg_flip.ctf_amplitude = false;
+    cfg_flip.highpass_cyc = 0.0;
+    let he_noise = estimate_tilt_noise(&ld.he_e, Some(&ld.he_o), w, h, ld.he_metas.len(), 32, NoiseMode::HalfDiffRadial, None)?;
+    let wbp_e = reconstruct_wbp_baseline(&ld.tr_e, w, h, &g_tr, &ld.tr_metas, &cfg_flip, true)?;
+    let wbp_o = reconstruct_wbp_baseline(&ld.tr_o, w, h, &g_tr, &ld.tr_metas, &cfg_flip, true)?;
+    let wbp_full: Vec<f32> = wbp_e.iter().zip(&wbp_o).map(|(&a, &b)| 0.5 * (a + b)).collect();
+    let tilts_f32: Vec<f32> = ld.tr_angles.iter().map(|&a| a as f32).collect();
+
+    let (params, train_s, infer_1x_s, infer_full_s, out_vol): (usize, f64, f64, f64, Vec<f32>) = match method {
+        "wbp" => (0, 0.0, 0.0, 0.0, wbp_full),
+        "2dn2n" => {
+            let t0 = Instant::now();
+            let picks: Vec<usize> = (0..nz).step_by((nz / 48).max(1)).collect();
+            let mut pairs = Vec::new();
+            for &z in &picks {
+                let a = wbp_e[z * w * h..(z + 1) * w * h].to_vec();
+                let b = wbp_o[z * w * h..(z + 1) * w * h].to_vec();
+                pairs.push((a.clone(), b.clone()));
+                pairs.push((b, a));
+            }
+            let imgs: Vec<Img<'_>> = pairs.iter().map(|(a, b)| Img { a, b: Some(b), w, h }).collect();
+            let cfg = N2nConfig { steps: 400, batch: 8, patch: 64.min(w).min(h) / 4 * 4, lr: 1e-3, seed: 0x5eed };
+            let fit_res = fit(&[dev.clone()], &imgs, Mode::Frames, &cfg, &Fitting::default(), |_, _, _| {}, &mut |_, _, _, _, _| {})?;
+            let tr_s = t0.elapsed().as_secs_f64();
+            let model = Learned { net: fit_res.net, mode: Mode::Frames, mean: fit_res.mean, std: fit_res.std, loss: fit_res.loss, source: "p2".into(), bin: 1 };
+            let t1 = Instant::now();
+            let mut d_ev = vec![0.0f32; nz * w * h];
+            for z in 0..nz {
+                d_ev[z * w * h..(z + 1) * w * h].copy_from_slice(&model.apply(&dev, &wbp_e[z * w * h..(z + 1) * w * h], w, h));
+            }
+            let i1_s = t1.elapsed().as_secs_f64();
+            let mut d_od = vec![0.0f32; nz * w * h];
+            for z in 0..nz {
+                d_od[z * w * h..(z + 1) * w * h].copy_from_slice(&model.apply(&dev, &wbp_o[z * w * h..(z + 1) * w * h], w, h));
+            }
+            let if_s = t1.elapsed().as_secs_f64();
+            let full: Vec<f32> = d_ev.iter().zip(&d_od).map(|(&a, &b)| 0.5 * (a + b)).collect();
+            (model.net.num_params(), tr_s, i1_s, if_s, full)
+        }
+        "unet3d" => {
+            let t0 = Instant::now();
+            let (folds, mean, std) = standardize_folds(&[&wbp_e, &wbp_o], dims)?;
+            let n = 64usize;
+            let n3 = n * n * n;
+            let ad = dev.clone().autodiff();
+            ad.seed(42);
+            let arch = NetArch { norm: NormKind::None, n_conv: 2, slope: 0.1, resblock: false, skip: SkipKind::Off, max_ch: 128 };
+            let mut net = Unet3d::new_with_arch(16, 3, arch, &ad);
+            let mut opt = adamw(1e-4);
+            let taper_ad = Tensor::<5>::from_data(TensorData::new(build_taper_3d(n, 6), [1, 1, n, n, n]), &ad);
+            let mut rng = Rng(43);
+            let pick_ax = |rng: &mut Rng, len: usize, ax: usize| -> isize {
+                if len <= n { return (len as isize - n as isize) / 2; }
+                let m = if ax < 2 { (len / 16).min((len - n) / 2) } else { 0 };
+                (m + rng.below(len - n - 2 * m + 1)) as isize
+            };
+            let origins: Vec<[isize; 3]> = (0..96).map(|_| [pick_ax(&mut rng, w, 0), pick_ax(&mut rng, h, 1), pick_ax(&mut rng, nz, 2)]).collect();
+            for step in 1..=steps {
+                let prog = (step - 1) as f64 / steps.max(1) as f64;
+                let lr = 1e-3 * (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * prog).cos()));
+                let mut inp_flat = Vec::with_capacity(2 * n3);
+                let mut tgt_flat = Vec::with_capacity(2 * n3);
+                for bi in 0..2 {
+                    let o = origins[rng.below(origins.len())];
+                    let k_tgt = (step + bi) % 2;
+                    inp_flat.extend_from_slice(&folds[1 - k_tgt].cube(o, [n; 3]));
+                    tgt_flat.extend_from_slice(&folds[k_tgt].cube(o, [n; 3]));
+                }
+                let x = Tensor::<5>::from_data(TensorData::new(inp_flat, [2, 1, n, n, n]), &ad);
+                let y = Tensor::<5>::from_data(TensorData::new(tgt_flat, [2, 1, n, n, n]), &ad);
+                let loss = ((net.forward(x) - y) * taper_ad.clone()).powf_scalar(2.0).mean();
+                let lv = loss.clone().into_data().convert::<f32>().try_into_vec::<f32>().unwrap()[0];
+                if lv.is_finite() {
+                    let grads = GradientsParams::from_grads(loss.backward(), &net);
+                    net = opt.step(lr, net, grads);
+                }
+            }
+            let valid = net.valid();
+            let tr_s = t0.elapsed().as_secs_f64();
+            let t1 = Instant::now();
+            let mut tick = |_: usize, _: usize| Ok(());
+            let d0: Vec<f32> = wedge::apply(&dev, &valid, &folds[0], [0, 0, 0], dims, &mut tick)?.into_iter().map(|x| x * std + mean).collect();
+            let i1_s = t1.elapsed().as_secs_f64();
+            let d1: Vec<f32> = wedge::apply(&dev, &valid, &folds[1], [0, 0, 0], dims, &mut tick)?.into_iter().map(|x| x * std + mean).collect();
+            let if_s = t1.elapsed().as_secs_f64();
+            let full: Vec<f32> = d0.iter().zip(&d1).map(|(&a, &b)| 0.5 * (a + b)).collect();
+            (valid.num_params(), tr_s, i1_s, if_s, full)
+        }
+        "m1" => {
+            let cfg = M1Config { cube: 64, width: 16, count: 96, steps, batch: 2, lr: 3e-3, loss_mode: LossMode::FisherWhitened, tilt_range: ld.tilt_range, seed: 42, ..Default::default() };
+            let t0 = Instant::now();
+            let m1 = train_m1(&dev, &[&wbp_e, &wbp_o], dims, &cfg)?;
+            let tr_s = t0.elapsed().as_secs_f64();
+            let t1 = Instant::now();
+            let _ = apply_m1_single(&dev, &m1, &wbp_full, dims, None)?;
+            let i1_s = t1.elapsed().as_secs_f64();
+            let t2 = Instant::now();
+            let out = apply_m1_full_dose(&dev, &m1, &[&wbp_e, &wbp_o], dims, DoseRescaleMode::RawFoldAvg)?;
+            let if_s = t2.elapsed().as_secs_f64();
+            (m1.report.param_count, tr_s, i1_s, if_s, out)
+        }
+        "symkpn" => {
+            let cfg = SymConfig { cube: 64, width: 24, count: 96, steps, batch: 2, lr: 2e-3, loss_mode: LossMode::FisherWhitened, tilt_range: ld.tilt_range, seed: 42, ..Default::default() };
+            let t0 = Instant::now();
+            let sym = train_sym(&dev, &[&wbp_e, &wbp_o], dims, &cfg)?;
+            let tr_s = t0.elapsed().as_secs_f64();
+            let t1 = Instant::now();
+            let _ = apply_sym_full_dose(&dev, &sym, &[&wbp_e, &wbp_o], dims, SymInferMode::SinglePassFull)?;
+            let i1_s = t1.elapsed().as_secs_f64();
+            let t2 = Instant::now();
+            let out = apply_sym_full_dose(&dev, &sym, &[&wbp_e, &wbp_o], dims, SymInferMode::CrossFold)?;
+            let if_s = t2.elapsed().as_secs_f64();
+            (sym.report.param_count, tr_s, i1_s, if_s, out)
+        }
+        "icosym" => {
+            let cfg = IcoSymConfig { cube: 64, width: 16, count: 96, steps, batch: 2, lr: 2.5e-3, loss_mode: LossMode::TemperedFisher, tilt_range: ld.tilt_range, seed: 42, ..Default::default() };
+            let t0 = Instant::now();
+            let ico = train_icosym(&dev, &[&wbp_e, &wbp_o], dims, &cfg)?;
+            let tr_s = t0.elapsed().as_secs_f64();
+            let t1 = Instant::now();
+            let _ = apply_icosym_single(&dev, &ico, &wbp_full, dims)?;
+            let i1_s = t1.elapsed().as_secs_f64();
+            let t2 = Instant::now();
+            let out = apply_icosym_full_dose(&dev, &ico, &[&wbp_e, &wbp_o], dims, IcoSymInferMode::CrossFold)?;
+            let if_s = t2.elapsed().as_secs_f64();
+            (ico.report.param_count, tr_s, i1_s, if_s, out)
+        }
+        "wedge_raw" => {
+            let wcfg = WedgeCfg { cube: 64, count: 64, iterations: 1, steps: 120, batch: 1, base: 16, levels: 3, lr: 4e-4, seed: 42, ..Default::default() };
+            let t0 = Instant::now();
+            let out = wedge::train_halves_and_apply(&dev, &wbp_e, &wbp_o, dims, &tilts_f32, &wcfg, |_| {})?;
+            let tot = t0.elapsed().as_secs_f64();
+            (600_000, tot, 0.0, 0.0, out)
+        }
+        "wedge_icosym" => {
+            let cfg = IcoSymConfig { cube: 64, width: 16, count: 96, steps, batch: 2, lr: 2.5e-3, loss_mode: LossMode::TemperedFisher, tilt_range: ld.tilt_range, seed: 42, ..Default::default() };
+            let t0 = Instant::now();
+            let ico = train_icosym(&dev, &[&wbp_e, &wbp_o], dims, &cfg)?;
+            let ie = apply_icosym_single(&dev, &ico, &wbp_e, dims)?;
+            let io = apply_icosym_single(&dev, &ico, &wbp_o, dims)?;
+            let den_s = t0.elapsed().as_secs_f64();
+            let t1 = Instant::now();
+            let wcfg = WedgeCfg { cube: 64, count: 64, iterations: 1, steps: 120, batch: 1, base: 16, levels: 3, lr: 4e-4, seed: 42, ..Default::default() };
+            let out = wedge::train_halves_and_apply(&dev, &ie, &io, dims, &tilts_f32, &wcfg, |_| {})?;
+            let wedge_s = t1.elapsed().as_secs_f64();
+            (ico.report.param_count, den_s, wedge_s, den_s + wedge_s, out)
+        }
+        other => bail!("unknown profile method {other:?}"),
+    };
+
+    let ho = eval_heldout_tilts(&out_vol, dims, &ld.he_full, &ld.he_metas, &he_noise, &cfg_flip, 0.0, ld.med_dtheta)?;
+    println!(
+        "PROFILE | dev={label} | method={method:<12} | grid={w}x{h}x{nz} | params={params:>7} | train={train_s:5.1}s | inf1x={infer_1x_s:4.1}s | infFull={infer_full_s:4.1}s | total={:5.1}s | MSE={:.5} | FRC={:.4}",
+        train_s + infer_full_s, ho.whitened_mse_calibrated, ho.frc_overall
+    );
     Ok(())
 }
