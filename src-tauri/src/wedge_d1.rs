@@ -2551,10 +2551,26 @@ pub fn phantom_shapes_with_angle(n: usize, seed: u64, noise: f32, sheet_deg: f32
 /// Weighted back projection of the views `set` of a stack [view][y][x]
 /// (thickness z, the tilt axis along Y): a volume [z][y][x].
 pub fn wbp(views: &[f32], w: usize, h: usize, angles: &[f64], set: &[usize], z: usize) -> Result<Vec<f32>> {
+    wbp_placed(views, w, h, angles, set, z, 0.0, 0.0)
+}
+
+/// Weighted back projection with explicit `z_offset` (sections) and `y_slope` (`dz/dy`)
+/// matching [`crate::tomo::auto::Placement`] so off-center or tilted cryo-FIB lamellae
+/// stay centered and unclipped during benchmarking.
+pub fn wbp_placed(
+    views: &[f32],
+    w: usize,
+    h: usize,
+    angles: &[f64],
+    set: &[usize],
+    z: usize,
+    z_offset: f64,
+    y_slope: f64,
+) -> Result<Vec<f32>> {
     let data: Vec<f32> = set.iter().flat_map(|&v| views[v * w * h..(v + 1) * w * h].iter().copied()).collect();
     let a: Vec<f64> = set.iter().map(|&v| angles[v]).collect();
-    let g = recon::Geometry::new(w, z, &a, 0.0)?;
-    let p = recon::Params { thickness: z, ..Default::default() };
+    let g = recon::Geometry::new(w, z, &a, z_offset)?;
+    let p = recon::Params { thickness: z, z_offset, y_slope, ..Default::default() };
     let mut yzx = vec![0f32; h * z * w];
     recon::reconstruct(
         &recon::Views { data: &data, w, h, views: set.len() },

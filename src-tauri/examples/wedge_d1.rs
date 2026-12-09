@@ -121,6 +121,8 @@ struct Data {
     /// Tilts the halves were made from.
     tilts: Vec<f32>,
     pixel_a: f64,
+    z_offset: f64,
+    y_slope: f64,
     held: Option<Held>,
     /// Some of the views the halves were made from (at most nine, spread
     /// over the tilts): what a result kept of the measured signal.
@@ -150,8 +152,20 @@ fn read_tilts(path: &str) -> Result<Vec<f64>> {
 }
 
 /// Splits the views of a series into those kept and those left out, makes
-/// the half tomograms of the kept ones.
-fn from_views(name: &str, views: [&[f32]; 2], w: usize, h: usize, z: usize, angles: &[f64], hold: Option<(f64, f64)>, pixel_a: f64, truth: Option<Vec<f32>>) -> Result<Data> {
+/// the half tomograms of the kept ones (honoring `z_offset` and `y_slope`).
+fn from_views(
+    name: &str,
+    views: [&[f32]; 2],
+    w: usize,
+    h: usize,
+    z: usize,
+    angles: &[f64],
+    hold: Option<(f64, f64)>,
+    pixel_a: f64,
+    z_offset: f64,
+    y_slope: f64,
+    truth: Option<Vec<f32>>,
+) -> Result<Data> {
     let out = |v: usize| hold.is_some_and(|(lo, hi)| (lo..=hi).contains(&angles[v]));
     let held: Vec<usize> = (0..angles.len()).filter(|&v| out(v)).collect();
     let mut kept: Vec<usize> = (0..angles.len()).filter(|&v| !out(v)).collect();
@@ -160,12 +174,20 @@ fn from_views(name: &str, views: [&[f32]; 2], w: usize, h: usize, z: usize, angl
         bail!("only {} views kept", kept.len());
     }
     let t0 = Instant::now();
-    let halves = [wedge_d1::wbp(views[0], w, h, angles, &kept, z)?, wedge_d1::wbp(views[1], w, h, angles, &kept, z)?];
-    println!("{name}: {w}×{h}×{z}, {} views kept, {} left out; two WBPs in {:.1} s", kept.len(), held.len(), t0.elapsed().as_secs_f64());
+    let halves = [
+        wedge_d1::wbp_placed(views[0], w, h, angles, &kept, z, z_offset, y_slope)?,
+        wedge_d1::wbp_placed(views[1], w, h, angles, &kept, z, z_offset, y_slope)?,
+    ];
+    println!(
+        "{name}: {w}×{h}×{z} (z_offset={z_offset:+.1}, y_slope={y_slope:+.4}), {} views kept, {} left out; two WBPs in {:.1} s",
+        kept.len(),
+        held.len(),
+        t0.elapsed().as_secs_f64()
+    );
     let pick = |set: &[usize], src: &[f32]| -> Vec<f32> { set.iter().flat_map(|&v| src[v * w * h..(v + 1) * w * h].iter().copied()).collect() };
     let some = |set: &[usize]| (set.len() >= 2).then(|| Held { angles: set.iter().map(|&v| angles[v]).collect(), views: [pick(set, views[0]), pick(set, views[1])] });
     let spread: Vec<usize> = (0..9).map(|i| kept[i * (kept.len() - 1) / 8]).collect();
-    Ok(Data { name: name.into(), dims: [w, h, z], halves, tilts: kept.iter().map(|&v| angles[v] as f32).collect(), pixel_a, held: some(&held), used: some(&spread), truth, classes: vec![] })
+    Ok(Data { name: name.into(), dims: [w, h, z], halves, tilts: kept.iter().map(|&v| angles[v] as f32).collect(), pixel_a, z_offset, y_slope, held: some(&held), used: some(&spread), truth, classes: vec![] })
 }
 
 fn load() -> Result<Data> {
@@ -191,18 +213,24 @@ fn load() -> Result<Data> {
             } else {
                 wedge_d1::phantom_shapes_with_angle(n, seed, noise, sheet_deg)?
             };
-            let mut d = from_views(name, [&ph.views[0], &ph.views[1]], n, n, n, &ph.angles, hold(Some((42.0, 60.0))), 1.0, Some(ph.truth))?;
+            let mut d = from_views(name, [&ph.views[0], &ph.views[1]], n, n, n, &ph.angles, hold(Some((42.0, 60.0))), 1.0, 0.0, 0.0, Some(ph.truth))?;
             d.classes = ph.classes;
             Ok(d)
         }
         "stacks" => {
             let (even, w, h, n, px) = read_stack(&std::env::var("TMV_D1_EVEN_STACK").context("TMV_D1_EVEN_STACK")?)?;
             let (odd, w2, h2, n2, _) = read_stack(&std::env::var("TMV_D1_ODD_STACK").context("TMV_D1_ODD_STACK")?)?;
-            let angles = read_tilts(&std::env::var("TMV_D1_TLT").context("TMV_D1_TLT")?)?;
+            let tilt_offset: f64 = env("TMV_D1_TILT_OFFSET", 0.0f64);
+            let angles: Vec<f64> = read_tilts(&std::env::var("TMV_D1_TLT").context("TMV_D1_TLT")?)?
+                .into_iter()
+                .map(|t| t + tilt_offset)
+                .collect();
             if (w, h, n) != (w2, h2, n2) || angles.len() != n {
                 bail!("even {w}×{h}×{n}, odd {w2}×{h2}×{n2}, {} tilts", angles.len());
             }
-            from_views("stacks", [&even, &odd], w, h, env("TMV_D1_THICKNESS", 128), &angles, hold(None), px, None)
+            let z_offset: f64 = env("TMV_D1_Z_OFFSET", 0.0f64);
+            let y_slope: f64 = env("TMV_D1_Y_SLOPE", 0.0f64);
+            from_views("stacks", [&even, &odd], w, h, env("TMV_D1_THICKNESS", 128), &angles, hold(None), px, z_offset, y_slope, None)
         }
         "tomograms" => {
             let (even, dims, px) = pipeline::load(&std::env::var("TMV_D1_EVEN").context("TMV_D1_EVEN")?)?;
@@ -212,7 +240,7 @@ fn load() -> Result<Data> {
                 bail!("halves {dims:?} and {dims2:?}, {} tilts", tilts.len());
             }
             println!("tomograms: {dims:?}, {:.2} Å/voxel, {} tilts {:.1}°..{:.1}°", px, tilts.len(), tilts.iter().cloned().fold(f32::MAX, f32::min), tilts.iter().cloned().fold(f32::MIN, f32::max));
-            Ok(Data { name: "tomograms".into(), dims, halves: [even, odd], tilts, pixel_a: px, held: None, used: None, truth: None, classes: vec![] })
+            Ok(Data { name: "tomograms".into(), dims, halves: [even, odd], tilts, pixel_a: px, z_offset: 0.0, y_slope: 0.0, held: None, used: None, truth: None, classes: vec![] })
         }
         other => bail!("TMV_D1_DATA: phantom, phantom_shapes, stacks or tomograms, not {other:?}"),
     }
@@ -242,7 +270,7 @@ fn measures(d: &Data, halves: [&[f32]; 2], input: Option<&quality::TiltScore>) -
     // (what the result says about the wedge) and some of those used (what
     // it kept of the measured signal).
     let cross = |h: &Held| -> Result<quality::TiltScore> {
-        let views = |k: usize| quality::HeldViews { views: &h.views[k], w: d.dims[0], h: d.dims[1], angles: &h.angles, z_offset: 0.0, y_slope: 0.0 };
+        let views = |k: usize| quality::HeldViews { views: &h.views[k], w: d.dims[0], h: d.dims[1], angles: &h.angles, z_offset: d.z_offset, y_slope: d.y_slope };
         quality::score_halves(halves, d.dims, [&views(0), &views(1)])
     };
     let mut score = None;
