@@ -3726,7 +3726,7 @@ enum WsdPhase {
 /// Zero-floor, band-split cross-half missing-wedge correlation measured on
 /// spatially isolated held-out validation cubes (noise floor cancels identically in
 /// expectation because even & odd half noise are statistically independent).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct BandEval {
     c_lo: f32,
     se_lo: f32,
@@ -3734,6 +3734,32 @@ struct BandEval {
     se_hi: f32,
     c_all: f32,
     se_all: f32,
+    lo_probes: Vec<f32>,
+    hi_probes: Vec<f32>,
+    all_probes: Vec<f32>,
+}
+
+fn paired_diff_mean_se(cur: &[f32], anchor: &[f32], cur_mean: f32, anchor_mean: f32, fallback_se: f32) -> (f32, f32) {
+    if cur.len() == anchor.len() && cur.len() >= 2 {
+        let nf = cur.len() as f64;
+        let mut diffs = Vec::with_capacity(cur.len());
+        let mut sum = 0.0f64;
+        for (&a, &b) in cur.iter().zip(anchor) {
+            if a.is_finite() && b.is_finite() {
+                let d = (a - b) as f64;
+                diffs.push(d);
+                sum += d;
+            }
+        }
+        if diffs.len() >= 2 {
+            let k = diffs.len() as f64;
+            let m = sum / k;
+            let var = diffs.iter().map(|&d| (d - m).powi(2)).sum::<f64>() / (k - 1.0);
+            return (m as f32, (var / k).sqrt() as f32);
+        }
+        let _ = nf;
+    }
+    (cur_mean - anchor_mean, fallback_se)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3747,8 +3773,10 @@ enum StopAction {
 /// Defends against all 4 false-convergence failure modes:
 /// 1. Noise-floor masking -> zero-floor cross-half missing-wedge correlation (`BandEval`).
 /// 2. Spectral bias lag -> requires BOTH low and effective mid-high (`FSC_in >= 0.143`) bands to plateau.
-/// 3. High-LR "river valley" oscillation -> evaluates EMA teacher + triggers cosine cooldown on plateau.
-/// 4. Overfitting (ELTO / Prechelt GL) -> detects >1.5*SE drop and restores best EMA checkpoint.
+/// 3. Inter-cube heterogeneity -> uses PAIRED per-probe differences `SE_paired(c_t - c_ref)` so bright
+///    particle cubes vs quiet ice cubes never inflate the significance threshold and blind real gains.
+/// 4. High-LR "river valley" oscillation & overfitting (Prechelt GL / ELTO) -> evaluates EMA teacher,
+///    triggers WSD cosine cooldown (12.5% budget) on plateau, and guards against paired drops.
 #[derive(Clone, Debug)]
 struct AdaptiveStopState {
     phase: WsdPhase,
@@ -3762,6 +3790,11 @@ struct AdaptiveStopState {
     best_lo: f32,
     best_hi: f32,
     best_all: f32,
+    ref_lo_probes: Vec<f32>,
+    ref_hi_probes: Vec<f32>,
+    best_all_probes: Vec<f32>,
+    last_d_lo: (f32, f32),
+    last_d_hi: (f32, f32),
     best_step: usize,
     flat_streak: usize,
     overfit_streak: usize,
@@ -3772,7 +3805,7 @@ impl AdaptiveStopState {
         let warmup = (total / 40).clamp(50, 150).min(total / 4);
         let eval_every = (total / 24).clamp(100, 250);
         let min_stable = (total / 5).clamp(400, 1200).min(total.saturating_sub(1));
-        let cooldown = (total / 10).clamp(200, 500).min((total / 3).max(1));
+        let cooldown = (total / 8).clamp(250, 750).min((total / 3).max(1));
         Self {
             phase: WsdPhase::Warmup,
             total,
@@ -3785,6 +3818,11 @@ impl AdaptiveStopState {
             best_lo: f32::NEG_INFINITY,
             best_hi: f32::NEG_INFINITY,
             best_all: f32::NEG_INFINITY,
+            ref_lo_probes: Vec::new(),
+            ref_hi_probes: Vec::new(),
+            best_all_probes: Vec::new(),
+            last_d_lo: (0.0, 0.0),
+            last_d_hi: (0.0, 0.0),
             best_step: 0,
             flat_streak: 0,
             overfit_streak: 0,
@@ -3824,6 +3862,7 @@ impl AdaptiveStopState {
         let mut is_new_best = false;
         if ev.c_all.is_finite() && ev.c_all > self.best_all {
             self.best_all = ev.c_all;
+            self.best_all_probes = ev.all_probes.clone();
             self.best_step = completed_steps;
             is_new_best = true;
         }
@@ -3834,35 +3873,54 @@ impl AdaptiveStopState {
             return (is_new_best, StopAction::Continue);
         }
         if completed_steps < self.min_stable {
-            if ev.c_lo.is_finite() {
-                self.best_lo = self.best_lo.max(ev.c_lo);
+            if ev.c_lo.is_finite() && ev.c_lo >= self.best_lo {
+                self.best_lo = ev.c_lo;
+                self.ref_lo_probes = ev.lo_probes;
             }
-            if ev.c_hi.is_finite() {
-                self.best_hi = self.best_hi.max(ev.c_hi);
+            if ev.c_hi.is_finite() && ev.c_hi >= self.best_hi {
+                self.best_hi = ev.c_hi;
+                self.ref_hi_probes = ev.hi_probes;
             }
             return (is_new_best, StopAction::Continue);
         }
-        // Check statistically significant improvement in EITHER band (anti-spectral-bias guard).
-        // Keep `best_lo`/`best_hi` strictly as the last *significant* improvement anchors so slow
-        // steady high-frequency climbs (+0.002/eval) accumulate across evals instead of ratcheting
-        // the goalpost away and triggering a false plateau.
-        let tol_lo = (0.003f32).max(0.5 * ev.se_lo.max(0.0));
-        let tol_hi = (0.003f32).max(0.5 * ev.se_hi.max(0.0));
-        let lo_imp = ev.c_lo.is_finite() && ev.c_lo > self.best_lo + tol_lo;
-        let hi_imp = self.has_hi_band && ev.c_hi.is_finite() && ev.c_hi > self.best_hi + tol_hi;
+        // Paired per-probe difference t-criterion eliminates inter-cube biological heterogeneity.
+        let (d_lo, se_d_lo) = if self.best_lo.is_finite() {
+            paired_diff_mean_se(&ev.lo_probes, &self.ref_lo_probes, ev.c_lo, self.best_lo, ev.se_lo)
+        } else {
+            (f32::INFINITY, 0.0)
+        };
+        let (d_hi, se_d_hi) = if self.best_hi.is_finite() {
+            paired_diff_mean_se(&ev.hi_probes, &self.ref_hi_probes, ev.c_hi, self.best_hi, ev.se_hi)
+        } else {
+            (f32::INFINITY, 0.0)
+        };
+        self.last_d_lo = (d_lo, se_d_lo);
+        self.last_d_hi = (d_hi, se_d_hi);
+
+        let tol_lo = (0.002f32).max(1.0 * se_d_lo.max(0.0));
+        let tol_hi = (0.002f32).max(1.0 * se_d_hi.max(0.0));
+        let lo_imp = ev.c_lo.is_finite() && d_lo > tol_lo;
+        let hi_imp = self.has_hi_band && ev.c_hi.is_finite() && d_hi > tol_hi;
         if lo_imp {
             self.best_lo = ev.c_lo;
+            self.ref_lo_probes = ev.lo_probes;
         }
         if hi_imp {
             self.best_hi = ev.c_hi;
+            self.ref_hi_probes = ev.hi_probes;
         }
 
-        // Prechelt GL / ELTO overfitting guard: 2 consecutive drops > 1.5 * SE below peak.
-        let drop_thresh = 1.5 * ev.se_all.max(0.005);
-        if ev.c_all.is_finite() && self.best_all.is_finite() && ev.c_all < self.best_all - drop_thresh {
+        // Paired Prechelt GL / ELTO overfitting guard: 2 consecutive significant drops below peak.
+        let (d_all, se_d_all) = if self.best_all.is_finite() {
+            paired_diff_mean_se(&ev.all_probes, &self.best_all_probes, ev.c_all, self.best_all, ev.se_all)
+        } else {
+            (0.0, 0.0)
+        };
+        let drop_thresh = (0.004f32).max(1.8 * se_d_all.max(0.0));
+        if ev.c_all.is_finite() && self.best_all.is_finite() && d_all < -drop_thresh {
             self.overfit_streak += 1;
             if self.overfit_streak >= 2 {
-                let len = (self.cooldown / 2).max(100).min(self.total.saturating_sub(completed_steps));
+                let len = (self.cooldown / 2).max(150).min(self.total.saturating_sub(completed_steps));
                 if len == 0 {
                     return (is_new_best, StopAction::StopNow { reason: "overfit_guard" });
                 }
@@ -4597,7 +4655,7 @@ fn halves_stretch(
     let adapt_val_origins: Vec<[isize; 3]> = if use_adaptive_stop {
         let mut cands: Vec<[isize; 3]> = if let Some(cropper) = &cont_cropper {
             let mut vrng = Rng((cfg.seed ^ 0xA0A9_71F5) | 1);
-            let mut raw_c: Vec<([isize; 3], f64)> = (0..96)
+            let mut raw_c: Vec<([isize; 3], f64)> = (0..256)
                 .map(|_| {
                     let o = cropper.sample(&mut vrng).map(|c| c as isize);
                     let ca = a.cube(o, [n; 3]);
@@ -4772,7 +4830,7 @@ fn halves_stretch(
         let (c_lo, se_lo) = mean_se(&lo_vals);
         let (c_hi, se_hi) = mean_se(&hi_vals);
         let (c_all, se_all) = mean_se(&all_vals);
-        BandEval { c_lo, se_lo, c_hi, se_hi, c_all, se_all }
+        BandEval { c_lo, se_lo, c_hi, se_hi, c_all, se_all, lo_probes: lo_vals, hi_probes: hi_vals, all_probes: all_vals }
     };
     let mut adapt_state: Option<AdaptiveStopState> = (!adapt_probes.is_empty()).then(|| {
         let st = AdaptiveStopState::new(total, adapt_has_hi);
@@ -4906,14 +4964,15 @@ fn halves_stretch(
                 if due {
                     let v = ema_net.as_ref().cloned().unwrap_or_else(|| net.valid());
                     let ev = eval_adapt_val(&v);
-                    history.push((completed, ev.c_all));
+                    let (c_lo, se_lo, c_hi, se_hi, c_all, se_all) = (ev.c_lo, ev.se_lo, ev.c_hi, ev.se_hi, ev.c_all, ev.se_all);
+                    history.push((completed, c_all));
                     let (is_best, action) = st.observe(completed, ev);
                     if is_best {
-                        best_adapt_ema = Some((ev.c_all, completed, v));
+                        best_adapt_ema = Some((c_all, completed, v));
                     }
                     eprintln!(
-                        "adaptive_stop: step={completed}/{total} phase={:?} lr={lr:.2e} c_lo={:.4}±{:.4} c_hi={:.4}±{:.4} c_all={:.4}±{:.4} best={:.4}@{} flat={}",
-                        st.phase, ev.c_lo, ev.se_lo, ev.c_hi, ev.se_hi, ev.c_all, ev.se_all, st.best_all, st.best_step, st.flat_streak
+                        "adaptive_stop: step={completed}/{total} phase={:?} lr={lr:.2e} c_lo={c_lo:.4}±{se_lo:.4} c_hi={c_hi:.4}±{se_hi:.4} c_all={c_all:.4}±{se_all:.4} d_lo={:+.4}±{:.4} d_hi={:+.4}±{:.4} best={:.4}@{} flat={}",
+                        st.phase, st.last_d_lo.0, st.last_d_lo.1, st.last_d_hi.0, st.last_d_hi.1, st.best_all, st.best_step, st.flat_streak
                     );
                     match action {
                         StopAction::Continue => {}
@@ -8744,6 +8803,10 @@ mod bench {
 
     #[test]
     fn adaptive_stop_defends_against_spectral_bias_oscillation_and_overfitting() {
+        let mk = |c_lo: f32, se_lo: f32, c_hi: f32, se_hi: f32, c_all: f32, se_all: f32| BandEval {
+            c_lo, se_lo, c_hi, se_hi, c_all, se_all,
+            lo_probes: vec![], hi_probes: vec![], all_probes: vec![],
+        };
         // 1) Anti-spectral-bias: low band plateaus at 0.50 early, while mid-high band keeps climbing!
         // State machine MUST stay in Stable and NEVER stop early while c_hi is improving.
         let mut st = AdaptiveStopState::new(6000, true);
@@ -8752,7 +8815,7 @@ mod bench {
             step = k * 250;
             let _ = st.lr_at(step - 1, 4e-4, 0.1);
             let c_hi = 0.05 + 0.025 * k as f32;
-            let ev = BandEval { c_lo: 0.50, se_lo: 0.01, c_hi, se_hi: 0.01, c_all: 0.5 * (0.50 + c_hi), se_all: 0.01 };
+            let ev = mk(0.50, 0.01, c_hi, 0.01, 0.5 * (0.50 + c_hi), 0.01);
             let (_, act) = st.observe(step, ev);
             assert_eq!(act, StopAction::Continue, "must not stop while mid-high band climbs at step {step}");
         }
@@ -8764,7 +8827,7 @@ mod bench {
         for k in 11..=14 {
             step = k * 250;
             let _ = st.lr_at(step - 1, 4e-4, 0.1);
-            let ev = BandEval { c_lo: 0.501, se_lo: 0.01, c_hi: peak_hi, se_hi: 0.01, c_all: 0.5 * (0.501 + peak_hi), se_all: 0.01 };
+            let ev = mk(0.501, 0.01, peak_hi, 0.01, 0.5 * (0.501 + peak_hi), 0.01);
             let (_, act) = st.observe(step, ev);
             if matches!(act, StopAction::StartCooldown { reason: "band_plateau", .. }) {
                 triggered = true;
@@ -8777,29 +8840,37 @@ mod bench {
         let lr_mid = st.lr_at(step + st.cooldown / 2, 4e-4, 0.1);
         let lr_end = st.lr_at(step + st.cooldown, 4e-4, 0.1);
         assert!(lr_start > lr_mid && lr_mid > lr_end && (lr_end - 4e-5).abs() < 1e-6);
-        let (_, act_end) = st.observe(step + st.cooldown, BandEval { c_lo: 0.52, se_lo: 0.01, c_hi: 0.32, se_hi: 0.01, c_all: 0.42, se_all: 0.01 });
+        let (_, act_end) = st.observe(step + st.cooldown, mk(0.52, 0.01, 0.32, 0.01, 0.42, 0.01));
         assert_eq!(act_end, StopAction::StopNow { reason: "cooldown_done" });
 
-        // 3) Slow steady high-frequency climb (+0.002/eval < tol=0.005) must accumulate against the
-        // anchored baseline and NEVER trigger a false plateau.
-        let mut st_slow = AdaptiveStopState::new(6000, true);
-        let _ = st_slow.lr_at(1250, 4e-4, 0.1);
-        let _ = st_slow.observe(1250, BandEval { c_lo: 0.50, se_lo: 0.01, c_hi: 0.20, se_hi: 0.01, c_all: 0.35, se_all: 0.01 });
-        for k in 1..=8 {
-            let s = 1250 + k * 250;
-            let c_hi = 0.20 + 0.003 * k as f32;
-            let (_, act) = st_slow.observe(s, BandEval { c_lo: 0.50, se_lo: 0.01, c_hi, se_hi: 0.01, c_all: 0.5 * (0.50 + c_hi), se_all: 0.01 });
-            assert_eq!(act, StopAction::Continue, "slow steady climb must not trigger false plateau at step {s}");
+        // 3) Paired per-probe heterogeneity cancellation: 5 heterogeneous cubes (0.30..0.90, huge
+        // unpaired SE ~0.10!) all climb uniformly by +0.008/eval. Unpaired SE would falsely stop,
+        // while paired per-probe differences cancel cube variance and MUST keep training!
+        let mut st_het = AdaptiveStopState::new(4000, true);
+        let base_lo = [0.30f32, 0.55, 0.70, 0.85, 0.92];
+        let base_hi = [0.10f32, 0.25, 0.40, 0.55, 0.75];
+        for k in 1..=10 {
+            let s = k * 166;
+            let _ = st_het.lr_at(s - 1, 4e-4, 0.1);
+            let lo_p: Vec<f32> = base_lo.iter().map(|&v| v + 0.008 * k as f32).collect();
+            let hi_p: Vec<f32> = base_hi.iter().map(|&v| v).collect();
+            let all_p: Vec<f32> = lo_p.iter().zip(&hi_p).map(|(a, b)| 0.5 * (a + b)).collect();
+            let c_lo = lo_p.iter().sum::<f32>() / 5.0;
+            let c_hi = hi_p.iter().sum::<f32>() / 5.0;
+            let c_all = all_p.iter().sum::<f32>() / 5.0;
+            let ev = BandEval { c_lo, se_lo: 0.11, c_hi, se_hi: 0.11, c_all, se_all: 0.11, lo_probes: lo_p, hi_probes: hi_p, all_probes: all_p };
+            let (_, act) = st_het.observe(s, ev);
+            assert_eq!(act, StopAction::Continue, "paired test must cancel inter-cube SE at step {s}");
         }
 
-        // 4) Overfitting guard (ELTO): two consecutive drops > 1.5*SE below best trigger overfit_guard + keep best_step!
+        // 4) Overfitting guard (ELTO): two consecutive drops below peak trigger overfit_guard + keep best_step!
         let mut st2 = AdaptiveStopState::new(6000, true);
         let _ = st2.lr_at(1250, 4e-4, 0.1);
-        let (is_b, _) = st2.observe(1250, BandEval { c_lo: 0.60, se_lo: 0.01, c_hi: 0.30, se_hi: 0.01, c_all: 0.45, se_all: 0.01 });
+        let (is_b, _) = st2.observe(1250, mk(0.60, 0.01, 0.30, 0.01, 0.45, 0.01));
         assert!(is_b && st2.best_step == 1250);
-        let (_, a1) = st2.observe(1500, BandEval { c_lo: 0.55, se_lo: 0.01, c_hi: 0.25, se_hi: 0.01, c_all: 0.40, se_all: 0.01 });
+        let (_, a1) = st2.observe(1500, mk(0.55, 0.01, 0.25, 0.01, 0.40, 0.01));
         assert_eq!(a1, StopAction::Continue);
-        let (_, a2) = st2.observe(1750, BandEval { c_lo: 0.54, se_lo: 0.01, c_hi: 0.24, se_hi: 0.01, c_all: 0.39, se_all: 0.01 });
+        let (_, a2) = st2.observe(1750, mk(0.54, 0.01, 0.24, 0.01, 0.39, 0.01));
         assert!(matches!(a2, StopAction::StartCooldown { reason: "overfit_guard", .. }));
         assert_eq!(st2.best_step, 1250);
     }

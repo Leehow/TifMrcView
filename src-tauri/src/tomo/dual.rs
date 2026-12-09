@@ -540,17 +540,59 @@ pub fn register_b_to_a(
     progress("双轴配准：三维图块精配准", 2, 3);
     let pw = if wa.min(ha) >= 128 { 64usize } else { 32usize };
     let pz = if da >= 64 { 64usize } else if da >= 32 { 32usize } else { 16usize };
-    let grid_xy = 4usize;
-    let grid_z = if da >= pz + 24 { 2usize } else { 1usize };
     let mut centers = Vec::new();
     let margin_x = pw / 2 + 8;
     let margin_y = pw / 2 + 8;
-    let margin_z = pz / 2 + 2;
+    let margin_z = (pz / 2 + 2).min(da / 2);
     if wa > 2 * margin_x && ha > 2 * margin_y && da >= pz {
-        let z_positions: Vec<usize> = if grid_z == 2 && da > 2 * margin_z {
-            vec![margin_z + (da - 2 * margin_z) / 4, margin_z + 3 * (da - 2 * margin_z) / 4]
+        // Locate the actual specimen Z-slab by central XY slice variance so thin sections
+        // (e.g. 150 nm plastic sections) place all 3D patches squarely on real signal instead
+        // of empty resin/ice above and below.
+        let (x0_s, x1_s) = (wa / 5, wa - wa / 5);
+        let (y0_s, y1_s) = (ha / 5, ha - ha / 5);
+        let stride_xy = ((wa.max(ha)) / 128).max(1);
+        let z_vars: Vec<f64> = (0..da)
+            .into_par_iter()
+            .map(|z| {
+                let mut sum = 0.0f64;
+                let mut sum2 = 0.0f64;
+                let mut cnt = 0usize;
+                let mut y = y0_s;
+                while y < y1_s {
+                    let row = (z * ha + y) * wa;
+                    let mut x = x0_s;
+                    while x < x1_s {
+                        let v = vol_a[row + x] as f64;
+                        sum += v;
+                        sum2 += v * v;
+                        cnt += 1;
+                        x += stride_xy;
+                    }
+                    y += stride_xy;
+                }
+                if cnt == 0 {
+                    0.0
+                } else {
+                    let m = sum / cnt as f64;
+                    (sum2 / cnt as f64 - m * m).max(0.0)
+                }
+            })
+            .collect();
+        let (z_peak, v_peak) = z_vars
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, &v)| (i, v))
+            .unwrap_or((da / 2, 0.0));
+        let z_min_valid = margin_z.min(da.saturating_sub(1));
+        let z_max_valid = da.saturating_sub(margin_z + 1).max(z_min_valid);
+        let thresh = 0.25 * v_peak;
+        let z_lo = z_vars.iter().position(|&v| v >= thresh).unwrap_or(z_peak).clamp(z_min_valid, z_max_valid);
+        let z_hi = z_vars.iter().rposition(|&v| v >= thresh).unwrap_or(z_peak).clamp(z_lo, z_max_valid);
+        let (z_positions, grid_xy): (Vec<usize>, usize) = if z_hi >= z_lo + pz / 2 {
+            (vec![z_lo + (z_hi - z_lo) / 4, z_hi - (z_hi - z_lo) / 4], 4usize)
         } else {
-            vec![da / 2]
+            (vec![z_peak.clamp(z_min_valid, z_max_valid)], 5usize)
         };
         for &cz in &z_positions {
             for gy in 0..grid_xy {
@@ -565,8 +607,8 @@ pub fn register_b_to_a(
 
     let win_xy = crate::fft::hann(pw);
     let win_z = crate::fft::hann(pz);
-    let max_dxy = (pw / 4).min(12) as isize;
-    let max_dpz = (pz / 4).min(8) as isize;
+    let max_dxy = (pw / 3).min(20) as isize;
+    let max_dpz = (pz / 4).min(10) as isize;
     let patch_obs: Vec<([f64; 3], [f64; 3], f64)> = centers
         .par_iter()
         .filter_map(|&[cx, cy, cz]| {
