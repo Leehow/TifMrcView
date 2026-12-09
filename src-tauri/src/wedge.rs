@@ -4376,12 +4376,15 @@ fn halves_stretch(
     // materializing `orig` / `per_card.bank` so bank indices match filtered `origins` 1-to-1
     // (fixes P0-3 index-mismatch & training-set hollowing).
     let total_budget_planned = cfg.iterations * cfg.steps;
+    // Note: coarse pyramid stages use `span = 0..coarse_total` where `iterations * steps` may
+    // exceed `coarse_total` by up to `iterations - 1` due to `div_ceil`; only `check` pre-runs
+    // have `span.end << total_budget_planned` (~40% of total).
     let use_adaptive_stop = adaptive_stop_env(cfg)
         && cfg.refill
         && !cfg.validate
         && span.start == 0
-        && span.end == total_budget_planned
-        && total_budget_planned >= 400
+        && span.end + cfg.iterations.max(1) >= total_budget_planned
+        && span.end >= 400
         && !rots.is_empty();
     let adapt_pad_r: usize = if want_ctx_2n { n + n / 2 } else { n };
     let (adapt_val_origins, adapt_spatial_disjoint, adapt_excl_box, origins): (

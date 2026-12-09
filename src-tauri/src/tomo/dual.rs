@@ -1203,9 +1203,11 @@ pub fn register_b_to_a(
     })
 }
 
-/// Warps `vol_b` onto Axis A's exact voxel grid using `reg`, matching mean & standard deviation
-/// inside the valid overlap interior, and returns `(warped_b, valid_mask_0_1)`.
-pub fn warp_b_to_a(vol_a: &[f32], dims_a: [usize; 3], vol_b: &[f32], dims_b: [usize; 3], reg: &DualRegistration) -> (Buf, Buf) {
+/// Pure geometric 3D warp of `vol_b` onto Axis A's voxel grid using prefiltered Unser (1991)
+/// cubic B-spline interpolation (`reg.affine_a_to_b + reg.local_warp`), with ZERO photometric
+/// `std_a/std_b` scaling so anisotropic specimens and `(full, even, odd)` halves remain strictly
+/// orientation-invariant and linearly consistent (`W(0.5*(e+o)) == 0.5*(W(e)+W(o))`).
+pub fn warp_b_to_a_geom(dims_a: [usize; 3], vol_b: &[f32], dims_b: [usize; 3], reg: &DualRegistration) -> (Buf, Buf) {
     let [wa, ha, da] = dims_a;
     let [wb, hb, db] = dims_b;
     let (cxa, cya, cza) = ((wa - 1) as f64 / 2.0, (ha - 1) as f64 / 2.0, (da - 1) as f64 / 2.0);
@@ -1215,8 +1217,6 @@ pub fn warp_b_to_a(vol_a: &[f32], dims_a: [usize; 3], vol_b: &[f32], dims_b: [us
     let mut warped = Buf::zeros(len);
     let mut mask = Buf::zeros(len);
     let border = 8.0f64;
-    // Prefilter Axis B into exact 3D cubic B-spline coefficients once, then compose global affine +
-    // smooth local TPS warp into a SINGLE B-spline resampling pass (IMOD single-pass + Unser 1991 MTF).
     let coeff_b = prefilter_bspline3_3d(vol_b, dims_b);
     let tps_grid: Option<Vec<[f32; 3]>> = reg.local_warp.as_ref().map(|tps| {
         let mut g = vec![[0.0f32; 3]; wa * ha];
@@ -1258,40 +1258,60 @@ pub fn warp_b_to_a(vol_a: &[f32], dims_a: [usize; 3], vol_b: &[f32], dims_b: [us
             }
         }
     });
-    // Match mean and standard deviation of warped Axis B to Axis A inside the valid overlap (`mask > 0.5`).
-    let (sa, sb, sa2, sb2, cnt) = (0..da)
+    warped.trim();
+    mask.trim();
+    (warped, mask)
+}
+
+/// Computes the global DC mean offset `(mean_a - mean_b)` inside `mask_b > 0.5` ONCE on the full
+/// volumes so `full / even / odd` share an identical linear offset (no per-half drift, no mismatched
+/// full-volume `std_a/std_b` distortion).
+fn overlap_mean_offset(vol_a: &[f32], vol_b_reg: &[f32], mask_b: &[f32], dims: [usize; 3]) -> f32 {
+    let [wa, ha, da] = dims;
+    let (sa, sb, cnt) = (0..da)
         .into_par_iter()
         .map(|z| {
-            let (mut la, mut lb, mut la2, mut lb2, mut lc) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize);
+            let (mut la, mut lb, mut lc) = (0.0f64, 0.0f64, 0usize);
             let off = z * wa * ha;
             for i in (0..wa * ha).step_by(2) {
-                if mask[off + i] > 0.5 {
+                if mask_b[off + i] > 0.5 {
                     let va = vol_a[off + i];
-                    let vb = warped[off + i];
+                    let vb = vol_b_reg[off + i];
                     if va.is_finite() && vb.is_finite() {
-                        let (fa, fb) = (va as f64, vb as f64);
-                        la += fa; lb += fb; la2 += fa * fa; lb2 += fb * fb; lc += 1;
+                        la += va as f64;
+                        lb += vb as f64;
+                        lc += 1;
                     }
                 }
             }
-            (la, lb, la2, lb2, lc)
+            (la, lb, lc)
         })
-        .reduce(|| (0.0, 0.0, 0.0, 0.0, 0), |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2, u.3 + v.3, u.4 + v.4));
+        .reduce(|| (0.0, 0.0, 0), |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2));
     if cnt > 64 {
-        let n = cnt as f64;
-        let (ma, mb) = (sa / n, sb / n);
-        let std_a = (sa2 / n - ma * ma).max(1e-12).sqrt();
-        let std_b = (sb2 / n - mb * mb).max(1e-12).sqrt();
-        let scale = (std_a / std_b) as f32;
-        let (ma32, mb32) = (ma as f32, mb as f32);
-        warped.par_iter_mut().zip(&mask[..]).for_each(|(v, &w)| {
-            if w > 0.0 {
-                *v = (*v - mb32) * scale + ma32;
-            }
-        });
+        ((sa - sb) / cnt as f64) as f32
+    } else {
+        0.0
     }
-    warped.trim();
-    mask.trim();
+}
+
+fn apply_mean_offset(vol_b_reg: &mut [f32], mask_b: &[f32], delta: f32) {
+    if delta.abs() <= 1e-12 {
+        return;
+    }
+    vol_b_reg.par_iter_mut().zip(mask_b).for_each(|(v, &m)| {
+        if m > 0.0 {
+            *v += delta;
+        }
+    });
+}
+
+/// Warps `vol_b` onto Axis A's exact voxel grid using `reg` with DC mean alignment only
+/// (NO mismatched-support `std_a/std_b` scaling; amplitude calibration happens strictly in 3D
+/// Fourier overlap inside [`DualMergePlan`]).
+pub fn warp_b_to_a(vol_a: &[f32], dims_a: [usize; 3], vol_b: &[f32], dims_b: [usize; 3], reg: &DualRegistration) -> (Buf, Buf) {
+    let (mut warped, mask) = warp_b_to_a_geom(dims_a, vol_b, dims_b, reg);
+    let delta = overlap_mean_offset(vol_a, &warped, &mask, dims_a);
+    apply_mean_offset(&mut warped, &mask, delta);
     (warped, mask)
 }
 
@@ -1321,11 +1341,13 @@ fn sinc_pi(f: f64) -> f64 {
 }
 
 /// 1D analytical projection MTF of prefiltered cubic B-spline interpolation (Unser 1991).
+/// Clamps `|f|` cleanly to `[0, 0.5]` in BOTH `sinc` and `cos(2πf)` so off-Nyquist corners (`φ ≠ 90°`) stay well-defined.
 #[inline]
 fn bspline3_mtf_1d(f: f64) -> f64 {
-    let s = sinc_pi(f.abs().min(0.5));
+    let fa = f.abs().min(0.5);
+    let s = sinc_pi(fa);
     let s4 = (s * s) * (s * s);
-    let denom = 2.0 + (2.0 * std::f64::consts::PI * f).cos();
+    let denom = 2.0 + (2.0 * std::f64::consts::PI * fa).cos();
     (3.0 * s4 / denom.max(0.5)).clamp(0.45, 1.0)
 }
 
@@ -1385,9 +1407,15 @@ pub struct DualMergePlan {
 }
 
 impl DualMergePlan {
-    /// Builds a frozen linear dual-axis Fourier fusion operator calibrated once from the full volumes
-    /// (and optional independent halves for exact global noise-variance ratio `σ_B² / σ_A²`), strictly
-    /// inside unblended interior voxels (`mask_b > 0.95`).
+    /// Builds a frozen linear dual-axis Fourier fusion operator calibrated ONCE inside strictly
+    /// uncontaminated 3D interior voxels (`mask_b * hann_3d`, zero A-into-B backfill).
+    /// When independent halves `(a_ev, a_od, b_ev_reg, b_od_reg)` are provided:
+    /// - Estimates orientation-invariant, MTF-debiased Fourier noise ratio `ν_eff` (canceling 3D
+    ///   B-spline noise smoothing and avoiding low-SNR `(1-ρ_B)/(1-ρ_A) → 1` collapse);
+    /// - Estimates signal gain `s_B(r)` via Crowther-safe cross-half power with Empirical-Bayes
+    ///   shrinkage toward reliable low/mid-frequency global gain `s_glob` (no low-SNR explosion);
+    /// - Estimates debiased registration coherence `γ(r) = C_AB / sqrt(C_AA · C_BB)` (never
+    ///   mistaking low cryo-ET SNR for misregistration!).
     pub fn build(
         vol_a: &[f32],
         vol_b_reg: &[f32],
@@ -1399,7 +1427,7 @@ impl DualMergePlan {
         azimuth_deg: f64,
         dtheta_a_deg: f64,
         dtheta_b_deg: f64,
-        halves_noise_ratio: Option<f64>,
+        halves: Option<(&[f32], &[f32], &[f32], &[f32])>,
     ) -> Self {
         let [w, h, d] = dims;
         let tile_xy = if w.max(h) <= 128 { w.max(h).next_power_of_two().max(32) } else { 256usize };
@@ -1417,23 +1445,31 @@ impl DualMergePlan {
         let mut wb_tab = vec![0.0f32; t3];
         let mut ha_tab = vec![1.0f32; t3];
         let mut hb_tab = vec![1.0f32; t3];
+        let mut kpa_tab = vec![0.0f32; t3];
+        let mut kpb_tab = vec![0.0f32; t3];
         let mut rho_a_tab = vec![0.0f32; t3];
         let mut rho_b_tab = vec![0.0f32; t3];
         let mut rbin_tab = vec![0u8; t3];
 
         let dt_a = dtheta_a_deg.abs().clamp(0.25, 10.0);
         let dt_b = dtheta_b_deg.abs().clamp(0.25, 10.0);
+        // Crowther half-map sampling bound `k_⊥ <= 1 / (2 D Δθ_rad)` (floored at 0.25 so thick
+        // volumes still have ample calibration frequencies) suppresses alternating-tilt `H_e != H_o`.
+        let k_crow_a = (1.0 / (2.0 * d.max(16) as f64 * dt_a.to_radians())).clamp(0.25, 0.45) as f32;
+        let k_crow_b = (1.0 / (2.0 * d.max(16) as f64 * dt_b.to_radians())).clamp(0.25, 0.45) as f32;
 
         wa_tab
             .par_chunks_mut(tile_xy * tile_xy)
             .zip(wb_tab.par_chunks_mut(tile_xy * tile_xy))
             .zip(ha_tab.par_chunks_mut(tile_xy * tile_xy))
             .zip(hb_tab.par_chunks_mut(tile_xy * tile_xy))
+            .zip(kpa_tab.par_chunks_mut(tile_xy * tile_xy))
+            .zip(kpb_tab.par_chunks_mut(tile_xy * tile_xy))
             .zip(rho_a_tab.par_chunks_mut(tile_xy * tile_xy))
             .zip(rho_b_tab.par_chunks_mut(tile_xy * tile_xy))
             .zip(rbin_tab.par_chunks_mut(tile_xy * tile_xy))
             .enumerate()
-            .for_each(|(z, ((((((wa_p, wb_p), ha_p), hb_p), ra_p), rb_p), bi_p))| {
+            .for_each(|(z, ((((((((wa_p, wb_p), ha_p), hb_p), ka_p), kb_p), ra_p), rb_p), bi_p))| {
                 let kz = f_of(z, pz);
                 for y in 0..tile_xy {
                     let ky = f_of(y, tile_xy);
@@ -1460,20 +1496,31 @@ impl DualMergePlan {
                         let sa_bp = sinc_pi(kpa.min(0.5));
                         let ha = (sa_bp * sa_bp).clamp(0.35, 1.0);
 
-                        // Axis B geometry via exact `k_B = J^{-T} k_A` & WBP + cubic B-spline MTF.
+                        // Axis B geometry via exact `k_B = J^{-T} k_A` + Axis B Nyquist cube taper
+                        // (prevents cubic B-spline aliasing mirrors at A's cube corners for φ ≠ 90°).
                         let kbx = kmap[0][0] * kx + kmap[0][1] * ky + kmap[0][2] * kz;
                         let kby = kmap[1][0] * kx + kmap[1][1] * ky + kmap[1][2] * kz;
                         let kbz = kmap[2][0] * kx + kmap[2][1] * ky + kmap[2][2] * kz;
+                        let kb_max = kbx.abs().max(kby.abs()).max(kbz.abs());
+                        let nyq_b = if kb_max <= 0.47 {
+                            1.0
+                        } else if kb_max >= 0.50 {
+                            0.0
+                        } else {
+                            let t = (0.50 - kb_max) / 0.03;
+                            0.5 - 0.5 * (std::f64::consts::PI * t).cos()
+                        };
                         let kpb = kbx.hypot(kbz);
                         let (mut a2, mut b2) = (kbx, kbz);
                         if a2 < 0.0 || (a2 == 0.0 && b2 < 0.0) {
                             (a2, b2) = (-a2, -b2);
                         }
-                        let wb = if r < 0.015 || kpb < 1e-9 {
+                        let wb_raw = if r < 0.015 || kpb < 1e-9 {
                             1.0
                         } else {
                             smooth_wedge_w(b2.atan2(a2).to_degrees(), lo_b, hi_b, 3.0)
                         };
+                        let wb = wb_raw * nyq_b;
                         let sb_bp = sinc_pi(kpb.min(0.5));
                         let hb = (sb_bp * sb_bp * bspline3_mtf_1d(kbx) * bspline3_mtf_1d(kby) * bspline3_mtf_1d(kbz))
                             .clamp(0.25, 1.0);
@@ -1486,15 +1533,16 @@ impl DualMergePlan {
                         wb_p[row + x] = wb as f32;
                         ha_p[row + x] = ha as f32;
                         hb_p[row + x] = hb as f32;
+                        ka_p[row + x] = kpa as f32;
+                        kb_p[row + x] = kpb as f32;
                         ra_p[row + x] = rho_a as f32;
                         rb_p[row + x] = rho_b as f32;
                     }
                 }
             });
 
-        // Estimate frozen global radial amplitude calibration `s_B(r)` (MTF-debiased!) and
-        // cross-axis coherence `FSC_AB(r)` strictly over interior tiles (`mask_b > 0.95` majority)
-        // so edge-blended Axis A never contaminates cross-axis coherence.
+        // Calibrate strictly on uncontaminated 3D interior tiles (identical `mask_b * hann_3d`
+        // window on BOTH A and B — ZERO A-into-B edge backfill contamination!).
         let (fx, fy, fz) = (Fft::new(tile_xy), Fft::new(tile_xy), Fft::new(pz));
         let mut starts_x: Vec<usize> = (0..w).step_by(step).collect();
         let mut starts_y: Vec<usize> = (0..h).step_by(step).collect();
@@ -1506,6 +1554,14 @@ impl DualMergePlan {
         let mut pa_raw_bin = [0.0f64; MERGE_NBINS];
         let mut pb_raw_bin = [0.0f64; MERGE_NBINS];
         let mut cross_bin = [0.0f64; MERGE_NBINS];
+        let mut caa_bin = [0.0f64; MERGE_NBINS];
+        let mut cbb_bin = [0.0f64; MERGE_NBINS];
+        let mut cab_bin = [0.0f64; MERGE_NBINS];
+        let mut naa_bin = [0.0f64; MERGE_NBINS];
+        let mut nbb_bin = [0.0f64; MERGE_NBINS];
+        let mut norm_na_sum = 0.0f64;
+        let mut norm_nb_sum = 0.0f64;
+        let mut norm_n_cnt = 0usize;
         let mut used_tiles = 0usize;
 
         for &y0 in &starts_y {
@@ -1519,29 +1575,33 @@ impl DualMergePlan {
                 let x_lo = x_hi.saturating_sub(tile_xy);
                 let tw = x_hi - x_lo;
 
-                // Measure interior mask coverage (`mask_b > 0.95`) on mid-Z slice before accepting tile.
-                let z_mid = d / 2;
+                // Check 3D interior coverage across bottom, mid, and top Z planes (not just mid-Z!).
+                let z_checks = [d / 8, d / 2, (7 * d / 8).min(d - 1)];
                 let mut valid = 0usize;
                 let mut tot = 0usize;
-                for y in (0..th).step_by(4) {
-                    let s0 = (z_mid * h + (y_lo + y)) * w + x_lo;
-                    for x in (0..tw).step_by(4) {
-                        tot += 1;
-                        if mask_b[s0 + x] > 0.95 {
-                            valid += 1;
+                for &zc in &z_checks {
+                    for y in (0..th).step_by(4) {
+                        let s0 = (zc * h + (y_lo + y)) * w + x_lo;
+                        for x in (0..tw).step_by(4) {
+                            tot += 1;
+                            if mask_b[s0 + x] > 0.90 {
+                                valid += 1;
+                            }
                         }
                     }
                 }
-                if valid * 100 < tot * 75 {
+                if valid * 100 < tot * 70 {
                     continue;
                 }
+
                 let mut a_re = vec![0.0f32; t3];
                 let mut a_im = vec![0.0f32; t3];
                 let mut b_re = vec![0.0f32; t3];
                 let mut b_im = vec![0.0f32; t3];
-                fill_tile_pair(vol_a, vol_b_reg, mask_b, dims, x_lo, y_lo, tw, th, tile_xy, pz, &mut a_re, &mut b_re);
+                fill_calib_tile_windowed(vol_a, vol_b_reg, mask_b, dims, x_lo, y_lo, tw, th, tile_xy, pz, &mut a_re, &mut b_re);
                 fft3_rect(&fx, &fy, &fz, tile_xy, tile_xy, pz, &mut a_re, &mut a_im, false);
                 fft3_rect(&fx, &fy, &fz, tile_xy, tile_xy, pz, &mut b_re, &mut b_im, false);
+
                 for i in 0..t3 {
                     if wa_tab[i] > 0.8 && wb_tab[i] > 0.8 {
                         let bi = rbin_tab[i] as usize;
@@ -1549,13 +1609,57 @@ impl DualMergePlan {
                         let (br, bi_v) = (b_re[i] as f64, b_im[i] as f64);
                         let pa = ar * ar + ai * ai;
                         let pb = br * br + bi_v * bi_v;
-                        let ha2 = (ha_tab[i] as f64).powi(2);
-                        let hb2 = (hb_tab[i] as f64).powi(2);
-                        pa_bin[bi] += pa / ha2;
-                        pb_bin[bi] += pb / hb2;
+                        let ha = ha_tab[i] as f64;
+                        let hb = hb_tab[i] as f64;
+                        pa_bin[bi] += pa / (ha * ha);
+                        pb_bin[bi] += pb / (hb * hb);
                         pa_raw_bin[bi] += pa;
                         pb_raw_bin[bi] += pb;
                         cross_bin[bi] += ar * br + ai * bi_v;
+                        cab_bin[bi] += (ar * br + ai * bi_v) / (ha * hb);
+                    }
+                }
+
+                if let Some((a_ev, a_od, b_ev, b_od)) = halves {
+                    let mut ae_re = vec![0.0f32; t3];
+                    let mut ae_im = vec![0.0f32; t3];
+                    let mut ao_re = vec![0.0f32; t3];
+                    let mut ao_im = vec![0.0f32; t3];
+                    let mut be_re = vec![0.0f32; t3];
+                    let mut be_im = vec![0.0f32; t3];
+                    let mut bo_re = vec![0.0f32; t3];
+                    let mut bo_im = vec![0.0f32; t3];
+                    fill_calib_tile_windowed(a_ev, b_ev, mask_b, dims, x_lo, y_lo, tw, th, tile_xy, pz, &mut ae_re, &mut be_re);
+                    fill_calib_tile_windowed(a_od, b_od, mask_b, dims, x_lo, y_lo, tw, th, tile_xy, pz, &mut ao_re, &mut bo_re);
+                    fft3_rect(&fx, &fy, &fz, tile_xy, tile_xy, pz, &mut ae_re, &mut ae_im, false);
+                    fft3_rect(&fx, &fy, &fz, tile_xy, tile_xy, pz, &mut ao_re, &mut ao_im, false);
+                    fft3_rect(&fx, &fy, &fz, tile_xy, tile_xy, pz, &mut be_re, &mut be_im, false);
+                    fft3_rect(&fx, &fy, &fz, tile_xy, tile_xy, pz, &mut bo_re, &mut bo_im, false);
+                    for i in 0..t3 {
+                        if wa_tab[i] > 0.8 && wb_tab[i] > 0.8 && kpa_tab[i] <= k_crow_a && kpb_tab[i] <= k_crow_b {
+                            let bi = rbin_tab[i] as usize;
+                            let ha2 = (ha_tab[i] as f64).powi(2);
+                            let hb2 = (hb_tab[i] as f64).powi(2);
+                            let (aer, aei, aor, aoi) = (ae_re[i] as f64, ae_im[i] as f64, ao_re[i] as f64, ao_im[i] as f64);
+                            let (ber, bei, bor, boi) = (be_re[i] as f64, be_im[i] as f64, bo_re[i] as f64, bo_im[i] as f64);
+                            let caa = (aer * aor + aei * aoi) / ha2;
+                            let cbb = (ber * bor + bei * boi) / hb2;
+                            let da2 = (aer - aor).powi(2) + (aei - aoi).powi(2);
+                            let db2 = (ber - bor).powi(2) + (bei - boi).powi(2);
+                            caa_bin[bi] += caa;
+                            cbb_bin[bi] += cbb;
+                            naa_bin[bi] += 0.25 * da2 / ha2;
+                            nbb_bin[bi] += 0.25 * db2 / hb2;
+                            // Model-normalized Fourier noise variance `|E - O|² / (H² · Δθ · max(k_⊥, k_min))`:
+                            // cancels 3D cubic B-spline noise damping & WBP sampling density identically!
+                            if bi >= 2 && bi < MERGE_NBINS - 2 {
+                                let den_a = ha2 * dt_a * (kpa_tab[i] as f64).max(k_min);
+                                let den_b = hb2 * dt_b * (kpb_tab[i] as f64).max(k_min);
+                                norm_na_sum += da2 / den_a;
+                                norm_nb_sum += db2 / den_b;
+                                norm_n_cnt += 1;
+                            }
+                        }
                     }
                 }
                 used_tiles += 1;
@@ -1564,14 +1668,74 @@ impl DualMergePlan {
 
         let mut scale_b_radial = [1.0f32; MERGE_NBINS];
         let mut coh_ov_radial = [1.0f32; MERGE_NBINS];
+        let mut s_glob = 1.0f64;
+        let mut nu_eff = 1.0f64;
+
         if used_tiles > 0 {
-            for bi in 0..MERGE_NBINS {
-                if pa_bin[bi] > 1e-12 && pb_bin[bi] > 1e-12 {
-                    scale_b_radial[bi] = (pa_bin[bi] / pb_bin[bi]).sqrt().clamp(0.55, 1.80) as f32;
-                    let fsc = cross_bin[bi] / (pa_raw_bin[bi] * pb_raw_bin[bi]).sqrt().max(1e-12);
-                    // Only dampen B inside overlap when cross-axis phase coherence collapses (< 0.25);
-                    // leaves well-registered datasets completely untouched (`1.0`).
-                    coh_ov_radial[bi] = (fsc / 0.25).clamp(0.0, 1.0) as f32;
+            if halves.is_some() {
+                // Step A: Reliable low/mid-frequency global overlap gain `s_glob` (huge DOF, zero noise bias).
+                let (mut sum_caa, mut sum_cbb) = (0.0f64, 0.0f64);
+                for bi in 1..(MERGE_NBINS * 2 / 3).max(4) {
+                    if caa_bin[bi] > 0.0 && cbb_bin[bi] > 0.0 {
+                        sum_caa += caa_bin[bi];
+                        sum_cbb += cbb_bin[bi];
+                    }
+                }
+                if sum_caa > 1e-12 && sum_cbb > 1e-12 {
+                    s_glob = (sum_caa / sum_cbb).sqrt().clamp(0.25, 4.0);
+                } else {
+                    let pa_tot: f64 = pa_bin[1..MERGE_NBINS / 2].iter().sum();
+                    let pb_tot: f64 = pb_bin[1..MERGE_NBINS / 2].iter().sum();
+                    if pa_tot > 1e-12 && pb_tot > 1e-12 {
+                        s_glob = (pa_tot / pb_tot).sqrt().clamp(0.25, 4.0);
+                    }
+                }
+
+                // Step B: Per-shell Empirical-Bayes shrinkage gain `s_B(r)` toward `s_glob` (immune to
+                // low-SNR cross-half ratio explosion AND immune to high-frequency noise bias!).
+                for bi in 0..MERGE_NBINS {
+                    let snr_a = caa_bin[bi].max(0.0) / naa_bin[bi].max(1e-12);
+                    let snr_b = cbb_bin[bi].max(0.0) / nbb_bin[bi].max(1e-12);
+                    let snr_min = snr_a.min(snr_b);
+                    let lam = snr_min / (snr_min + 0.5);
+                    let s_sh = if caa_bin[bi] > 0.0 && cbb_bin[bi] > 0.0 && snr_min > 0.15 {
+                        let s_raw = (caa_bin[bi] / cbb_bin[bi]).sqrt().clamp(s_glob * 0.5, s_glob * 2.0);
+                        lam * s_raw + (1.0 - lam) * s_glob
+                    } else {
+                        s_glob
+                    };
+                    scale_b_radial[bi] = s_sh as f32;
+
+                    // Debiased registration phase coherence `γ(r) = C_AB / sqrt(C_AA · C_BB)`:
+                    // only flags true misregistration when BOTH axes have measurable signal (`snr_min > 0.25`),
+                    // never mistaking low cryo-ET SNR for registration failure!
+                    if caa_bin[bi] > 0.0 && cbb_bin[bi] > 0.0 && snr_min > 0.25 {
+                        let gamma = cab_bin[bi] / (caa_bin[bi] * cbb_bin[bi]).sqrt().max(1e-12);
+                        coh_ov_radial[bi] = (gamma / 0.30).clamp(0.0, 1.0) as f32;
+                    } else {
+                        coh_ov_radial[bi] = 1.0;
+                    }
+                }
+
+                // Step C: Gauge-invariant dimensionless noise variance ratio `ν_eff = (σ_B² · s_glob²) / σ_A²`.
+                if norm_n_cnt > 64 && norm_na_sum > 1e-12 && norm_nb_sum > 1e-12 {
+                    nu_eff = ((norm_nb_sum / norm_na_sum) * s_glob * s_glob).clamp(0.15, 8.0);
+                }
+            } else {
+                // Full-volume fallback (when standalone `combine_fourier_3d` is called without halves).
+                let pa_tot: f64 = pa_bin[1..MERGE_NBINS / 2].iter().sum();
+                let pb_tot: f64 = pb_bin[1..MERGE_NBINS / 2].iter().sum();
+                if pa_tot > 1e-12 && pb_tot > 1e-12 {
+                    s_glob = (pa_tot / pb_tot).sqrt().clamp(0.25, 4.0);
+                }
+                for bi in 0..MERGE_NBINS {
+                    if pa_bin[bi] > 1e-12 && pb_bin[bi] > 1e-12 {
+                        scale_b_radial[bi] = (pa_bin[bi] / pb_bin[bi]).sqrt().clamp(s_glob * 0.5, s_glob * 2.0) as f32;
+                        let fsc = cross_bin[bi] / (pa_raw_bin[bi] * pb_raw_bin[bi]).sqrt().max(1e-12);
+                        coh_ov_radial[bi] = (fsc / 0.25).clamp(0.0, 1.0) as f32;
+                    } else {
+                        scale_b_radial[bi] = s_glob as f32;
+                    }
                 }
             }
             // Gentle 3-tap binomial smoothing across radial bins for continuous frozen gain.
@@ -1581,7 +1745,6 @@ impl DualMergePlan {
             }
         }
 
-        let noise_var_ratio = halves_noise_ratio.unwrap_or(1.0).clamp(0.25, 4.0);
         let mut wt_a_tab = vec![0.0f32; t3];
         let mut wt_b_tab = vec![0.0f32; t3];
         wt_a_tab
@@ -1599,10 +1762,11 @@ impl DualMergePlan {
                 }
                 let bi = rbin_tab[i] as usize;
                 let sb = scale_b_radial[bi] as f64;
+                let sb_rel = (sb / s_glob.max(1e-6)).clamp(0.4, 2.5);
                 let coh = if wa > 0.5 && wb > 0.5 { coh_ov_radial[bi] as f64 } else { 1.0 };
                 let ra = rho_a_tab[i] as f64;
-                // Scaling F_B by `sb` scales its noise variance by `sb²`; account for it in inverse variance!
-                let rb = (rho_b_tab[i] as f64 * coh) / (noise_var_ratio * sb * sb);
+                // Dimensionless inverse-variance ratio: strictly gauge-invariant to arbitrary Axis B scale!
+                let rb = (rho_b_tab[i] as f64 * coh) / (nu_eff * sb_rel * sb_rel);
                 let denom = ra + rb;
                 if denom > 1e-12 {
                     *w_a_out = (cover * (ra / denom)) as f32;
@@ -1614,7 +1778,7 @@ impl DualMergePlan {
             });
 
         eprintln!(
-            "dual_axis merge_plan: tiles={used_tiles} dtheta=({dt_a:.2}°,{dt_b:.2}°) noise_var_B/A={noise_var_ratio:.3} s_B[lo/mid/hi]=({:.2},{:.2},{:.2}) coh[lo/mid/hi]=({:.2},{:.2},{:.2})",
+            "dual_axis merge_plan v4.1: tiles={used_tiles} dtheta=({dt_a:.2}°,{dt_b:.2}°) k_crow=({k_crow_a:.2},{k_crow_b:.2}) s_glob={s_glob:.3} nu_eff_B/A={nu_eff:.3} s_B[lo/mid/hi]=({:.2},{:.2},{:.2}) coh[lo/mid/hi]=({:.2},{:.2},{:.2})",
             scale_b_radial[2],
             scale_b_radial[MERGE_NBINS / 2],
             scale_b_radial[MERGE_NBINS - 4],
@@ -1631,7 +1795,7 @@ impl DualMergePlan {
             wt_b_tab,
             scale_b_radial,
             coh_ov_radial,
-            noise_var_ratio_b_over_a: noise_var_ratio,
+            noise_var_ratio_b_over_a: nu_eff,
         }
     }
 
@@ -1797,36 +1961,75 @@ fn fill_tile_pair(
     ma
 }
 
-/// Estimates global noise variance ratio `σ_B² / σ_A²` inside unblended interior voxels (`mask_b > 0.95`)
-/// from independent half-map differences `A_ev - A_od` vs `B_ev - B_od` (1 global DOF, zero noise overfitting).
-fn estimate_halves_noise_ratio(
-    a_ev: &[f32],
-    a_od: &[f32],
-    b_ev_reg: &[f32],
-    b_od_reg: &[f32],
+/// Fills a 3D calibration tile using an identical smooth 3D interior window (`mask_b * hann_3d`)
+/// on BOTH Axis A and Axis B with ZERO A-into-B backfill so calibration spectra & noise ratios
+/// are strictly uncontaminated by copied Axis A signal/noise (Astra P0).
+fn fill_calib_tile_windowed(
+    vol_a: &[f32],
+    vol_b_reg: &[f32],
     mask_b: &[f32],
-) -> f64 {
-    let (va, vb, cnt) = (0..mask_b.len())
-        .into_par_iter()
-        .step_by(4)
-        .fold(
-            || (0.0f64, 0.0f64, 0usize),
-            |(sa, sb, c), i| {
-                if mask_b[i] > 0.95 {
-                    let da = (a_ev[i] - a_od[i]) as f64;
-                    let db = (b_ev_reg[i] - b_od_reg[i]) as f64;
-                    if da.is_finite() && db.is_finite() {
-                        return (sa + da * da, sb + db * db, c + 1);
+    dims: [usize; 3],
+    x_lo: usize,
+    y_lo: usize,
+    tw: usize,
+    th: usize,
+    tile_xy: usize,
+    _pz: usize,
+    a_re: &mut [f32],
+    b_re: &mut [f32],
+) {
+    let [w, h, d] = dims;
+    let hann = |i: usize, len: usize| -> f32 {
+        if len <= 1 {
+            1.0
+        } else {
+            0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (len - 1) as f32).cos()
+        }
+    };
+    let wx: Vec<f32> = (0..tw).map(|x| hann(x, tw)).collect();
+    let wy: Vec<f32> = (0..th).map(|y| hann(y, th)).collect();
+    let wz: Vec<f32> = (0..d).map(|z| hann(z, d)).collect();
+    // Compute weighted interior means separately for A and B on the exact same `mask_b * hann_3d` support.
+    let (mut sa, mut sb, mut sw) = (0.0f64, 0.0f64, 0.0f64);
+    for z in 0..d {
+        let wz_v = wz[z] as f64;
+        for y in 0..th {
+            let wzy = wz_v * wy[y] as f64;
+            let s0 = (z * h + (y_lo + y)) * w + x_lo;
+            for x in 0..tw {
+                let m = mask_b[s0 + x] as f64;
+                if m > 0.0 {
+                    let va = vol_a[s0 + x];
+                    let vb = vol_b_reg[s0 + x];
+                    if va.is_finite() && vb.is_finite() {
+                        let ww = wzy * wx[x] as f64 * m;
+                        sa += ww * va as f64;
+                        sb += ww * vb as f64;
+                        sw += ww;
                     }
                 }
-                (sa, sb, c)
-            },
-        )
-        .reduce(|| (0.0, 0.0, 0), |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2));
-    if cnt > 256 && va > 1e-12 && vb > 1e-12 {
-        (vb / va).clamp(0.25, 4.0)
-    } else {
-        1.0
+            }
+        }
+    }
+    let ma = if sw > 1e-12 { (sa / sw) as f32 } else { 0.0 };
+    let mb = if sw > 1e-12 { (sb / sw) as f32 } else { 0.0 };
+    for z in 0..d {
+        let wz_v = wz[z];
+        for y in 0..th {
+            let wzy = wz_v * wy[y];
+            let s0 = (z * h + (y_lo + y)) * w + x_lo;
+            let d0 = (z * tile_xy + y) * tile_xy;
+            for x in 0..tw {
+                let m = mask_b[s0 + x].clamp(0.0, 1.0);
+                let ww = wzy * wx[x] * m;
+                if ww > 0.0 {
+                    let va = vol_a[s0 + x];
+                    let vb = vol_b_reg[s0 + x];
+                    a_re[d0 + x] = if va.is_finite() { (va - ma) * ww } else { 0.0 };
+                    b_re[d0 + x] = if vb.is_finite() { (vb - mb) * ww } else { 0.0 };
+                }
+            }
+        }
     }
 }
 
@@ -1975,25 +2178,29 @@ pub fn run_dual_auto(
         azimuth_deg: reg.azimuth_deg as f32,
     };
 
-    // Step 3: Warp Axis B (full, even, odd) with prefiltered 3D cubic B-spline, build ONE frozen
-    // global linear merge plan, and apply it identically to `(full, even, odd)` so half-maps share
-    // an exact matched transfer function for downstream Self-Wiener / missing-cone training.
+    // Step 3: Pure geometric 3D cubic B-spline warp of Axis B (full, even, odd) + ONE shared
+    // DC mean offset from `full` (ZERO per-half or mismatched `std_a/std_b` scaling!), then build
+    // ONE frozen linear `DualMergePlan` using the halves for unbiased Fourier gain & noise calibration,
+    // and apply the exact same linear operator identically to `(full, even, odd)`.
     progress("双轴 · 第 3/4 步：重采样与校准双轴合并计划", 0, 4);
-    let (vb_reg, mask_b) = warp_b_to_a(&va, dims_a, &vb, dims_b, &reg);
+    let (mut vb_reg, mask_b) = warp_b_to_a_geom(dims_a, &vb, dims_b, &reg);
     drop(vb);
+    let dc_offset = overlap_mean_offset(&va, &vb_reg, &mask_b, dims_a);
+    apply_mean_offset(&mut vb_reg, &mask_b, dc_offset);
 
     progress("双轴 · 第 3/4 步：重采样双半体积", 1, 4);
     let (va_ev, _, _) = load_mrc_vol(&a_ev_p)?;
     let (vb_ev, _, _) = load_mrc_vol(&b_ev_p)?;
-    let (vb_ev_reg, _) = warp_b_to_a(&va_ev, dims_a, &vb_ev, dims_b, &reg);
+    let (mut vb_ev_reg, _) = warp_b_to_a_geom(dims_a, &vb_ev, dims_b, &reg);
     drop(vb_ev);
+    apply_mean_offset(&mut vb_ev_reg, &mask_b, dc_offset);
 
     let (va_od, _, _) = load_mrc_vol(&a_od_p)?;
     let (vb_od, _, _) = load_mrc_vol(&b_od_p)?;
-    let (vb_od_reg, _) = warp_b_to_a(&va_od, dims_a, &vb_od, dims_b, &reg);
+    let (mut vb_od_reg, _) = warp_b_to_a_geom(dims_a, &vb_od, dims_b, &reg);
     drop(vb_od);
+    apply_mean_offset(&mut vb_od_reg, &mask_b, dc_offset);
 
-    let noise_ratio = estimate_halves_noise_ratio(&va_ev, &va_od, &vb_ev_reg, &vb_od_reg, &mask_b);
     let merge_plan = DualMergePlan::build(
         &va,
         &vb_reg,
@@ -2005,7 +2212,7 @@ pub fn run_dual_auto(
         reg.azimuth_deg,
         dt_a,
         dt_b,
-        Some(noise_ratio),
+        Some((&va_ev, &va_od, &vb_ev_reg, &vb_od_reg)),
     );
 
     progress("双轴 · 第 3/4 步：傅立叶空间双轴合并（完整体积）", 2, 4);
@@ -2303,7 +2510,7 @@ mod tests {
         let n = 64 * 64 * 32;
         let ones = vec![1.0f32; n];
         let affine = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
-        let plan = DualMergePlan::build(&ones, &ones, &ones, dims, [-60.0, 60.0], [-60.0, 60.0], affine, 90.0, 1.0, 1.0, Some(1.0));
+        let plan = DualMergePlan::build(&ones, &ones, &ones, dims, [-60.0, 60.0], [-60.0, 60.0], affine, 90.0, 1.0, 1.0, None);
         // Along Axis A's exact common line (kx=0, kz=0, ky=20/64 ≈ 0.3125), Axis A MUST dominate (> 90%)!
         let idx_ky = 20 * 64;
         assert!(
@@ -2328,5 +2535,101 @@ mod tests {
             plan.wt_a_tab[idx_cone],
             plan.wt_b_tab[idx_cone]
         );
+    }
+
+    #[test]
+    fn merge_plan_v41_passes_linearity_nyquist_cutoff_noise_injection_and_gauge_invariance() {
+        let dims = [64usize, 64, 32];
+        let [w, h, d] = dims;
+        let n = w * h * d;
+        // T5: At φ = 45°, Axis A cube corner (kx=0.5, ky=0.5, kz=0) maps to kbx=0.707 > 0.5 -> wb MUST be 0!
+        let phi45 = 45.0f64.to_radians();
+        let (s45, c45) = phi45.sin_cos();
+        let aff45 = [[c45, s45, 0.0, 0.0], [-s45, c45, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let ones = vec![1.0f32; n];
+        let plan45 = DualMergePlan::build(&ones, &ones, &ones, dims, [-60.0, 60.0], [-60.0, 60.0], aff45, 45.0, 1.0, 1.0, None);
+        let idx_corner = 32 * 64 + 32; // kx = 0.5, ky = 0.5, kz = 0
+        assert!(
+            plan45.wt_b_tab[idx_corner] == 0.0 && plan45.wt_a_tab[idx_corner] > 0.99,
+            "At φ=45°, Axis A corner (0.5,0.5,0) lies outside Axis B Nyquist cube -> wb must be 0, got wa={} wb={}",
+            plan45.wt_a_tab[idx_corner],
+            plan45.wt_b_tab[idx_corner]
+        );
+
+        // Build deterministic synthetic signal + independent white/WBP noise halves to test T3 (noise tracking),
+        // T4 (exact full == 0.5*(ev+od) linearity), and gauge invariance under arbitrary Axis B scaling!
+        let mut sig = vec![0.0f32; n];
+        for z in 0..d {
+            for y in 0..h {
+                for x in 0..w {
+                    let fx = x as f64 / w as f64;
+                    let fy = y as f64 / h as f64;
+                    let fz = z as f64 / d as f64;
+                    sig[(z * h + y) * w + x] = ((2.0 * std::f64::consts::PI * (3.0 * fx + 2.0 * fy)).sin()
+                        + 0.7 * (2.0 * std::f64::consts::PI * (7.0 * fx - 5.0 * fy + 2.0 * fz)).cos()) as f32;
+                }
+            }
+        }
+        let mut rng = 0x1234_5678_9ABC_DEF1u64;
+        let mut next_g = || -> f32 {
+            let mut u = || {
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((rng >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+            };
+            ((-2.0 * u().ln()).sqrt() * (2.0 * std::f64::consts::PI * u()).cos()) as f32
+        };
+        let mut ae = vec![0.0f32; n];
+        let mut ao = vec![0.0f32; n];
+        let mut be = vec![0.0f32; n];
+        let mut bo = vec![0.0f32; n];
+        let mut be_4x = vec![0.0f32; n];
+        let mut bo_4x = vec![0.0f32; n];
+        let g_b = 0.65f32; // arbitrary Axis B gain != 1.0 (tests gauge invariance!)
+        for i in 0..n {
+            let s = sig[i];
+            ae[i] = s + 0.25 * next_g();
+            ao[i] = s + 0.25 * next_g();
+            let nb1 = 0.25 * next_g();
+            let nb2 = 0.25 * next_g();
+            be[i] = g_b * (s + nb1);
+            bo[i] = g_b * (s + nb2);
+            // 4x noise variance => 2x noise std on B!
+            be_4x[i] = g_b * (s + 2.0 * nb1);
+            bo_4x[i] = g_b * (s + 2.0 * nb2);
+        }
+        let af: Vec<f32> = (0..n).map(|i| 0.5 * (ae[i] + ao[i])).collect();
+        let bf: Vec<f32> = (0..n).map(|i| 0.5 * (be[i] + bo[i])).collect();
+        let bf_4x: Vec<f32> = (0..n).map(|i| 0.5 * (be_4x[i] + bo_4x[i])).collect();
+
+        let aff90 = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let plan_eq = DualMergePlan::build(&af, &bf, &ones, dims, [-60.0, 60.0], [-60.0, 60.0], aff90, 90.0, 1.0, 1.0, Some((&ae, &ao, &be, &bo)));
+        let plan_4x = DualMergePlan::build(&af, &bf_4x, &ones, dims, [-60.0, 60.0], [-60.0, 60.0], aff90, 90.0, 1.0, 1.0, Some((&ae, &ao, &be_4x, &bo_4x)));
+
+        // T3: Injecting 4x noise variance into Axis B must increase dimensionless `nu_eff` by ~4x (3.0..5.0x)!
+        let ratio = plan_4x.noise_var_ratio_b_over_a / plan_eq.noise_var_ratio_b_over_a;
+        assert!(
+            ratio > 3.2 && ratio < 4.8,
+            "T3 failed: 4x noise variance on B should scale nu_eff by ~4x, got {ratio:.3} ({:.3} -> {:.3})",
+            plan_eq.noise_var_ratio_b_over_a,
+            plan_4x.noise_var_ratio_b_over_a
+        );
+        // Gauge invariance: with g_b = 0.65, calibrated s_B should recover ~1/0.65 = 1.538!
+        let s_mid = plan_eq.scale_b_radial[3];
+        assert!(
+            (s_mid - 1.0 / g_b).abs() < 0.20,
+            "Gauge invariance failed: expected s_B ≈ {:.3} for g_b={g_b}, got {s_mid:.3}",
+            1.0 / g_b
+        );
+
+        // T4: Exact linearity — `plan.apply(full) == 0.5 * (plan.apply(even) + plan.apply(odd))` to < 1e-4!
+        let out_f = plan_eq.apply(&af, &bf, &ones, dims);
+        let out_e = plan_eq.apply(&ae, &be, &ones, dims);
+        let out_o = plan_eq.apply(&ao, &bo, &ones, dims);
+        let mut max_diff = 0.0f32;
+        for i in 0..n {
+            let avg = 0.5 * (out_e[i] + out_o[i]);
+            max_diff = max_diff.max((out_f[i] - avg).abs());
+        }
+        assert!(max_diff < 1e-4, "T4 exact linearity failed: max |dual_full - 0.5*(ev+od)| = {max_diff}");
     }
 }
