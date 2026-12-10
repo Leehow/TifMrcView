@@ -7339,7 +7339,16 @@ pub(crate) fn measure_truth_anchored_spectrum(
             let t_i = (c_or[i] / s_i).clamp(0.0, 1.5);
             t_net[i] = t_i as f32;
             let denom = 0.5 * (p_o + c_o);
-            w_raw_est[i] = ((t_i * s_i) / denom.max(1e-24)).clamp(0.0, 1.0) as f32;
+            // Pure minimum-MSE denoising posterior weight for y_bar = 0.5*(out_a + out_b)
+            // targeting the network's own signal scale T*s (WITHOUT 1/T deconvolution boost):
+            //   W_post(r) = (T^2 * S) / (T^2 * S + 0.5 * N_out) = (t_i^2 * s_i) / (0.5*(p_o + c_o)).
+            // Using linear `t_i * s_i` inadvertently divides by `T(r)` (3-4x deconvolution amplification
+            // at bin1 mid-HF), clamping H(r) to 1.000 right up to the cutoff cliff and causing ringing.
+            let w_denoise = ((t_i * t_i * s_i) / denom.max(1e-24)).clamp(0.0, 1.0);
+            let w_out_fsc = (2.0 * fsc_out[i] as f64) / (1.0 + fsc_out[i] as f64);
+            // Cap by both cross-half truth-anchored weight and output half-map Wiener weight so
+            // correlated network noise can never inflate W_post above verified signal fraction.
+            w_raw_est[i] = w_denoise.min(w_out_fsc).clamp(0.0, 1.0) as f32;
         } else {
             t_net[i] = 0.0;
             w_raw_est[i] = 0.0;
@@ -7391,13 +7400,20 @@ pub(crate) fn measure_truth_anchored_spectrum(
     }
     let rho_c = if rho_c_cnt > 0 { (rho_c_sum / rho_c_cnt as f64) as f32 } else { 0.0 };
 
-    // Smooth monotone envelope for `W_post` (fallback smoothly to pure raw Wiener `2F/(1+F)` where signal is verified).
+    // Smooth monotone envelope for `W_post`: strictly anchored to cross-half truth `T²·S / (T²·S + 0.5·N_out)`
+    // (never inflated upward above actual denoised posterior SNR).
     let mut w_sm = vec![1.0f32; SELF_WIENER_BINS];
     for i in 1..SELF_WIENER_BINS {
         let f_m = fsc_raw_mono[i];
         let w_mmse_raw = (2.0 * f_m) / (1.0 + f_m);
-        // Use truth-anchored `W_post` (never below `0.85 * w_mmse_raw` when network is near-identity, never above 1.0).
-        let w_i = if w_raw_est[i] > 0.0 { w_raw_est[i].max(0.85 * w_mmse_raw).min(1.0) } else { w_mmse_raw };
+        let w_i = if w_raw_est[i] > 0.0 {
+            w_raw_est[i].min(1.0)
+        } else if f_m > 0.02 {
+            // Only fall back when `c_or` had tiny sample noise inside a verified low-freq shell
+            w_mmse_raw
+        } else {
+            0.0
+        };
         w_sm[i] = w_i;
     }
     let mut w_post = vec![1.0f32; SELF_WIENER_BINS];
@@ -7568,30 +7584,33 @@ pub(crate) fn build_optimal_display_transfer(
         (h, ratio)
     };
 
-    let (h_final, b_eff, nv_ratio) = if display_bfactor > 0.0 && pixel_a > 0.0 {
+    let base_nu = estimate_radial_psf_ringing(&h0);
+    let nu_limit = 1.35f32.max(base_nu + 0.05);
+    let (h_final, b_eff, nv_ratio, nu_ring) = if display_bfactor > 0.0 && pixel_a > 0.0 {
         let eta_limit = 1.50f32; // <= +50% integrated noise variance (<= +22.5% noise SD)
         let (h_try, r_try) = eval_b(display_bfactor);
-        if r_try <= eta_limit {
-            (h_try, display_bfactor, r_try)
+        let nu_try = estimate_radial_psf_ringing(&h_try);
+        if r_try <= eta_limit && nu_try <= nu_limit {
+            (h_try, display_bfactor, r_try, nu_try)
         } else {
             let (mut lo, mut hi) = (0.0f32, display_bfactor);
             for _ in 0..16 {
                 let mid = 0.5 * (lo + hi);
-                let (_, ratio) = eval_b(mid);
-                if ratio <= eta_limit {
+                let (h_m, ratio) = eval_b(mid);
+                if ratio <= eta_limit && estimate_radial_psf_ringing(&h_m) <= nu_limit {
                     lo = mid;
                 } else {
                     hi = mid;
                 }
             }
             let (h_ok, r_ok) = eval_b(lo);
-            (h_ok, lo, r_ok)
+            let nu_ok = estimate_radial_psf_ringing(&h_ok);
+            (h_ok, lo, r_ok, nu_ok)
         }
     } else {
-        (h0, 0.0, 1.0)
+        (h0, 0.0, 1.0, base_nu)
     };
 
-    let nu_ring = estimate_radial_psf_ringing(&h_final);
     (
         h_final,
         DisplayTransferStats { r_rh, r_0143, b_eff_a2: b_eff, nu_ring, noise_var_ratio: nv_ratio },
@@ -10116,6 +10135,55 @@ mod bench {
             }
         }
         assert!(max_ring < 0.85, "gold-bead halo ring overshoot too high: {max_ring}");
+
+        // 4) Exact `T(r)`-invariance regression test (Nav42 bin1 T=0.27..0.44):
+        //    When a network uniformly attenuates a noisy volume (`out = 0.30 * raw`),
+        //    `W_post = (T^2*S) / (T^2*S + 0.5*N_out)` MUST match the `T=1.0` identity case
+        //    to machine precision (NEVER inflated by `1/T = 3.33x` to 1.000!).
+        let mut raw_a = vec![0.0f32; n3];
+        let mut raw_b = vec![0.0f32; n3];
+        let mut out_a = vec![0.0f32; n3];
+        let mut out_b = vec![0.0f32; n3];
+        let mut rng_s = 0xCAFE_BABEu64;
+        let mut rng_a = 0x1234_5678u64;
+        let mut rng_b = 0x9ABC_DEF0u64;
+        let next_n = |s: &mut u64| -> f32 {
+            *s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((*s >> 33) as f32 / (u32::MAX as f32 / 2.0)) - 1.0
+        };
+        // Broadband low-pass signal (smoothed noise) + white half-set noise so mid-freq FSC ~ 0.3-0.5
+        let raw_sig: Vec<f32> = (0..n3).map(|_| next_n(&mut rng_s)).collect();
+        let mut sig = vec![0.0f32; n3];
+        for z in 0..32 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    let mut acc = 0.0f32;
+                    for dz in 0..3 {
+                        for dy in 0..3 {
+                            for dx in 0..3 {
+                                acc += raw_sig[(((z + dz) % 32) * 32 + ((y + dy) % 32)) * 32 + ((x + dx) % 32)];
+                            }
+                        }
+                    }
+                    sig[(z * 32 + y) * 32 + x] = acc / 27.0;
+                }
+            }
+        }
+        for i in 0..n3 {
+            raw_a[i] = sig[i] + 0.45 * next_n(&mut rng_a);
+            raw_b[i] = sig[i] + 0.45 * next_n(&mut rng_b);
+            out_a[i] = 0.30 * raw_a[i];
+            out_b[i] = 0.30 * raw_b[i];
+        }
+        let spec_id = measure_truth_anchored_spectrum(&raw_a, &raw_b, &raw_a, &raw_b, 1.0, dims, &[-60.0, 60.0], None);
+        let spec_t = measure_truth_anchored_spectrum(&raw_a, &raw_b, &out_a, &out_b, 1.0, dims, &[-60.0, 60.0], None);
+        let max_diff = spec_id.w_post.iter().zip(&spec_t.w_post).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-4, "W_post must be invariant to T=0.30 scaling (no 1/T blowup)! max_diff={max_diff}");
+        let (h_t, _) = build_optimal_display_transfer(&spec_t, 150.0, 3.813);
+        assert!(interp_radial(&h_t, 0.25) < 0.50, "mid-HF Wiener transfer must taper smoothly, got {}", interp_radial(&h_t, 0.25));
+        // On realistic cryo-ET Nav42 bin1 spectrum (`spec`), 3D ringing stays low (< 0.60, vs > 1.75 brick-wall)!
+        assert!(st0.nu_ring < 0.60, "realistic bin1 Wiener transfer must have low 3D ringing: nu_ring={}", st0.nu_ring);
+        assert!(st_bf.nu_ring <= 1.35, "B-factor boosted transfer must respect 3D ringing cap: nu_ring={}", st_bf.nu_ring);
     }
 
     #[test]
