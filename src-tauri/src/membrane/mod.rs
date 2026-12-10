@@ -812,10 +812,14 @@ pub fn segment_with_cancel(
         let (mask, components) = clean(&score.iter().map(|&s| s>0.0).collect::<Vec<_>>(), n, min);
         return Ok(Segmentation { score, mask, components, stats });
     }
+    // TmvSegNet-M v2 is trained across 7-16 Å/px multi-scale zoom + WBP degradation and
+    // cleared the native-grid parity gate (Nav34: 2.03x speedup, +0.0024 SD@2nm, zero YZ
+    // cleft bridges; TS_041_B raw WBP: +0.131 SD@2nm). Default ON for 9-16.5 Å/px unless
+    // explicitly disabled via TMV_SEG_NATIVE=0.
     let use_native_tmv = matches!(net, Model::TmvSegM(_))
         && pixel_a >= 9.0
         && pixel_a <= 16.5
-        && std::env::var("TMV_SEG_NATIVE").ok().as_deref() == Some("1");
+        && std::env::var("TMV_SEG_NATIVE").ok().as_deref() != Some("0");
     let use_hyst = matches!(net, Model::TmvSegM(_))
         && std::env::var("TMV_SEG_HYST").ok().as_deref() != Some("0");
     if use_native_tmv {
