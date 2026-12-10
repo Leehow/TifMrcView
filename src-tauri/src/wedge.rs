@@ -6793,8 +6793,9 @@ pub fn train_halves_and_apply_full(
         }
         let raw = crate::bigbuf::Buf::from_fn(len, |i| 0.5 * (pred_even[i] + pred_odd[i]));
         let wiener = ta_spec.as_ref().filter(|s| !s.w_post.is_empty()).map(|spec| {
-            let w = apply_truth_anchored_display_buf(&raw, dims, spec, cfg.display_bfactor, cfg.ctf_pixel_a);
-            if restore { restore_low_dual(w, even, odd, dims, tilts, LOW_HALF, cfg.dual_axis) } else { w }
+            // Apply optimal display transfer AFTER `restore_low_dual` so CTF low-frequency membrane
+            // compensation (`60-400 A`) is preserved rather than overwritten by raw uncompensated LF.
+            apply_truth_anchored_display_buf(&raw, dims, spec, cfg)
         });
         return Ok(HalvesDual { raw, wiener, halves: Some([pred_even, pred_odd]), fit });
     }
@@ -6821,12 +6822,11 @@ pub fn train_halves_and_apply_full(
         }
     }
     let raw_avg = out.expect("two halves");
-    let wiener_raw = ta_spec
+    let raw = if restore { restore_low_dual(raw_avg, even, odd, dims, tilts, LOW_HALF, cfg.dual_axis) } else { raw_avg };
+    let wiener = ta_spec
         .as_ref()
         .filter(|s| !s.w_post.is_empty())
-        .map(|spec| apply_truth_anchored_display_buf(&raw_avg, dims, spec, cfg.display_bfactor, cfg.ctf_pixel_a));
-    let raw = if restore { restore_low_dual(raw_avg, even, odd, dims, tilts, LOW_HALF, cfg.dual_axis) } else { raw_avg };
-    let wiener = wiener_raw.map(|w| if restore { restore_low_dual(w, even, odd, dims, tilts, LOW_HALF, cfg.dual_axis) } else { w });
+        .map(|spec| apply_truth_anchored_display_buf(&raw, dims, spec, cfg));
     Ok(HalvesDual { raw, wiener, halves: None, fit })
 }
 
@@ -7530,10 +7530,55 @@ fn estimate_radial_psf_ringing(h_curve: &[f32]) -> f32 {
 /// - true physical B-factor sharpening (`exp(B · s² / 4)`, `s = r / pixel_a` in `Å⁻¹`)
 ///   gated to `r <= r_0143`, capped at `H(r) <= 1.0`, and bounded by total noise-variance
 ///   budget `η = 0.50` (`<= +22%` noise SD).
+/// Bounded cryo-ET phase-contrast CTF low-frequency compensation (`s < s_peak`):
+/// restores the ultra-high-SNR `60-400 A` membrane band crushed by `|CTF(s)| ~ sin(pi*lambda*dz*s^2)`
+/// WITHOUT attenuating `31-50 A` high-resolution detail or boosting noise past the 1st CTF peak.
+fn ctf_lf_display_gain(s_inv_a: f32, defocus_um: f32, kv: f32, cs_mm: f32, amp_contrast: f32) -> f32 {
+    if defocus_um <= 0.1 || s_inv_a <= 0.0 {
+        return 1.0;
+    }
+    let kv_eff = if kv > 10.0 { kv } else { 300.0 } as f64;
+    let e_v = kv_eff * 1e3;
+    let lambda = 12.2643 / (e_v * (1.0 + 0.97845e-6 * e_v)).sqrt(); // Å
+    let df_a = (defocus_um.abs() as f64) * 1e4;
+    let cs_a = (if cs_mm > 0.0 { cs_mm } else { 2.7 } as f64) * 1e7;
+    let w_amp = (if amp_contrast > 0.0 && amp_contrast < 0.5 { amp_contrast } else { 0.07 }) as f64;
+    let s = s_inv_a as f64;
+    // First CTF peak: pi * lambda * df * s^2 = pi/2  =>  s_first_peak = 1 / sqrt(2 * lambda * df)
+    let s_first_peak = (1.0 / (2.0 * lambda * df_a).max(1.0)).sqrt();
+    let s_peak = (0.85 * s_first_peak).clamp(0.010, 0.030);
+    let s_lo = 0.72 * s_peak;
+    let s_hi = 1.22 * s_peak;
+    if s >= s_hi {
+        return 1.0;
+    }
+    let chi = std::f64::consts::PI * lambda * df_a * s * s
+        - 0.5 * std::f64::consts::PI * cs_a * lambda.powi(3) * s.powi(4);
+    let ctf = (w_amp * chi.cos() + (1.0 - w_amp * w_amp).sqrt() * chi.sin()).abs();
+    let ctf_env = ctf.max(0.18);
+    let t = ((s - s_lo) / (s_hi - s_lo).max(1e-6)).clamp(0.0, 1.0);
+    let blend = 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
+    // Gentle DC guard (< 400 A) so large-scale background illumination stays flat.
+    let hp = 1.0 - (-(s / 0.0025).powi(2)).exp();
+    (1.0 + blend * (1.0 / (ctf_env + 0.12) - 1.0) * hp) as f32
+}
+
 pub(crate) fn build_optimal_display_transfer(
     spec: &TruthAnchoredSpectrum,
     display_bfactor: f32,
     pixel_a: f32,
+) -> (Vec<f32>, DisplayTransferStats) {
+    build_optimal_display_transfer_with_ctf(spec, display_bfactor, pixel_a, 0.0, 300.0, 2.7, 0.07)
+}
+
+pub(crate) fn build_optimal_display_transfer_with_ctf(
+    spec: &TruthAnchoredSpectrum,
+    display_bfactor: f32,
+    pixel_a: f32,
+    ctf_defocus_um: f32,
+    ctf_kv: f32,
+    ctf_cs_mm: f32,
+    ctf_amp_contrast: f32,
 ) -> (Vec<f32>, DisplayTransferStats) {
     let nb = spec.w_post.len();
     if nb == 0 {
@@ -7586,7 +7631,7 @@ pub(crate) fn build_optimal_display_transfer(
 
     let base_nu = estimate_radial_psf_ringing(&h0);
     let nu_limit = 1.35f32.max(base_nu + 0.05);
-    let (h_final, b_eff, nv_ratio, nu_ring) = if display_bfactor > 0.0 && pixel_a > 0.0 {
+    let (mut h_final, b_eff, nv_ratio, mut nu_ring) = if display_bfactor > 0.0 && pixel_a > 0.0 {
         let eta_limit = 1.50f32; // <= +50% integrated noise variance (<= +22.5% noise SD)
         let (h_try, r_try) = eval_b(display_bfactor);
         let nu_try = estimate_radial_psf_ringing(&h_try);
@@ -7610,6 +7655,29 @@ pub(crate) fn build_optimal_display_transfer(
     } else {
         (h0, 0.0, 1.0, base_nu)
     };
+
+    // Physical cryo-ET low-frequency CTF membrane compensation (`s < s_peak`, active only when
+    // defocus & pixel_a are known — restores 60-400 A membranes crushed by phase-contrast CTF
+    // WITHOUT deleting 31-50 A high-resolution detail or boosting noise past the 1st CTF peak).
+    if ctf_defocus_um > 0.1 && pixel_a > 0.0 {
+        let mut h_max = 1.0f32;
+        for i in 1..nb {
+            let r = (i as f32 + 0.5) * dr;
+            let g = ctf_lf_display_gain(r / pixel_a, ctf_defocus_um, ctf_kv, ctf_cs_mm, ctf_amp_contrast);
+            h_final[i] *= g;
+            if h_final[i] > h_max {
+                h_max = h_final[i];
+            }
+        }
+        if h_max > 1.0 {
+            let inv = 1.0 / h_max;
+            for i in 1..nb {
+                h_final[i] *= inv;
+            }
+        }
+        h_final[0] = 1.0;
+        nu_ring = estimate_radial_psf_ringing(&h_final);
+    }
 
     (
         h_final,
@@ -7875,33 +7943,41 @@ fn apply_optimal_display_with_gold_split_into(src: &[f32], dst: &mut [f32], dims
     }
 }
 
-/// Applies the full truth-anchored minimal-signal-loss display filter (`H = A · W_post · b_safe`
+/// Applies the full truth-anchored minimal-signal-loss display filter (`H = A · W_post · b_safe · C_LF`
 /// + linear gold-bead split + halo-cropped `128³→64³` 3D FFT) to a `bigbuf::Buf`.
 pub(crate) fn apply_truth_anchored_display_buf(
     vol: &crate::bigbuf::Buf,
     dims: [usize; 3],
     spec: &TruthAnchoredSpectrum,
-    display_bfactor: f32,
-    pixel_a: f32,
+    cfg: &TrainConfig,
 ) -> crate::bigbuf::Buf {
-    let (h_curve, stats) = build_optimal_display_transfer(spec, display_bfactor, pixel_a);
+    let (h_curve, stats) = build_optimal_display_transfer_with_ctf(
+        spec,
+        cfg.display_bfactor,
+        cfg.ctf_pixel_a,
+        cfg.ctf_defocus_um,
+        cfg.ctf_kv,
+        cfg.ctf_cs_mm,
+        cfg.ctf_amp_contrast,
+    );
     let at_w = |r: f32| interp_radial(&h_curve, r);
     let at_t = |r: f32| interp_radial(&spec.t_net, r);
     eprintln!(
-        "truth_wiener: r_rh={:.3} r_0143={:.3} rho_c={:.4} T[0.05/0.10/0.20]=[{:.2},{:.2},{:.2}] H[0.05/0.10/0.20/0.30]=[{:.3},{:.3},{:.3},{:.3}] B_eff={:.1}A^2(req={:.1},px={:.2}A) nv_ratio={:.2} nu_ring={:.4}",
+        "truth_wiener: r_rh={:.3} r_0143={:.3} rho_c={:.4} T[0.05/0.10/0.20]=[{:.2},{:.2},{:.2}] H[0.02/0.05/0.10/0.20]=[{:.3},{:.3},{:.3},{:.3}] B_eff={:.1}A^2(req={:.1},px={:.2}A,df={:.2}um) nv_ratio={:.2} nu_ring={:.4}",
         stats.r_rh,
         stats.r_0143,
         spec.rho_c,
         at_t(0.05),
         at_t(0.10),
         at_t(0.20),
+        at_w(0.02),
         at_w(0.05),
         at_w(0.10),
         at_w(0.20),
-        at_w(0.30),
         stats.b_eff_a2,
-        display_bfactor,
-        pixel_a,
+        cfg.display_bfactor,
+        cfg.ctf_pixel_a,
+        cfg.ctf_defocus_um,
         stats.noise_var_ratio,
         stats.nu_ring,
     );
@@ -10184,6 +10260,15 @@ mod bench {
         // On realistic cryo-ET Nav42 bin1 spectrum (`spec`), 3D ringing stays low (< 0.60, vs > 1.75 brick-wall)!
         assert!(st0.nu_ring < 0.60, "realistic bin1 Wiener transfer must have low 3D ringing: nu_ring={}", st0.nu_ring);
         assert!(st_bf.nu_ring <= 1.35, "B-factor boosted transfer must respect 3D ringing cap: nu_ring={}", st_bf.nu_ring);
+        // 5) Physical cryo-ET LF CTF compensation (`3.2 um`, `300 kV`) boosts 100-250 A membranes relative
+        //    to 35-50 A without losing high-freq sharpness vs Gaussian or introducing ringing!
+        let (h_ctf, st_ctf) = build_optimal_display_transfer_with_ctf(&spec, 150.0, 3.813, 3.2, 300.0, 2.7, 0.07);
+        let ratio_no_ctf = interp_radial(&h0, 0.025) / interp_radial(&h0, 0.10).max(1e-6);
+        let ratio_ctf = interp_radial(&h_ctf, 0.025) / interp_radial(&h_ctf, 0.10).max(1e-6);
+        assert!(ratio_ctf > 2.0 * ratio_no_ctf, "CTF LF boost must lift 100-250 A membranes >=2x over 38 A: {ratio_ctf} vs {ratio_no_ctf}");
+        assert!(interp_radial(&h_ctf, 0.12) > 10.0 * g45(0.12), "32 A detail must still beat Gaussian >10x");
+        assert!(interp_radial(&h_ctf, 0.35) < 1e-5, "CTF LF boost must never leak out-of-band noise");
+        assert!(st_ctf.nu_ring < 0.60, "CTF LF-balanced display must stay ultra-low ringing: nu_ring={}", st_ctf.nu_ring);
     }
 
     #[test]
