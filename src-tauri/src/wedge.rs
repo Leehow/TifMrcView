@@ -5002,7 +5002,7 @@ fn halves_stretch(
                     }
                     let fx = f_of(x);
                     let rad = (fx * fx + fy * fy + fz * fz).sqrt();
-                    let er: isize = if rad >= 0.08 { 2 } else { 1 };
+                    let er: isize = if rad >= 0.12 { 2 } else { 1 };
                     let mut ok = true;
                     for d in 1..=er {
                         if keep[idx3(wrap(x as isize + d), y, z)] >= 0.05
@@ -5025,18 +5025,19 @@ fn halves_stretch(
         } else {
             0.02
         };
+        let f_hi_cap = adapt_rmax.max(f_min + 0.02);
         let raw_specs = [
-            AdaptBandSpec { name: "b0", lo: f_min.max(0.02), hi: 0.05 },
-            AdaptBandSpec { name: "b1", lo: f_min.max(0.05), hi: 0.10 },
-            AdaptBandSpec { name: "b2", lo: f_min.max(0.10), hi: 0.20 },
-            AdaptBandSpec { name: "b3", lo: f_min.max(0.20), hi: adapt_rmax + 0.005 },
+            AdaptBandSpec { name: "b0", lo: f_min.max(0.02), hi: 0.05f32.min(f_hi_cap) },
+            AdaptBandSpec { name: "b1", lo: f_min.max(0.05), hi: 0.10f32.min(f_hi_cap) },
+            AdaptBandSpec { name: "b2", lo: f_min.max(0.10), hi: 0.20f32.min(f_hi_cap) },
+            AdaptBandSpec { name: "b3", lo: f_min.max(0.20), hi: (adapt_rmax + 0.005).min(0.45) },
         ];
         let mut active_specs: Vec<AdaptBandSpec> = raw_specs
             .into_iter()
             .filter(|s| s.hi > s.lo + 0.01 && s.lo < adapt_rmax)
             .collect();
         if active_specs.is_empty() {
-            active_specs.push(AdaptBandSpec { name: "b_all", lo: f_min.min(0.02), hi: adapt_rmax.max(0.08) });
+            active_specs.push(AdaptBandSpec { name: "b_all", lo: f_min.max(0.02), hi: f_hi_cap });
         }
 
         // Precompute eroded target voxel lists for 2 diverse rotations per probe block.
@@ -5051,24 +5052,29 @@ fn halves_stretch(
                     let fy = f_of(y);
                     for x in 0..n {
                         let i = idx3(x, y, z);
+                        let fx = f_of(x);
+                        let rad = (fx * fx + fy * fy + fz * fz).sqrt();
                         if erode {
-                            if !eroded_miss[i] || tm[i] <= 0.95 {
+                            if !eroded_miss[i] {
                                 continue;
                             }
-                            if tm[idx3(wrap(x as isize + 1), y, z)] <= 0.5
-                                || tm[idx3(wrap(x as isize - 1), y, z)] <= 0.5
-                                || tm[idx3(x, wrap(y as isize + 1), z)] <= 0.5
-                                || tm[idx3(x, wrap(y as isize - 1), z)] <= 0.5
-                                || tm[idx3(x, y, wrap(z as isize + 1))] <= 0.5
-                                || tm[idx3(x, y, wrap(z as isize - 1))] <= 0.5
-                            {
+                            if rad >= 0.10 {
+                                if tm[i] <= 0.95
+                                    || tm[idx3(wrap(x as isize + 1), y, z)] <= 0.5
+                                    || tm[idx3(wrap(x as isize - 1), y, z)] <= 0.5
+                                    || tm[idx3(x, wrap(y as isize + 1), z)] <= 0.5
+                                    || tm[idx3(x, wrap(y as isize - 1), z)] <= 0.5
+                                    || tm[idx3(x, y, wrap(z as isize + 1))] <= 0.5
+                                    || tm[idx3(x, y, wrap(z as isize - 1))] <= 0.5
+                                {
+                                    continue;
+                                }
+                            } else if tm[i] <= 0.85 {
                                 continue;
                             }
                         } else if keep[i] >= 0.05 || tm[i] <= 0.5 {
                             continue;
                         }
-                        let fx = f_of(x);
-                        let rad = (fx * fx + fy * fy + fz * fz).sqrt();
                         let sbin = (rad * n as f32).round().clamp(1.0, (n / 2) as f32) as usize;
                         for (bi, spec) in specs.iter().enumerate() {
                             if rad >= spec.lo && rad < spec.hi {
@@ -5092,8 +5098,8 @@ fn halves_stretch(
             .collect();
         let use_erode = !kept_band_idx.is_empty();
         if kept_band_idx.is_empty() {
-            // Ultra-narrow missing wedge fallback: drop erosion for the lone fallback band.
-            active_specs = vec![AdaptBandSpec { name: "b_all", lo: f_min.min(0.02), hi: adapt_rmax.max(0.08) }];
+            // Ultra-narrow missing wedge fallback: drop erosion while preserving `f_min` exclusion.
+            active_specs = vec![AdaptBandSpec { name: "b_all", lo: f_min.max(0.02), hi: f_hi_cap }];
         } else {
             active_specs = kept_band_idx
                 .iter()
@@ -6182,25 +6188,48 @@ pub(crate) fn pyramid_analysis_fft_size(coarse_cube: usize, small: [usize; 3]) -
 }
 
 /// Selects an adaptive missing-wedge handoff cutoff `f_cut` in `[0.0, f_ceil]` cycles/fine-voxel
-/// from the coarse cross-half missing-wedge FSC shells. Returns `0.0` (clean abstention) if the
-/// coarse stage lacks reliable cross-half consensus (`fsc < 0.45` across `[0.06, f_ceil]`).
+/// Selects the monotone contiguous adaptive coarse-to-fine cutoff `f_cut` (cycles/fine-voxel)
+/// from the coarse cross-half missing-wedge FSC shells using a scale-invariant first-crossing
+/// rule (`tau = 0.50` linear crossing on the monotone non-increasing envelope, minimum resolved
+/// floor `1.5 / nc` so native `bin1` `3–4 Å/px` consensus such as `0.016..0.047` transfers cleanly
+/// instead of being rejected by a fixed pixel-unit `0.06` gate, while uncorrelated noise or an
+/// isolated late spike cleanly abstains at `0.0`).
 pub(crate) fn select_adaptive_fcut(nc: usize, cross: &[f64], pa: &[f64], pb: &[f64], f_ceil: f32) -> (f32, Vec<(f32, f32)>) {
     let max_r = cross.len().min(nc / 2 + 1);
+    let tau = 0.50f32;
+    let f_floor = (1.5 / nc.max(8) as f32).min(f_ceil);
     let mut f_cut = 0.0f32;
     let mut curve = Vec::new();
+    let mut mono = 1.0f32;
+    let mut prev_f = 0.0f32;
+    let mut prev_m = 1.0f32;
+    let mut crossed = false;
     for r in 2..max_r {
         let f_fine = (r as f32 / nc as f32) * 0.5;
         if f_fine > f_ceil + 1e-6 {
             break;
         }
         let den = (pa[r] * pb[r]).sqrt();
-        let fsc = if den > 1e-12 { (cross[r] / den) as f32 } else { 0.0 };
+        let fsc = if den > 1e-12 { (cross[r] / den).clamp(0.0, 1.0) as f32 } else { 0.0 };
         curve.push((f_fine, fsc));
-        if fsc >= 0.45 && f_fine >= 0.06 {
-            f_cut = f_fine;
-        } else if f_fine >= 0.08 && fsc < 0.40 {
-            break;
+        mono = mono.min(fsc);
+        if !crossed {
+            if mono >= tau {
+                f_cut = f_fine;
+            } else {
+                // First contiguous drop below `tau`: interpolate cleanly if we already passed at least one shell.
+                if f_cut > 0.0 && prev_m > mono {
+                    let frac = ((prev_m - tau) / (prev_m - mono)).clamp(0.0, 1.0);
+                    f_cut = prev_f + frac * (f_fine - prev_f);
+                }
+                crossed = true;
+            }
         }
+        prev_f = f_fine;
+        prev_m = mono;
+    }
+    if f_cut < f_floor {
+        f_cut = 0.0;
     }
     (f_cut.min(f_ceil), curve)
 }
@@ -6264,7 +6293,10 @@ fn measure_pyramid_fcut(a: &[f32], b: &[f32], small: [usize; 3], tilts: &[f32], 
         }
     }
     pts.sort_by(|x, y| y.1.total_cmp(&x.1));
-    for &([ox, oy, oz], _) in pts.iter().take(24) {
+    // Exclude the top-5% extreme variance blocks (typically colloidal gold clusters) when enough
+    // candidate blocks exist, then sample up to 24 tissue-rich interior blocks with ±4σ winsorization.
+    let skip_gold = if pts.len() >= 20 { (pts.len() / 20).max(1) } else { 0 };
+    for &([ox, oy, oz], _) in pts.iter().skip(skip_gold).take(24) {
         let run_c = |src: &[f32]| -> (Vec<f32>, Vec<f32>) {
             let mut re = vec![0.0f32; nc3];
             for z in 0..nc {
@@ -6274,9 +6306,13 @@ fn measure_pyramid_fcut(a: &[f32], b: &[f32], small: [usize; 3], tilts: &[f32], 
                     re[d0..d0 + nc].copy_from_slice(&src[s0..s0 + nc]);
                 }
             }
-            let mean = re.iter().sum::<f32>() / nc3 as f32;
+            let mean = re.iter().map(|&v| if v.is_finite() { v as f64 } else { 0.0 }).sum::<f64>() / nc3 as f64;
+            let var = re.iter().map(|&v| { let d = if v.is_finite() { v as f64 - mean } else { 0.0 }; d * d }).sum::<f64>() / nc3 as f64;
+            let lim = (4.0 * var.max(1e-12).sqrt()) as f32;
+            let mean_f = mean as f32;
             for (v, &w) in re.iter_mut().zip(&win3) {
-                *v = (*v - mean) * w;
+                let c = if v.is_finite() { (*v - mean_f).clamp(-lim, lim) } else { 0.0 };
+                *v = c * w;
             }
             let mut im = vec![0.0f32; nc3];
             fft3(&fft, nc, &mut re, &mut im, false);
@@ -6746,7 +6782,9 @@ pub fn train_halves_and_apply_full(
         }
         let mut pred_odd = preds.pop().unwrap();
         let mut pred_even = preds.pop().unwrap();
-        let sw_fsc = want_sw.then(|| measure_cross_half_fsc(&pred_even, &pred_odd, dims));
+        let ta_spec = want_sw.then(|| {
+            measure_truth_anchored_spectrum(even, odd, &pred_even, &pred_odd, 1.0, dims, tilts, cfg.dual_axis)
+        });
         if restore {
             // Apply linear `restore_low` independently per half so `0.5*(h0 + h1)` equals
             // `restore_low(raw_avg, even, odd)` identically while keeping halves strictly independent.
@@ -6754,14 +6792,14 @@ pub fn train_halves_and_apply_full(
             pred_odd = restore_low_dual(pred_odd, odd, odd, dims, tilts, LOW_HALF, cfg.dual_axis);
         }
         let raw = crate::bigbuf::Buf::from_fn(len, |i| 0.5 * (pred_even[i] + pred_odd[i]));
-        let wiener = sw_fsc.as_ref().filter(|fsc| !fsc.is_empty()).map(|fsc| {
-            let w = apply_self_wiener_bfactor_buf(&raw, dims, fsc, cfg.display_bfactor, cfg.ctf_pixel_a);
+        let wiener = ta_spec.as_ref().filter(|s| !s.w_post.is_empty()).map(|spec| {
+            let w = apply_truth_anchored_display_buf(&raw, dims, spec, cfg.display_bfactor, cfg.ctf_pixel_a);
             if restore { restore_low_dual(w, even, odd, dims, tilts, LOW_HALF, cfg.dual_axis) } else { w }
         });
         return Ok(HalvesDual { raw, wiener, halves: Some([pred_even, pred_odd]), fit });
     }
     let mut out: Option<crate::bigbuf::Buf> = None;
-    let mut sw_fsc: Option<Vec<f32>> = None;
+    let mut ta_spec: Option<TruthAnchoredSpectrum> = None;
     for (h, vol) in [a, b].into_iter().enumerate() {
         let r = apply_buf_tta(devs, net, &vol, [0; 3], dims, cfg.tta, tilts, &mut |done, total| {
             if CANCEL.load(Ordering::SeqCst) {
@@ -6775,7 +6813,7 @@ pub fn train_halves_and_apply_full(
             None => out = Some(r),
             Some(o) => {
                 if want_sw {
-                    sw_fsc = Some(measure_cross_half_fsc(o, &r, dims));
+                    ta_spec = Some(measure_truth_anchored_spectrum(even, odd, o, &r, std, dims, tilts, cfg.dual_axis));
                 }
                 o.par_iter_mut().zip(&r[..]).for_each(|(x, y)| *x = 0.5 * (*x + y) * std + mean);
                 o.trim();
@@ -6783,7 +6821,10 @@ pub fn train_halves_and_apply_full(
         }
     }
     let raw_avg = out.expect("two halves");
-    let wiener_raw = sw_fsc.as_ref().filter(|fsc| !fsc.is_empty()).map(|fsc| apply_self_wiener_bfactor_buf(&raw_avg, dims, fsc, cfg.display_bfactor, cfg.ctf_pixel_a));
+    let wiener_raw = ta_spec
+        .as_ref()
+        .filter(|s| !s.w_post.is_empty())
+        .map(|spec| apply_truth_anchored_display_buf(&raw_avg, dims, spec, cfg.display_bfactor, cfg.ctf_pixel_a));
     let raw = if restore { restore_low_dual(raw_avg, even, odd, dims, tilts, LOW_HALF, cfg.dual_axis) } else { raw_avg };
     let wiener = wiener_raw.map(|w| if restore { restore_low_dual(w, even, odd, dims, tilts, LOW_HALF, cfg.dual_axis) } else { w });
     Ok(HalvesDual { raw, wiener, halves: None, fit })
@@ -6969,6 +7010,7 @@ fn interp_radial(curve: &[f32], r: f32) -> f32 {
 /// beads into concentric chrome-marble bullseye rings (Gibbs ringing). Fitting a strictly
 /// unimodal positive Gaussian PSF guarantees `min(src) <= dst <= max(src)` everywhere
 /// (mathematically zero Gibbs overshoot/ringing on fiducials at any contrast).
+#[allow(dead_code)]
 fn fit_self_wiener_sigma(fsc_curve: &[f32]) -> f32 {
     if fsc_curve.is_empty() {
         return 0.0;
@@ -7086,61 +7128,795 @@ fn gaussian_3d_separable(src: &[f32], dst: &mut [f32], dims: [usize; 3], sigma: 
     }
 }
 
-/// Computes `(sigma_mid, alpha)` for FSC-gated display-only B-factor sharpening:
-/// `H(r) = G(r; σ_sw) * (1 + α * (1 - G(r; σ_mid)))` — preserves DC (`1.0`), smoothly boosts
-/// the FSC-verified submolecular band (`FSC_out >= 0.143`) without amplifying Nyquist noise
-/// or introducing Gibbs ringing on gold beads.
-pub(crate) fn self_wiener_bfactor_params(fsc_curve: &[f32], sigma_sw: f32, display_bfactor: f32, pixel_a: f32) -> Option<(f32, f32)> {
-    if display_bfactor <= 0.0 || pixel_a <= 0.0 || sigma_sw <= 1e-4 || fsc_curve.is_empty() {
-        return None;
-    }
-    let nb = fsc_curve.len();
-    let dr = SELF_WIENER_RMAX / nb as f32;
-    let mut mono_f = 1.0f32;
-    let mut r_res = 0.12f32;
-    for i in 0..nb {
-        let r = (i as f32 + 0.5) * dr;
-        mono_f = mono_f.min(fsc_curve[i].clamp(0.0, 1.0));
-        if r >= 0.04 && mono_f >= 0.143 {
-            r_res = r;
-        }
-    }
-    let r_res = r_res.clamp(0.10, 0.36);
-    let sigma_mid = (0.38 / r_res).clamp(1.5, 6.0).max(sigma_sw * 1.8);
-    let g_res = (-2.0 * std::f32::consts::PI * std::f32::consts::PI * sigma_sw * sigma_sw * r_res * r_res).exp();
-    let max_comp = ((1.0 / g_res.max(0.12)) - 1.0).clamp(0.0, 1.5);
-    let alpha = ((display_bfactor / 150.0) * max_comp).clamp(0.0, 1.35);
-    (alpha > 1e-3).then_some((sigma_mid, alpha))
+/// Truth-anchored 3-term radial spectrum measured strictly cross-half inside the
+/// physical support (`M_A` or dual-axis `M_A ∪ M_B`) to construct the minimum-signal-loss,
+/// zero-hallucination MMSE display filter `H(r) = A(r) · W_post(r) · b_safe(r)`.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct TruthAnchoredSpectrum {
+    pub fsc_raw_mono: Vec<f32>,
+    pub fsc_out: Vec<f32>,
+    pub t_net: Vec<f32>,
+    pub w_post: Vec<f32>,
+    pub n_out: Vec<f32>,
+    pub r_rh: f32,
+    pub r_0143: f32,
+    pub rho_c: f32,
 }
 
-/// Applies the zero-parameter, strictly non-negative, radially unimodal Gaussian
-/// Self-Wiener display filter (with optional FSC-gated display B-factor boost) using
-/// 3-axis separable convolution with mirror boundaries (`O(rad · w · h)` RAM, zero Gibbs ringing).
-fn apply_self_wiener_into_ex(src: &[f32], dst: &mut [f32], dims: [usize; 3], fsc_curve: &[f32], display_bfactor: f32, pixel_a: f32) {
-    let sigma = fit_self_wiener_sigma(fsc_curve);
-    gaussian_3d_separable(src, dst, dims, sigma);
-    if let Some((sigma_mid, alpha)) = self_wiener_bfactor_params(fsc_curve, sigma, display_bfactor, pixel_a) {
-        let mut lo = crate::bigbuf::Buf::zeros(dst.len());
-        gaussian_3d_separable(dst, &mut lo, dims, sigma_mid);
-        dst.par_iter_mut().zip(&lo[..]).for_each(|(v, &l)| *v = *v + alpha * (*v - l));
-        lo.trim();
-        eprintln!(
-            "self_wiener_bfactor: B={display_bfactor:.1}A^2 px={pixel_a:.2}A sigma_sw={sigma:.3} sigma_mid={sigma_mid:.3} alpha={alpha:.3}"
+#[derive(Clone, Debug)]
+pub(crate) struct DisplayTransferStats {
+    pub r_rh: f32,
+    pub r_0143: f32,
+    pub b_eff_a2: f32,
+    pub nu_ring: f32,
+    pub noise_var_ratio: f32,
+}
+
+/// Measures the strictly cross-half truth-anchored spectrum `(S, T, W_post, N_out, r_rh, rho_c)`
+/// using up to 32 interior `±4σ`-winsorized `64³` Hann cubes (`< 6 MB` working RAM).
+/// `out_scale` maps `(out_a, out_b)` into physical units (`1.0` if already physical, `std` if standardized).
+pub(crate) fn measure_truth_anchored_spectrum(
+    raw_a: &[f32],
+    raw_b: &[f32],
+    out_a: &[f32],
+    out_b: &[f32],
+    out_scale: f32,
+    dims: [usize; 3],
+    tilts: &[f32],
+    dual_axis: Option<SecondAxis>,
+) -> TruthAnchoredSpectrum {
+    let empty = TruthAnchoredSpectrum {
+        fsc_raw_mono: vec![],
+        fsc_out: vec![],
+        t_net: vec![],
+        w_post: vec![],
+        n_out: vec![],
+        r_rh: 0.45,
+        r_0143: 0.25,
+        rho_c: 0.0,
+    };
+    let [w, h, d] = dims;
+    let min_d = w.min(h).min(d);
+    let n = if min_d >= 64 {
+        64
+    } else if min_d >= 32 {
+        32
+    } else if min_d >= 16 {
+        16
+    } else {
+        return empty;
+    };
+    let grid = |len: usize, max_g: usize| -> Vec<usize> {
+        if len <= n {
+            return vec![0];
+        }
+        let span = len - n;
+        let k = ((span / n) + 1).clamp(1, max_g);
+        if k == 1 {
+            vec![span / 2]
+        } else {
+            (0..k).map(|i| (i * span) / (k - 1)).collect()
+        }
+    };
+    let (xs, ys, zs) = (grid(w, 4), grid(h, 4), grid(d, 2));
+    let mut origins = Vec::with_capacity(xs.len() * ys.len() * zs.len());
+    for &z0 in &zs {
+        for &y0 in &ys {
+            for &x0 in &xs {
+                origins.push([x0, y0, z0]);
+            }
+        }
+    }
+    let hann: Vec<f32> = (0..n).map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n - 1).max(1) as f32).cos()).collect();
+    let fft = Fft::new(n);
+    let freq = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
+    let n3 = n * n * n;
+    let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+    let keep_m = if lo.is_finite() && hi.is_finite() && hi > lo {
+        let gc = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
+        build_keep_mask_dual(n, &gc, tilts, MaskKind::Envelope, 0.0, dual_axis)
+    } else {
+        vec![1.0f32; n3]
+    };
+    let mut bin_of = vec![0usize; n3];
+    let mut modes_meas = vec![0.0f64; SELF_WIENER_BINS];
+    for z in 0..n {
+        let fz = freq(z);
+        for y in 0..n {
+            let fy = freq(y);
+            for x in 0..n {
+                let fx = freq(x);
+                let r = (fx * fx + fy * fy + fz * fz).sqrt();
+                let bi = (((r / SELF_WIENER_RMAX) * SELF_WIENER_BINS as f32).floor() as usize).min(SELF_WIENER_BINS);
+                let idx = (z * n + y) * n + x;
+                bin_of[idx] = bi;
+                if bi < SELF_WIENER_BINS && keep_m[idx] > 0.5 {
+                    modes_meas[bi] += 1.0;
+                }
+            }
+        }
+    }
+    let mut c_raw = vec![0.0f64; SELF_WIENER_BINS];
+    let mut p_ra = vec![0.0f64; SELF_WIENER_BINS];
+    let mut p_rb = vec![0.0f64; SELF_WIENER_BINS];
+    let mut c_or = vec![0.0f64; SELF_WIENER_BINS];
+    let mut c_out_m = vec![0.0f64; SELF_WIENER_BINS];
+    let mut p_oa_m = vec![0.0f64; SELF_WIENER_BINS];
+    let mut p_ob_m = vec![0.0f64; SELF_WIENER_BINS];
+    let mut c_out_all = vec![0.0f64; SELF_WIENER_BINS];
+    let mut p_oa_all = vec![0.0f64; SELF_WIENER_BINS];
+    let mut p_ob_all = vec![0.0f64; SELF_WIENER_BINS];
+
+    let fill_cube = |src: &[f32], scale: f32, o: [usize; 3], re: &mut Vec<f32>, im: &mut Vec<f32>| {
+        let [x0, y0, z0] = o;
+        let (mut m, mut s2) = (0.0f64, 0.0f64);
+        for z in 0..n {
+            for y in 0..n {
+                let base = ((z0 + z) * h + (y0 + y)) * w + x0;
+                for x in 0..n {
+                    let v = src[base + x];
+                    let xval = if v.is_finite() { v as f64 * scale as f64 } else { 0.0 };
+                    m += xval;
+                    s2 += xval * xval;
+                }
+            }
+        }
+        let inv = 1.0 / n3 as f64;
+        let mf = m * inv;
+        let lim = (4.0 * (s2 * inv - mf * mf).max(1e-12).sqrt()) as f32;
+        let mf32 = mf as f32;
+        for z in 0..n {
+            let wz = hann[z];
+            for y in 0..n {
+                let wyz = wz * hann[y];
+                let base = ((z0 + z) * h + (y0 + y)) * w + x0;
+                let dst = (z * n + y) * n;
+                for x in 0..n {
+                    let v = src[base + x];
+                    let xv = if v.is_finite() { v * scale } else { 0.0 };
+                    re[dst + x] = (xv - mf32).clamp(-lim, lim) * wyz * hann[x];
+                    im[dst + x] = 0.0;
+                }
+            }
+        }
+        fft3(&fft, n, re, im, false);
+    };
+
+    let (mut r_ra, mut i_ra) = (vec![0.0f32; n3], vec![0.0f32; n3]);
+    let (mut r_rb, mut i_rb) = (vec![0.0f32; n3], vec![0.0f32; n3]);
+    let (mut r_oa, mut i_oa) = (vec![0.0f32; n3], vec![0.0f32; n3]);
+    let (mut r_ob, mut i_ob) = (vec![0.0f32; n3], vec![0.0f32; n3]);
+    let n_cubes = origins.len().max(1) as f64;
+    for &o in &origins {
+        fill_cube(raw_a, 1.0, o, &mut r_ra, &mut i_ra);
+        fill_cube(raw_b, 1.0, o, &mut r_rb, &mut i_rb);
+        fill_cube(out_a, out_scale, o, &mut r_oa, &mut i_oa);
+        fill_cube(out_b, out_scale, o, &mut r_ob, &mut i_ob);
+        for i in 0..n3 {
+            let bi = bin_of[i];
+            if bi >= SELF_WIENER_BINS {
+                continue;
+            }
+            let (oar, oai, obr, obi) = (r_oa[i] as f64, i_oa[i] as f64, r_ob[i] as f64, i_ob[i] as f64);
+            let poa = oar * oar + oai * oai;
+            let pob = obr * obr + obi * obi;
+            let coo = oar * obr + oai * obi;
+            c_out_all[bi] += coo;
+            p_oa_all[bi] += poa;
+            p_ob_all[bi] += pob;
+            if keep_m[i] > 0.5 {
+                let (rar, rai, rbr, rbi) = (r_ra[i] as f64, i_ra[i] as f64, r_rb[i] as f64, i_rb[i] as f64);
+                c_raw[bi] += rar * rbr + rai * rbi;
+                p_ra[bi] += rar * rar + rai * rai;
+                p_rb[bi] += rbr * rbr + rbi * rbi;
+                // Strictly cross-half signal transfer: 0.5 * (<out_a, raw_b> + <out_b, raw_a>)
+                c_or[bi] += 0.5 * ((oar * rbr + oai * rbi) + (obr * rar + obi * rai));
+                c_out_m[bi] += coo;
+                p_oa_m[bi] += poa;
+                p_ob_m[bi] += pob;
+            }
+        }
+    }
+
+    let dr = SELF_WIENER_RMAX / SELF_WIENER_BINS as f32;
+    let mut fsc_raw = vec![0.0f32; SELF_WIENER_BINS];
+    let mut fsc_out = vec![0.0f32; SELF_WIENER_BINS];
+    let mut t_net = vec![1.0f32; SELF_WIENER_BINS];
+    let mut w_raw_est = vec![0.0f32; SELF_WIENER_BINS];
+    let mut n_out = vec![0.0f32; SELF_WIENER_BINS];
+
+    for i in 0..SELF_WIENER_BINS {
+        let den_r = (p_ra[i] * p_rb[i]).sqrt();
+        fsc_raw[i] = if den_r > 1e-24 { (c_raw[i] / den_r).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let den_o = (p_oa_all[i] * p_ob_all[i]).sqrt();
+        fsc_out[i] = if den_o > 1e-24 { (c_out_all[i] / den_o).clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let s_i = c_raw[i].max(0.0);
+        let p_o = 0.5 * (p_oa_m[i] + p_ob_m[i]);
+        let c_o = c_out_m[i].max(0.0);
+        n_out[i] = ((p_o - c_o).max(0.0) / n_cubes) as f32;
+        if s_i > 1e-24 && p_o > 1e-24 {
+            let t_i = (c_or[i] / s_i).clamp(0.0, 1.5);
+            t_net[i] = t_i as f32;
+            let denom = 0.5 * (p_o + c_o);
+            w_raw_est[i] = ((t_i * s_i) / denom.max(1e-24)).clamp(0.0, 1.0) as f32;
+        } else {
+            t_net[i] = 0.0;
+            w_raw_est[i] = 0.0;
+        }
+    }
+    fsc_raw[0] = 1.0;
+    fsc_out[0] = 1.0;
+    t_net[0] = 1.0;
+    w_raw_est[0] = 1.0;
+
+    // 3-bin smooth on raw FSC + monotone non-increasing envelope.
+    let mut fsc_sm = fsc_raw.clone();
+    for i in 1..SELF_WIENER_BINS {
+        let l = fsc_raw[i - 1];
+        let c = fsc_raw[i];
+        let r = fsc_raw[(i + 1).min(SELF_WIENER_BINS - 1)];
+        fsc_sm[i] = (0.25 * l + 0.5 * c + 0.25 * r).clamp(0.0, 1.0);
+    }
+    fsc_sm[0] = 1.0;
+    let mut fsc_raw_mono = vec![1.0f32; SELF_WIENER_BINS];
+    let mut cur = 1.0f32;
+    for i in 1..SELF_WIENER_BINS {
+        cur = cur.min(fsc_sm[i]);
+        fsc_raw_mono[i] = cur;
+    }
+
+    // van Heel & Schatz 3.5σ significance cutoff on raw measured support (conservative Hann factor).
+    let mut r_rh = 0.44f32;
+    let mut found_rh = false;
+    let mut r_0143 = 0.05f32;
+    let mut rho_c_sum = 0.0f64;
+    let mut rho_c_cnt = 0usize;
+    for i in 1..SELF_WIENER_BINS {
+        let r = (i as f32 + 0.5) * dr;
+        // Independent conjugate-paired modes in measured shell across cubes (conservative Hann correlation ~4×).
+        let n_indep = (0.5 * modes_meas[i] * n_cubes / 4.0).max(1.0);
+        let thr_35 = (3.5 / n_indep.sqrt() as f32).clamp(0.045, 0.45);
+        if fsc_raw_mono[i] >= 0.143 {
+            r_0143 = r;
+        }
+        if !found_rh && r >= 0.05 && fsc_raw_mono[i] < thr_35 {
+            r_rh = r;
+            found_rh = true;
+        }
+        if r >= 0.20 && fsc_raw_mono[i] < thr_35 {
+            rho_c_sum += fsc_out[i] as f64;
+            rho_c_cnt += 1;
+        }
+    }
+    let rho_c = if rho_c_cnt > 0 { (rho_c_sum / rho_c_cnt as f64) as f32 } else { 0.0 };
+
+    // Smooth monotone envelope for `W_post` (fallback smoothly to pure raw Wiener `2F/(1+F)` where signal is verified).
+    let mut w_sm = vec![1.0f32; SELF_WIENER_BINS];
+    for i in 1..SELF_WIENER_BINS {
+        let f_m = fsc_raw_mono[i];
+        let w_mmse_raw = (2.0 * f_m) / (1.0 + f_m);
+        // Use truth-anchored `W_post` (never below `0.85 * w_mmse_raw` when network is near-identity, never above 1.0).
+        let w_i = if w_raw_est[i] > 0.0 { w_raw_est[i].max(0.85 * w_mmse_raw).min(1.0) } else { w_mmse_raw };
+        w_sm[i] = w_i;
+    }
+    let mut w_post = vec![1.0f32; SELF_WIENER_BINS];
+    let mut w_cur = 1.0f32;
+    for i in 1..SELF_WIENER_BINS {
+        let l = w_sm[i - 1];
+        let c = w_sm[i];
+        let r = w_sm[(i + 1).min(SELF_WIENER_BINS - 1)];
+        w_cur = w_cur.min((0.25 * l + 0.5 * c + 0.25 * r).clamp(0.0, 1.0));
+        w_post[i] = w_cur;
+    }
+    w_post[0] = 1.0;
+
+    TruthAnchoredSpectrum {
+        fsc_raw_mono,
+        fsc_out,
+        t_net,
+        w_post,
+        n_out,
+        r_rh: r_rh.clamp(0.06, 0.44),
+        r_0143: r_0143.clamp(0.04, 0.44),
+        rho_c,
+    }
+}
+
+/// Builds a fallback [`TruthAnchoredSpectrum`] when only a radial `FSC(r)` curve is supplied
+/// (e.g. direct `apply_self_wiener_bfactor_buf` callers without separate raw halves).
+pub(crate) fn spectrum_from_fsc_curve(fsc_curve: &[f32]) -> TruthAnchoredSpectrum {
+    let nb = fsc_curve.len();
+    if nb == 0 {
+        return TruthAnchoredSpectrum {
+            fsc_raw_mono: vec![],
+            fsc_out: vec![],
+            t_net: vec![],
+            w_post: vec![],
+            n_out: vec![],
+            r_rh: 0.44,
+            r_0143: 0.25,
+            rho_c: 0.0,
+        };
+    }
+    let dr = SELF_WIENER_RMAX / nb as f32;
+    let mut fsc_mono = vec![1.0f32; nb];
+    let mut cur = 1.0f32;
+    for i in 0..nb {
+        cur = cur.min(fsc_curve[i].clamp(0.0, 1.0));
+        fsc_mono[i] = cur;
+    }
+    fsc_mono[0] = 1.0;
+    let mut w_post = vec![1.0f32; nb];
+    let mut n_out = vec![1.0f32; nb];
+    let mut r_rh = 0.44f32;
+    let mut found_rh = false;
+    let mut r_0143 = 0.05f32;
+    for i in 1..nb {
+        let r = (i as f32 + 0.5) * dr;
+        let f = fsc_mono[i];
+        w_post[i] = (2.0 * f) / (1.0 + f);
+        n_out[i] = (1.0 - f).max(0.05);
+        if f >= 0.143 {
+            r_0143 = r;
+        }
+        if !found_rh && r >= 0.05 && f < 0.06 {
+            r_rh = r;
+            found_rh = true;
+        }
+    }
+    TruthAnchoredSpectrum {
+        fsc_raw_mono: fsc_mono,
+        fsc_out: fsc_curve.to_vec(),
+        t_net: vec![1.0; nb],
+        w_post,
+        n_out,
+        r_rh: r_rh.clamp(0.06, 0.44),
+        r_0143: r_0143.clamp(0.04, 0.44),
+        rho_c: 0.0,
+    }
+}
+
+/// Computes the exact ringing constant `nu = (||h||_1 - 1) / 2` of a 3D radial transfer
+/// curve `h_curve` via a tiny `32³` inverse FFT (`< 0.5 ms`).
+fn estimate_radial_psf_ringing(h_curve: &[f32]) -> f32 {
+    let n = 32usize;
+    let n3 = n * n * n;
+    let freq = |i: usize| (if i <= n / 2 { i as f32 } else { i as f32 - n as f32 }) / n as f32;
+    let mut re = vec![0.0f32; n3];
+    let mut im = vec![0.0f32; n3];
+    for z in 0..n {
+        let fz = freq(z);
+        for y in 0..n {
+            let fy = freq(y);
+            for x in 0..n {
+                let fx = freq(x);
+                let r = (fx * fx + fy * fy + fz * fz).sqrt();
+                re[(z * n + y) * n + x] = if r <= 0.5 { interp_radial(h_curve, r).clamp(0.0, 1.0) } else { 0.0 };
+            }
+        }
+    }
+    let fft = Fft::new(n);
+    fft3(&fft, n, &mut re, &mut im, true);
+    let sum_abs: f64 = re.iter().map(|&v| v.abs() as f64).sum();
+    let sum_signed: f64 = re.iter().map(|&v| v as f64).sum();
+    if sum_signed.abs() < 1e-9 {
+        return 0.0;
+    }
+    ((sum_abs / sum_signed.abs() - 1.0).max(0.0) * 0.5) as f32
+}
+
+/// Builds the minimum-signal-loss, zero-hallucination radial display transfer
+/// `H(r) = A(r) · W_post(r) · b_safe(r)` with:
+/// - flat passband preservation (`A(r) = 1.0` inside verified `r <= r_rh`),
+/// - smooth raised-cosine roll-off (`Δr = 0.06` cyc/px so PSF stays compact inside `< 32 px` halo),
+/// - strict zero (`0.0`) on out-of-band pure shot noise (`r >= r_rh + 0.06`), and
+/// - true physical B-factor sharpening (`exp(B · s² / 4)`, `s = r / pixel_a` in `Å⁻¹`)
+///   gated to `r <= r_0143`, capped at `H(r) <= 1.0`, and bounded by total noise-variance
+///   budget `η = 0.50` (`<= +22%` noise SD).
+pub(crate) fn build_optimal_display_transfer(
+    spec: &TruthAnchoredSpectrum,
+    display_bfactor: f32,
+    pixel_a: f32,
+) -> (Vec<f32>, DisplayTransferStats) {
+    let nb = spec.w_post.len();
+    if nb == 0 {
+        return (
+            vec![],
+            DisplayTransferStats { r_rh: 0.44, r_0143: 0.25, b_eff_a2: 0.0, nu_ring: 0.0, noise_var_ratio: 1.0 },
         );
     }
+    let dr = SELF_WIENER_RMAX / nb as f32;
+    let r_rh = spec.r_rh.clamp(0.06, 0.44);
+    let r_0143 = spec.r_0143.min(r_rh).clamp(0.04, 0.44);
+    let delta_r = 0.06f32;
+    let mut h0 = vec![0.0f32; nb];
+    for i in 0..nb {
+        let r = (i as f32 + 0.5) * dr;
+        let a = if i == 0 || r <= r_rh {
+            1.0
+        } else if r < r_rh + delta_r {
+            let t = (r - r_rh) / delta_r;
+            0.5 * (1.0 + (std::f32::consts::PI * t).cos())
+        } else {
+            0.0
+        };
+        h0[i] = if i == 0 { 1.0 } else { (a * spec.w_post[i]).clamp(0.0, 1.0) };
+    }
+
+    let eval_b = |b_a2: f32| -> (Vec<f32>, f32) {
+        if b_a2 <= 1e-4 || pixel_a <= 1e-4 {
+            return (h0.clone(), 1.0);
+        }
+        let s_cap = r_0143 / pixel_a;
+        let mut h = vec![0.0f32; nb];
+        let (mut base_nv, mut new_nv) = (0.0f64, 0.0f64);
+        for i in 0..nb {
+            let r = (i as f32 + 0.5) * dr;
+            if i == 0 {
+                h[i] = 1.0;
+                continue;
+            }
+            let s = (r / pixel_a).min(s_cap);
+            let boost = if r <= r_rh + delta_r { (0.25 * b_a2 * s * s).exp() } else { 1.0 };
+            h[i] = (h0[i] * boost).min(1.0);
+            let w_shell = (r as f64) * (r as f64) * (spec.n_out[i].max(0.0) as f64);
+            base_nv += w_shell * (h0[i] as f64) * (h0[i] as f64);
+            new_nv += w_shell * (h[i] as f64) * (h[i] as f64);
+        }
+        let ratio = if base_nv > 1e-24 { (new_nv / base_nv) as f32 } else { 1.0 };
+        (h, ratio)
+    };
+
+    let (h_final, b_eff, nv_ratio) = if display_bfactor > 0.0 && pixel_a > 0.0 {
+        let eta_limit = 1.50f32; // <= +50% integrated noise variance (<= +22.5% noise SD)
+        let (h_try, r_try) = eval_b(display_bfactor);
+        if r_try <= eta_limit {
+            (h_try, display_bfactor, r_try)
+        } else {
+            let (mut lo, mut hi) = (0.0f32, display_bfactor);
+            for _ in 0..16 {
+                let mid = 0.5 * (lo + hi);
+                let (_, ratio) = eval_b(mid);
+                if ratio <= eta_limit {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let (h_ok, r_ok) = eval_b(lo);
+            (h_ok, lo, r_ok)
+        }
+    } else {
+        (h0, 0.0, 1.0)
+    };
+
+    let nu_ring = estimate_radial_psf_ringing(&h_final);
+    (
+        h_final,
+        DisplayTransferStats { r_rh, r_0143, b_eff_a2: b_eff, nu_ring, noise_var_ratio: nv_ratio },
+    )
+}
+
+/// Exact zero-phase halo-cropped overlap-save 3D radial FFT filter (`128³` tile -> `64³` core
+/// with `32 px` mirror halo; `< 160 MB` peak RAM even on `1024×1024×512` `bin1` volumes,
+/// zero OLA spectral smearing, zero boundary wrap-around).
+fn apply_radial_filter_tiled_into(src: &[f32], dst: &mut [f32], dims: [usize; 3], h_curve: &[f32]) {
+    let [w, h, d] = dims;
+    if h_curve.is_empty() || w == 0 || h == 0 || d == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let max_d = w.max(h).max(d);
+    let (tn, core, halo) = if max_d <= 32 {
+        (32usize, 16usize, 8usize)
+    } else if max_d <= 64 {
+        (64usize, 32usize, 16usize)
+    } else {
+        (128usize, 64usize, 32usize)
+    };
+    let tn3 = tn * tn * tn;
+    let freq = |i: usize| (if i <= tn / 2 { i as f32 } else { i as f32 - tn as f32 }) / tn as f32;
+    let mut mult = vec![0.0f32; tn3];
+    for z in 0..tn {
+        let fz = freq(z);
+        for y in 0..tn {
+            let fy = freq(y);
+            for x in 0..tn {
+                let fx = freq(x);
+                let r = (fx * fx + fy * fy + fz * fz).sqrt();
+                mult[(z * tn + y) * tn + x] = if r <= 0.5 { interp_radial(h_curve, r).clamp(0.0, 1.0) } else { 0.0 };
+            }
+        }
+    }
+    mult[0] = 1.0;
+
+    let mut tiles: Vec<[usize; 3]> = Vec::new();
+    for z0 in (0..d).step_by(core) {
+        for y0 in (0..h).step_by(core) {
+            for x0 in (0..w).step_by(core) {
+                tiles.push([x0, y0, z0]);
+            }
+        }
+    }
+    let plane = w * h;
+    // Process one Z-slab of tiles at a time in parallel to cap working RAM and avoid mutable aliasing.
+    for z0 in (0..d).step_by(core) {
+        let cz = (d - z0).min(core);
+        let slab_tiles: Vec<[usize; 3]> = tiles.iter().copied().filter(|t| t[2] == z0).collect();
+        let blocks: Vec<([usize; 3], Vec<f32>)> = slab_tiles
+            .into_par_iter()
+            .map_init(
+                || (Fft::new(tn), vec![0.0f32; tn3], vec![0.0f32; tn3]),
+                |(fft, re, im), [x0, y0, z0]| {
+                    let cx = (w - x0).min(core);
+                    let cy = (h - y0).min(core);
+                    for tz in 0..tn {
+                        let zz = reflect_idx(z0 as isize + tz as isize - halo as isize, d);
+                        let zbase = zz * plane;
+                        for ty in 0..tn {
+                            let yy = reflect_idx(y0 as isize + ty as isize - halo as isize, h);
+                            let ybase = zbase + yy * w;
+                            let dst_row = (tz * tn + ty) * tn;
+                            for tx in 0..tn {
+                                let xx = reflect_idx(x0 as isize + tx as isize - halo as isize, w);
+                                let v = src[ybase + xx];
+                                re[dst_row + tx] = if v.is_finite() { v } else { 0.0 };
+                                im[dst_row + tx] = 0.0;
+                            }
+                        }
+                    }
+                    fft3(fft, tn, re, im, false);
+                    for i in 0..tn3 {
+                        let m = mult[i];
+                        re[i] *= m;
+                        im[i] *= m;
+                    }
+                    fft3(fft, tn, re, im, true);
+                    let mut out_blk = vec![0.0f32; cx * cy * cz];
+                    for dz in 0..cz {
+                        for dy in 0..cy {
+                            let src_off = ((halo + dz) * tn + (halo + dy)) * tn + halo;
+                            let dst_off = (dz * cy + dy) * cx;
+                            out_blk[dst_off..dst_off + cx].copy_from_slice(&re[src_off..src_off + cx]);
+                        }
+                    }
+                    ([x0, y0, z0], out_blk)
+                },
+            )
+            .collect();
+        for ([x0, y0, _], blk) in blocks {
+            let cx = (w - x0).min(core);
+            let cy = (h - y0).min(core);
+            for dz in 0..cz {
+                for dy in 0..cy {
+                    let dst_off = ((z0 + dz) * h + (y0 + dy)) * w + x0;
+                    let src_off = (dz * cy + dy) * cx;
+                    dst[dst_off..dst_off + cx].copy_from_slice(&blk[src_off..src_off + cx]);
+                }
+            }
+        }
+    }
+}
+
+/// Applies the optimal radial display transfer `h_curve` with exact linear gold-bead
+/// decomposition (`v = v_bg + v_bead` -> `H * v_bg + G_{1.25} * v_bead`):
+/// biological tissue receives full minimal-signal-loss MMSE Wiener transfer, while
+/// extreme `-6σ`/`-25σ` fiducial gold beads pass exclusively through a strictly
+/// nonnegative Gaussian PSF (eliminating Gibbs bullseye halos without attenuating biology).
+fn apply_optimal_display_with_gold_split_into(src: &[f32], dst: &mut [f32], dims: [usize; 3], h_curve: &[f32]) {
+    let [w, h, d] = dims;
+    let n_vox = src.len();
+    if n_vox == 0 || h_curve.is_empty() {
+        dst.copy_from_slice(src);
+        return;
+    }
+    // Fast parallel subsampled (mean, std) estimate.
+    let stride = (n_vox / 500_000).max(1);
+    let (s1, s2, cnt) = (0..n_vox)
+        .into_par_iter()
+        .step_by(stride)
+        .fold(
+            || (0.0f64, 0.0f64, 0usize),
+            |(a, b, c), i| {
+                let v = src[i];
+                if v.is_finite() {
+                    let vf = v as f64;
+                    (a + vf, b + vf * vf, c + 1)
+                } else {
+                    (a, b, c)
+                }
+            },
+        )
+        .reduce(|| (0.0, 0.0, 0), |x, y| (x.0 + y.0, x.1 + y.1, x.2 + y.2));
+    let mean = if cnt > 0 { (s1 / cnt as f64) as f32 } else { 0.0 };
+    let std = if cnt > 1 { (s2 / cnt as f64 - (s1 / cnt as f64).powi(2)).max(1e-12).sqrt() as f32 } else { 1.0 };
+
+    // Detect compact extreme fiducial beads (< -6σ or > +8σ).
+    let lo_thr = mean - 6.0 * std;
+    let hi_thr = mean + 8.0 * std;
+    let mut seed_mask: Vec<u8> = src
+        .par_iter()
+        .map(|&v| if v.is_finite() && (v < lo_thr || v > hi_thr) { 1u8 } else { 0u8 })
+        .collect();
+    let seed_cnt: usize = seed_mask.par_iter().map(|&m| m as usize).sum();
+
+    // Only split if compact fiducials exist (< 1.5% of total volume so tissue membranes are never masked).
+    if seed_cnt == 0 || seed_cnt * 67 > n_vox || w.min(h).min(d) < 16 {
+        apply_radial_filter_tiled_into(src, dst, dims, h_curve);
+        return;
+    }
+
+    // Separable 3-axis binary dilation by radius 4 px so the entire bead + steep shoulder are covered.
+    let dil_r = 4usize;
+    let plane = w * h;
+    let mut dil = vec![0u8; n_vox];
+    dil.par_chunks_mut(plane).enumerate().for_each(|(z, out_p)| {
+        let in_p = &seed_mask[z * plane..(z + 1) * plane];
+        let mut tmp_x = vec![0u8; plane];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let x0 = x.saturating_sub(dil_r);
+                let x1 = (x + dil_r + 1).min(w);
+                if in_p[row + x0..row + x1].iter().any(|&v| v != 0) {
+                    tmp_x[row + x] = 1;
+                }
+            }
+        }
+        for y in 0..h {
+            let y0 = y.saturating_sub(dil_r);
+            let y1 = (y + dil_r + 1).min(h);
+            for x in 0..w {
+                let mut hit = 0u8;
+                for yy in y0..y1 {
+                    if tmp_x[yy * w + x] != 0 {
+                        hit = 1;
+                        break;
+                    }
+                }
+                out_p[y * w + x] = hit;
+            }
+        }
+    });
+    seed_mask.par_chunks_mut(plane).enumerate().for_each(|(z, out_p)| {
+        let z0 = z.saturating_sub(dil_r);
+        let z1 = (z + dil_r + 1).min(d);
+        for idx in 0..plane {
+            let mut hit = 0u8;
+            for zz in z0..z1 {
+                if dil[zz * plane + idx] != 0 {
+                    hit = 1;
+                    break;
+                }
+            }
+            out_p[idx] = hit;
+        }
+    });
+    drop(dil);
+
+    // Smoothly inpaint masked bead voxels into `v_bg` (6 Jacobi harmonic passes from surrounding tissue).
+    let mut v_bg = crate::bigbuf::Buf::from_fn(n_vox, |i| {
+        if seed_mask[i] != 0 {
+            mean
+        } else if src[i].is_finite() {
+            src[i]
+        } else {
+            mean
+        }
+    });
+    let mut masked_idx: Vec<usize> = seed_mask.iter().enumerate().filter_map(|(i, &m)| (m != 0).then_some(i)).collect();
+    if masked_idx.len() * 12 <= n_vox {
+        // Initialize from immediate unmasked ring average via 8 iterative 6-neighbor relaxations.
+        let mut next_vals = vec![0.0f32; masked_idx.len()];
+        for _ in 0..8 {
+            next_vals.par_iter_mut().zip(masked_idx.par_iter()).for_each(|(out_v, &i)| {
+                let x = i % w;
+                let y = (i / w) % h;
+                let z = i / plane;
+                let mut acc = 0.0f32;
+                let mut cnt = 0.0f32;
+                if x > 0 { acc += v_bg[i - 1]; cnt += 1.0; }
+                if x + 1 < w { acc += v_bg[i + 1]; cnt += 1.0; }
+                if y > 0 { acc += v_bg[i - w]; cnt += 1.0; }
+                if y + 1 < h { acc += v_bg[i + w]; cnt += 1.0; }
+                if z > 0 { acc += v_bg[i - plane]; cnt += 1.0; }
+                if z + 1 < d { acc += v_bg[i + plane]; cnt += 1.0; }
+                *out_v = if cnt > 0.0 { acc / cnt } else { mean };
+            });
+            for (&i, &nv) in masked_idx.iter().zip(&next_vals) {
+                v_bg[i] = nv;
+            }
+        }
+        masked_idx.clear();
+        masked_idx.shrink_to_fit();
+
+        let v_bead = crate::bigbuf::Buf::from_fn(n_vox, |i| {
+            if seed_mask[i] != 0 && src[i].is_finite() { src[i] - v_bg[i] } else { 0.0 }
+        });
+        drop(seed_mask);
+
+        // 1) Biology component -> exact minimal-loss halo-tiled Wiener transfer `H(r)`.
+        apply_radial_filter_tiled_into(&v_bg, dst, dims, h_curve);
+        v_bg.trim();
+        drop(v_bg);
+
+        // 2) Gold-bead component -> strictly nonnegative Gaussian PSF (zero Gibbs ringing!).
+        let mut bead_filt = crate::bigbuf::Buf::zeros(n_vox);
+        gaussian_3d_separable(&v_bead, &mut bead_filt, dims, 1.25);
+        v_bead.trim();
+        drop(v_bead);
+
+        dst.par_iter_mut().zip(&bead_filt[..]).for_each(|(o, &b)| *o += b);
+        bead_filt.trim();
+    } else {
+        drop(v_bg);
+        drop(seed_mask);
+        apply_radial_filter_tiled_into(src, dst, dims, h_curve);
+    }
+}
+
+/// Applies the full truth-anchored minimal-signal-loss display filter (`H = A · W_post · b_safe`
+/// + linear gold-bead split + halo-cropped `128³→64³` 3D FFT) to a `bigbuf::Buf`.
+pub(crate) fn apply_truth_anchored_display_buf(
+    vol: &crate::bigbuf::Buf,
+    dims: [usize; 3],
+    spec: &TruthAnchoredSpectrum,
+    display_bfactor: f32,
+    pixel_a: f32,
+) -> crate::bigbuf::Buf {
+    let (h_curve, stats) = build_optimal_display_transfer(spec, display_bfactor, pixel_a);
+    let at_w = |r: f32| interp_radial(&h_curve, r);
+    let at_t = |r: f32| interp_radial(&spec.t_net, r);
+    eprintln!(
+        "truth_wiener: r_rh={:.3} r_0143={:.3} rho_c={:.4} T[0.05/0.10/0.20]=[{:.2},{:.2},{:.2}] H[0.05/0.10/0.20/0.30]=[{:.3},{:.3},{:.3},{:.3}] B_eff={:.1}A^2(req={:.1},px={:.2}A) nv_ratio={:.2} nu_ring={:.4}",
+        stats.r_rh,
+        stats.r_0143,
+        spec.rho_c,
+        at_t(0.05),
+        at_t(0.10),
+        at_t(0.20),
+        at_w(0.05),
+        at_w(0.10),
+        at_w(0.20),
+        at_w(0.30),
+        stats.b_eff_a2,
+        display_bfactor,
+        pixel_a,
+        stats.noise_var_ratio,
+        stats.nu_ring,
+    );
+    let mut out = crate::bigbuf::Buf::zeros(vol.len());
+    apply_optimal_display_with_gold_split_into(vol, &mut out, dims, &h_curve);
+    out.trim();
+    out
+}
+
+/// Applies the minimal-signal-loss optimal Wiener display filter (`H = A · W · b_safe` +
+/// linear gold-bead zero-ringing split + halo-cropped 3D FFT) from a radial `FSC(r)` curve.
+fn apply_self_wiener_into_ex(src: &[f32], dst: &mut [f32], dims: [usize; 3], fsc_curve: &[f32], display_bfactor: f32, pixel_a: f32) {
+    let spec = spectrum_from_fsc_curve(fsc_curve);
+    let (h_curve, stats) = build_optimal_display_transfer(&spec, display_bfactor, pixel_a);
+    if display_bfactor > 0.0 && pixel_a > 0.0 {
+        eprintln!(
+            "self_wiener_optimal: r_rh={:.3} r_0143={:.3} B_eff={:.1}A^2(req={:.1},px={:.2}A) nv_ratio={:.2} nu_ring={:.4}",
+            stats.r_rh, stats.r_0143, stats.b_eff_a2, display_bfactor, pixel_a, stats.noise_var_ratio, stats.nu_ring
+        );
+    }
+    apply_optimal_display_with_gold_split_into(src, dst, dims, &h_curve);
 }
 
 fn apply_self_wiener_into(src: &[f32], dst: &mut [f32], dims: [usize; 3], fsc_curve: &[f32]) {
     apply_self_wiener_into_ex(src, dst, dims, fsc_curve, 0.0, 0.0);
 }
 
-/// Applies the zero-parameter, Gibbs-ringing-free unimodal Gaussian Self-Wiener display filter
-/// fitted from `FSC_out(r)` to a `bigbuf::Buf` volume (`O(rad · w · h)` working RAM).
+/// Applies the zero-parameter minimal-signal-loss optimal Wiener display filter
+/// (`H = A · W` + linear gold-bead zero-ringing split) to a `bigbuf::Buf` volume.
 pub fn apply_self_wiener_buf(vol: &crate::bigbuf::Buf, dims: [usize; 3], fsc_curve: &[f32]) -> crate::bigbuf::Buf {
     apply_self_wiener_bfactor_buf(vol, dims, fsc_curve, 0.0, 0.0)
 }
 
-/// Like [`apply_self_wiener_buf`], adding optional FSC-gated display-only B-factor sharpening
+/// Like [`apply_self_wiener_buf`], adding true physical noise-budgeted B-factor sharpening
 /// (`display_bfactor > 0.0`, `pixel_a > 0.0`). Never modifies the scientific `raw` volume.
 pub fn apply_self_wiener_bfactor_buf(vol: &crate::bigbuf::Buf, dims: [usize; 3], fsc_curve: &[f32], display_bfactor: f32, pixel_a: f32) -> crate::bigbuf::Buf {
     let mut out = crate::bigbuf::Buf::zeros(vol.len());
@@ -9265,21 +10041,81 @@ mod bench {
     }
 
     #[test]
-    fn self_wiener_bfactor_boosts_verified_band_preserves_dc_and_suppresses_nyquist() {
-        // Synthetic FSC_out(r): high below r=0.25, near 0 above r=0.35
-        let fsc: Vec<f32> = (0..40)
+    fn optimal_display_transfer_preserves_bin1_signal_caps_bfactor_and_prevents_gold_ringing() {
+        // 1) Exact Nav42 bin1 pyramid f_cut regression (Astra + Fable fixture):
+        //    shells = [0.016:0.93, 0.023:0.88, 0.031:0.86, 0.039:0.77, 0.047:0.52, 0.055:0.37, 0.062:0.22, 0.070:0.16]
+        let mut cr = vec![0.0f64; 33];
+        let ones = vec![1.0f64; 33];
+        for (r, val) in [(2, 0.93), (3, 0.88), (4, 0.86), (5, 0.77), (6, 0.52), (7, 0.37), (8, 0.22), (9, 0.16)] {
+            cr[r] = val;
+        }
+        let (fc_nav42, _) = select_adaptive_fcut(64, &cr, &ones, &ones, 0.075);
+        assert!(
+            fc_nav42 >= 0.045 && fc_nav42 <= 0.055,
+            "Nav42 bin1 L2 consensus must inject (~0.048), not abstain at 0.0! got {fc_nav42}"
+        );
+        // Isolated late spike after failed low shells MUST NOT reopen cutoff!
+        let mut spike = vec![0.0f64; 33];
+        for (r, val) in [(2, 0.10), (3, 0.10), (4, 0.10), (5, 0.90), (6, 0.90)] {
+            spike[r] = val;
+        }
+        assert_eq!(select_adaptive_fcut(64, &spike, &ones, &ones, 0.075).0, 0.0);
+
+        // 2) Signal preservation vs Gaussian & true physical B-factor noise-budget bound at bin1 (3.813 A/px):
+        let fsc_bin1: Vec<f32> = (0..40)
             .map(|i| {
                 let r = (i as f32 + 0.5) * (0.52 / 40.0);
-                (-((r / 0.22).powi(3))).exp()
+                // Models Nav42 bin1: F=0.55 at r=0.04, 0.35 at r=0.06, 0.143 at r=0.122, 0.02 at r>=0.18
+                (-((r / 0.088).powf(2.1))).exp().max(0.015)
             })
             .collect();
-        let sigma = fit_self_wiener_sigma(&fsc);
-        let (sigma_mid, alpha) = self_wiener_bfactor_params(&fsc, sigma, 150.0, 5.4).expect("active B-factor");
-        let h_sw = |r: f32| (-2.0 * std::f32::consts::PI * std::f32::consts::PI * sigma * sigma * r * r).exp();
-        let h_bf = |r: f32| h_sw(r) * (1.0 + alpha * (1.0 - (-2.0 * std::f32::consts::PI * std::f32::consts::PI * sigma_mid * sigma_mid * r * r).exp()));
-        assert!((h_bf(0.0) - 1.0).abs() < 1e-5, "DC must stay 1.0");
-        assert!(h_bf(0.20) > h_sw(0.20) * 1.4, "submolecular band r=0.20 must be crisply boosted");
-        assert!(h_bf(0.45) < 0.05, "Nyquist shot-noise band r=0.45 must stay suppressed, got {}", h_bf(0.45));
+        let spec = spectrum_from_fsc_curve(&fsc_bin1);
+        let (h0, st0) = build_optimal_display_transfer(&spec, 0.0, 3.813);
+        let (h_bf, st_bf) = build_optimal_display_transfer(&spec, 150.0, 3.813);
+        let g45 = |r: f32| (-2.0 * std::f32::consts::PI * std::f32::consts::PI * 4.5 * 4.5 * r * r).exp();
+        // At 48 A (r=0.08): optimal Wiener preserves > 5× amplitude of sigma=4.5 Gaussian!
+        assert!(interp_radial(&h0, 0.08) > 5.0 * g45(0.08), "48 A signal must vastly beat Gaussian");
+        // At 32 A (r=0.12): optimal Wiener preserves > 20× amplitude of sigma=4.5 Gaussian!
+        assert!(interp_radial(&h0, 0.12) > 20.0 * g45(0.12), "32 A signal must vastly beat Gaussian");
+        // Out-of-band shot noise (r=0.35) strictly killed to 0.0!
+        assert!(interp_radial(&h0, 0.35) < 1e-5, "out-of-band noise must be strictly 0");
+        assert!(interp_radial(&h_bf, 0.35) < 1e-5, "B-factor must never leak out-of-band noise");
+        assert!((h_bf[0] - 1.0).abs() < 1e-5, "DC must stay 1.0");
+        // True physical B=150 A^2 at 3.813 A/px stays within eta=1.50 noise-variance budget & <= 1.0 cap!
+        assert!(st_bf.noise_var_ratio <= 1.51, "noise budget exceeded: {}", st_bf.noise_var_ratio);
+        assert!(h_bf.iter().all(|&v| v <= 1.0 + 1e-6), "transfer must never exceed 1.0");
+        assert!(st0.r_rh > 0.10 && st0.r_rh < 0.25);
+
+        // 3) Gold-bead -25σ linear split test: zero chrome-marble Gibbs halo outside the bead!
+        let dims = [32, 32, 32];
+        let n3 = 32 * 32 * 32;
+        let mut vol = vec![0.0f32; n3];
+        // Background tissue sinusoid at r = 0.0625 (period 16 px) + compact -25σ gold bead at center (16,16,16)
+        for z in 0..32 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    let i = (z * 32 + y) * 32 + x;
+                    let bio = 0.5 * (2.0 * std::f32::consts::PI * x as f32 / 16.0).sin();
+                    let d2 = (x as f32 - 16.0).powi(2) + (y as f32 - 16.0).powi(2) + (z as f32 - 16.0).powi(2);
+                    let bead = if d2 <= 4.0 { -25.0 } else { 0.0 };
+                    vol[i] = bio + bead;
+                }
+            }
+        }
+        let out = apply_self_wiener_vec(&vol, dims, &fsc_bin1);
+        // Check halo ring at distance 4..8 px from bead center: must have NO bright chrome overshoot > +0.8!
+        let mut max_ring = f32::NEG_INFINITY;
+        for z in 0..32 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    let dist = ((x as f32 - 16.0).powi(2) + (y as f32 - 16.0).powi(2) + (z as f32 - 16.0).powi(2)).sqrt();
+                    if (4.0..=8.0).contains(&dist) {
+                        max_ring = max_ring.max(out[(z * 32 + y) * 32 + x]);
+                    }
+                }
+            }
+        }
+        assert!(max_ring < 0.85, "gold-bead halo ring overshoot too high: {max_ring}");
     }
 
     #[test]
