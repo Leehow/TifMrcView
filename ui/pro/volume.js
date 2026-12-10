@@ -1050,6 +1050,7 @@ void main() { outColor = vec4(1.0); }`;
         <label>分子形态
           <select id="vp-pdb-repr">
             <option value="cartoon">卡通飘带 (Cartoon)</option>
+            <option value="surface">分子表面 (Surface 6 Å)</option>
             <option value="tube">骨架管 (Tube)</option>
             <option value="spheres">原子球 (Goodsell)</option>
           </select>
@@ -1482,6 +1483,7 @@ void main() { outColor = vec4(1.0); }`;
   }
 
   function reprSpec() {
+    if (molRepr === "surface") return { kind: "surface", resolutionA: 6.0 };
     if (molRepr === "tube") return { kind: "tube", radiusA: molRadius };
     if (molRepr === "spheres") return { kind: "spheres", goodsellRadii: molColorMode === "goodsell", residueLod: false };
     return { kind: "cartoon", scale: 1.0, nucleicRungs: true };

@@ -2083,7 +2083,26 @@ fn mol_cmd(o: &Opts) -> Result<Value> {
         ([info.width as u32, info.height as u32, info.size_z as u32], a, org)
     } else {
         let p = o.number("pixel")?.unwrap_or(1.0) as f32;
-        ([256, 256, 256], [p, p, p], [0.0, 0.0, 0.0])
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for a in &st.atoms {
+            for k in 0..3 {
+                lo[k] = lo[k].min(a.xyz[k]);
+                hi[k] = hi[k].max(a.xyz[k]);
+            }
+        }
+        if lo[0].is_finite() {
+            let pad = 12.0f32;
+            let org = [lo[0] - pad, lo[1] - pad, lo[2] - pad];
+            let dims = [
+                (((hi[0] - lo[0] + 2.0 * pad) / p).ceil() as u32).max(16),
+                (((hi[1] - lo[1] + 2.0 * pad) / p).ceil() as u32).max(16),
+                (((hi[2] - lo[2] + 2.0 * pad) / p).ceil() as u32).max(16),
+            ];
+            (dims, [p, p, p], org)
+        } else {
+            ([256, 256, 256], [p, p, p], [0.0, 0.0, 0.0])
+        }
     };
     let repr = match o.get("repr").unwrap_or("cartoon").to_ascii_lowercase().as_str() {
         "tube" => crate::pdb_mesh::MolRepresentation::Tube {
@@ -2092,6 +2111,9 @@ fn mol_cmd(o: &Opts) -> Result<Value> {
         "spheres" | "goodsell" => crate::pdb_mesh::MolRepresentation::Spheres {
             goodsell_radii: o.get("repr").unwrap_or("spheres").eq_ignore_ascii_case("goodsell"),
             residue_lod: false,
+        },
+        "surface" | "molmap" => crate::pdb_mesh::MolRepresentation::Surface {
+            resolution_a: o.get("res").map(|s| s.parse::<f32>()).transpose()?.unwrap_or(6.0),
         },
         _ => crate::pdb_mesh::MolRepresentation::Cartoon {
             scale: o.get("scale").map(|s| s.parse::<f32>()).transpose()?.unwrap_or(1.0),

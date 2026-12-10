@@ -175,10 +175,15 @@ pub enum MolRepresentation {
         #[serde(default)]
         residue_lod: bool,
     },
+    Surface {
+        #[serde(default = "default_surface_res")]
+        resolution_a: f32,
+    },
 }
 
 fn default_cartoon_scale() -> f32 { 1.0 }
 fn default_tube_radius() -> f32 { 2.5 }
+fn default_surface_res() -> f32 { 6.0 }
 fn default_true() -> bool { true }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1241,6 +1246,24 @@ pub fn encode_structure_tmvm_in_frame(
                     });
                 }
             }
+            // Automatically emit non-water HETATM ligands (ATP, heme, drugs, ions) as crisp sticks + spheres!
+            emit_ligand_sticks_and_spheres(s, &mut pos, &mut nrm, &mut col, &mut zone, &mut tri, &mut sph);
+        }
+        MolRepresentation::Surface { resolution_a } => {
+            emit_molecular_surface(
+                s,
+                resolution_a.clamp(3.0, 24.0),
+                color_mode,
+                b_lo,
+                b_hi,
+                &mut pos,
+                &mut nrm,
+                &mut col,
+                &mut zone,
+                &mut tri,
+                &mut rng,
+                &mut chain_meta,
+            )?;
         }
     }
 
@@ -1248,6 +1271,7 @@ pub fn encode_structure_tmvm_in_frame(
         MolRepresentation::Cartoon { .. } => "cartoon",
         MolRepresentation::Tube { .. } => "tube",
         MolRepresentation::Spheres { .. } => "spheres",
+        MolRepresentation::Surface { .. } => "surface",
     };
     let meta = MolTmvmMeta {
         name: s.name.clone(),
@@ -1284,10 +1308,11 @@ pub fn encode_structure_tmvm_in_frame(
     })
 }
 
-/// Emits a ChimeraX-style Cartoon Ribbon for one contiguous protein or nucleic segment:
-/// - Elliptical smooth ribbons for α-helices `(1.1, 0.25) * scale`
-/// - Flat-shaded ribbon with tapered arrowhead at the C-terminal residue for β-strands
-/// - Smooth thin coils `(0.28, 0.28) * scale`
+/// Emits a ChimeraX-grade Cartoon Ribbon for one contiguous protein or nucleic segment:
+/// - Silky cylindrical α-helices (width tangent to helix wall along helix axis, thin radially,
+///   with subtle two-tone inner-face shading for crisp coil depth)
+/// - Pleat-smoothed flat beveled β-strands with crisp C-terminal arrowheads
+/// - Smooth continuous coil ↔ helix ↔ strand cross-section transitions
 /// - Tall nucleic phosphate ribbon + Watson-Crick `N1`/`N3` base rungs for rRNA/tRNA!
 #[allow(clippy::too_many_arguments)]
 fn emit_cartoon_segment(
@@ -1317,65 +1342,131 @@ fn emit_cartoon_segment(
         })
         .collect();
 
-    // Smooth β-strand zig-zags using standard 1-2-1 averaging so strands form clean ribbons
+    // Two passes of 1-2-1 smoothing on interior β-strand residues eliminates Cα pleating zig-zags
     if !is_nuc && m >= 3 {
-        let orig = ctrl.clone();
-        for i in 1..m - 1 {
-            if s.residues[seg[i]].ss == SecondaryStructure::Strand {
-                ctrl[i] = scale3(add3(add3(orig[i - 1], scale3(orig[i], 2.0)), orig[i + 1]), 0.25);
+        for _ in 0..2 {
+            let orig = ctrl.clone();
+            for i in 1..m - 1 {
+                if s.residues[seg[i]].ss == SecondaryStructure::Strand {
+                    ctrl[i] = scale3(add3(add3(orig[i - 1], scale3(orig[i], 2.0)), orig[i + 1]), 0.25);
+                }
             }
         }
     }
 
+    let div = div.max(6);
     let (sp_pos, sp_tan, sp_acc) = eval_natural_cubic_spline(&ctrl, div);
     let ns = sp_pos.len();
     if ns < 2 {
         return;
     }
 
-    // Per-residue ribbon normal `n_res` (width axis perpendicular to tangent)
-    let mut n_res = vec![[0.0f32; 3]; m];
+    // Unified orthonormal ribbon triad `(t, u_wide, u_thick)` with `u_thick = t × u_wide`:
+    //   - `u_wide`  = ribbon WIDTH direction (half-width `w`)
+    //   - `u_thick` = ribbon FACE-NORMAL / thickness direction (half-thickness `th`)
+    // For α-helices, `-sp_acc` points strictly radially OUTWARD from the helix cylinder, so
+    // `u_thick = normalize(-proj_perp(sp_acc, t))` and `u_wide = u_thick × t` lies strictly
+    // parallel to the helix axis — wrapping like a smooth silk tape with ZERO twists!
+    let mut wide_res = vec![[0.0f32; 3]; m];
     for i in 0..m {
         let res = &s.residues[seg[i]];
         let t = sp_tan[i * div];
-        let raw_n = if is_nuc {
-            if let (Some(p_ai), Some(c1_ai)) = (res.p_atom, res.c1p_atom) {
+        let raw_wide = if is_nuc {
+            let thick = if let (Some(p_ai), Some(c1_ai)) = (res.p_atom, res.c1p_atom) {
                 sub3(s.atoms[c1_ai as usize].xyz, s.atoms[p_ai as usize].xyz)
             } else {
-                sp_acc[i * div]
+                scale3(sp_acc[i * div], -1.0)
+            };
+            cross3(thick, t)
+        } else if res.ss == SecondaryStructure::Helix {
+            // Radial outward vector = -sp_acc; width lies tangent to cylinder (parallel to helix axis!)
+            let radial_out = scale3(sp_acc[i * div], -1.0);
+            let r_perp = sub3(radial_out, scale3(t, dot3(radial_out, t)));
+            if norm3(r_perp) > 1e-4 {
+                cross3(normalize3(r_perp), t)
+            } else if let (Some(ca), Some(o)) = (res.ca_atom, res.o_atom) {
+                sub3(s.atoms[o as usize].xyz, s.atoms[ca as usize].xyz)
+            } else {
+                [0.0, 0.0, 1.0]
             }
         } else if res.ss == SecondaryStructure::Strand {
+            // Peptide C=O lies in the flat β-sheet plane -> width along CA->O, flat normal perp to sheet!
             if let (Some(ca), Some(o)) = (res.ca_atom, res.o_atom) {
                 sub3(s.atoms[o as usize].xyz, s.atoms[ca as usize].xyz)
             } else {
                 sp_acc[i * div]
             }
         } else {
-            sp_acc[i * div]
+            // Coil: parallel-transport previous wide vector for smooth transitions
+            if i > 0 {
+                wide_res[i - 1]
+            } else {
+                let rv = if t[0].abs() < 0.85 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                cross3(t, rv)
+            }
         };
-        let proj = sub3(raw_n, scale3(t, dot3(raw_n, t)));
+
+        let proj = sub3(raw_wide, scale3(t, dot3(raw_wide, t)));
         let mut u = if norm3(proj) > 1e-4 {
             normalize3(proj)
         } else if i > 0 {
-            let p = sub3(n_res[i - 1], scale3(t, dot3(n_res[i - 1], t)));
+            let p = sub3(wide_res[i - 1], scale3(t, dot3(wide_res[i - 1], t)));
             if norm3(p) > 1e-4 { normalize3(p) } else { normalize3(cross3(t, [0.0, 0.0, 1.0])) }
         } else {
             let rv = if t[0].abs() < 0.85 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
             normalize3(cross3(t, rv))
         };
-        if i > 0 && dot3(u, n_res[i - 1]) < 0.0 {
-            u = scale3(u, -1.0); // keep ribbon untwisted across alternating β-strand carbonyls
+        // Keep strand / coil frames untwisted; helix frames are already globally consistent by chirality
+        // (only align the very first residue of a helix if entering from a coil or strand)
+        if i > 0 && res.ss != SecondaryStructure::Helix && dot3(u, wide_res[i - 1]) < 0.0 {
+            u = scale3(u, -1.0);
+        } else if i > 0
+            && res.ss == SecondaryStructure::Helix
+            && s.residues[seg[i - 1]].ss == SecondaryStructure::Helix
+            && dot3(u, wide_res[i - 1]) < 0.0
+        {
+            u = scale3(u, -1.0);
         }
-        n_res[i] = u;
+        wide_res[i] = u;
     }
 
-    let sides = 10usize;
-    let cos_sin: Vec<(f32, f32)> = (0..sides)
+    // Lightly smooth `wide_res` within helices to remove any 1-residue Cα jitter
+    if !is_nuc && m >= 3 {
+        let orig = wide_res.clone();
+        for i in 1..m - 1 {
+            if s.residues[seg[i]].ss == SecondaryStructure::Helix
+                && s.residues[seg[i - 1]].ss == SecondaryStructure::Helix
+                && s.residues[seg[i + 1]].ss == SecondaryStructure::Helix
+            {
+                let avg = add3(add3(orig[i - 1], scale3(orig[i], 2.0)), orig[i + 1]);
+                let t = sp_tan[i * div];
+                let p = sub3(avg, scale3(t, dot3(avg, t)));
+                if norm3(p) > 1e-4 {
+                    wide_res[i] = normalize3(p);
+                }
+            }
+        }
+    }
+
+    let sides = 16usize;
+    let angles: Vec<(f32, f32)> = (0..sides)
         .map(|k| {
             let ang = 2.0 * std::f32::consts::PI * (k as f32) / (sides as f32);
             (ang.cos(), ang.sin())
         })
         .collect();
+
+    let ss_dims = |ri: usize| -> (f32, f32, f32) {
+        if is_nuc {
+            (1.05 * cscale, 0.30 * cscale, 0.65)
+        } else {
+            match s.residues[seg[ri]].ss {
+                SecondaryStructure::Helix => (1.18 * cscale, 0.25 * cscale, 0.72),
+                SecondaryStructure::Strand => (1.12 * cscale, 0.23 * cscale, 0.45),
+                SecondaryStructure::Coil => (0.30 * cscale, 0.30 * cscale, 1.0),
+            }
+        }
+    };
 
     let base_ring = pos.len() as u32;
     let mut ring_t0 = [0.0f32; 3];
@@ -1399,31 +1490,58 @@ fn emit_cartoon_segment(
         let rgba = residue_color(color_mode, chain_idx, res.ss, res.kind, bval, b_lo, b_hi);
 
         let t = sp_tan[si];
-        let mut n = add3(scale3(n_res[i0], 1.0 - sm), scale3(n_res[i1], sm));
-        n = sub3(n, scale3(t, dot3(n, t)));
-        let n = if norm3(n) > 1e-5 { normalize3(n) } else { normalize3(cross3(t, [0.0, 1.0, 0.0])) };
-        let b = normalize3(cross3(t, n));
-
-        // Cross-section half-widths (w along n, th along b) in Å
-        let (w, th) = if is_nuc {
-            (0.35 * cscale, 1.05 * cscale)
-        } else {
-            match res.ss {
-                SecondaryStructure::Helix => (1.15 * cscale, 0.28 * cscale),
-                SecondaryStructure::Strand => {
-                    // Arrowhead on the last residue of a β-strand!
-                    let is_tip = r_idx + 1 == m || s.residues[seg[r_idx + 1]].ss != SecondaryStructure::Strand;
-                    if is_tip {
-                        let frac = (f_res - (r_idx as f32 - 0.5)).clamp(0.0, 1.0);
-                        let aw = (1.85 * (1.0 - frac) + 0.25 * frac) * cscale;
-                        (aw, 0.26 * cscale)
-                    } else {
-                        (1.10 * cscale, 0.26 * cscale)
-                    }
-                }
-                SecondaryStructure::Coil => (0.30 * cscale, 0.30 * cscale),
-            }
+        // For helices, compute continuous radial-outward frame directly from smooth `sp_acc[si]`
+        // blended smoothly at helix endpoints so coils wrap like liquid silk!
+        let n_interp = {
+            let mut v = add3(scale3(wide_res[i0], 1.0 - sm), scale3(wide_res[i1], sm));
+            v = sub3(v, scale3(t, dot3(v, t)));
+            if norm3(v) > 1e-5 { normalize3(v) } else { normalize3(cross3(t, [0.0, 1.0, 0.0])) }
         };
+        let u_wide = if !is_nuc
+            && s.residues[seg[i0]].ss == SecondaryStructure::Helix
+            && s.residues[seg[i1]].ss == SecondaryStructure::Helix
+        {
+            let r_out = scale3(sp_acc[si], -1.0);
+            let r_perp = sub3(r_out, scale3(t, dot3(r_out, t)));
+            if norm3(r_perp) > 1e-4 {
+                let mut w_dir = normalize3(cross3(normalize3(r_perp), t));
+                if dot3(w_dir, n_interp) < 0.0 {
+                    w_dir = scale3(w_dir, -1.0);
+                }
+                w_dir
+            } else {
+                n_interp
+            }
+        } else {
+            n_interp
+        };
+        let u_thick = normalize3(cross3(t, u_wide));
+
+        // Continuous ribbon width/thickness/bevel interpolation (with crisp β-strand arrowhead collar!)
+        let (w0, th0, exp0) = ss_dims(i0);
+        let (w1, th1, exp1) = ss_dims(i1);
+        let (mut w, mut th, mut sq_exp) = (
+            w0 * (1.0 - sm) + w1 * sm,
+            th0 * (1.0 - sm) + th1 * sm,
+            exp0 * (1.0 - sm) + exp1 * sm,
+        );
+        if !is_nuc && res.ss == SecondaryStructure::Strand {
+            let is_tip = r_idx + 1 == m || s.residues[seg[r_idx + 1]].ss != SecondaryStructure::Strand;
+            if is_tip {
+                let frac = (f_res - (r_idx as f32 - 0.5)).clamp(0.0, 1.0);
+                w = (1.92 * (1.0 - frac) + 0.18 * frac) * cscale;
+                th = (0.25 * (1.0 - frac) + 0.16 * frac) * cscale;
+                sq_exp = 0.45;
+            }
+        }
+
+        let in_helix = !is_nuc && res.ss == SecondaryStructure::Helix;
+        let inner_rgba = [
+            ((rgba[0] as f32) * 0.76).round() as u8,
+            ((rgba[1] as f32) * 0.76).round() as u8,
+            ((rgba[2] as f32) * 0.78).round() as u8,
+            rgba[3],
+        ];
 
         let c = sp_pos[si];
         if si == 0 {
@@ -1436,18 +1554,23 @@ fn emit_cartoon_segment(
             ring_c1 = c;
             ring_col1 = rgba;
         }
-        for &(ca, sa) in &cos_sin {
-            let p_off = add3(scale3(n, w * ca), scale3(b, th * sa));
-            let n_dir = normalize3(add3(scale3(n, ca / w.max(1e-4)), scale3(b, sa / th.max(1e-4))));
+
+        for &(ca, sa) in &angles {
+            let sx = ca.signum() * ca.abs().powf(sq_exp);
+            let sy = sa.signum() * sa.abs().powf(sq_exp);
+            let nx = ca.signum() * ca.abs().powf(2.0 - sq_exp) / w.max(1e-4);
+            let ny = sa.signum() * sa.abs().powf(2.0 - sq_exp) / th.max(1e-4);
+            let p_off = add3(scale3(u_wide, w * sx), scale3(u_thick, th * sy));
+            let n_dir = normalize3(add3(scale3(u_wide, nx), scale3(u_thick, ny)));
             pos.push(add3(c, p_off));
             nrm.push(pack_normal_i16(n_dir, 0));
-            col.push(rgba);
+            // Subtle two-tone inner-face shading on α-helices (facing helix axis where sy < 0)
+            col.push(if in_helix && sy < -0.2 { inner_rgba } else { rgba });
             zone.push(zone_id);
         }
     }
 
-    // Outward CCW side triangles! (Since b = t × n, advancing around ring is +b, along tube is +t;
-    // (r0+k -> r1+kn -> r1+k) has outward normal (t + d_ring) × (-d_ring) -> +n_out!)
+    // Outward CCW side triangles!
     let s_u = sides as u32;
     for i in 0..(ns as u32 - 1) {
         let r0 = base_ring + i * s_u;
@@ -1496,6 +1619,248 @@ fn emit_cartoon_segment(
             append_tube_angstrom(&[p0, p1], &[rgba, rgba], rung_r, 6, zone_id, pos, nrm, col, zone, tri);
         }
     }
+}
+
+/// Automatically renders non-water `HETATM` ligands & ions (ATP, GTP, heme, drugs, Ca²⁺/Mg²⁺)
+/// as crisp CPK ball-and-stick alongside Cartoon ribbons!
+fn emit_ligand_sticks_and_spheres(
+    s: &Structure,
+    pos: &mut Vec<[f32; 3]>,
+    nrm: &mut Vec<[i16; 4]>,
+    col: &mut Vec<[u8; 4]>,
+    zone: &mut Vec<u16>,
+    tri: &mut Vec<[u32; 3]>,
+    sph: &mut Vec<SphereRecord>,
+) {
+    for res in &s.residues {
+        if res.kind != ResidueKind::Ligand {
+            continue;
+        }
+        let rname = std::str::from_utf8(&res.name).unwrap_or("").trim();
+        if matches!(rname, "HOH" | "WAT" | "DOD" | "SOL" | "TIP") {
+            continue;
+        }
+        let a0 = res.first_atom as usize;
+        let a1 = (a0 + res.atom_count as usize).min(s.atoms.len());
+        let zid = (res.chain_idx as usize + 1).min(u16::MAX as usize) as u16;
+        for ai in a0..a1 {
+            let a = &s.atoms[ai];
+            if a.atomic_num <= 1 {
+                continue;
+            }
+            let rgb = cpk_color(a.atomic_num);
+            let vdw = match a.atomic_num { 6 => 1.70, 7 => 1.55, 8 => 1.52, 15 | 16 => 1.80, _ => 1.75 };
+            let r = if res.atom_count == 1 { vdw * 0.72 } else { 0.36 };
+            sph.push(SphereRecord {
+                xyz: a.xyz,
+                radius_a: r,
+                rgba: [rgb[0], rgb[1], rgb[2], 255],
+                zone: zid,
+                atomic_num: a.atomic_num as u16,
+            });
+            // Covalent bonds within the same ligand residue (< 1.92 Å)
+            for aj in (ai + 1)..a1 {
+                let b = &s.atoms[aj];
+                if b.atomic_num <= 1 {
+                    continue;
+                }
+                let d = norm3(sub3(a.xyz, b.xyz));
+                if d > 0.6 && d < 1.92 {
+                    let mid = scale3(add3(a.xyz, b.xyz), 0.5);
+                    let rgb_b = cpk_color(b.atomic_num);
+                    let ca = [rgb[0], rgb[1], rgb[2], 255];
+                    let cb = [rgb_b[0], rgb_b[1], rgb_b[2], 255];
+                    append_tube_angstrom(&[a.xyz, mid], &[ca, ca], 0.18, 6, zid, pos, nrm, col, zone, tri);
+                    append_tube_angstrom(&[mid, b.xyz], &[cb, cb], 0.18, 6, zid, pos, nrm, col, zone, tri);
+                }
+            }
+        }
+    }
+}
+
+/// Fast Gaussian Molecular Surface (`MolRepresentation::Surface`, ChimeraX `molmap` / `surface` equivalent!)
+/// extracted via our parallel Flying Edges engine and colored per-atom via CSR nearest-atom lookup.
+#[allow(clippy::too_many_arguments)]
+fn emit_molecular_surface(
+    s: &Structure,
+    resolution_a: f32,
+    color_mode: MolColorMode,
+    b_lo: f32,
+    b_hi: f32,
+    pos: &mut Vec<[f32; 3]>,
+    nrm: &mut Vec<[i16; 4]>,
+    col: &mut Vec<[u8; 4]>,
+    zone: &mut Vec<u16>,
+    tri: &mut Vec<[u32; 3]>,
+    rng: &mut Vec<DrawRange>,
+    chain_meta: &mut Vec<ChainMeta>,
+) -> Result<()> {
+    let mut atom_xyz = Vec::with_capacity(s.atoms.len());
+    let mut atom_col = Vec::with_capacity(s.atoms.len());
+    let mut atom_zone = Vec::with_capacity(s.atoms.len());
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for a in &s.atoms {
+        if a.atomic_num <= 1 || a.het {
+            continue;
+        }
+        let res = &s.residues[a.residue_idx as usize];
+        let ci = res.chain_idx as usize;
+        let zid = (ci + 1).min(u16::MAX as usize) as u16;
+        let rgba = match color_mode {
+            MolColorMode::Element => {
+                let rgb = cpk_color(a.atomic_num);
+                [rgb[0], rgb[1], rgb[2], 255]
+            }
+            _ => residue_color(color_mode, ci, res.ss, res.kind, a.bfactor, b_lo, b_hi),
+        };
+        atom_xyz.push(a.xyz);
+        atom_col.push(rgba);
+        atom_zone.push(zid);
+        for k in 0..3 {
+            lo[k] = lo[k].min(a.xyz[k]);
+            hi[k] = hi[k].max(a.xyz[k]);
+        }
+    }
+    if atom_xyz.is_empty() {
+        return Ok(());
+    }
+
+    let sigma = (resolution_a / (std::f32::consts::PI * std::f32::consts::SQRT_2)).max(1.0);
+    let pad = (sigma * 3.5).max(4.5);
+    for k in 0..3 {
+        lo[k] -= pad;
+        hi[k] += pad;
+    }
+    let base_h = (resolution_a / 3.2).clamp(0.8, 3.0);
+    let span = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    let max_span = span[0].max(span[1]).max(span[2]).max(1.0);
+    let h = base_h.max(max_span / 158.0);
+    let n = [
+        ((span[0] / h).ceil() as usize + 1).clamp(4, 160),
+        ((span[1] / h).ceil() as usize + 1).clamp(4, 160),
+        ((span[2] / h).ceil() as usize + 1).clamp(4, 160),
+    ];
+    let mut field = vec![0.0f32; n[0] * n[1] * n[2]];
+    let cut = sigma * 3.0;
+    let r_vox = (cut / h).ceil() as isize;
+    let inv2s2 = -0.5 / (sigma * sigma);
+    for &p in &atom_xyz {
+        let gx = (p[0] - lo[0]) / h;
+        let gy = (p[1] - lo[1]) / h;
+        let gz = (p[2] - lo[2]) / h;
+        let ix0 = (gx.floor() as isize - r_vox).max(0) as usize;
+        let ix1 = (gx.ceil() as isize + r_vox).min(n[0] as isize - 1) as usize;
+        let iy0 = (gy.floor() as isize - r_vox).max(0) as usize;
+        let iy1 = (gy.ceil() as isize + r_vox).min(n[1] as isize - 1) as usize;
+        let iz0 = (gz.floor() as isize - r_vox).max(0) as usize;
+        let iz1 = (gz.ceil() as isize + r_vox).min(n[2] as isize - 1) as usize;
+        for z in iz0..=iz1 {
+            let dz = (lo[2] + z as f32 * h) - p[2];
+            let dz2 = dz * dz;
+            for y in iy0..=iy1 {
+                let dy = (lo[1] + y as f32 * h) - p[1];
+                let dy2 = dy * dy + dz2;
+                let row = (z * n[1] + y) * n[0];
+                for x in ix0..=ix1 {
+                    let dx = (lo[0] + x as f32 * h) - p[0];
+                    let d2 = dx * dx + dy2;
+                    if d2 <= cut * cut {
+                        field[row + x] += (d2 * inv2s2).exp();
+                    }
+                }
+            }
+        }
+    }
+
+    let grid = crate::density_grid::DensityGrid::from_raw_f32(n, [h, h, h], lo, field, 0.0)?;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    // Standard ChimeraX molmap level (~0.42 for unit-amplitude atom Gaussians)
+    let iso = crate::isosurface::extract(
+        &grid,
+        &crate::isosurface::IsoOpts {
+            level: 0.42,
+            sign: 1.0,
+            stride: 1,
+            cap: false,
+            max_tris: crate::isosurface::MAX_ISO_TRIS_DEFAULT,
+        },
+        &cancel,
+    )?;
+
+    // Convert extracted voxel positions back to native Angstrom coordinates
+    let first_tri = tri.len() as u32;
+    let base_v = pos.len() as u32;
+    let mut v_ang = Vec::with_capacity(iso.pos.len());
+    for &p in &iso.pos {
+        v_ang.push([
+            lo[0] + (p[0] - 0.5) * h,
+            lo[1] + (p[1] - 0.5) * h,
+            lo[2] + (p[2] - 0.5) * h,
+        ]);
+    }
+    // Assign each surface vertex the color & chain zone of its nearest heavy atom via uniform hash grid
+    let cell = (sigma * 2.5).max(3.5);
+    let gx_n = (((hi[0] - lo[0]) / cell).ceil() as usize).clamp(1, 96);
+    let gy_n = (((hi[1] - lo[1]) / cell).ceil() as usize).clamp(1, 96);
+    let gz_n = (((hi[2] - lo[2]) / cell).ceil() as usize).clamp(1, 96);
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); gx_n * gy_n * gz_n];
+    let cell_idx = |p: [f32; 3]| -> (usize, usize, usize) {
+        let cx = (((p[0] - lo[0]) / cell).floor() as isize).clamp(0, gx_n as isize - 1) as usize;
+        let cy = (((p[1] - lo[1]) / cell).floor() as isize).clamp(0, gy_n as isize - 1) as usize;
+        let cz = (((p[2] - lo[2]) / cell).floor() as isize).clamp(0, gz_n as isize - 1) as usize;
+        (cx, cy, cz)
+    };
+    for (ai, &p) in atom_xyz.iter().enumerate() {
+        let (cx, cy, cz) = cell_idx(p);
+        buckets[(cz * gy_n + cy) * gx_n + cx].push(ai);
+    }
+
+    for (vi, &p) in v_ang.iter().enumerate() {
+        let (cx, cy, cz) = cell_idx(p);
+        let mut best_d2 = f32::INFINITY;
+        let mut best_ai = 0usize;
+        for dz in -1isize..=1 {
+            let nz = cz as isize + dz;
+            if nz < 0 || nz >= gz_n as isize { continue; }
+            for dy in -1isize..=1 {
+                let ny = cy as isize + dy;
+                if ny < 0 || ny >= gy_n as isize { continue; }
+                for dx in -1isize..=1 {
+                    let nx = cx as isize + dx;
+                    if nx < 0 || nx >= gx_n as isize { continue; }
+                    for &ai in &buckets[((nz as usize) * gy_n + ny as usize) * gx_n + nx as usize] {
+                        let a = atom_xyz[ai];
+                        let d2 = (p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2) + (p[2] - a[2]).powi(2);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_ai = ai;
+                        }
+                    }
+                }
+            }
+        }
+        pos.push(p);
+        nrm.push(iso.nrm[vi]);
+        col.push(atom_col[best_ai]);
+        zone.push(atom_zone[best_ai]);
+    }
+    for &t in &iso.tri {
+        tri.push([base_v + t[0], base_v + t[1], base_v + t[2]]);
+    }
+    let tris = tri.len() as u32 - first_tri;
+    if tris > 0 {
+        rng.push(DrawRange { first_tri, tris, key: 0, material: 0 });
+        chain_meta.push(ChainMeta {
+            id: "Surface".to_string(),
+            model: 0,
+            residues: s.residues.len() as u32,
+            b_mean: 0.5 * (b_lo + b_hi),
+            first_tri,
+            tris,
+        });
+    }
+    Ok(())
 }
 
 /// Outward-wound Ångström-space tube helper for `Tube` representation & nucleic base rungs.

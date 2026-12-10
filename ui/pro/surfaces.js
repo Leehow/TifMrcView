@@ -31,15 +31,15 @@
       tip: "ChimeraX lighting soft 风格：64 方向全局柔和阴影 + 精细轮廓线，最适合白底论文主图",
       fig: {
         bg: [1, 1, 1, 1],
-        ao: 0.92,
-        keyLight: 0.08,
-        fillLight: 0.0,
-        ambient: 1.32,
-        gloss: 0.08,
-        outline: 0.65,
-        idOutline: 0.35,
+        ao: 0.94,
+        keyLight: 0.16,
+        fillLight: 0.04,
+        ambient: 1.24,
+        gloss: 0.12,
+        outline: 0.90,
+        idOutline: 0.45,
         width: 1.15,
-        line: [0.06, 0.06, 0.08],
+        line: [0.04, 0.04, 0.06],
         cue: 0.16,
         slice: false,
         glassOpacity: 0,
@@ -52,15 +52,15 @@
       fig: {
         bg: [0.03, 0.03, 0.04, 1],
         ao: 0.96,
-        keyLight: 0.0,
+        keyLight: 0.02,
         fillLight: 0.0,
-        ambient: 1.42,
+        ambient: 1.32,
         gloss: 0.0,
-        outline: 0.92,
+        outline: 0.94,
         idOutline: 0.85,
-        width: 1.35,
+        width: 1.25,
         line: [0.02, 0.02, 0.03],
-        cue: 0.28,
+        cue: 0.26,
         slice: false,
         glassOpacity: 0,
       },
@@ -596,6 +596,7 @@ vec3 linToSrgb(vec3 c) {
   // Shared right-handed R = (1, -1, -1) (det = +1) vertex transform for both meshes and molecules!
   const MESH_VERT = `#version 300 es
 precision highp float;
+invariant gl_Position;
 layout(location = 0) in vec3 pos;
 layout(location = 1) in vec4 nrm;
 layout(location = 2) in vec4 col;
@@ -645,6 +646,7 @@ void main() {
   // Shadow & depth-prepass vertex/fragment shaders (clip-box aware, ultra-fast).
   const DEPTH_VERT = `#version 300 es
 precision highp float;
+invariant gl_Position;
 layout(location = 0) in vec3 pos;
 uniform mat4 viewProj;
 uniform vec3 dims;
@@ -676,6 +678,7 @@ void main() {
   // Instanced icosphere shaders (for Goodsell/vdW `SPH` atomic spheres).
   const SPHERE_VERT = `#version 300 es
 precision highp float;
+invariant gl_Position;
 layout(location = 0) in vec3 aUnit;
 layout(location = 1) in vec4 iPosRad;  // xyz in Angstroms, w = radius_a
 layout(location = 2) in vec4 iCol;     // sRGB RGBA8 norm
@@ -722,6 +725,7 @@ void main() {
 
   const SPHERE_DEPTH_VERT = `#version 300 es
 precision highp float;
+invariant gl_Position;
 layout(location = 0) in vec3 aUnit;
 layout(location = 1) in vec4 iPosRad;
 uniform mat4 viewProj;
@@ -920,11 +924,12 @@ void main() {
   } else if (ao > 0.0 && aoMode == 2) {
     vis = legacyLabelAo();
   }
-  float occ = mix(1.0, vis, ao);
+  // Sculptural linear-space crevice AO curve: deepens deep pockets cleanly while keeping exposed surfaces luminous!
+  float occ = mix(1.0, pow(clamp(vis, 0.0, 1.0), 1.35), ao);
   // Subtle cap-face distinction so cut cross-sections stay cleanly readable
   if (vCap == 1) baseLin *= 0.92;
 
-  vec3 lit = baseLin * (ambient * occ + (keyLight * diff + fillLight * fill) * mix(1.0, occ, 0.5))
+  vec3 lit = baseLin * (ambient * occ + (keyLight * diff + fillLight * fill) * mix(1.0, occ, 0.45))
            + vec3(gloss * spec * mix(0.25, 1.0, occ));
   lit = mix(lit, vec3(1.0), glow);
   // Soft highlight compression to preserve detail on bright surfaces (matches ChimeraX gentle roll-off)
@@ -1108,37 +1113,46 @@ void main() {
   float subInk = 0.0;
 
   if (outline > 0.0 && !isSlice) {
-    // 1. Astra perspective-exact hardware-depth Jacobian curvature veto (zero zebra stripes on tilted planes!)
+    // 1. Astra perspective-exact hardware-depth Jacobian curvature veto + symmetric-apex guard
+    //    (zero zebra stripes on tilted planes AND zero apex dots on small smooth atom spheres!)
     float dL = fetchDep(ip + ivec2(-1, 0));
     float dR = fetchDep(ip + ivec2(1, 0));
     float dU = fetchDep(ip + ivec2(0, 1));
     float dB = fetchDep(ip + ivec2(0, -1));
     float kCurv = max(abs(dL + dR - 2.0 * d), abs(dU + dB - 2.0 * d));
     float curvWorld = kCurv * dzddAt(d);
-    float jumpThr = max(pixelWorld * 2.2, 0.004);
+    float rad = max(1.0, width);
+    // Scale jump threshold with sample radius + physical scene depth (matches ChimeraX depthJump ~0.03)
+    float jumpThr = max(pixelWorld * max(2.6, rad * 2.0), 0.016);
     bool allowInterior = isBg || (curvWorld >= 0.75 * pixelWorld * 1.4);
 
     if (allowInterior) {
-      float rad = max(1.0, width);
       float maxJump = 0.0;
-      for (int i = 0; i < 8; i++) {
+      for (int i = 0; i < 4; i++) {
         float a = float(i) * 0.78539816;
         ivec2 off = ivec2(round(vec2(cos(a), sin(a)) * rad));
-        float q = fetchDep(ip + off);
-        uint idQ = fetchId(ip + off);
-        if (idQ == 1u) continue; // never silhouette-ink against the slice plane
-        bool qBg = (q >= 0.99999);
-        if (isBg && !qBg) {
-          maxJump = max(maxJump, jumpThr * 4.0);
-        } else if (!isBg && qBg) {
-          maxJump = max(maxJump, jumpThr * 4.0);
-        } else if (!isBg && !qBg) {
-          float zq = eyeDepth(q);
-          // Foreground draws the silhouette over background (ChimeraX front-wins rule)
-          if (zq > z) maxJump = max(maxJump, zq - z);
+        float q1 = fetchDep(ip + off);
+        float q2 = fetchDep(ip - off);
+        uint id1 = fetchId(ip + off);
+        uint id2 = fetchId(ip - off);
+        bool b1 = (q1 >= 0.99999);
+        bool b2 = (q2 >= 0.99999);
+        if (isBg) {
+          if ((!b1 && id1 != 1u) || (!b2 && id2 != 1u)) maxJump = max(maxJump, jumpThr * 4.0);
+        } else {
+          if ((b1 && id1 != 1u) || (b2 && id2 != 1u)) {
+            maxJump = max(maxJump, jumpThr * 4.0);
+          } else {
+            float dz1 = (id1 != 1u && !b1) ? (eyeDepth(q1) - z) : 0.0;
+            float dz2 = (id2 != 1u && !b2) ? (eyeDepth(q2) - z) : 0.0;
+            // Opposite-side asymmetry check: a true occlusion step jumps on ONE side only;
+            // a smooth convex sphere apex drops symmetrically on BOTH sides!
+            float asymJump = max(dz1 - max(dz2, 0.0) * 0.85, dz2 - max(dz1, 0.0) * 0.85);
+            maxJump = max(maxJump, asymJump);
+          }
         }
       }
-      silInk = smoothstep(jumpThr * 0.65, jumpThr * 2.2, maxJump) * outline;
+      silInk = smoothstep(jumpThr * 0.85, jumpThr * 2.2, maxJump) * outline;
     }
   }
 
@@ -1937,6 +1951,9 @@ void main() {
       const gl = this.gl;
       const cMin = o.clipMin || [0, 0, 0];
       const cMax = o.clipMax || [1, 1, 1];
+      const clipActive = cMin[0] > 0.001 || cMin[1] > 0.001 || cMin[2] > 0.001 || cMax[0] < 0.999 || cMax[1] < 0.999 || cMax[2] < 0.999;
+      const molClipMin = clipActive ? cMin : [-1e6, -1e6, -1e6];
+      const molClipMax = clipActive ? cMax : [1e6, 1e6, 1e6];
       const isoIsGlass = !!(o.glassOpacity && o.glassOpacity > 0.001 && this.isoData);
 
       // 1. Raw-density isosurface (when opaque, i.e., not in glass mode)
@@ -1989,8 +2006,8 @@ void main() {
           gl.uniform3fv(this.umDepth.extent, o.extent);
           gl.uniform1i(this.umDepth.isMol, mol.isTmvm ? 1 : 0);
           gl.uniformMatrix4fv(this.umDepth.molToPixel, false, mol.isTmvm ? mol.molToPixel : IDENTITY_MAT4);
-          gl.uniform3fv(this.umDepth.clipMin, cMin);
-          gl.uniform3fv(this.umDepth.clipMax, cMax);
+          gl.uniform3fv(this.umDepth.clipMin, molClipMin);
+          gl.uniform3fv(this.umDepth.clipMax, molClipMax);
           gl.drawElements(gl.TRIANGLES, mol.tri.length, gl.UNSIGNED_INT, 0);
         }
         // 4. Instanced icospheres (`SPH`): inscribed 20-tri caster for shadows, exact beauty geometry for camera depth prepass!
@@ -2002,8 +2019,8 @@ void main() {
           gl.uniform3fv(this.uspDepth.extent, o.extent);
           gl.uniformMatrix4fv(this.uspDepth.molToPixel, false, mol.molToPixel);
           gl.uniform3fv(this.uspDepth.apix, mol.apix || [1, 1, 1]);
-          gl.uniform3fv(this.uspDepth.clipMin, cMin);
-          gl.uniform3fv(this.uspDepth.clipMax, cMax);
+          gl.uniform3fv(this.uspDepth.clipMin, molClipMin);
+          gl.uniform3fv(this.uspDepth.clipMax, molClipMax);
           const nTris = forShadow ? this.icoShadow.nTris : this.sphereBeautyTriCount;
           gl.drawElementsInstanced(gl.TRIANGLES, nTris * 3, gl.UNSIGNED_SHORT, 0, mol.sph.count);
         }
@@ -2101,6 +2118,9 @@ void main() {
       const linearOut = mrt ? 1 : 0;
       const cMin = o.clipMin || [0, 0, 0];
       const cMax = o.clipMax || [1, 1, 1];
+      const clipActive = cMin[0] > 0.001 || cMin[1] > 0.001 || cMin[2] > 0.001 || cMax[0] < 0.999 || cMax[1] < 0.999 || cMax[2] < 0.999;
+      const molClipMin = clipActive ? cMin : [-1e6, -1e6, -1e6];
+      const molClipMax = clipActive ? cMax : [1e6, 1e6, 1e6];
       const isoIsGlass = !!(o.glassOpacity && o.glassOpacity > 0.001 && this.isoData);
 
       // Bake 64-direction multishadow AO atlas before binding beauty target (cached across orbit!)
@@ -2273,11 +2293,13 @@ void main() {
         }
       }
 
-      // 4. Atomic molecules (v1 tubes OR TMVM v2 Cartoon Ribbons / Tube / Goodsell Spheres!)
+      // 4. Atomic molecules (v1 tubes OR TMVM v2 Cartoon Ribbons / Molecular Surface / Tube / Goodsell Spheres!)
       const mol = this.molData;
       if (!pick && mol && o.showMolecules !== false) {
         if (mol.pos && mol.pos.length && mol.tri && mol.tri.length) {
           bindCommon(prog, u, true);
+          gl.uniform3fv(u.clipMin, molClipMin);
+          gl.uniform3fv(u.clipMax, molClipMax);
           gl.bindVertexArray(this.molVao);
           gl.uniform3fv(u.dims, mol.dims);
           gl.uniform1i(u.isMol, mol.isTmvm ? 1 : 0);
@@ -2302,11 +2324,13 @@ void main() {
             });
           }
         }
-        // Instanced Goodsell / vdW Spheres (`SPH`)
+        // Instanced Goodsell / vdW Spheres (`SPH`) & HETATM ligand spheres
         if (mol.isTmvm && mol.sph && mol.sph.count > 0) {
           const spProg = mrt ? this.sphereMrt : this.sphereDirect;
           const usp = mrt ? this.uspMrt : this.uspDirect;
           bindCommon(spProg, usp, true);
+          gl.uniform3fv(usp.clipMin, molClipMin);
+          gl.uniform3fv(usp.clipMax, molClipMax);
           gl.bindVertexArray(this.sphereBeautyVao);
           gl.uniform3fv(usp.dims, mol.dims);
           gl.uniformMatrix4fv(usp.molToPixel, false, mol.molToPixel);
