@@ -460,6 +460,9 @@ pub struct OpenImage {
     pub source: Box<dyn Source>,
     /// Full-volume NAD result, shared by Z previews and export; dropped with this image.
     pub(crate) denoise_nad: Mutex<Option<Arc<crate::denoise_nad::Filtered>>>,
+    /// Full-volume IcoSym-3D result, shared by Z previews, live blend, and export.
+    #[cfg(feature = "pro")]
+    pub(crate) denoise_icosym: Mutex<Option<Arc<crate::denoise_icosym::Filtered>>>,
     #[cfg(feature = "pro")]
     pub(crate) model_identity: Mutex<Option<crate::model_store::Identity>>,
     cache: Mutex<HashMap<usize, Page>>,
@@ -481,6 +484,8 @@ impl OpenImage {
             token,
             source,
             denoise_nad: Mutex::new(None),
+            #[cfg(feature = "pro")]
+            denoise_icosym: Mutex::new(None),
             #[cfg(feature = "pro")]
             model_identity: Mutex::new(None),
             cache: Mutex::new(HashMap::new()),

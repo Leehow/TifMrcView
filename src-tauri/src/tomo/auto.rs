@@ -59,6 +59,17 @@ use serde::{Deserialize, Serialize};
 /// Fixed: the deconvolution always runs (cheap, restores the low-resolution
 /// contrast); about 9 Å voxels when any of the first three is ticked, else
 /// about 18 Å; halves are reconstructed when denoise or wedge needs them.
+/// Denoising algorithm used by `Steps.denoise`.
+#[derive(Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum DenoiseMethod {
+    /// Unified zero-phase 3D self-supervised / zero-shot cryo-ET denoiser (68k params).
+    #[default]
+    IcoSym,
+    /// Legacy slice-wise 2D Noise2Noise U-Net.
+    N2n,
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Steps {
@@ -69,21 +80,30 @@ pub struct Steps {
     /// The binning the user chose (1, 2, 4, 8 or 16 stack pixels per voxel);
     /// None: the program's (about 9 Å with the clearing steps, else 18 Å).
     pub bin: Option<usize>,
+    /// Which denoiser to run when `denoise` is enabled (`icosym` default, or `n2n`).
+    pub denoise_method: DenoiseMethod,
 }
 
 impl Steps {
-    pub const ALL: Steps = Steps { fine_align: true, denoise: true, wedge: true, flatten: true, bin: None };
+    pub const ALL: Steps = Steps { fine_align: true, denoise: true, wedge: true, flatten: true, bin: None, denoise_method: DenoiseMethod::IcoSym };
     /// Steps worth the finer voxels.
     fn clear(self) -> bool {
         self.fine_align || self.denoise || self.wedge
     }
-    /// From `align,n2n,wedge,flat` (the CLI's `--steps`; empty: none).
+    /// From `align,icosym,n2n,wedge,flat` (the CLI's `--steps`; empty: none).
     pub fn parse(list: &str) -> Result<Steps> {
         let mut s = Steps::default();
         for w in list.split([',', ' ']).map(str::trim).filter(|w| !w.is_empty()) {
             match w {
                 "align" | "fine-align" => s.fine_align = true,
-                "n2n" | "denoise" => s.denoise = true,
+                "icosym" | "icosym3d" | "denoise" => {
+                    s.denoise = true;
+                    s.denoise_method = DenoiseMethod::IcoSym;
+                }
+                "n2n" => {
+                    s.denoise = true;
+                    s.denoise_method = DenoiseMethod::N2n;
+                }
                 "wedge" => s.wedge = true,
                 w if w.starts_with("bin") => {
                     let b: usize = w.trim_start_matches("bin").trim_start_matches(['=', ':']).parse().map_err(|_| anyhow::anyhow!("--steps {w}: bin1, bin2, bin4, bin8 or bin16"))?;
@@ -92,7 +112,7 @@ impl Steps {
                 }
                 "flat" | "flatten" => s.flatten = true,
                 "none" | "fast" => {}
-                _ => bail!("--steps {w}: use align, n2n, wedge, flat (comma separated) or none"),
+                _ => bail!("--steps {w}: use align, icosym, n2n, wedge, flat (comma separated) or none"),
             }
         }
         Ok(s)
@@ -152,6 +172,8 @@ pub struct AutoReq {
     /// picked the model). Not by default: it takes several times as long as
     /// everything before it, and has its own button.
     pub membranes: bool,
+    /// Optional `.icosym` model path for ~2s Zero-Shot denoising in the pipeline.
+    pub denoise_model: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -440,11 +462,33 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     if !sta {
         // Noise2Noise, the deconvolution, then the missing wedge.
         let mut k = 4;
+        let denoise_step = |src: String| -> pipeline::DenoiseStep {
+            match st.denoise_method {
+                DenoiseMethod::IcoSym => pipeline::DenoiseStep {
+                    source: Some(src),
+                    steps: 150,
+                    method: Some("icosym".into()),
+                    model: req.denoise_model.clone(),
+                    save_model: None,
+                    rh_guard: false,
+                },
+                DenoiseMethod::N2n => pipeline::DenoiseStep {
+                    source: Some(src),
+                    steps: 1000,
+                    method: Some("n2n".into()),
+                    ..Default::default()
+                },
+            }
+        };
+        let denoise_label = match st.denoise_method {
+            DenoiseMethod::IcoSym => if req.denoise_model.is_some() { "IcoSym-3D 零样本降噪" } else { "IcoSym-3D 降噪" },
+            DenoiseMethod::N2n => "N2N 降噪",
+        };
         if n2n {
             check_cancel()?;
             k += 1;
-            path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(path), steps: 1000 }, &stage(k))?.paths.remove(0);
-            done.push("N2N 降噪".to_string());
+            path = pipeline::denoise(dev, d, &denoise_step(path), &stage(k))?.paths.remove(0);
+            done.push(denoise_label.to_string());
         }
         check_cancel()?;
         k += 1;
@@ -471,9 +515,9 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
                         // Denoising was left to the wedge step: done now instead.
                         if st.denoise && wedge_denoises {
                             check_cancel()?;
-                            path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(raw.clone()), steps: 1000 }, &stage(k))?.paths.remove(0);
+                            path = pipeline::denoise(dev, d, &denoise_step(raw.clone()), &stage(k))?.paths.remove(0);
                             path = pipeline::deconvolve(d, Some(&path), &stage(k))?.paths.remove(0);
-                            done.push("N2N 降噪".to_string());
+                            done.push(denoise_label.to_string());
                         }
                     }
                     _ => return Err(e),
@@ -580,7 +624,7 @@ fn clear_companion(
 ) -> Result<Option<Look>> {
     let Some((made, mut look)) = reconstruct_look(d, raw_step, progress[0])? else { return Ok(None) };
     check_cancel()?;
-    let path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(made), steps: 1000 }, progress[1])?.paths.remove(0);
+    let path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(made), steps: 150, method: Some("icosym".into()), ..Default::default() }, progress[1])?.paths.remove(0);
     check_cancel()?;
     look.path = pipeline::deconvolve(d, Some(&path), progress[2])?.paths.remove(0);
     attach_look(d, raw, &look)?;

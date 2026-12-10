@@ -61,6 +61,10 @@ pub enum Method {
     /// The self-supervised network last trained (`denoise_learn`, Pro);
     /// `strength` mixes its result with the input (1 = all network).
     Learned,
+    /// Unified zero-phase 3D self-supervised / zero-shot cryo-ET denoiser
+    /// (`denoise_icosym`, Pro, 68k params); `strength` mixes its result with the input.
+    #[serde(rename = "icosym")]
+    IcoSym,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -86,6 +90,9 @@ pub struct Params {
     /// there is one, anything else ("auto") where it is faster.
     #[serde(default)]
     pub device: String,
+    /// Apply 3.5σ Rosenthal–Henderson raw-FSC spectral guard for `icosym` when halves exist.
+    #[serde(default)]
+    pub rh_guard: bool,
 }
 
 fn ten() -> usize {
@@ -108,6 +115,7 @@ impl Params {
             Method::Nad3d => 0, // Full-volume result is cached before cropping.
             Method::Nlm => self.search.min(20) + self.patch.min(5) + 1,
             Method::Learned => LEARNED_MARGIN * learned_bin(),
+            Method::IcoSym => 0, // Full-volume result is cached before cropping.
         }
     }
 
@@ -268,6 +276,23 @@ fn run(img: &OpenImage, c: usize, z: usize, t: usize, p: &Params, rect: [usize; 
         let sigma = noise_sigma(&input(img, c, z, t, 0)?, img.info().width, img.info().height);
         return Ok((crop(&filtered.plane(z)?, img.info().width, rect), sigma, filtered.backend));
     }
+    if p.method == Method::IcoSym {
+        #[cfg(feature = "pro")]
+        {
+            let filtered = crate::denoise_icosym::prepare(img, c, t, p.rh_guard, &p.device)?;
+            let raw_plane = input(img, c, z, t, 0)?;
+            let sigma = noise_sigma(&raw_plane, img.info().width, img.info().height);
+            let mut out = crop(&filtered.plane(z)?, img.info().width, rect);
+            let k = p.strength.clamp(0.0, 1.0);
+            if k < 1.0 {
+                let raw_crop = crop(&raw_plane, img.info().width, rect);
+                out.par_iter_mut().zip(&raw_crop).for_each(|(o, &x)| *o = k * *o + (1.0 - k) * x);
+            }
+            return Ok((out, sigma, filtered.backend));
+        }
+        #[cfg(not(feature = "pro"))]
+        bail!("IcoSym-3D 降噪只在 Pro 版里有");
+    }
     let info = img.info();
     let (w, h) = (info.width, info.height);
     let parts: Vec<Vec<f32>> = if uses_frames(img, p) { frame_halves(img, c, t)?.into() } else { vec![input(img, c, z, t, p.slab)?] };
@@ -296,6 +321,9 @@ pub fn filter(v: Vec<f32>, w: usize, h: usize, p: &Params, sigma: f32) -> Result
     if p.method == Method::Nad3d {
         bail!("NAD 3D 需要完整体数据，不能按二维图像调用");
     }
+    if p.method == Method::IcoSym {
+        bail!("IcoSym-3D 需要完整三维体数据，不能按二维图像调用");
+    }
     let sigma = sigma.max(f32::MIN_POSITIVE);
     // Only NLM goes to the GPU: diffusion is a few cheap passes that run as
     // fast on the CPU (RTX 5080 even, M1 Max Metal 10–30× slower).
@@ -322,6 +350,7 @@ pub fn filter(v: Vec<f32>, w: usize, h: usize, p: &Params, sigma: f32) -> Result
         Method::Median => median(&v, w, h, p.median_radius()),
         Method::Diffusion => diffusion(v, w, h, p.strength * sigma, p.iterations.min(200)),
         Method::Nad3d => unreachable!(),
+        Method::IcoSym => unreachable!(),
         Method::Nlm => nlm(&v, w, h, p.patch.min(5), p.search.min(20), p.strength * sigma, sigma),
     };
     Ok((out, "CPU"))
@@ -582,6 +611,10 @@ pub fn save(img: &Arc<OpenImage>, req: &SaveReq, progress: &(dyn Fn(usize, usize
     if req.params.method == Method::Nad3d {
         crate::denoise_nad::prepare(img, req.c, req.t, &req.params)?;
     }
+    #[cfg(feature = "pro")]
+    if req.params.method == Method::IcoSym {
+        crate::denoise_icosym::prepare(img, req.c, req.t, req.params.rh_guard, &req.params.device)?;
+    }
     let info = img.info();
     let (w, h) = (info.width, info.height);
     // A movie denoised from its frame halves gives one image.
@@ -635,6 +668,7 @@ pub fn save(img: &Arc<OpenImage>, req: &SaveReq, progress: &(dyn Fn(usize, usize
         Method::Nad3d => format!("TifMrcView: native NAD 3D / EED K {:.3} x volume SD x{}", p.strength, p.iterations),
         Method::Nlm => format!("TifMrcView: denoised, NLM h {:.2} sd p{} s{}", p.strength, p.patch, p.search),
         Method::Learned => format!("TifMrcView: denoised, self-supervised{} mix {:.2}", if uses_frames(img, p) { " N2N frames" } else { "" }, p.strength),
+        Method::IcoSym => format!("TifMrcView: denoised, IcoSym-3D{} mix {:.2}", if p.rh_guard { " RH-guard" } else { "" }, p.strength),
     } + &if p.slab > 0 { format!(" z+-{}", p.slab) } else { String::new() };
     f.seek(SeekFrom::Start(0))?;
     f.write_all(&crate::align::mrc_header(w, h, zs.len(), crate::align::pixel_a(info), [lo as f32, hi as f32, mean as f32, rms as f32], &label))?;
@@ -695,7 +729,7 @@ pub(crate) mod tests {
         let (clean, noisy) = phantom(w, h, 0.3);
         let sigma = noise_sigma(&noisy, w, h);
         let before = rmse(&clean, &noisy);
-        let p = |method, strength| Params { method, strength, iterations: 15, patch: 2, search: 6, slab: 0, device: "cpu".into() };
+        let p = |method, strength| Params { method, strength, iterations: 15, patch: 2, search: 6, slab: 0, device: "cpu".into(), rh_guard: false };
         let mut errs = Vec::new();
         for (m, s) in [(Method::Gaussian, 1.0), (Method::Median, 1.0), (Method::Diffusion, 2.0), (Method::Nlm, 0.8)] {
             let (out, b) = filter(noisy.clone(), w, h, &p(m, s), sigma).unwrap();
@@ -713,7 +747,7 @@ pub(crate) mod tests {
         let (w, h) = (20, 10);
         let mut v = vec![2.5f32; w * h];
         for m in [Method::Gaussian, Method::Diffusion, Method::Nlm] {
-            let p = Params { method: m, strength: 1.0, iterations: 5, patch: 1, search: 3, slab: 0, device: "cpu".into() };
+            let p = Params { method: m, strength: 1.0, iterations: 5, patch: 1, search: 3, slab: 0, device: "cpu".into(), rh_guard: false };
             let (out, _) = filter(v.clone(), w, h, &p, 0.1).unwrap();
             assert!(out.iter().all(|&x| (x - 2.5).abs() < 1e-5), "{m:?}");
         }
@@ -729,7 +763,7 @@ pub(crate) mod tests {
         let dev = burn::tensor::Device::flex();
         let (w, h) = (50, 37);
         let (_, noisy) = phantom(w, h, 0.3);
-        let p = Params { method: Method::Nlm, strength: 0.8, iterations: 0, patch: 1, search: 3, slab: 0, device: String::new() };
+        let p = Params { method: Method::Nlm, strength: 0.8, iterations: 0, patch: 1, search: 3, slab: 0, device: String::new(), rh_guard: false };
         let whole = crate::denoise_gpu::filter(&dev, &noisy, w, h, &p, 0.3);
         let parts = tiled(&dev, &noisy, w, h, &p, 0.3, 16);
         let worst = whole.iter().zip(&parts).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
@@ -791,7 +825,7 @@ mod bench {
                     if device == "auto" && m != Method::Nlm {
                         continue;
                     }
-                    let p = Params { method: m, strength: s, iterations: it, patch: 2, search: 7, slab: 0, device: device.into() };
+                    let p = Params { method: m, strength: s, iterations: it, patch: 2, search: 7, slab: 0, device: device.into(), rh_guard: false };
                     // Twice: the first GPU call includes compiling the kernels.
                     for run in 0..2 {
                         let t0 = Instant::now();
@@ -812,7 +846,7 @@ mod bench {
                     if device == "auto" && m != Method::Nlm {
                         continue;
                     }
-                    let p = Params { method: m, strength: s, iterations: it, patch: 2, search: 7, slab: 0, device: device.into() };
+                    let p = Params { method: m, strength: s, iterations: it, patch: 2, search: 7, slab: 0, device: device.into(), rh_guard: false };
                     let t0 = Instant::now();
                     let (out, b) = filter(noisy.clone(), n, n, &p, sigma).unwrap();
                     println!("  {m:?} {s} on {b}: RMSE {:.3} in {:.0} ms", rmse(&clean, &out), t0.elapsed().as_secs_f64() * 1e3);

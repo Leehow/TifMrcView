@@ -141,7 +141,7 @@ fn new_id() -> String {
 }
 
 fn valid_kind(kind: &str) -> Result<()> {
-    if !["wedge", "denoise", "unet", "classifier"].contains(&kind) {
+    if !["wedge", "denoise", "icosym", "unet", "classifier"].contains(&kind) {
         bail!("未知的训练模型类型");
     }
     Ok(())

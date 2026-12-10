@@ -16,15 +16,17 @@ driver is enough):
 | Command | What it does | Main output |
 | --- | --- | --- |
 | `tmv run PATH` | Detects the data type and runs the command below | |
-| `tmv tomo TS.mrc\|TS.mdoc [--for display\|sta\|survey \| --steps align,n2n,wedge,flat]` | One-click cryo-ET: motion correction (from an mdoc), alignment, CTF, reconstruction; for display also denoising and missing-wedge filling (membranes with `--membranes`) | `2_tomograms/*.mrc` and `*.tomo.json`, `3_clean/` (clear `look` tomogram, denoised …) and `*.labels.tif` beside the tomogram they label, `4_sta/` RELION 5 folder (sta) |
+| `tmv tomo TS.mrc\|TS.mdoc [--for display\|sta\|survey \| --steps align,icosym,n2n,wedge,flat] [--denoise icosym\|n2n] [--denoise-model model.icosym]` | One-click cryo-ET: motion correction (from an mdoc), alignment, CTF, reconstruction; for display also IcoSym-3D / N2N denoising and missing-wedge filling (membranes with `--membranes`) | `2_tomograms/*.mrc` and `*.tomo.json`, `3_clean/` (clear `look` tomogram, denoised …) and `*.labels.tif` beside the tomogram they label, `4_sta/` RELION 5 folder (sta) |
 | `tmv sta TS.mrc\|TOMO.mrc [MORE …] [--pick N \| --points marks.json \| --template map.mrc \| --auto] [--out DIR]` | Subtomogram averaging (with `--points`: the point marks of a workspace `marks.json`, at least 4, make the one template, output in `OUT/marked/`): class-average "cards" of the particle-like blobs, then it stops (exit status 2): you choose the card (`--pick N`) or mark the particles (`--points`), and the average of everything that looks like it follows (with `--auto`, for unattended batches: each card is tried as a template and the one that gives the best average is taken) | `4_sta/cards/`, then `4_sta/average.mrc`, `average_raw.mrc`, `half1.mrc`, `half2.mrc`, `particles.csv`, `sta.json` |
 | `tmv sta TOMO.mrc [MORE …] --kinds [--keep 1,3] [--out DIR]` | On a folder that already holds an average: sorts its particles into kinds and lists them (id, count; one kind is said plainly); with `--keep 1,3` averages only those kinds at their poses | `OUT/…/kinds/kind_N.mrc`, `kinds.json`, `kinds/kept/` |
 | `tmv membranes TOMO.mrc [--model membrain.ckpt]` | Membranes, vesicles (split and measured) and microtubules | `TOMO.mrc.labels.tif`, `TOMO.mrc.membranes.json`, `TOMO.mrc.vesicles.csv` |
 | `tmv spa FOLDER [--kind N] [--symmetry D7]` | One-click single-particle analysis | `FOLDER/tifmrcview-spa/` with the sharpened map |
 | `tmv ctf FOLDER` | CTF of every micrograph (movies motion corrected first) | `FOLDER/tifmrcview-spa/ctf.tsv` |
-| `tmv denoise FILE` | Self-supervised (Noise2Void) denoising trained on the file | `FILE_denoised.mrc` |
-| `tmv info` | Version, GPU, models | |
+| `tmv denoise FILE [MORE …] [--method auto\|icosym\|n2v\|nad3d\|nlm\|diffusion\|gaussian\|median] [--even E --odd O] [--model m.icosym] [--save-model m.icosym] [--steps N] [--rh-guard]` | Zero-phase 3D `IcoSym-3D` denoising (default for 3D; self-supervised or ~2 s zero-shot via `0.27 MB` `.icosym` model, single or batch) or 2D N2V/NLM/NAD3D | `FILE_icosym.mrc` / `FILE_denoised.mrc` |
+| `tmv inspect FILE` | Dimensions, pixel size, noise σ, neighbor correlation, auto-detected `_even/_odd` halves | JSON on stdout |
+| `tmv info` | Version, GPU, denoising methods, MCP support, models | |
 | `tmv setup --membrane FILE.ckpt` / `--sam` | Remember the MemBrain-seg model / download SAM 2.1 | |
+| `tmv mcp` | Run the built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`tmv_info`, `tmv_inspect`, `tmv_denoise`, `tmv_denoise_batch`, `tmv_tomo`, `tmv_membranes`, `tmv_ctf`, `tmv_sta`, `tmv_spa`, `tmv_run`) | JSON-RPC on stdio |
 
 `tmv tomo --for sta` also makes a clear companion of the tomogram (twice the
 voxel size, denoised and deconvolved) to look at and pick particles on, and
@@ -136,6 +138,23 @@ Install the skill on the computer where the agent runs (not the server):
 or copy `AGENTS.md` into the project folder. Then ask in plain words, e.g.
 "Reconstruct ~/data/ts01.mrc on gpu1 and bring the result back" or
 "在 gpu1 上把 /data/tomo/ 里的断层做膜分割，统计囊泡大小".
+
+## Model Context Protocol (MCP)
+
+`tmv mcp` runs a built-in pure-Rust MCP JSON-RPC 2.0 server over stdio with no extra runtime required. Register it in Claude Code, Codex, Antigravity, or Cursor:
+
+```json
+{
+  "mcpServers": {
+    "tifmrcview": {
+      "command": "/path/to/tmv",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Tools exposed: `tmv_info`, `tmv_inspect`, `tmv_denoise` (including `icosym` zero-phase 3D training, `0.27 MB` `.icosym` save/load, ~2 s zero-shot transfer, and `3.5σ` RH-FSC guard), `tmv_denoise_batch`, `tmv_tomo`, `tmv_membranes`, `tmv_ctf`, `tmv_sta`, `tmv_spa`, and `tmv_run`.
 
 ## Membrane model
 

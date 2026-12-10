@@ -197,3 +197,202 @@ pub fn cpu(
     });
     Ok(Sums { unweighted: back(&ur, &ui, None), even: back(er, ei, None), odd: back(or, oi, None), weighted })
 }
+
+/// Balanced serpentine K-fold frame assignment: reverses fold order every `k_folds`
+/// frames (`0,1,...,K-1, K-1,...,1,0, ...`) so every fold matches the same mean
+/// cumulative radiation exposure while keeping frame noise strictly disjoint.
+#[inline]
+pub fn serpentine_fold(frame_idx: usize, k_folds: usize) -> usize {
+    let block = frame_idx / k_folds;
+    let rem = frame_idx % k_folds;
+    if block % 2 == 0 {
+        rem
+    } else {
+        k_folds - 1 - rem
+    }
+}
+
+/// Output of `cpu_kfold`: `k` independent, exposure-balanced, optionally
+/// Grant–Grigorieff dose-weighted sub-stacks plus their exact combined full sum.
+#[derive(Clone)]
+pub struct KFoldSums {
+    pub k: usize,
+    pub folds: Vec<Vec<f32>>,
+    pub full: Vec<f32>,
+    pub dose_weighted: bool,
+}
+
+/// Motion-corrected K-fold sums with optional per-fold Grant & Grigorieff dose
+/// weighting (`k_folds >= 2`, e.g. `K = 4` for Phase 1 rotating `3→1` training
+/// and `K = 2` for dose-weighted even/odd halves).
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_kfold(
+    sp: &Spool,
+    global: &[[f64; 2]],
+    model: &Model,
+    exposures: Option<&[(f64, f64)]>,
+    pixel: f64,
+    kv: f64,
+    k_folds: usize,
+    progress: &(dyn Fn(&str, usize, usize) + Sync),
+) -> Result<KFoldSums> {
+    anyhow::ensure!((2..=16).contains(&k_folds), "K 折数必须在 2..=16 之间 (got {k_folds})");
+    anyhow::ensure!(
+        global.len() >= k_folds,
+        "帧数 ({}) 少于 K 折数 ({k_folds})，无法生成独立折",
+        global.len()
+    );
+    let plan = Plan::new(sp.w, sp.h);
+    let t = plan.t;
+    let fft = fourier::Cpu::new(t, t);
+    let critical: Vec<f64> = if exposures.is_some() {
+        (0..t * t)
+            .map(|i| dose::critical((freq(i % t, t)).hypot(freq(i / t, t)) / t as f64 / pixel, kv))
+            .collect::<Result<_>>()?
+    } else {
+        vec![]
+    };
+    let n = plan.len();
+    let zeros = || vec![vec![0.0f32; t * t]; n];
+    let mut acc: Vec<[Vec<Vec<f32>>; 2]> = (0..k_folds).map(|_| [zeros(), zeros()]).collect();
+    let mut fold_norm: Vec<Vec<f64>> = (0..k_folds)
+        .map(|_| vec![0.0f64; if exposures.is_some() { t * t } else { 0 }])
+        .collect();
+    let mut fold_cnt = vec![0usize; k_folds];
+
+    for (i, &g) in global.iter().enumerate() {
+        check_cancel()?;
+        let frame = sp.read(i)?;
+        let mean = (frame.par_iter().map(|&a| a as f64).sum::<f64>() / frame.len() as f64) as f32;
+        let qv: Vec<f64> = match exposures {
+            Some(e) => critical.iter().map(|&c| q(c, e[i].0, e[i].1)).collect(),
+            None => vec![],
+        };
+        let spectra: Vec<(Vec<f32>, Vec<f32>)> = (0..n)
+            .into_par_iter()
+            .map(|k| {
+                let s = plan.shift(k, model, sp.times[i], g);
+                let mut re = vec![0.0; t * t];
+                plan.cut(&frame, k, s, mean, &mut re);
+                let mut im = vec![0.0; t * t];
+                fft.transform(&mut re, &mut im, false);
+                let f = [s[0] - s[0].round(), s[1] - s[1].round()];
+                let drop = f.map(fractional);
+                let (ax, ay) = (std::f64::consts::TAU * f[0] / t as f64, std::f64::consts::TAU * f[1] / t as f64);
+                for j in 0..t * t {
+                    if (drop[0] && nyquist(j % t, t)) || (drop[1] && nyquist(j / t, t)) {
+                        re[j] = 0.0;
+                        im[j] = 0.0;
+                        continue;
+                    }
+                    let (sn, cs) = (ax * freq(j % t, t) + ay * freq(j / t, t)).sin_cos();
+                    let (a, b) = (re[j] as f64, im[j] as f64);
+                    re[j] = (a * cs - b * sn) as f32;
+                    im[j] = (a * sn + b * cs) as f32;
+                }
+                (re, im)
+            })
+            .collect();
+        drop(frame);
+        let fold = serpentine_fold(i, k_folds);
+        fold_cnt[fold] += 1;
+        let [ar, ai] = &mut acc[fold];
+        if exposures.is_some() {
+            for (k, (re, im)) in spectra.iter().enumerate() {
+                for j in 0..t * t {
+                    let wq = qv[j] as f32;
+                    ar[k][j] += re[j] * wq;
+                    ai[k][j] += im[j] * wq;
+                }
+            }
+            for (nn, qq) in fold_norm[fold].iter_mut().zip(&qv) {
+                *nn += qq * qq;
+            }
+        } else {
+            for (k, (re, im)) in spectra.iter().enumerate() {
+                ar[k].iter_mut().zip(re).for_each(|(a, b)| *a += b);
+                ai[k].iter_mut().zip(im).for_each(|(a, b)| *a += b);
+            }
+        }
+        progress("K 折求和 CPU", i + 1, sp.len());
+    }
+
+    let back = |re: &[Vec<f32>], im: &[Vec<f32>], scale: Option<&[f32]>| -> Vec<f32> {
+        let tiles: Vec<Vec<f32>> = re
+            .par_iter()
+            .zip(im)
+            .map(|(r, m)| {
+                let (mut r, mut m) = (r.clone(), m.clone());
+                if let Some(sc) = scale {
+                    r.iter_mut().zip(sc).for_each(|(a, b)| *a *= b);
+                    m.iter_mut().zip(sc).for_each(|(a, b)| *a *= b);
+                }
+                fft.transform(&mut r, &mut m, true);
+                r
+            })
+            .collect();
+        plan.blend(&tiles)
+    };
+
+    // Full sum across all K folds (with exact full-series Grant & Grigorieff normalization).
+    let mut full_re = zeros();
+    let mut full_im = zeros();
+    for [fr, fi] in &acc {
+        for k in 0..n {
+            for j in 0..t * t {
+                full_re[k][j] += fr[k][j];
+                full_im[k][j] += fi[k][j];
+            }
+        }
+    }
+    let full = if exposures.is_some() {
+        let tot_n = (sp.len() as f64).sqrt();
+        let mut tot_norm = vec![0.0f64; t * t];
+        for fnm in &fold_norm {
+            for (a, &b) in tot_norm.iter_mut().zip(fnm) {
+                *a += b;
+            }
+        }
+        let scale: Vec<f32> = tot_norm.iter().map(|v| (tot_n / v.sqrt().max(1e-12)) as f32).collect();
+        back(&full_re, &full_im, Some(&scale))
+    } else {
+        back(&full_re, &full_im, None)
+    };
+
+    let mut folds = Vec::with_capacity(k_folds);
+    for m in 0..k_folds {
+        let [fr, fi] = &acc[m];
+        if exposures.is_some() {
+            let nm = (fold_cnt[m] as f64).sqrt();
+            let scale: Vec<f32> = fold_norm[m]
+                .iter()
+                .map(|v| (nm / v.sqrt().max(1e-12)) as f32)
+                .collect();
+            folds.push(back(fr, fi, Some(&scale)));
+        } else {
+            folds.push(back(fr, fi, None));
+        }
+    }
+    Ok(KFoldSums { k: k_folds, folds, full, dose_weighted: exposures.is_some() })
+}
+
+#[cfg(test)]
+mod kfold_tests {
+    use super::*;
+
+    #[test]
+    fn serpentine_fold_balances_mean_exposure_exactly() {
+        // For N=8 frames and K=4 folds: {0,7}, {1,6}, {2,5}, {3,4} all have mean 3.5!
+        let mut sums = [0.0f64; 4];
+        let mut cnts = [0usize; 4];
+        for i in 0..8 {
+            let f = serpentine_fold(i, 4);
+            sums[f] += i as f64;
+            cnts[f] += 1;
+        }
+        for f in 0..4 {
+            assert_eq!(cnts[f], 2);
+            assert!((sums[f] / cnts[f] as f64 - 3.5).abs() < 1e-12);
+        }
+    }
+}

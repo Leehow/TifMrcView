@@ -2665,12 +2665,14 @@ pub fn run_dual_auto(
         wedge: false,
         flatten: steps.flatten,
         bin: Some(bin),
+        denoise_method: steps.denoise_method,
     };
     let sub_req = super::auto::AutoReq {
         pixel_a: req.pixel_a,
         purpose: super::auto::Purpose::Custom(base_steps),
         fresh: req.fresh,
         membranes: false,
+        denoise_model: req.denoise_model.clone(),
     };
     progress("双轴 · 第 1/4 步：对齐并重构 A 轴", 0, 2);
     let _ra = super::auto::run(dev, ds_a, &sub_req, &|s, i, n| progress(&format!("A 轴 · {s}"), i, n))?;

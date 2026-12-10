@@ -430,12 +430,157 @@ fn source<'a>(d: &'a Dataset, path: Option<&str>) -> Result<&'a Tomogram> {
     .ok_or_else(|| anyhow::anyhow!("先完成重构"))
 }
 
-#[derive(Clone, Deserialize)]
+fn default_denoise_steps() -> usize {
+    150
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DenoiseStep {
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default = "default_denoise_steps")]
     pub steps: usize,
+    /// `"icosym"` (default when omitted on 3D volumes) or `"n2n"` (legacy 2D Noise2Noise).
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Optional `.icosym` model path for ~2s Zero-Shot inference (0 training steps).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional output path to save the trained `0.27 MB` `.icosym` checkpoint.
+    #[serde(default)]
+    pub save_model: Option<String>,
+    /// Apply 3.5σ Rosenthal–Henderson raw-FSC spectral guard when even/odd halves exist.
+    #[serde(default)]
+    pub rh_guard: bool,
+}
+
+fn dataset_tilt_range(d: &Dataset) -> [f32; 2] {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &a in &d.angles {
+        if a.is_finite() {
+            lo = lo.min(a);
+            hi = hi.max(a);
+        }
+    }
+    if lo.is_finite() && hi.is_finite() && hi > lo + 5.0 {
+        [lo as f32, hi as f32]
+    } else {
+        [-60.0, 60.0]
+    }
+}
+
+fn read_volume_all(img: &OpenImage) -> Result<Vec<f32>> {
+    let [w, h, nz] = dims(img);
+    let mut out = Vec::with_capacity(w * h * nz);
+    for z in 0..nz {
+        check_cancel()?;
+        out.extend_from_slice(&section(img, z)?);
+    }
+    Ok(out)
+}
+
+fn denoise_icosym(dev: &burn::tensor::Device, d: &mut Dataset, full: Tomogram, present: Option<[String; 2]>, req: &DenoiseStep, progress: Progress) -> Result<Made> {
+    use crate::denoise_icosym::{self as ico, IcoSymConfig, IcoSymInferMode};
+    let now = std::time::Instant::now();
+    ico::clear_cancel();
+    let tilt_range = dataset_tilt_range(d);
+    let full_img = open(&full.path)?;
+    let shape = dims(&full_img);
+    let px = output::pixel_a(&full_img);
+    let [w, h, nz] = shape;
+
+    let halves_vols: Option<(Vec<f32>, Vec<f32>)> = if let Some([ref e, ref o]) = present {
+        let ie = open(e)?;
+        let io = open(o)?;
+        if dims(&ie) != shape || dims(&io) != shape {
+            bail!("奇偶半断层尺寸不一致");
+        }
+        Some((read_volume_all(&ie)?, read_volume_all(&io)?))
+    } else {
+        None
+    };
+
+    let (denoised, method_tag, note) = if let Some(model_path) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
+        progress("IcoSym-3D 加载零样本模型", 0, 1);
+        let active = ico::load_icosym_bundle(dev, Path::new(model_path))?;
+        let mut out = if let Some((ref ev, ref od)) = halves_vols {
+            ico::apply_icosym_zeroshot_with_progress(
+                dev,
+                &active.model,
+                &[ev.as_slice(), od.as_slice()],
+                shape,
+                IcoSymInferMode::SinglePassFull,
+                true,
+                &mut |done, tot| progress("IcoSym-3D 零样本推理", done, tot),
+            )?
+        } else {
+            let vol = read_volume_all(&full_img)?;
+            ico::apply_icosym_zeroshot_single_with_progress(dev, &active.model, &vol, shape, true, &mut |done, tot| {
+                progress("IcoSym-3D 零样本推理", done, tot);
+            })?
+        };
+        let mut note = Some(format!("IcoSym-3D 零样本推理（模型来源：{}）", active.source));
+        if req.rh_guard {
+            if let Some((ref ev, ref od)) = halves_vols {
+                let (g, rep) = ico::apply_rh_fsc_guard(&out, &[ev.as_slice(), od.as_slice()], shape, tilt_range, 32)?;
+                out = g;
+                note = Some(format!("IcoSym-3D 零样本 + 3.5σ RH-FSC 护栏（截止 {:.3} cyc/px）", rep.cutoff_cyc));
+            }
+        }
+        ico::set_active_model(active.model, active.source, active.has_halves, req.rh_guard);
+        (out, "icosym-zeroshot", note)
+    } else if let Some((ref ev, ref od)) = halves_vols {
+        let cfg = IcoSymConfig::for_dims(shape, if req.steps == 0 { 150 } else { req.steps }, tilt_range);
+        let trained = ico::train_icosym_with_progress(dev, &[ev.as_slice(), od.as_slice()], shape, &cfg, &mut |s, n, _| {
+            progress("IcoSym-3D 训练", s, n);
+        })?;
+        let mut out = ico::apply_icosym_full_dose_with_progress(
+            dev,
+            &trained,
+            &[ev.as_slice(), od.as_slice()],
+            shape,
+            IcoSymInferMode::CrossFold,
+            &mut |done, tot| progress("IcoSym-3D 推理", done, tot),
+        )?;
+        let mut note = Some(format!("IcoSym-3D（{} 参数，奇偶两半 CrossFold）", trained.report.param_count));
+        if req.rh_guard {
+            let (g, rep) = ico::apply_rh_fsc_guard(&out, &[ev.as_slice(), od.as_slice()], shape, tilt_range, 32)?;
+            out = g;
+            note = Some(format!("IcoSym-3D（{} 参数 + 3.5σ RH-FSC 护栏，截止 {:.3} cyc/px）", trained.report.param_count, rep.cutoff_cyc));
+        }
+        let active = ico::set_active_model(trained, full.path.clone(), true, req.rh_guard);
+        if let Some(save_to) = req.save_model.as_deref().filter(|s| !s.trim().is_empty()) {
+            ico::save_icosym_bundle(&active, Path::new(save_to))?;
+        }
+        (out, "icosym-halves", note)
+    } else {
+        let vol = read_volume_all(&full_img)?;
+        let (ev, od, sdims) = ico::split_single_volume_for_self_supervised(&vol, shape)?;
+        let cfg = IcoSymConfig::for_dims(sdims, if req.steps == 0 { 150 } else { req.steps }, tilt_range);
+        let trained = ico::train_icosym_with_progress(dev, &[ev.as_slice(), od.as_slice()], sdims, &cfg, &mut |s, n, _| {
+            progress("IcoSym-3D 训练（单断层 Z-交错）", s, n);
+        })?;
+        let out = ico::apply_icosym_zeroshot_single_with_progress(dev, &trained, &vol, shape, true, &mut |done, tot| {
+            progress("IcoSym-3D 推理", done, tot);
+        })?;
+        let note = Some(format!("IcoSym-3D（{} 参数，单断层 Z-交错自监督）", trained.report.param_count));
+        let active = ico::set_active_model(trained, full.path.clone(), false, false);
+        if let Some(save_to) = req.save_model.as_deref().filter(|s| !s.trim().is_empty()) {
+            ico::save_icosym_bundle(&active, Path::new(save_to))?;
+        }
+        (out, "icosym-single", note)
+    };
+
+    let mid = nz / 2;
+    crate::live::show("IcoSym-3D 去噪：中间层", w, h, &denoised[mid * w * h..(mid + 1) * w * h], &[]);
+    let path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_icosym", stem_suffix(&full.path, &d.stack)));
+    output::write_mrc(&path, &denoised, shape, px, false)?;
+    d.add_tomogram(Tomogram { path: path.clone(), kind: "denoised".into(), method: method_tag.into(), halves: None, ..full });
+    d.save()?;
+    crate::compute::executed("IcoSym-3D 三维去噪", dev);
+    Ok(Made { paths: vec![path], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note })
 }
 
 pub fn denoise(dev: &burn::tensor::Device, d: &mut Dataset, req: &DenoiseStep, progress: Progress) -> Result<Made> {
@@ -443,6 +588,24 @@ pub fn denoise(dev: &burn::tensor::Device, d: &mut Dataset, req: &DenoiseStep, p
     let now = std::time::Instant::now();
     let full = source(d, req.source.as_deref())?.clone();
     let present = full.halves.clone().filter(|[e, o]| Path::new(e).exists() && Path::new(o).exists());
+    let method = req.method.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let explicit_icosym = matches!(method, Some("icosym" | "icosym3d" | "icosym-3d")) || req.model.is_some();
+    let explicit_n2n = matches!(method, Some("n2n" | "noise2noise"));
+    if !explicit_n2n {
+        let probe = open(&full.path)?;
+        let [w, h, nz] = dims(&probe);
+        let n_vox = w.saturating_mul(h).saturating_mul(nz);
+        const MAX_3D_VOXELS: usize = 256_000_000;
+        if nz >= 16 && n_vox <= MAX_3D_VOXELS {
+            drop(probe);
+            return denoise_icosym(dev, d, full, present, req, progress);
+        } else if explicit_icosym {
+            if nz < 16 {
+                bail!("IcoSym-3D 需要至少 16 层的三维断层（当前 {nz} 层）");
+            }
+            bail!("断层体素数 {w}×{h}×{nz} 超过 3D 内存安全上限，请先分箱（如 bin4/bin8）或改用逐层 N2N");
+        }
+    }
     // Section by section: a 2048×2048×600 tomogram is 10 GB as floats, and holding both
     // halves and the result at once (30 GB) was more than a 32 GB server could give.
     // Only the sampled training sections and a few working sections are ever in memory.
@@ -1265,7 +1428,7 @@ mod wedge_acceptance {
         let mut d = fixture(dir.path(), true);
         let raw = d.tomograms[0].path.clone();
         d.ctf = Some(Ctf { gradient:0, tilts:vec![TiltCtf { z:0,df1:20000.0,df2:20000.0,angle:0.0,fit_res:30.0,score:1.0,estimated:false }] });
-        let denoised = denoise(&dev, &mut d, &DenoiseStep { source:Some(raw.clone()),steps:20 }, &|_,_,_| {}).unwrap().paths.remove(0);
+        let denoised = denoise(&dev, &mut d, &DenoiseStep { source: Some(raw.clone()), steps: 10, method: Some("icosym".into()), ..Default::default() }, &|_, _, _| {}).unwrap().paths.remove(0);
         let display = deconvolve(&mut d, Some(&denoised), &|_,_,_| {}).unwrap().paths.remove(0);
         assert!(d.tomograms.last().unwrap().halves.is_none());
         let (selected, paired) = super::super::auto::display_wedge_source(&d, &raw, &display);

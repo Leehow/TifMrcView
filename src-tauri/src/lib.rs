@@ -20,6 +20,12 @@ pub mod ctf_gpu;
 pub mod denoise_gpu;
 #[cfg(feature = "pro")]
 pub mod denoise_learn;
+#[cfg(feature = "pro")]
+pub mod denoise_m1;
+#[cfg(feature = "pro")]
+pub mod denoise_sym;
+#[cfg(feature = "pro")]
+pub mod denoise_icosym;
 pub mod edition;
 #[cfg_attr(not(all(feature = "desktop", feature = "pro")), allow(dead_code))]
 mod documents;
@@ -111,6 +117,10 @@ pub mod sta;
 /// The headless command-line tool `tmv` (Pro processing on servers).
 #[cfg(feature = "pro")]
 pub mod cli;
+
+/// Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`tmv mcp`).
+#[cfg(feature = "pro")]
+pub mod mcp;
 
 #[cfg(feature = "pro")]
 pub mod remote_agent;

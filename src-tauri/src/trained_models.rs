@@ -14,6 +14,7 @@ use crate::model_store::{self, Record, Session};
 
 pub const WEDGE: &str = "tmv-wedge-unet3d-v1";
 pub const DENOISE: &str = "tmv-denoise-unet2d-base32-levels2-v1";
+pub const ICOSYM: &str = crate::denoise_icosym::ICOSYM_ARCH;
 pub const UNET: &str = "tmv-label-unet2d-base16-levels3-v1";
 pub const CLASSIFIER: &str = "tmv-pixel-forest-features-v1";
 
@@ -21,6 +22,7 @@ pub fn architecture(kind: &str) -> Result<&'static str> {
     match kind {
         "wedge" => Ok(WEDGE),
         "denoise" => Ok(DENOISE),
+        "icosym" => Ok(ICOSYM),
         "unet" => Ok(UNET),
         "classifier" => Ok(CLASSIFIER),
         _ => bail!("未知的训练模型类型"),
@@ -61,6 +63,9 @@ fn saved(record: Record, path: PathBuf) -> Saved {
         }
         "denoise" => {
             json!({"mode": model["mode"], "images": record.parameters["trainingImages"], "loss": model["loss"], "backend": "已恢复", "seconds": record.elapsed_seconds, "warning": null})
+        }
+        "icosym" => {
+            json!({"params": model["report"]["paramCount"], "steps": model["cfg"]["steps"], "loss": model["report"]["bestValLoss"], "hasHalves": model["hasHalves"], "rhGuard": model["rhGuard"], "source": model["source"], "backend": "已恢复", "seconds": record.elapsed_seconds})
         }
         "unet" => {
             json!({"labels": model["labels"], "slices": record.parameters["trainingSlices"].as_array().map_or(0, Vec::len), "loss": model["loss"], "accuracy": model["accuracy"], "backend": "已恢复", "seconds": record.elapsed_seconds})
@@ -129,6 +134,17 @@ pub fn save_denoise(session: &Session, model: &crate::denoise_learn::Learned, co
     Ok(saved(record, shot.record_path(complete)))
 }
 
+pub fn save_icosym(session: &Session, active: &crate::denoise_icosym::ActiveIcoSym, complete: bool, progress: Value, backend: &str) -> Result<Saved> {
+    let mut shot = session.clone();
+    let meta = crate::denoise_icosym::IcoSymBundleMeta::from_active(active);
+    let loss = finite(active.model.report.best_val_loss);
+    shot.record.parameters["model"] = serde_json::to_value(&meta)?;
+    let record = shot.save(complete, progress, json!({"loss": loss, "params": active.model.report.param_count}), backend, "safetensors", |p| {
+        model_store::save_network(&active.model.net, p)
+    })?;
+    Ok(saved(record, shot.record_path(complete)))
+}
+
 pub fn save_unet(session: &Session, model: &crate::unet::Trained, complete: bool, progress: Value, backend: &str) -> Result<Saved> {
     let mut shot = session.clone();
     shot.record.parameters["model"] =
@@ -154,6 +170,7 @@ pub fn save_classifier(session: &Session, model: &crate::classify::Classifier, b
 pub enum Model {
     Wedge(crate::wedge::Trained),
     Denoise(crate::denoise_learn::Learned),
+    IcoSym(crate::denoise_icosym::ActiveIcoSym),
     Unet(crate::unet::Trained),
     Classifier(crate::classify::Classifier),
 }
@@ -210,6 +227,24 @@ pub fn restore(img: &OpenImage, kind: &str, c: usize, t: usize) -> Result<Option
             let mut net = crate::denoise_learn::Net::new(&dev);
             model_store::load_network(&mut net, &path)?;
             Model::Denoise(crate::denoise_learn::Learned { net, mode: m.mode, bin: m.bin, mean: m.mean, std: m.std, loss: m.loss.unwrap_or(f32::NAN), source: m.source })
+        }
+        "icosym" => {
+            let meta: crate::denoise_icosym::IcoSymBundleMeta = serde_json::from_value(record.parameters["model"].clone())?;
+            let (band_rms, band_g_m0, input_scale) = meta.validate()?;
+            let mut net = crate::denoise_icosym::IcoSymNet::new(meta.cfg.width, &band_g_m0, meta.cfg.deep_context, &dev);
+            model_store::load_network(&mut net, &path)?;
+            let trained = crate::denoise_icosym::TrainedIcoSym {
+                net,
+                cfg: meta.cfg,
+                k_folds: meta.k_folds,
+                mean: meta.mean,
+                std: meta.std,
+                band_rms,
+                band_g_m0,
+                input_scale,
+                report: meta.report,
+            };
+            Model::IcoSym((*crate::denoise_icosym::new_active_model(trained, meta.source, meta.has_halves, meta.rh_guard)).clone())
         }
         "unet" => {
             let m: UnetModel = serde_json::from_value(record.parameters["model"].clone())?;
@@ -343,5 +378,27 @@ mod tests {
         let actual = restored.forest.predict_cpu(&features, 256);
         assert_eq!(expected.0, actual.0);
         same(&expected.1, &actual.1);
+    }
+
+    #[test]
+    fn trained_icosym_restores_weights_and_identical_inference() {
+        let temp = tempfile::tempdir().unwrap();
+        let img = model_store::tests::image(temp.path(), "icosym.mrc");
+        let (vol, dims) = crate::denoise_icosym::read_open_volume(&img, 0, 0).unwrap();
+        let (ev, od, sdims) = crate::denoise_icosym::split_single_volume_for_self_supervised(&vol, dims).unwrap();
+        let cfg = crate::denoise_icosym::IcoSymConfig::for_dims(sdims, 10, [-60.0, 60.0]);
+        let session = Session::start(&img, "icosym", 0, 0, ICOSYM, json!({"effective": {"config": cfg, "hasHalves": false, "rhGuard": false}})).unwrap();
+        let dev = Device::flex();
+        let trained = crate::denoise_icosym::train_icosym(&dev, &[ev.as_slice(), od.as_slice()], sdims, &cfg).unwrap();
+        let active = crate::denoise_icosym::new_active_model(trained, img.info().name.clone(), false, false);
+        let expected = crate::denoise_icosym::apply_icosym_zeroshot_single(&dev, &active.model, &vol, dims, true).unwrap();
+        save_icosym(&session, &active, true, json!({"step": 10, "totalSteps": 10}), "CPU").unwrap();
+        let path = img.info().path.clone();
+        drop(active);
+        drop(img);
+        let (saved, Model::IcoSym(restored)) = restore(&reopened(&path), "icosym", 0, 0).unwrap().unwrap() else { panic!("wrong model kind") };
+        assert_eq!(saved.record.progress["step"], 10);
+        let actual = crate::denoise_icosym::apply_icosym_zeroshot_single(&dev, &restored.model, &vol, dims, true).unwrap();
+        same(&expected, &actual);
     }
 }
