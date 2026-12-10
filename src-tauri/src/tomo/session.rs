@@ -76,6 +76,12 @@ pub struct Series {
     /// Second axis stack path (`*b.st`) when this series is a dual-axis tilt pair.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dual_stack: Option<String>,
+    /// Second axis mdoc path when raw dual-axis movies are paired before motion correction.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dual_mdoc: Option<String>,
+    /// Explanation of how dual-axis pairing was automatically detected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dual_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -167,10 +173,12 @@ pub fn scan(folder: &str) -> Result<Session> {
             if let Some(old)=stacks.insert(stem.clone(),f.clone()){if old!=*f {bail!("发现同名倾转叠层 {stem}：{} 和 {}，请缩小采集范围",old.display(),f.display());}}
         }
     }
+    // Pair raw movie `.mdoc` dual-axis series (`TS01a.mrc.mdoc` + `TS01b.mrc.mdoc`, `*_axisA`/`*_axisB`, etc.)
+    let mut mdoc_series: Vec<Series> = Vec::new();
     for f in files.iter().filter(|f| ext(f) == "mdoc") {
         let name = series_name(f);
         if stacks.contains_key(&name) {continue;}
-        if series.iter().any(|s|s.name==name){bail!("存在多个同名采集记录 {name}，请缩小到一个采集目录，避免混合不同序列");}
+        if mdoc_series.iter().any(|s|s.name==name){bail!("存在多个同名采集记录 {name}，请缩小到一个采集目录，避免混合不同序列");}
         let doc=match std::fs::read_to_string(f).map_err(anyhow::Error::from).and_then(|t|crate::motion::series::parse(&t)){Ok(d)=>d,Err(e)=>{warnings.push(format!("{}：{e}",f.display()));continue}};
         let movies = doc.views.iter().filter(|v| crate::motion::series::resolve(f, &v.movie, None).is_some()).count();
         let stack = crate::project_dirs::motion_output(&text(&root.join(format!("{name}.mrc"))));
@@ -190,30 +198,66 @@ pub fn scan(folder: &str) -> Result<Session> {
         if complete {
             fill(&mut s);
         }
+        mdoc_series.push(s);
+    }
+    let mut mdoc_buckets: BTreeMap<String, (Option<usize>, Option<usize>, String)> = BTreeMap::new();
+    for (i, s) in mdoc_series.iter().enumerate() {
+        if let Some((base, which)) = super::dual::split_axis_suffix(&s.name) {
+            let e = mdoc_buckets.entry(base.to_ascii_lowercase()).or_insert((None, None, base));
+            if which == 'a' && e.0.is_none() { e.0 = Some(i); }
+            else if which == 'b' && e.1.is_none() { e.1 = Some(i); }
+        }
+    }
+    let mut mdoc_consumed = vec![false; mdoc_series.len()];
+    for (_k, (oa, ob, base)) in mdoc_buckets {
+        let (Some(a), Some(b)) = (oa, ob) else { continue };
+        let compat_sz = match (mdoc_series[a].size, mdoc_series[b].size) {
+            (Some(sa), Some(sb)) => sa == sb,
+            _ => true,
+        };
+        let compat_px = match (mdoc_series[a].pixel_a, mdoc_series[b].pixel_a) {
+            (Some(pa), Some(pb)) if pa > 0.0 && pb > 0.0 => (pa - pb).abs() <= 0.05 * pa.max(pb),
+            _ => true,
+        };
+        if compat_sz && compat_px {
+            let mut merged = mdoc_series[a].clone();
+            merged.name = base;
+            merged.dual_stack = Some(mdoc_series[b].stack.clone());
+            merged.dual_mdoc = mdoc_series[b].mdoc.clone();
+            merged.dual_reason = Some("双轴 .mdoc 电影序列自动配对".into());
+            merged.movies += mdoc_series[b].movies;
+            merged.corrected += mdoc_series[b].corrected;
+            series.push(merged);
+            mdoc_consumed[a] = true;
+            mdoc_consumed[b] = true;
+        }
+    }
+    for (i, s) in mdoc_series.into_iter().enumerate() {
+        if !mdoc_consumed[i] {
+            series.push(s);
+        }
+    }
+
+    // 3-Tier dual-axis auto-detection across all pre-built tilt stacks in the folder
+    let stack_list: Vec<(String, PathBuf)> = stacks.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let detected_pairs = super::dual::detect_pairs_in_folder(&stack_list);
+    let mut consumed: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for pair in detected_pairs {
+        consumed.insert(pair.axis_a.clone());
+        consumed.insert(pair.axis_b.clone());
+        let mut s = blank(pair.base_name, None, text(&pair.axis_a));
+        s.dual_stack = Some(text(&pair.axis_b));
+        s.dual_reason = pair.reason;
+        fill(&mut s);
         series.push(s);
     }
-    let mut consumed_b: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
-    for (_stem, f) in &stacks {
-        if let Some(pair) = super::dual::detect_pair(f) {
-            if pair.axis_a == *f {
-                consumed_b.insert(pair.axis_b);
-            }
-        }
-    }
     for (name, f) in stacks {
-        if consumed_b.contains(&f) {
+        if consumed.contains(&f) {
             continue;
         }
-        if let Some(pair) = super::dual::detect_pair(&f).filter(|p| p.axis_a == f) {
-            let mut s = blank(pair.base_name, None, text(&pair.axis_a));
-            s.dual_stack = Some(text(&pair.axis_b));
-            fill(&mut s);
-            series.push(s);
-        } else {
-            let mut s = blank(name, None, text(&f));
-            fill(&mut s);
-            series.push(s);
-        }
+        let mut s = blank(name, None, text(&f));
+        fill(&mut s);
+        series.push(s);
     }
     series.sort_by(|a, b| crate::formats::sequence::natural_cmp(&a.name, &b.name));
     for s in &mut series {
@@ -225,7 +269,7 @@ pub fn scan(folder: &str) -> Result<Session> {
 }
 
 fn blank(name: String, mdoc: Option<String>, stack: String) -> Series {
-    Series { name, mdoc, stack, stage: Stage::Movies, movies: 0, corrected: 0, views: 0, left_out: 0, verdict: None, take: None, chosen: true, residual: None, quality: None, small: None, aligned: None, quick: None, result: None, done: vec![], error: None, note: None, pixel_a: None, size: None, bin: None, dual_stack: None }
+    Series { name, mdoc, stack, stage: Stage::Movies, movies: 0, corrected: 0, views: 0, left_out: 0, verdict: None, take: None, chosen: true, residual: None, quality: None, small: None, aligned: None, quick: None, result: None, done: vec![], error: None, note: None, pixel_a: None, size: None, bin: None, dual_stack: None, dual_mdoc: None, dual_reason: None }
 }
 
 /// What the dataset of an existing stack says about it.
@@ -526,11 +570,11 @@ fn wait_for_memory(waiting: &dyn Fn(u64)) -> Result<()> {
 
 /// The tilt series of `s`, its movies corrected first when it has any (as
 /// previews, or in full: a series of previews is then corrected again).
-fn stack_of(s: &Series, preview: bool, progress: pipeline::Progress) -> Result<String> {
-    let Some(mdoc) = &s.mdoc else { return Ok(s.stack.clone()) };
+fn stack_from_mdoc(mdoc: &Option<String>, stack: &str, preview: bool, progress: pipeline::Progress) -> Result<String> {
+    let Some(mdoc) = mdoc else { return Ok(stack.to_string()) };
     crate::motion::begin();
-    let name = Path::new(&s.stack).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let output = text(&crate::project_dirs::root_of(Path::new(&s.stack)).join(name));
+    let name = Path::new(stack).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let output = text(&crate::project_dirs::root_of(Path::new(stack)).join(name));
     let req = crate::motion::series::SeriesReq { mdoc: mdoc.clone(), folder: None, output, params: Default::default(), drop_tilts: true, fresh: false, preview };
     let r = crate::motion::series::run(&req, progress)?;
     match r.path {
@@ -539,12 +583,22 @@ fn stack_of(s: &Series, preview: bool, progress: pipeline::Progress) -> Result<S
     }
 }
 
+fn stack_of(s: &Series, preview: bool, progress: pipeline::Progress) -> Result<String> {
+    stack_from_mdoc(&s.mdoc, &s.stack, preview, progress)
+}
+
+fn dual_stack_of(s: &Series, preview: bool, progress: pipeline::Progress) -> Result<Option<String>> {
+    let Some(ref sb) = s.dual_stack else { return Ok(None) };
+    Ok(Some(stack_from_mdoc(&s.dual_mdoc, sb, preview, &|st, a, b| progress(&format!("B 轴 · {st}"), a, b))?))
+}
+
 /// The first pass over every series of the folder not yet through it (or
 /// only those named in `only`).
 pub fn prepare(dev: &burn::tensor::Device, folder: &str, only: &[String], progress: pipeline::Progress, changed: &(dyn Fn() + Sync)) -> Result<Session> {
     let _index=crate::acquisition::scope(Path::new(folder))?;
     each(folder, &|s| if only.is_empty() { s.stage != Stage::Quick && s.stage != Stage::Done } else { only.contains(&s.name) }, progress, changed, &|s, progress| {
         let stack = stack_of(s, true, progress)?;
+        let stack_b = dual_stack_of(s, true, progress)?;
         changed();
         let _turn=if std::env::var_os("TMV_PARENT_GPU_LOCK_DEFERRED").is_some(){crate::cli::gpu_turn()}else{None};
         let mut d = dataset(&stack)?;
@@ -558,8 +612,8 @@ pub fn prepare(dev: &burn::tensor::Device, folder: &str, only: &[String], progre
             return Ok(None);
         }
         let req = auto::AutoReq { pixel_a: None, purpose: auto::Purpose::Survey, fresh: false, membranes: false };
-        if let Some(ref stack_b) = s.dual_stack {
-            let mut db = dataset(stack_b)?;
+        if let Some(ref sb) = stack_b {
+            let mut db = dataset(sb)?;
             return Ok(crate::ctf_gpu::guarded(|| super::dual::run_dual_auto(dev, &mut d, &mut db, &req, progress))??.note);
         }
         Ok(crate::ctf_gpu::guarded(|| auto::run(dev, &mut d, &req, progress))??.note)
@@ -574,6 +628,7 @@ pub fn finish(dev: &burn::tensor::Device, folder: &str, purpose: auto::Purpose, 
         // own pixel, local motion and dose weighting); what was made for
         // looking is enough for a tomogram to show.
         let stack = stack_of(s, purpose != auto::Purpose::Sta, progress)?;
+        let stack_b = dual_stack_of(s, purpose != auto::Purpose::Sta, progress)?;
         let _turn=if std::env::var_os("TMV_PARENT_GPU_LOCK_DEFERRED").is_some(){crate::cli::gpu_turn()}else{None};
         let mut d = dataset(&stack)?;
         // A series not looked at before (its movies came in with this run) is
@@ -588,8 +643,8 @@ pub fn finish(dev: &burn::tensor::Device, folder: &str, purpose: auto::Purpose, 
             }
         }
         let req = auto::AutoReq { pixel_a: None, purpose, fresh: false, membranes: false };
-        if let Some(ref stack_b) = s.dual_stack {
-            let mut db = dataset(stack_b)?;
+        if let Some(ref sb) = stack_b {
+            let mut db = dataset(sb)?;
             return Ok(crate::ctf_gpu::guarded(|| super::dual::run_dual_auto(dev, &mut d, &mut db, &req, progress))??.note);
         }
         Ok(crate::ctf_gpu::guarded(|| auto::run(dev, &mut d, &req, progress))??.note)
@@ -615,11 +670,34 @@ pub fn reset(folder: &str, name: &str) -> Result<Vec<String>> {
     anyhow::ensure!(dir.is_dir(), "找不到项目文件夹：{folder}");
     let legacy = std::fs::read_dir(dir)?.flatten().any(|e| e.file_name().to_string_lossy().ends_with(".tomo.json"));
     anyhow::ensure!(!legacy, "这是旧版的项目（中间结果和原始数据放在同一个文件夹里），不能一键清理，请手动删除");
-    let names: Vec<String> = scan(folder)?.series.into_iter().map(|s| s.name).collect();
-    anyhow::ensure!(names.iter().any(|n| n == name), "这个文件夹里没有序列 {name}");
+    let scanned = scan(folder)?;
+    anyhow::ensure!(scanned.series.iter().any(|s| s.name == name), "这个文件夹里没有序列 {name}");
+    // Include dual-axis individual stack stems (e.g. BBa, BBb under series BB) in ownership matching
+    let mut owners: Vec<(String, String)> = Vec::new();
+    for s in &scanned.series {
+        owners.push((s.name.clone(), s.name.clone()));
+        if let Some(st) = Path::new(&s.stack).file_stem().and_then(|x| x.to_str()) {
+            if st != s.name {
+                owners.push((st.to_string(), s.name.clone()));
+            }
+        }
+        if let Some(ref sb) = s.dual_stack {
+            if let Some(st) = Path::new(sb).file_stem().and_then(|x| x.to_str()) {
+                if st != s.name {
+                    owners.push((st.to_string(), s.name.clone()));
+                }
+            }
+        }
+    }
     let root = crate::project_dirs::listing_root(dir).unwrap_or_else(|| dir.to_path_buf());
     let out = std::env::var_os("TMV_OUTPUT_ROOT").map(PathBuf::from).unwrap_or_else(|| root.clone());
-    let owner = |file: &str| names.iter().filter(|n| file == n.as_str() || file.strip_prefix(n.as_str()).is_some_and(|r| r.starts_with('.') || r.starts_with('_'))).max_by_key(|n| n.len()).cloned();
+    let owner = |file: &str| {
+        owners
+            .iter()
+            .filter(|(prefix, _)| file == prefix.as_str() || file.strip_prefix(prefix.as_str()).is_some_and(|r| r.starts_with('.') || r.starts_with('_')))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, series_name)| series_name.clone())
+    };
     let mut removed = vec![];
     for step in [MOTION, TOMOGRAMS, CLEAN] {
         let Ok(rd) = std::fs::read_dir(out.join(step)) else { continue };

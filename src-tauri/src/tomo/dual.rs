@@ -24,6 +24,9 @@ pub struct DualPair {
     pub base_name: String,
     pub axis_a: PathBuf,
     pub axis_b: PathBuf,
+    /// Human-readable reason describing how the pair was detected (`.edf`, filename, subfolder, or 0° ±90° image match).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Smooth 2D Thin-Plate Spline (TPS) residual warping field (IMOD `findwarp`/`warpvol` style)
@@ -150,26 +153,65 @@ pub struct DualRegistration {
 }
 
 /// Splits a tilt-series stem into `(base_name, 'a' | 'b')` for standard IMOD /
-/// SerialEM dual-axis naming conventions (`foo3a`, `foo_a`, `foo-a`, case-insensitive).
+/// SerialEM dual-axis naming conventions:
+///   - Explicit axis tags: `foo_axisA`/`foo_axisB`, `foo_axis1`/`foo_axis2`,
+///     `foo-ax1`/`foo-ax2`, `foo_tiltA`/`foo_tiltB`
+///   - Delimited suffix: `foo_a`/`foo_b`, `foo-A`/`foo-B`, `foo.a`/`foo.b`
+///   - Digit-preceded suffix: `B134-...-3a`/`3b`, `TS01A`/`TS01B`
+///   - Case-transition suffix: `BBa`/`BBb`, `TSa`/`TSb`, `cellA`/`cellB`
+/// Ordinary lowercase words such as `lamella` or `slab` return `None`.
 pub fn split_axis_suffix(stem: &str) -> Option<(String, char)> {
+    let lower = stem.to_ascii_lowercase();
+    // Reject obvious half-map / helper stems
+    if lower.ends_with("_even") || lower.ends_with("_odd") || lower.ends_with("_full") {
+        return None;
+    }
+    // 1. Explicit axis tokens (case-insensitive)
+    for (tok_a, tok_b) in [
+        ("axisa", "axisb"),
+        ("axis_a", "axis_b"),
+        ("axis-a", "axis-b"),
+        ("axis1", "axis2"),
+        ("axis_1", "axis_2"),
+        ("axis-1", "axis-2"),
+        ("axa", "axb"),
+        ("ax1", "ax2"),
+        ("tilta", "tiltb"),
+        ("tilt1", "tilt2"),
+    ] {
+        for (tok, which) in [(tok_a, 'a'), (tok_b, 'b')] {
+            if lower.ends_with(tok) && stem.len() > tok.len() {
+                let raw_prefix = &stem[..stem.len() - tok.len()];
+                let base = raw_prefix.trim_end_matches(['_', '-', '.']);
+                if !base.is_empty() {
+                    return Some((base.to_string(), which));
+                }
+            }
+        }
+    }
+
     let bytes = stem.as_bytes();
     if bytes.len() < 2 {
         return None;
     }
-    let last = (*bytes.last()? as char).to_ascii_lowercase();
+    let last_raw = *bytes.last()? as char;
+    let last = last_raw.to_ascii_lowercase();
     if last != 'a' && last != 'b' {
         return None;
     }
     let prefix = &stem[..stem.len() - 1];
-    if let Some(base) = prefix.strip_suffix(['_', '-']) {
+    // 2. Delimited suffix: `foo_a`, `foo-B`, `foo.a`
+    if let Some(base) = prefix.strip_suffix(['_', '-', '.']) {
         if !base.is_empty() {
             return Some((base.to_string(), last));
         }
         return None;
     }
-    // Classic IMOD naming such as `B134-12L-BX034-F2-150nm-15kx-3a` (digit before `a`/`b`).
+    // 3. Digit or case-transition suffix: `B134-3a`, `BBa`, `TSa`, `cellA`
     let prev = prefix.chars().last()?;
-    if prev.is_ascii_digit() {
+    let case_transition = (prev.is_ascii_uppercase() && last_raw.is_ascii_lowercase())
+        || (prev.is_ascii_lowercase() && last_raw.is_ascii_uppercase());
+    if prev.is_ascii_digit() || case_transition {
         return Some((prefix.to_string(), last));
     }
     None
@@ -210,48 +252,570 @@ fn probe_tilt_stack(path: &Path) -> Option<(usize, usize, usize, Option<f64>)> {
     Some((info.width, info.height, info.size_z, px))
 }
 
-/// Checks whether `path` belongs to a valid dual-axis pair in its directory,
-/// returning canonical `(axis_a, axis_b)` regardless of whether `path` is Axis A or Axis B.
-pub fn detect_pair(path: &Path) -> Option<DualPair> {
-    let dir = path.parent()?;
-    let ext = path.extension()?.to_str()?;
-    let stem = path.file_stem()?.to_str()?;
-    let (base, which) = split_axis_suffix(stem)?;
-    let other_char = if which == 'a' { 'b' } else { 'a' };
-    let sep = if stem[..stem.len() - 1].ends_with('_') {
-        "_"
-    } else if stem[..stem.len() - 1].ends_with('-') {
-        "-"
+fn stacks_compatible(
+    a: (usize, usize, usize, Option<f64>),
+    b: (usize, usize, usize, Option<f64>),
+) -> bool {
+    if a.0 != b.0 || a.1 != b.1 {
+        return false;
+    }
+    if let (Some(pa), Some(pb)) = (a.3, b.3) {
+        if pa > 0.0 && pb > 0.0 && (pa - pb).abs() > 0.05 * pa.max(pb) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Loads the closest-to-0° section of a tilt stack into a 128×128 bandpass-filtered,
+/// Hann-windowed normalized fingerprint for fast content-based ±90° dual-axis verification.
+fn load_zero_tilt_fingerprint(path: &Path) -> Option<Vec<f32>> {
+    const N: usize = 128;
+    let img = super::pipeline::open(path.to_str()?).ok()?;
+    let info = img.info();
+    if info.width < 32 || info.height < 32 || info.size_z == 0 {
+        return None;
+    }
+    let z0 = if let Some(h) = crate::formats::mrc::read_tilt_header(path) {
+        h.angles
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(info.size_z / 2)
+    } else if let Ok(m) = super::geometry::metadata(path.to_str()?, info.size_z) {
+        m.angles
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .map(|(i, _)| i)
+            .unwrap_or(info.size_z / 2)
     } else {
-        ""
+        info.size_z / 2
+    }
+    .min(info.size_z - 1);
+
+    let (page_idx, sample) = info.locate(0, z0, 0);
+    let planes = img.page(page_idx).ok()?;
+    let p = &planes[sample.min(planes.len() - 1)];
+    let (w, h) = (p.w, p.h);
+
+    // Box-downsample to N x N
+    let mut small = vec![0.0f32; N * N];
+    for iy in 0..N {
+        let y0 = (iy * h) / N;
+        let y1 = (((iy + 1) * h) / N).max(y0 + 1).min(h);
+        for ix in 0..N {
+            let x0 = (ix * w) / N;
+            let x1 = (((ix + 1) * w) / N).max(x0 + 1).min(w);
+            let mut acc = 0.0f64;
+            let mut cnt = 0usize;
+            for y in y0..y1 {
+                let row = y * w;
+                for x in x0..x1 {
+                    let v = p.data.get_f64(row + x);
+                    if v.is_finite() {
+                        acc += v;
+                        cnt += 1;
+                    }
+                }
+            }
+            small[iy * N + ix] = if cnt > 0 { (acc / cnt as f64) as f32 } else { 0.0 };
+        }
+    }
+
+    // Fast separable box-blur bandpass: blur(r=1) - blur(r=12)
+    let box_blur = |src: &[f32], r: usize| -> Vec<f32> {
+        let mut tmp = vec![0.0f32; N * N];
+        let mut out = vec![0.0f32; N * N];
+        for y in 0..N {
+            for x in 0..N {
+                let x0 = x.saturating_sub(r);
+                let x1 = (x + r + 1).min(N);
+                let mut s = 0.0f32;
+                for k in x0..x1 {
+                    s += src[y * N + k];
+                }
+                tmp[y * N + x] = s / (x1 - x0) as f32;
+            }
+        }
+        for y in 0..N {
+            let y0 = y.saturating_sub(r);
+            let y1 = (y + r + 1).min(N);
+            for x in 0..N {
+                let mut s = 0.0f32;
+                for k in y0..y1 {
+                    s += tmp[k * N + x];
+                }
+                out[y * N + x] = s / (y1 - y0) as f32;
+            }
+        }
+        out
     };
-    let partner_stem_lower = format!("{base}{sep}{other_char}");
-    let partner_stem_upper = format!("{base}{sep}{}", other_char.to_ascii_uppercase());
-    let mut partner = None;
-    for cand_stem in [partner_stem_lower, partner_stem_upper] {
-        let p = dir.join(format!("{cand_stem}.{ext}"));
-        if p.is_file() {
-            partner = Some(p);
+    let lo = box_blur(&small, 1);
+    let hi = box_blur(&small, 12);
+    let mut bp = vec![0.0f32; N * N];
+    let mut mean = 0.0f64;
+    for i in 0..N * N {
+        let v = lo[i] - hi[i];
+        bp[i] = v;
+        mean += v as f64;
+    }
+    mean /= (N * N) as f64;
+    let mut var = 0.0f64;
+    for v in &bp {
+        let d = *v as f64 - mean;
+        var += d * d;
+    }
+    let sd = (var / (N * N) as f64).sqrt();
+    if sd < 1e-6 {
+        return None;
+    }
+    let hann: Vec<f32> = (0..N)
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (N - 1) as f32).cos()))
+        .collect();
+    for y in 0..N {
+        for x in 0..N {
+            let idx = y * N + x;
+            bp[idx] = ((bp[idx] as f64 - mean) / sd) as f32 * hann[y] * hann[x];
+        }
+    }
+    Some(bp)
+}
+
+/// Computes `(z_90, best_angle_90_deg, z_0)` comparing two 128×128 0°-tilt fingerprints
+/// across orthogonal rotations `±[65°..115°]` vs unrotated/flipped controls `0°/180° ± 20°`.
+fn zero_tilt_orthogonal_score(fp_a: &[f32], fp_b: &[f32]) -> (f64, f64, f64) {
+    const N: usize = 128;
+    let fft = Fft::new(N);
+    let mut fa_re = fp_a.to_vec();
+    let mut fa_im = vec![0.0f32; N * N];
+    fft2_inplace(&fft, &fft, N, N, &mut fa_re, &mut fa_im, false);
+
+    let center = (N - 1) as f32 * 0.5;
+    let eval_angle = |ang_deg: f64| -> f64 {
+        let rad = (ang_deg as f32).to_radians();
+        let (sn, cs) = rad.sin_cos();
+        let mut br = vec![0.0f32; N * N];
+        for y in 0..N {
+            let dy = y as f32 - center;
+            for x in 0..N {
+                let dx = x as f32 - center;
+                let sx = center + cs * dx + sn * dy;
+                let sy = center - sn * dx + cs * dy;
+                let ix = sx.floor() as isize;
+                let iy = sy.floor() as isize;
+                if ix >= 0 && ix + 1 < N as isize && iy >= 0 && iy + 1 < N as isize {
+                    let fx = sx - ix as f32;
+                    let fy = sy - iy as f32;
+                    let i0 = iy as usize * N + ix as usize;
+                    let v00 = fp_b[i0];
+                    let v10 = fp_b[i0 + 1];
+                    let v01 = fp_b[i0 + N];
+                    let v11 = fp_b[i0 + N + 1];
+                    br[y * N + x] = (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy)
+                        + (v01 * (1.0 - fx) + v11 * fx) * fy;
+                }
+            }
+        }
+        let mut fb_im = vec![0.0f32; N * N];
+        fft2_inplace(&fft, &fft, N, N, &mut br, &mut fb_im, false);
+        let mut cc_re = vec![0.0f32; N * N];
+        let mut cc_im = vec![0.0f32; N * N];
+        for i in 0..N * N {
+            // Fa * conj(Fb)
+            cc_re[i] = fa_re[i] * br[i] + fa_im[i] * fb_im[i];
+            cc_im[i] = fa_im[i] * br[i] - fa_re[i] * fb_im[i];
+        }
+        fft2_inplace(&fft, &fft, N, N, &mut cc_re, &mut cc_im, true);
+        let mut sum = 0.0f64;
+        let mut sum2 = 0.0f64;
+        let mut mx = f64::NEG_INFINITY;
+        for &v in &cc_re {
+            let vf = v as f64;
+            sum += vf;
+            sum2 += vf * vf;
+            if vf > mx {
+                mx = vf;
+            }
+        }
+        let n = (N * N) as f64;
+        let mean = sum / n;
+        let sd = (sum2 / n - mean * mean).max(1e-12).sqrt();
+        (mx - mean) / sd
+    };
+
+    let mut best_90 = (f64::NEG_INFINITY, 90.0f64);
+    for step in 0..=10 {
+        let a = 65.0 + step as f64 * 5.0;
+        for ang in [a, -a] {
+            let z = eval_angle(ang);
+            if z > best_90.0 {
+                best_90 = (z, ang);
+            }
+        }
+    }
+    let mut best_0 = f64::NEG_INFINITY;
+    for ang in [-20.0, -10.0, 0.0, 10.0, 20.0, 160.0, 170.0, 180.0, -170.0, -160.0] {
+        let z = eval_angle(ang);
+        if z > best_0 {
+            best_0 = z;
+        }
+    }
+    (best_90.0, best_90.1, best_0)
+}
+
+/// Reads IMOD `.edf` dual-axis project files in `dir`, returning `(base_name)` entries
+/// explicitly declared as `Setup.AxisType=dual`.
+fn edf_dual_bases(dir: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut bases = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("edf")) {
+            continue;
+        }
+        let Ok(txt) = std::fs::read_to_string(&p) else { continue };
+        let mut is_dual = false;
+        let mut dataset = None;
+        for line in txt.lines().map(str::trim) {
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.eq_ignore_ascii_case("Setup.AxisType") && v.eq_ignore_ascii_case("dual") {
+                    is_dual = true;
+                } else if k.eq_ignore_ascii_case("Setup.DatasetName") && !v.is_empty() {
+                    dataset = Some(v.to_string());
+                }
+            }
+        }
+        if is_dual {
+            if let Some(base) = dataset.or_else(|| p.file_stem().map(|s| s.to_string_lossy().into_owned())) {
+                bases.push(base);
+            }
+        }
+    }
+    bases
+}
+
+fn dir_axis_tag(dir_name: &str) -> Option<char> {
+    match dir_name.to_ascii_lowercase().as_str() {
+        "a" | "axisa" | "axis_a" | "axis-a" | "axis1" | "axis_1" | "axis-1" | "tilta" | "tilt1" => Some('a'),
+        "b" | "axisb" | "axis_b" | "axis-b" | "axis2" | "axis_2" | "axis-2" | "tiltb" | "tilt2" => Some('b'),
+        _ => None,
+    }
+}
+
+fn longest_common_base(a: &str, b: &str) -> String {
+    let mut end = 0usize;
+    for ((i, ca), cb) in a.char_indices().zip(b.chars()) {
+        if ca.eq_ignore_ascii_case(&cb) {
+            end = i + ca.len_utf8();
+        } else {
             break;
         }
     }
-    let partner = partner?;
-    let (a_path, b_path) = if which == 'a' {
-        (path.to_path_buf(), partner)
+    let trimmed = a[..end].trim_end_matches(['_', '-', '.', ' ']);
+    if trimmed.len() >= 2 {
+        trimmed.to_string()
     } else {
-        (partner, path.to_path_buf())
-    };
-    let (wa, ha, _na, pxa) = probe_tilt_stack(&a_path)?;
-    let (wb, hb, _nb, pxb) = probe_tilt_stack(&b_path)?;
-    if wa != wb || ha != hb {
-        return None;
+        format!("{a}+{b}")
     }
-    if let (Some(pa), Some(pb)) = (pxa, pxb) {
-        if pa > 0.0 && pb > 0.0 && (pa - pb).abs() > 0.05 * pa.max(pb) {
-            return None;
+}
+
+/// 3-Tier automatic dual-axis scanner across all tilt series discovered in a folder:
+///   - Tier 1: Explicit IMOD `.edf` dual-axis project declaration (`Setup.AxisType=dual`).
+///   - Tier 2: Broad naming (`BBa`/`BBb`, `*_a`/`*_b`, `*_axis1`/`*_axis2`, all-lowercase exact
+///             `<prefix>a`/`<prefix>b` siblings, or `axisA/`+`axisB/` subfolders) + header check
+///             + duplicate-scan guard.
+///   - Tier 3: Content-based 0°-view `±90°` image fingerprinting (`Z_90 >= 9.0` and
+///             `Z_90 >= Z_0 + 2.0`), pairing arbitrarily named orthogonal dual-axis stacks with
+///             zero filename clues!
+pub fn detect_pairs_in_folder(stacks: &[(String, PathBuf)]) -> Vec<DualPair> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Probe every candidate stack once
+    let mut probed: Vec<(String, PathBuf, (usize, usize, usize, Option<f64>))> = Vec::new();
+    for (stem, p) in stacks {
+        if let Some(meta) = probe_tilt_stack(p) {
+            probed.push((stem.clone(), p.clone(), meta));
         }
     }
-    Some(DualPair { base_name: base, axis_a: a_path, axis_b: b_path })
+    if probed.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut used: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut pairs: Vec<DualPair> = Vec::new();
+    let mut fp_cache: BTreeMap<PathBuf, Option<Vec<f32>>> = BTreeMap::new();
+    let mut get_fp = |p: &Path| -> Option<Vec<f32>> {
+        if let Some(v) = fp_cache.get(p) {
+            return v.clone();
+        }
+        let v = load_zero_tilt_fingerprint(p);
+        fp_cache.insert(p.to_path_buf(), v.clone());
+        v
+    };
+
+    // Group by parent directory
+    let mut by_dir: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    for (i, (_, p, _)) in probed.iter().enumerate() {
+        if let Some(dir) = p.parent() {
+            by_dir.entry(dir.to_path_buf()).or_default().push(i);
+        }
+    }
+
+    // ---- Tier 1: Explicit IMOD `.edf` project declarations ----
+    for (dir, idxs) in &by_dir {
+        for base in edf_dual_bases(dir) {
+            let bl = base.to_ascii_lowercase();
+            let mut ia = None;
+            let mut ib = None;
+            for &i in idxs {
+                if used.contains(&probed[i].1) {
+                    continue;
+                }
+                let sl = probed[i].0.to_ascii_lowercase();
+                if sl == format!("{bl}a") || sl == format!("{bl}_a") || sl == format!("{bl}-a") {
+                    ia = Some(i);
+                } else if sl == format!("{bl}b") || sl == format!("{bl}_b") || sl == format!("{bl}-b") {
+                    ib = Some(i);
+                }
+            }
+            if let (Some(a), Some(b)) = (ia, ib) {
+                if stacks_compatible(probed[a].2, probed[b].2) {
+                    used.insert(probed[a].1.clone());
+                    used.insert(probed[b].1.clone());
+                    pairs.push(DualPair {
+                        base_name: base,
+                        axis_a: probed[a].1.clone(),
+                        axis_b: probed[b].1.clone(),
+                        reason: Some("IMOD .edf 双轴工程配置自动识别".into()),
+                    });
+                }
+            }
+        }
+    }
+
+    // ---- Tier 2a & 2b: Same-directory naming pairs (explicit tokens, case-transition, or exact <prefix>a/<prefix>b siblings) ----
+    for (_dir, idxs) in &by_dir {
+        // First pass: split_axis_suffix
+        let mut buckets: BTreeMap<String, (Option<usize>, Option<usize>, String)> = BTreeMap::new();
+        for &i in idxs {
+            if used.contains(&probed[i].1) {
+                continue;
+            }
+            if let Some((base, which)) = split_axis_suffix(&probed[i].0) {
+                let key = base.to_ascii_lowercase();
+                let entry = buckets.entry(key).or_insert((None, None, base));
+                if which == 'a' && entry.0.is_none() {
+                    entry.0 = Some(i);
+                } else if which == 'b' && entry.1.is_none() {
+                    entry.1 = Some(i);
+                }
+            }
+        }
+        // Second pass: exact 1-char `<prefix>a` + `<prefix>b` siblings in the same folder
+        // (catches all-lowercase `cella.st` + `cellb.st` ONLY when both stacks physically exist!)
+        let mut raw_ab: BTreeMap<String, (Option<usize>, Option<usize>, String)> = BTreeMap::new();
+        for &i in idxs {
+            if used.contains(&probed[i].1) {
+                continue;
+            }
+            let st = &probed[i].0;
+            if st.len() >= 2 {
+                let last = st.chars().last().unwrap().to_ascii_lowercase();
+                if last == 'a' || last == 'b' {
+                    let pref = &st[..st.len() - 1];
+                    let pl = pref.to_ascii_lowercase();
+                    if !pl.ends_with("_even") && !pl.ends_with("_odd") {
+                        let e = raw_ab.entry(pl).or_insert((None, None, pref.to_string()));
+                        if last == 'a' && e.0.is_none() {
+                            e.0 = Some(i);
+                        } else if last == 'b' && e.1.is_none() {
+                            e.1 = Some(i);
+                        }
+                    }
+                }
+            }
+        }
+        for (k, v) in raw_ab {
+            if v.0.is_some() && v.1.is_some() {
+                buckets.entry(k).or_insert(v);
+            }
+        }
+
+        for (_k, (oa, ob, base)) in buckets {
+            let (Some(a), Some(b)) = (oa, ob) else { continue };
+            if used.contains(&probed[a].1) || used.contains(&probed[b].1) {
+                continue;
+            }
+            if !stacks_compatible(probed[a].2, probed[b].2) {
+                continue;
+            }
+            // Fast 0°-view verification: reject unrotated duplicate scans, enrich reason when confirmed
+            let mut reason = "双轴命名配对 + 几何头校验确认".to_string();
+            if let (Some(fa), Some(fb)) = (get_fp(&probed[a].1), get_fp(&probed[b].1)) {
+                let (z90, ang90, z0) = zero_tilt_orthogonal_score(&fa, &fb);
+                if z0 > 12.0 && z0 > z90 + 4.0 {
+                    // Clearly an unrotated repeat scan of the same axis, NOT a dual-axis pair
+                    continue;
+                }
+                if z90 >= 8.0 {
+                    reason = format!("双轴命名 + 0°图像 {:+.0}° 配准确认 (Z={z90:.1})", ang90);
+                }
+            }
+            used.insert(probed[a].1.clone());
+            used.insert(probed[b].1.clone());
+            pairs.push(DualPair {
+                base_name: base,
+                axis_a: probed[a].1.clone(),
+                axis_b: probed[b].1.clone(),
+                reason: Some(reason),
+            });
+        }
+    }
+
+    // ---- Tier 2c: Sibling `axisA/` + `axisB/` (or `a/` + `b/`) subfolder pairs ----
+    let mut sub_buckets: BTreeMap<(PathBuf, String), (Option<usize>, Option<usize>, String)> = BTreeMap::new();
+    for (i, (stem, p, _)) in probed.iter().enumerate() {
+        if used.contains(p) {
+            continue;
+        }
+        let Some(parent) = p.parent() else { continue };
+        let Some(grand) = parent.parent() else { continue };
+        let Some(dir_name) = parent.file_name().and_then(|s| s.to_str()) else { continue };
+        let Some(which) = dir_axis_tag(dir_name) else { continue };
+        let norm_stem = split_axis_suffix(stem).map(|(b, _)| b).unwrap_or_else(|| stem.clone());
+        let key = (grand.to_path_buf(), norm_stem.to_ascii_lowercase());
+        let e = sub_buckets.entry(key).or_insert((None, None, norm_stem));
+        if which == 'a' && e.0.is_none() {
+            e.0 = Some(i);
+        } else if which == 'b' && e.1.is_none() {
+            e.1 = Some(i);
+        }
+    }
+    for (_k, (oa, ob, base)) in sub_buckets {
+        let (Some(a), Some(b)) = (oa, ob) else { continue };
+        if used.contains(&probed[a].1) || used.contains(&probed[b].1) {
+            continue;
+        }
+        if stacks_compatible(probed[a].2, probed[b].2) {
+            used.insert(probed[a].1.clone());
+            used.insert(probed[b].1.clone());
+            pairs.push(DualPair {
+                base_name: base,
+                axis_a: probed[a].1.clone(),
+                axis_b: probed[b].1.clone(),
+                reason: Some("子目录 (axisA/axisB) 自动配对识别".into()),
+            });
+        }
+    }
+
+    // ---- Tier 3: Content-based 0°-view ±90° image fingerprinting (zero naming dependency!) ----
+    for (_dir, idxs) in &by_dir {
+        let rem: Vec<usize> = idxs.iter().copied().filter(|&i| !used.contains(&probed[i].1)).collect();
+        if rem.len() < 2 || rem.len() > 24 {
+            continue;
+        }
+        // Score every compatible unpaired pair (i, j)
+        let mut best_for: BTreeMap<usize, (usize, f64, f64)> = BTreeMap::new();
+        for a_pos in 0..rem.len() {
+            let i = rem[a_pos];
+            let Some(fa) = get_fp(&probed[i].1) else { continue };
+            for &j in &rem[a_pos + 1..] {
+                if !stacks_compatible(probed[i].2, probed[j].2) {
+                    continue;
+                }
+                let Some(fb) = get_fp(&probed[j].1) else { continue };
+                let (z90, ang90, z0) = zero_tilt_orthogonal_score(&fa, &fb);
+                if z90 >= 9.0 && z90 >= z0 + 2.0 {
+                    if best_for.get(&i).is_none_or(|b| z90 > b.1) {
+                        best_for.insert(i, (j, z90, ang90));
+                    }
+                    if best_for.get(&j).is_none_or(|b| z90 > b.1) {
+                        best_for.insert(j, (i, z90, -ang90));
+                    }
+                }
+            }
+        }
+        // Accept only mutual-best orthogonal matches so pairing is unique & symmetric
+        let mut candidates: Vec<(usize, usize, f64, f64)> = Vec::new();
+        for (&i, &(j, z90, ang90)) in &best_for {
+            if i < j && best_for.get(&j).is_some_and(|&(back, _, _)| back == i) {
+                candidates.push((i, j, z90, ang90));
+            }
+        }
+        candidates.sort_by(|x, y| y.2.total_cmp(&x.2));
+        for (i, j, z90, ang90) in candidates {
+            if used.contains(&probed[i].1) || used.contains(&probed[j].1) {
+                continue;
+            }
+            let (ia, ib) = if crate::formats::sequence::natural_cmp(&probed[i].0, &probed[j].0).is_le() {
+                (i, j)
+            } else {
+                (j, i)
+            };
+            let base = longest_common_base(&probed[ia].0, &probed[ib].0);
+            used.insert(probed[ia].1.clone());
+            used.insert(probed[ib].1.clone());
+            pairs.push(DualPair {
+                base_name: base,
+                axis_a: probed[ia].1.clone(),
+                axis_b: probed[ib].1.clone(),
+                reason: Some(format!("0°图像内容自动识别双轴 ({:+.0}° 旋转配准, Z={z90:.1})", ang90)),
+            });
+        }
+    }
+
+    pairs
+}
+
+/// Checks whether `path` belongs to a valid dual-axis pair in its directory,
+/// returning canonical `(axis_a, axis_b)` regardless of whether `path` is Axis A or Axis B.
+/// Uses the same 3-tier detection (`.edf` -> broad naming -> 0°-view ±90° image fingerprint).
+pub fn detect_pair(path: &Path) -> Option<DualPair> {
+    let dir = path.parent()?;
+    let mut stacks = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            if matches!(ext.as_str(), "st" | "mrc" | "mrcs") && !crate::project_dirs::is_helper(&p) {
+                let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                stacks.push((stem, p));
+            }
+        }
+    }
+    // Also check sibling axisA/axisB folder if parent has an axis tag
+    if let (Some(grand), Some(dname)) = (dir.parent(), dir.file_name().and_then(|s| s.to_str())) {
+        if let Some(which) = dir_axis_tag(dname) {
+            if let Ok(grd) = std::fs::read_dir(grand) {
+                for sib in grd.flatten() {
+                    let sp = sib.path();
+                    if sp.is_dir() && sp != dir {
+                        if let Some(sname) = sp.file_name().and_then(|s| s.to_str()) {
+                            if dir_axis_tag(sname).is_some_and(|w| w != which) {
+                                if let Ok(srd) = std::fs::read_dir(&sp) {
+                                    for e in srd.flatten() {
+                                        let p = e.path();
+                                        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                                        if matches!(ext.as_str(), "st" | "mrc" | "mrcs") && !crate::project_dirs::is_helper(&p) {
+                                            let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                                            stacks.push((stem, p));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    detect_pairs_in_folder(&stacks)
+        .into_iter()
+        .find(|p| p.axis_a == path || p.axis_b == path)
 }
 
 // ---- Low-level 2D/3D FFT & resampling helpers ----
@@ -3266,11 +3830,108 @@ mod tests {
     fn split_axis_suffix_recognizes_standard_dual_axis_names() {
         assert_eq!(split_axis_suffix("B134-12L-BX034-F2-150nm-15kx-3a"), Some(("B134-12L-BX034-F2-150nm-15kx-3".into(), 'a')));
         assert_eq!(split_axis_suffix("B134-12L-BX034-F2-150nm-15kx-3b"), Some(("B134-12L-BX034-F2-150nm-15kx-3".into(), 'b')));
+        assert_eq!(split_axis_suffix("BBa"), Some(("BB".into(), 'a')));
+        assert_eq!(split_axis_suffix("BBb"), Some(("BB".into(), 'b')));
+        assert_eq!(split_axis_suffix("cellA"), Some(("cell".into(), 'a')));
+        assert_eq!(split_axis_suffix("cellB"), Some(("cell".into(), 'b')));
         assert_eq!(split_axis_suffix("tomo_01_a"), Some(("tomo_01".into(), 'a')));
         assert_eq!(split_axis_suffix("tomo_01-B"), Some(("tomo_01".into(), 'b')));
-        // Must NOT split ordinary English words ending in a/b
+        assert_eq!(split_axis_suffix("TS01_axis1"), Some(("TS01".into(), 'a')));
+        assert_eq!(split_axis_suffix("TS01_axis2"), Some(("TS01".into(), 'b')));
+        // Must NOT split ordinary English words ending in a/b or half-maps
         assert_eq!(split_axis_suffix("lamella"), None);
         assert_eq!(split_axis_suffix("slab"), None);
+        assert_eq!(split_axis_suffix("tomo_even"), None);
+    }
+
+    #[test]
+    fn content_fingerprint_pairs_orthogonal_arbitrary_names_and_rejects_unrelated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h, nz) = (128usize, 128usize, 12usize);
+        let mut a0 = vec![0.0f32; w * h];
+        let mut c0 = vec![0.0f32; w * h];
+        // Rich asymmetric biological-like pattern for A and completely different pattern for C
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 - 64.0;
+                let fy = y as f32 - 64.0;
+                let mut v = 0.0f32;
+                for &(bx, by, sx, sy, amp) in &[
+                    (-22.0f32, -14.0, 5.0, 2.0, 3.0),
+                    (18.0, -25.0, 2.2, 8.0, -2.5),
+                    (12.0, 20.0, 6.0, 3.0, 2.8),
+                    (-15.0, 24.0, 3.0, 3.0, -3.2),
+                    (3.0, -5.0, 9.0, 1.8, 2.2),
+                ] {
+                    let r2 = ((fx - bx) / sx).powi(2) + ((fy - by) / sy).powi(2);
+                    v += amp * (-0.5 * r2).exp();
+                }
+                a0[y * w + x] = v;
+                // Distinct unrelated pattern for C
+                let mut vc = 0.0f32;
+                for &(bx, by, r, amp) in &[(-30.0f32, 10.0, 4.0, 3.0), (26.0, 28.0, 5.0, -3.0)] {
+                    let r2 = ((fx - bx).powi(2) + (fy - by).powi(2)) / (r * r);
+                    vc += amp * (-0.5 * r2).exp();
+                }
+                c0[y * w + x] = vc;
+            }
+        }
+        // Build B rotated by +90 deg and shifted by (+9, -7) px
+        let mut b0 = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                // Inverse of (+90° CCW + shift): sample a0 at rotated coords
+                let dx = x as f32 - 64.0 - 9.0;
+                let dy = y as f32 - 64.0 + 7.0;
+                let sx = (64.0 - dy).round() as isize;
+                let sy = (64.0 + dx).round() as isize;
+                if sx >= 0 && sx < w as isize && sy >= 0 && sy < h as isize {
+                    b0[y * w + x] = a0[sy as usize * w + sx as usize];
+                }
+            }
+        }
+        let write_stack = |name: &str, slice: &[f32]| -> PathBuf {
+            let p = dir.path().join(format!("{name}.mrc"));
+            let mut vol = Vec::with_capacity(w * h * nz);
+            for _ in 0..nz {
+                vol.extend_from_slice(slice);
+            }
+            crate::tomo::output::write_mrc(p.to_str().unwrap(), &vol, [w, h, nz], 10.0, false).unwrap();
+            let tlt: String = (0..nz).map(|i| format!("{:.1}\n", -55.0 + i as f64 * 10.0)).collect();
+            std::fs::write(p.with_extension("rawtlt"), tlt).unwrap();
+            p
+        };
+        let pa = write_stack("scan_first", &a0);
+        let pb = write_stack("scan_second", &b0);
+        let pc = write_stack("unrelated_cell", &c0);
+
+        let pairs = detect_pairs_in_folder(&[
+            ("scan_first".into(), pa.clone()),
+            ("scan_second".into(), pb.clone()),
+            ("unrelated_cell".into(), pc.clone()),
+        ]);
+        assert_eq!(pairs.len(), 1, "expected exactly 1 content-matched orthogonal pair: {pairs:?}");
+        assert_eq!(pairs[0].axis_a, pa);
+        assert_eq!(pairs[0].axis_b, pb);
+        assert!(pairs[0].reason.as_deref().unwrap_or("").contains("0°图像内容"));
+    }
+
+    #[test]
+    fn tutorial_data_bb_auto_scans_as_single_dual_axis_series() {
+        let dir = Path::new("/Volumes/samsung/tutorialData");
+        if !dir.join("BBa.st").is_file() || !dir.join("BBb.st").is_file() {
+            return;
+        }
+        let h = crate::formats::mrc::read_tilt_header(&dir.join("BBa.st")).unwrap();
+        assert_eq!(h.angles.len(), 64);
+        assert!((h.axis.unwrap() - 102.5).abs() < 1e-3, "got axis {:?}", h.axis);
+        let sess = crate::tomo::session::scan(dir.to_str().unwrap()).unwrap();
+        assert_eq!(sess.series.len(), 1, "expected 1 dual-axis series, got {:?}", sess.series);
+        let s = &sess.series[0];
+        assert_eq!(s.name, "BB");
+        assert!(s.stack.ends_with("BBa.st"));
+        assert!(s.dual_stack.as_deref().unwrap_or("").ends_with("BBb.st"));
+        println!("AUTO-SCAN BB OK: name={}, stack={}, dual={}, reason={:?}", s.name, s.stack, s.dual_stack.as_deref().unwrap_or(""), s.dual_reason);
     }
 
     #[test]

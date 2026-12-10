@@ -166,6 +166,21 @@ pub struct MrcTiltHeader {
 /// convention (`a - 90.0`, matching `parse_mdoc`).
 fn parse_label_axis(labels: &[String]) -> Option<f64> {
     for line in labels {
+        // Older SerialEM / IMOD headers store IMOD RotationAngle directly as
+        // "Tilt axis rotation angle = R" (CCW from +Y), which converts to
+        // TifMrcView's alpha = 90 - R (verified on BBa.st R=-12.5 -> alpha=102.5).
+        if let Some((_, tail)) = line.split_once("Tilt axis rotation angle") {
+            if let Some((_, v)) = tail.split_once('=') {
+                if let Some(r) = v
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.trim_end_matches([',', ']', ';']).parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                {
+                    return Some(90.0 - r);
+                }
+            }
+        }
         if let Some((_, tail)) = line.split_once("Tilt axis angle") {
             if let Some((_, v)) = tail.split_once('=') {
                 if let Some(a) = v
@@ -251,7 +266,11 @@ pub fn read_tilt_header(path: &Path) -> Option<MrcTiltHeader> {
     let axis = parse_label_axis(&labels);
     let kv = parse_label_kv(&labels);
     let is_seri = &hdr[104..108] == b"SERI"
-        || labels.iter().any(|l| l.contains("SerialEM") || l.contains("Tilt axis angle"));
+        || labels.iter().any(|l| {
+            l.contains("SerialEM")
+                || l.contains("Tilt axis angle")
+                || l.contains("Tilt axis rotation angle")
+        });
     let nint = rs(128).max(0) as usize;
     let nreal = rs(130) as i32;
     let sections = nz as usize;

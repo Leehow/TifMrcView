@@ -320,7 +320,8 @@
     meta.append(el("span", `cs-chip ${chip.tone}`, chip.text));
     if (s.dualStack) {
       const d = el("span", "cs-chip ok", "双轴 (A+B)");
-      d.title = `双轴倾转序列：自动配对 ${s.dualStack.split(/[\\/]/).pop()}，重构时自动三维配准合并并支持去缺失锥`;
+      const why = s.dualReason ? ` · ${s.dualReason}` : "";
+      d.title = `双轴倾转序列：自动配对 ${s.dualStack.split(/[\\/]/).pop()}${why}；重构时自动三维配准合并并支持去缺失锥`;
       meta.append(d);
     }
     if (verdict) {
