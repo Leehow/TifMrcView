@@ -27,6 +27,7 @@ use burn::module::Module;
 use burn::optim::GradientsParams;
 use burn::tensor::{DType, Device, Tensor, TensorData};
 use burn_store::{ModuleSnapshot, SafetensorsStore};
+use rayon::prelude::*;
 use tifmrcview_lib::autoseg::eval::evaluate_volumes;
 use tifmrcview_lib::autoseg::segnet::{SegNetMConfig, SegNormKind, TmvSegNetM};
 use tifmrcview_lib::conv_grad::{self, LossScaler};
@@ -206,11 +207,13 @@ fn save_segnet(net: &TmvSegNetM, path: &Path, half: bool) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    let mut store = SafetensorsStore::from_file(path);
+    let tmp = path.with_extension("tmp.safetensors");
+    let mut store = SafetensorsStore::from_file(&tmp).overwrite(true);
     if half {
         store = store.with_to_adapter(burn_store::HalfPrecisionAdapter::new());
     }
     net.save_into(&mut store)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -293,15 +296,15 @@ fn main() -> Result<()> {
         val_set
     );
 
-    // Preload all patches into RAM (Zenodo 15089686 is ~1-3 GB; eliminates disk I/O wait completely!)
+    // Preload all patches in parallel into RAM (~11 GB for Zenodo 15089686; ~12 s on 12 cores).
     let t_load = Instant::now();
     let train_loaded: Arc<Vec<Patch>> = Arc::new(
         train_pairs
-            .iter()
+            .par_iter()
             .filter_map(|p| read_patch(p).ok())
             .collect(),
     );
-    let val_loaded: Vec<Patch> = val_pairs.iter().filter_map(|p| read_patch(p).ok()).collect();
+    let val_loaded: Vec<Patch> = val_pairs.par_iter().filter_map(|p| read_patch(p).ok()).collect();
     eprintln!(
         "preloaded {} train + {} val patches in {:.1} s",
         train_loaded.len(),
@@ -483,6 +486,25 @@ fn main() -> Result<()> {
                 cl,
                 best_sd.max(sd2)
             );
+            // Append structured validation record for paper curves & audit
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(a.out.with_extension("metrics.jsonl"))
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    f,
+                    "{{\"step\":{},\"ema_loss\":{:.5},\"lr\":{:.7},\"dice\":{:.5},\"surface_dice_2nm\":{:.5},\"cl_dice\":{:.5},\"minutes\":{:.2}}}",
+                    step + 1,
+                    avg_loss,
+                    lr,
+                    d,
+                    sd2,
+                    cl,
+                    t0.elapsed().as_secs_f64() / 60.0
+                );
+            }
             save_segnet(&valid, &a.out, false)?;
             let step_file = a.out.with_extension("step");
             std::fs::write(&step_file, format!("{}\n", step + 1))?;
