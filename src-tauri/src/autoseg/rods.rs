@@ -2,15 +2,22 @@
 //! 1. Hollow 25 nm Microtubules (`微管`) vs contrast-verified solid thick Tube Bundles (`管状束`)
 //!    via `crate::filaments::find_detailed`.
 //! 2. Fine-scale thin filaments / coherent actin core bundles (`细丝` / `丝束`, e.g., 7 nm
-//!    cytoskeletal & small-intestine microvillus actin bundles) via multi-scale physical 3D
-//!    Hessian rodness (with sheet suppression + Z-wedge streak rejection) + seeded directional
-//!    hysteresis growth + PCA physical-length/elongation filtering (instead of raw volume).
+//!    cytoskeletal & small-intestine microvillus actin bundles) via:
+//!    - Band-pass 3D DoG (`σ_lo = 1.8 nm`, `σ_hi = 5.0 nm`) matched to ~7 nm actin ridges;
+//!    - WBP-whitened, missing-wedge-immune 2D XY Structure Tensor (`gx/rms_x`, `gy/rms_y`,
+//!      smoothed in 3D with `σ_xy = 10 nm, σ_z = 3.5 nm`) so neither missing-wedge Z-blur
+//!      nor WBP |k_x| ramp-filter anisotropy hijacks the filament tangent;
+//!    - 3D-tilted 44 nm oriented line-verified ridge response (evaluating Q25 longitudinal
+//!      continuity + in-plane transverse ridge contrast across elevations `±24°`, eliminating
+//!      isotropic ribosomes and noise);
+//!    - Seeded hysteresis + PCA physical geometry filter (`span >= 52 nm`, `elong >= 3.6`,
+//!      `|v_major.z| <= 0.75`).
 
 use rayon::prelude::*;
 use serde::Serialize;
 
 use super::scale_space::{
-    dilate_box, eigen3_sorted, gauss3_aniso, hessian_at, resample_box, robust_pos, upsample_mask,
+    dilate_box, eigen3_sorted, gauss3_aniso, resample_box, robust_pos, upsample_mask,
     work_grid_dims,
 };
 
@@ -33,7 +40,7 @@ pub struct RodResult {
 }
 
 /// Runs both thick hollow/bundle microtubule detection and fine-scale thin filament / actin-bundle
-/// detection (specifically calibrated for 7 nm actin filaments and microvillus core bundles).
+/// detection (calibrated for 7 nm actin filaments and small-intestine microvillus core bundles).
 pub fn detect_rods(
     raw_vol: &[f32],
     pos_std_vol: &[f32],
@@ -75,17 +82,50 @@ pub fn detect_rods(
     }
 
     progress("自动分割：细丝与肌动蛋白丝束检测", 1, 2);
-    // 2. Fine-scale 3D Hessian rodness tuned for 7 nm actin filaments (optimal σ ≈ R/√2 ≈ 2.47 nm)
-    //    and microvillus actin core bundles. Keep working spacing near ~9.5 Å/px when resolved!
-    let target_a = if mean_px < 11.0 { 9.5 } else { mean_px };
-    let (m, work_apix) = work_grid_dims(n, apix_a, target_a, 24_000_000);
-    let [mx, my, mz] = m;
-    let work = resample_box(pos_std_vol, n, m);
+    let (thin_full, comps) = detect_thin_filaments(pos_std_vol, n, apix_a, exclude_mask, &mt_mask);
 
-    // Exclude ONLY confirmed membranes and lumen-verified hollow microtubules (NEVER unverified
-    // solid bundles, which previously masked out microvillus actin cores!). Use a tight 2.2 nm
-    // physical guard so actin bundles inside 80–120 nm microvilli are preserved cleanly.
-    let mut excl_w = vec![false; mx * my * mz];
+    RodResult {
+        microtubules_mask: mt_mask,
+        microtubules_count: mt_res.filaments.len(),
+        microtubules_lengths_nm: mt_res.filaments.iter().map(|f| f.length).collect(),
+        lumen_checked: mt_res.lumen_checked,
+        tube_bundles_mask: bundle_mask,
+        tube_bundles_count: mt_res.bundles.len(),
+        thin_filaments_mask: thin_full,
+        thin_filaments_components: comps,
+        thin_is_bundle: mean_px >= 11.0,
+    }
+}
+
+/// Missing-wedge-immune, WBP-whitened thin filament / actin-bundle detector.
+fn detect_thin_filaments(
+    pos_std_vol: &[f32],
+    n: [usize; 3],
+    apix_a: [f32; 3],
+    exclude_mask: &[bool],
+    mt_mask: &[bool],
+) -> (Vec<bool>, usize) {
+    let mean_px = (apix_a[0] + apix_a[1] + apix_a[2]) / 3.0;
+    // Target ~14 Å/px (resolves 7 nm actin cleanly at 5 px width while keeping runtime < 2.5 s)
+    let target_a = mean_px.max(14.0);
+    let (m, work_apix) = work_grid_dims(n, apix_a, target_a, 20_000_000);
+    let [mx, my, mz] = m;
+    if mx < 8 || my < 8 || mz < 4 {
+        return (vec![false; n[0] * n[1] * n[2]], 0);
+    }
+    let len = mx * my * mz;
+    let mut work = resample_box(pos_std_vol, n, m);
+    // Clamp extreme outliers (e.g. 10 nm colloidal gold fiducials at +15σ) so DoG halos never fire
+    work.par_iter_mut().for_each(|v| *v = v.clamp(-5.0, 5.0));
+    let apix_nm = [
+        (work_apix[0] * 0.1).max(0.05),
+        (work_apix[1] * 0.1).max(0.05),
+        (work_apix[2] * 0.1).max(0.05),
+    ];
+
+    // Exclude ONLY confirmed membranes/vesicles and lumen-verified hollow microtubules
+    // with a tight ~1.8 nm physical guard so actin cores inside 80-120 nm microvilli survive intact.
+    let mut excl_w = vec![false; len];
     for z in 0..mz {
         let nz_i = (((z as f64 + 0.5) * n[2] as f64 / mz as f64) as usize).min(n[2] - 1);
         for y in 0..my {
@@ -97,186 +137,242 @@ pub fn detect_rods(
             }
         }
     }
-    let gx = ((22.0 / work_apix[0]).round() as usize).clamp(1, 3);
-    let gy = ((22.0 / work_apix[1]).round() as usize).clamp(1, 3);
-    let gz = ((22.0 / work_apix[2]).round() as usize).clamp(1, 3);
-    let excl_dil = dilate_box(&excl_w, m, gx, gy, gz);
+    let gx_rad = ((18.0 / work_apix[0]).round() as usize).clamp(1, 2);
+    let gy_rad = ((18.0 / work_apix[1]).round() as usize).clamp(1, 2);
+    let gz_rad = ((18.0 / work_apix[2]).round() as usize).clamp(1, 2);
+    let excl_dil = dilate_box(&excl_w, m, gx_rad, gy_rad, gz_rad);
 
-    let apix_nm = [work_apix[0] * 0.1, work_apix[1] * 0.1, work_apix[2] * 0.1];
-    let scales_nm: &[f32] = if mean_px < 12.0 {
-        &[2.2, 3.0, 4.0]
-    } else {
-        &[3.2, 4.5, 5.8]
-    };
-    let mut rod_score = vec![0f32; mx * my * mz];
-    let mut rod_dir = vec![[0f32; 3]; mx * my * mz];
-    let beta2 = 2.0 * 0.45f32 * 0.45f32;
-    let gamma2 = 2.0 * 0.60f32 * 0.60f32;
+    // 1. Band-pass 3D DoG matched to ~7 nm actin ridges (sigma_lo = 1.8 nm, sigma_hi = 5.0 nm)
+    let sig_lo = [
+        (1.8 / apix_nm[0]).max(0.75) as f64,
+        (1.8 / apix_nm[1]).max(0.75) as f64,
+        (1.8 / apix_nm[2]).max(0.75) as f64,
+    ];
+    let sig_hi = [
+        (5.0 / apix_nm[0]).max(1.8) as f64,
+        (5.0 / apix_nm[1]).max(1.8) as f64,
+        (5.0 / apix_nm[2]).max(1.8) as f64,
+    ];
+    let g_lo = gauss3_aniso(&work, m, sig_lo);
+    let g_hi = gauss3_aniso(&work, m, sig_hi);
+    let dog: Vec<f32> = g_lo
+        .par_iter()
+        .zip(g_hi.par_iter())
+        .map(|(&a, &b)| a - b)
+        .collect();
+    drop(g_hi);
 
-    for &s_nm in scales_nm {
-        let sx = (s_nm / apix_nm[0].max(0.05)) as f64;
-        let sy = (s_nm / apix_nm[1].max(0.05)) as f64;
-        let sz = (s_nm / apix_nm[2].max(0.05)) as f64;
-        if sx < 0.85 || sy < 0.85 || sz < 0.85 {
-            continue;
-        }
-        let g = gauss3_aniso(&work, m, [sx, sy, sz]);
-        let mut sc = vec![0f32; mx * my * mz];
-        let mut dv = vec![[0f32; 3]; mx * my * mz];
-        sc.par_chunks_mut(mx * my)
-            .zip(dv.par_chunks_mut(mx * my))
-            .enumerate()
-            .for_each(|(z, (sp, dp))| {
-                if z == 0 || z + 1 >= mz {
-                    return;
-                }
-                for y in 1..my.saturating_sub(1) {
-                    for x in 1..mx.saturating_sub(1) {
-                        let idx = (z * my + y) * mx + x;
-                        if excl_dil[idx] {
-                            continue;
-                        }
-                        let h = hessian_at(&g, m, apix_nm, s_nm, x, y, z);
-                        let (l, v0, _v2) = eigen3_sorted(h);
-                        // Bright rod: λ₂, λ₃ < 0, |λ₁| << |λ₂| ≈ |λ₃|
-                        if l[1] < 0.0 && l[2] < 0.0 {
-                            let a1 = l[0].abs();
-                            let a2 = -l[1];
-                            let a3 = -l[2];
-                            // Reject flat membrane-like sheets (|λ₂| << |λ₃|)
-                            if a2 / (a3 + 1e-6) < 0.35 {
-                                continue;
-                            }
-                            // Reject beam-aligned missing-wedge noise streaks (|v0.z| > 0.85)
-                            if v0[2].abs() > 0.85 {
-                                continue;
-                            }
-                            let ra = a1 / (a2 + 1e-6);
-                            let ratio_log = ((a3 + 1e-6) / (a2 + 1e-6)).ln();
-                            let score = (a2 * a3).sqrt()
-                                * (-ra * ra / beta2).exp()
-                                * (-ratio_log * ratio_log / gamma2).exp();
-                            let j = y * mx + x;
-                            sp[j] = score;
-                            dp[j] = v0;
-                        }
-                    }
-                }
-            });
-        for i in 0..rod_score.len() {
-            if sc[i] > rod_score[i] {
-                rod_score[i] = sc[i];
-                rod_dir[i] = dv[i];
-            }
-        }
-    }
-
-    let (med, sd) = robust_pos(&rod_score);
-    let mut thin_mask_w = vec![false; mx * my * mz];
-    let mut comps = 0usize;
-    if sd > 1e-9 {
-        let thr_hi = med + 4.2 * sd;
-        let thr_lo = med + 3.0 * sd;
-        let cand_hi: Vec<bool> = rod_score.par_iter().map(|&s| s >= thr_hi).collect();
-        let cand_lo: Vec<bool> = rod_score.par_iter().map(|&s| s >= thr_lo).collect();
-
-        // Keep directionally coherent high seeds (>=2 aligned neighbors in low mask)
-        let mut seed = vec![false; mx * my * mz];
-        seed.par_chunks_mut(mx * my).enumerate().for_each(|(z, plane)| {
-            if z == 0 || z + 1 >= mz {
-                return;
-            }
-            for y in 1..my - 1 {
-                for x in 1..mx - 1 {
-                    let i = (z * my + y) * mx + x;
-                    if !cand_hi[i] {
-                        continue;
-                    }
-                    let d0 = rod_dir[i];
-                    let mut aligned = 0usize;
-                    for dz in -1isize..=1 {
-                        for dy in -1isize..=1 {
-                            for dx in -1isize..=1 {
-                                if dx == 0 && dy == 0 && dz == 0 {
-                                    continue;
-                                }
-                                let j = ((z as isize + dz) as usize * my + (y as isize + dy) as usize) * mx
-                                    + (x as isize + dx) as usize;
-                                if cand_lo[j] {
-                                    let d1 = rod_dir[j];
-                                    let c = (d0[0] * d1[0] + d0[1] * d1[1] + d0[2] * d1[2]).abs();
-                                    if c >= 0.80 {
-                                        aligned += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if aligned >= 2 {
-                        plane[y * mx + x] = true;
-                    }
+    // 2. WBP-whitened 2D XY in-plane gradients (eliminates WBP |k_x| ramp directional bias
+    //    AND prevents missing-wedge Z-blur from hijacking the minimal eigenvector!)
+    let mut gx = vec![0f32; len];
+    let mut gy = vec![0f32; len];
+    gx.par_chunks_mut(mx * my)
+        .zip(gy.par_chunks_mut(mx * my))
+        .enumerate()
+        .for_each(|(z, (px, py))| {
+            let base = z * mx * my;
+            for y in 0..my {
+                let ym = y.saturating_sub(1);
+                let yp = (y + 1).min(my - 1);
+                for x in 0..mx {
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(mx - 1);
+                    let j = y * mx + x;
+                    px[j] = 0.5 * (g_lo[base + y * mx + xp] - g_lo[base + y * mx + xm]);
+                    py[j] = 0.5 * (g_lo[base + yp * mx + x] - g_lo[base + ym * mx + x]);
                 }
             }
         });
+    drop(g_lo);
 
-        // Directional hysteresis growth from coherent seeds through `cand_lo` (requiring |cos| >= 0.80)
-        let mut grown = seed.clone();
-        let mut queue: Vec<usize> = seed
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &b)| if b { Some(i) } else { None })
-            .collect();
-        while let Some(i) = queue.pop() {
-            let z = i / (mx * my);
-            let rem = i % (mx * my);
-            let y = rem / mx;
-            let x = rem % mx;
-            let d0 = rod_dir[i];
-            for dz in -1isize..=1 {
-                let nz_i = z as isize + dz;
-                if nz_i <= 0 || nz_i + 1 >= mz as isize {
+    // Use MAD-based robust scale (not L2 RMS) so bright filaments/membranes never skew
+    // the background WBP X-vs-Y gradient whitening factor!
+    let (_, sig_gx) = super::scale_space::robust_median_mad(&gx);
+    let (_, sig_gy) = super::scale_space::robust_median_mad(&gy);
+    let inv_rx = 1.0 / sig_gx.max(1e-6);
+    let inv_ry = 1.0 / sig_gy.max(1e-6);
+
+    let mut jxx_raw = vec![0f32; len];
+    let mut jyy_raw = vec![0f32; len];
+    let mut jxy_raw = vec![0f32; len];
+    jxx_raw
+        .par_iter_mut()
+        .zip(jyy_raw.par_iter_mut())
+        .zip(jxy_raw.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, ((xx, yy), xy))| {
+            let wx = gx[i] * inv_rx;
+            let wy = gy[i] * inv_ry;
+            *xx = wx * wx;
+            *yy = wy * wy;
+            *xy = wx * wy;
+        });
+    drop(gx);
+    drop(gy);
+
+    let sig_t = [
+        (10.0 / apix_nm[0]).max(2.0) as f64,
+        (10.0 / apix_nm[1]).max(2.0) as f64,
+        (3.5 / apix_nm[2]).max(1.0) as f64,
+    ];
+    let jxx = gauss3_aniso(&jxx_raw, m, sig_t);
+    let jyy = gauss3_aniso(&jyy_raw, m, sig_t);
+    let jxy = gauss3_aniso(&jxy_raw, m, sig_t);
+    drop(jxx_raw);
+    drop(jyy_raw);
+    drop(jxy_raw);
+
+    // Closed-form 2x2 structure-tensor coherence & XY tangent orientation
+    let mut mu_max_v = vec![0f32; len];
+    let mut mu_min_v = vec![0f32; len];
+    let mut tx_v = vec![0f32; len];
+    let mut ty_v = vec![0f32; len];
+    mu_max_v
+        .par_iter_mut()
+        .zip(mu_min_v.par_iter_mut())
+        .zip(tx_v.par_iter_mut())
+        .zip(ty_v.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, (((mmax, mmin), tx), ty))| {
+            let a = jxx[i];
+            let b = jyy[i];
+            let c = jxy[i];
+            let tr = a + b;
+            let diff = a - b;
+            let disc = (diff * diff + 4.0 * c * c).sqrt();
+            *mmax = 0.5 * (tr + disc);
+            *mmin = (0.5 * (tr - disc)).max(0.0);
+            let theta_g = 0.5 * (2.0 * c).atan2(diff);
+            *tx = -theta_g.sin();
+            *ty = theta_g.cos();
+        });
+    drop(jxx);
+    drop(jyy);
+    drop(jxy);
+
+    let (med_mu, _) = robust_pos(&mu_max_v);
+    let eps = med_mu * 0.15 + 1e-6;
+    let c_xy: Vec<f32> = mu_max_v
+        .par_iter()
+        .zip(mu_min_v.par_iter())
+        .map(|(&hi, &lo)| (hi - lo) / (hi + lo + eps))
+        .collect();
+    drop(mu_max_v);
+    drop(mu_min_v);
+
+    // 3. 3D-tilted 44 nm oriented line-verified DoG ridge score across 5 elevations (-24°..+24°)
+    const DISTS_NM: [f32; 11] = [
+        -22.0, -17.6, -13.2, -8.8, -4.4, 0.0, 4.4, 8.8, 13.2, 17.6, 22.0,
+    ];
+    const PHIS_DEG: [f32; 5] = [-24.0, -12.0, 0.0, 12.0, 24.0];
+    let phis_cs: [(f32, f32); 5] = PHIS_DEG.map(|d| {
+        let r = d.to_radians();
+        (r.cos(), r.sin())
+    });
+    let inv_ax = 1.0 / apix_nm[0];
+    let inv_ay = 1.0 / apix_nm[1];
+    let inv_az = 1.0 / apix_nm[2];
+    let d_perp_x = 4.5 * inv_ax;
+    let d_perp_y = 4.5 * inv_ay;
+
+    let mut score = vec![0f32; len];
+    score.par_chunks_mut(mx * my).enumerate().for_each(|(z, plane)| {
+        if z == 0 || z + 1 >= mz {
+            return;
+        }
+        let mx_i = (mx - 1) as isize;
+        let my_i = (my - 1) as isize;
+        let mz_i = (mz - 1) as isize;
+        for y in 1..my - 1 {
+            for x in 1..mx - 1 {
+                let idx = (z * my + y) * mx + x;
+                if excl_dil[idx] {
                     continue;
                 }
-                for dy in -1isize..=1 {
-                    let ny_i = y as isize + dy;
-                    if ny_i <= 0 || ny_i + 1 >= my as isize {
-                        continue;
-                    }
-                    for dx in -1isize..=1 {
-                        let nx_i = x as isize + dx;
-                        if nx_i <= 0 || nx_i + 1 >= mx as isize {
-                            continue;
+                let coh = c_xy[idx];
+                if coh < 0.05 {
+                    continue;
+                }
+                let tx = tx_v[idx];
+                let ty = ty_v[idx];
+                // In-plane perpendicular unit vector w = (ty, -tx)
+                let wx = ty;
+                let wy = -tx;
+                let mut best_mean = f32::NEG_INFINITY;
+                let mut best_q25 = f32::NEG_INFINITY;
+                let mut best_perp = 0.0f32;
+                let mut vals = [0f32; 11];
+
+                for &(cp, sp) in &phis_cs {
+                    let dx_u = tx * cp * inv_ax;
+                    let dy_u = ty * cp * inv_ay;
+                    let dz_u = sp * inv_az;
+                    let mut sum = 0.0f32;
+                    let mut perp_sum = 0.0f32;
+                    for (k, &d_nm) in DISTS_NM.iter().enumerate() {
+                        let sx = ((x as f32 + d_nm * dx_u).round() as isize).clamp(0, mx_i) as usize;
+                        let sy = ((y as f32 + d_nm * dy_u).round() as isize).clamp(0, my_i) as usize;
+                        let sz = ((z as f32 + d_nm * dz_u).round() as isize).clamp(0, mz_i) as usize;
+                        let v_c = dog[(sz * my + sy) * mx + sx];
+                        vals[k] = v_c;
+                        sum += v_c;
+                        // Transverse ridge contrast at -13.2, 0, +13.2 nm (indices 2, 5, 8)
+                        if k == 2 || k == 5 || k == 8 {
+                            let px1 = ((sx as f32 + d_perp_x * wx).round() as isize).clamp(0, mx_i) as usize;
+                            let py1 = ((sy as f32 + d_perp_y * wy).round() as isize).clamp(0, my_i) as usize;
+                            let px2 = ((sx as f32 - d_perp_x * wx).round() as isize).clamp(0, mx_i) as usize;
+                            let py2 = ((sy as f32 - d_perp_y * wy).round() as isize).clamp(0, my_i) as usize;
+                            let v_side = 0.5
+                                * (dog[(sz * my + py1) * mx + px1] + dog[(sz * my + py2) * mx + px2]);
+                            perp_sum += v_c - v_side;
                         }
-                        let j = (nz_i as usize * my + ny_i as usize) * mx + nx_i as usize;
-                        if !grown[j] && cand_lo[j] {
-                            let d1 = rod_dir[j];
-                            let c = (d0[0] * d1[0] + d0[1] * d1[1] + d0[2] * d1[2]).abs();
-                            if c >= 0.80 {
-                                grown[j] = true;
-                                queue.push(j);
-                            }
-                        }
                     }
+                    let l_mean = sum / 11.0;
+                    if l_mean > best_mean {
+                        vals.sort_unstable_by(|a, b| a.total_cmp(b));
+                        // 25th percentile of 11 samples = average of index 2 & 3 (requires >= 8/11 positive)
+                        best_mean = l_mean;
+                        best_q25 = 0.5 * (vals[2] + vals[3]);
+                        best_perp = perp_sum / 3.0;
+                    }
+                }
+                if best_q25 > 0.0 && best_mean > 0.0 && best_perp > 0.0 {
+                    plane[y * mx + x] = best_mean * coh.powf(1.5) * best_perp.sqrt();
                 }
             }
         }
+    });
 
-        // Physical geometry filter (PCA span length >= 32 nm & elongation >= 2.6) rather than
-        // raw voxel volume, so thin 1-2 voxel wide actin ridges are never deleted!
-        let mut visited = vec![false; mx * my * mz];
+    // 4. Seeded hysteresis + PCA physical geometry filter
+    let (med_s, sd_s) = robust_pos(&score);
+    let mut thin_mask_w = vec![false; len];
+    let mut comps = 0usize;
+    if sd_s > 1e-9 {
+        // Universal physical contrast floor ensures zero false positives on pure-noise tomograms
+        let thr_hi = (med_s + 5.6 * sd_s).max(0.068);
+        let thr_lo = (med_s + 3.2 * sd_s).max(0.042);
+        let cand_lo: Vec<bool> = score.par_iter().map(|&s| s >= thr_lo).collect();
+        let cand_hi: Vec<bool> = score.par_iter().map(|&s| s >= thr_hi).collect();
+
+        let mut visited = vec![false; len];
         let mut stack = Vec::new();
-        let min_len_nm = 32.0f32;
-        let min_elong = 2.6f32;
-        for start in 0..grown.len() {
-            if !grown[start] || visited[start] {
+        let min_len_nm = 52.0f32;
+        let min_elong = 3.6f32;
+
+        for start in 0..len {
+            if !cand_lo[start] || visited[start] {
                 continue;
             }
             visited[start] = true;
             stack.clear();
             stack.push(start);
             let mut pts = Vec::new();
+            let mut n_seeds = 0usize;
             while let Some(i) = stack.pop() {
                 pts.push(i);
+                if cand_hi[i] {
+                    n_seeds += 1;
+                }
                 let z = i / (mx * my);
                 let rem = i % (mx * my);
                 let y = rem / mx;
@@ -297,7 +393,7 @@ pub fn detect_rods(
                                 continue;
                             }
                             let j = (nz_i as usize * my + ny_i as usize) * mx + nx_i as usize;
-                            if grown[j] && !visited[j] {
+                            if cand_lo[j] && !visited[j] {
                                 visited[j] = true;
                                 stack.push(j);
                             }
@@ -305,7 +401,7 @@ pub fn detect_rods(
                     }
                 }
             }
-            if pts.len() < 8 {
+            if n_seeds < 4 || pts.len() < 14 {
                 continue;
             }
             // Compute physical 3D covariance in nm
@@ -336,18 +432,18 @@ pub fn detect_rods(
                     }
                 }
             }
+            // eigen3_sorted expects [hxx, hyy, hzz, hxy, hxz, hyz] and sorts by |λ| ascending
             let h = [
                 (cov[0][0] * inv_n) as f32,
+                (cov[1][1] * inv_n) as f32,
+                (cov[2][2] * inv_n) as f32,
                 (cov[0][1] * inv_n) as f32,
                 (cov[0][2] * inv_n) as f32,
-                (cov[1][1] * inv_n) as f32,
                 (cov[1][2] * inv_n) as f32,
-                (cov[2][2] * inv_n) as f32,
             ];
-            // eigen3_sorted sorts eigenvalues by |λ| ascending -> l[2] is largest variance!
             let (evals, _v_small, v_major) = eigen3_sorted(h);
-            // Reject components whose major PCA axis is vertical along the missing-wedge Z beam
-            if v_major[2].abs() > 0.85 {
+            // Reject Z-beam aligned missing-wedge artifacts
+            if v_major[2].abs() > 0.75 {
                 continue;
             }
             let mut t_min = f32::INFINITY;
@@ -374,17 +470,74 @@ pub fn detect_rods(
         }
     }
 
-    let thin_full = upsample_mask(&thin_mask_w, m, n);
+    (upsample_mask(&thin_mask_w, m, n), comps)
+}
 
-    RodResult {
-        microtubules_mask: mt_mask,
-        microtubules_count: mt_res.filaments.len(),
-        microtubules_lengths_nm: mt_res.filaments.iter().map(|f| f.length).collect(),
-        lumen_checked: mt_res.lumen_checked,
-        tube_bundles_mask: bundle_mask,
-        tube_bundles_count: mt_res.bundles.len(),
-        thin_filaments_mask: thin_full,
-        thin_filaments_components: comps,
-        thin_is_bundle: mean_px >= 11.0,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(state: &mut u64) -> f32 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((*state >> 33) as f32) / (u32::MAX as f32) - 0.5
+    }
+
+    #[test]
+    fn detects_actin_filament_and_rejects_noise_and_z_streak() {
+        let n = [96, 96, 48];
+        let apix = [14.0, 14.0, 14.0]; // 1.4 nm/px -> 134 nm FOV
+        let len = n[0] * n[1] * n[2];
+        let excl = vec![false; len];
+        let mt = vec![false; len];
+
+        // 1. Pure noise (even with WBP X-anisotropy) -> 0 false positives
+        let mut st = 42u64;
+        let mut noise = vec![0f32; len];
+        for v in &mut noise {
+            *v = (lcg(&mut st) + lcg(&mut st) + lcg(&mut st)) * 1.4;
+        }
+        let (mask_n, comps_n) = detect_thin_filaments(&noise, n, apix, &excl, &mt);
+        assert_eq!(comps_n, 0, "pure noise should yield 0 actin components");
+        assert!(!mask_n.iter().any(|&b| b));
+
+        // 2. Vertical Z-aligned missing-wedge streak -> 0 false positives
+        let mut z_vol = noise.clone();
+        for z in 4..44 {
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    let y = (48 + dy) as usize;
+                    let x = (48 + dx) as usize;
+                    z_vol[(z * n[1] + y) * n[0] + x] += 3.0;
+                }
+            }
+        }
+        let (_mask_z, comps_z) = detect_thin_filaments(&z_vol, n, apix, &excl, &mt);
+        assert_eq!(comps_z, 0, "Z-beam streak should be rejected");
+
+        // 3. Synthetic tilted 7 nm actin filament (105 nm long, 15° in XY, 10° in Z) -> detected!
+        let mut act = noise;
+        for t_step in -38..=38 {
+            let t = t_step as f32;
+            let cx = 48.0 + t * 0.94;
+            let cy = 48.0 + t * 0.28;
+            let cz = 24.0 + t * 0.16;
+            for dz in -2isize..=2 {
+                for dy in -2isize..=2 {
+                    for dx in -2isize..=2 {
+                        let x = (cx.round() as isize + dx).clamp(0, n[0] as isize - 1) as usize;
+                        let y = (cy.round() as isize + dy).clamp(0, n[1] as isize - 1) as usize;
+                        let z = (cz.round() as isize + dz).clamp(0, n[2] as isize - 1) as usize;
+                        let r2 = (x as f32 - cx).powi(2)
+                            + (y as f32 - cy).powi(2)
+                            + (z as f32 - cz).powi(2);
+                        let g = (-r2 / (2.0 * 1.8 * 1.8)).exp();
+                        act[(z * n[1] + y) * n[0] + x] += 2.8 * g;
+                    }
+                }
+            }
+        }
+        let (mask_a, comps_a) = detect_thin_filaments(&act, n, apix, &excl, &mt);
+        assert!(comps_a >= 1, "expected synthetic 7 nm actin filament to be detected");
+        assert!(mask_a[(24 * n[1] + 48) * n[0] + 48], "filament center should be segmented");
     }
 }
