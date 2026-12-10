@@ -451,36 +451,36 @@ fn run_seg_learn_tool(args: &Value) -> Result<Value> {
     let input = str_arg(args, "input").ok_or_else(|| anyhow!("missing required argument `input`"))?;
     let scribbles = str_arg(args, "scribbles").ok_or_else(|| anyhow!("missing required argument `scribbles`"))?;
     let out = str_arg(args, "out").ok_or_else(|| anyhow!("missing required argument `out`"))?;
-    let mut argv = vec!["learn".to_string(), input.to_string()];
+    let mut argv = vec![input.to_string()];
     push_opt(&mut argv, "scribbles", Some(scribbles));
     push_opt(&mut argv, "out", Some(out));
     push_num(&mut argv, "pixel", num_arg(args, "pixel"));
     push_u64(&mut argv, "trees", args.get("trees").and_then(Value::as_u64));
-    exec_for_mcp("seg", &argv)
+    exec_for_mcp("seg-learn", &argv)
 }
 
 fn run_seg_apply_tool(args: &Value) -> Result<Value> {
     let input = str_arg(args, "input").ok_or_else(|| anyhow!("missing required argument `input`"))?;
     let model = str_arg(args, "model").ok_or_else(|| anyhow!("missing required argument `model`"))?;
     let out = str_arg(args, "out").ok_or_else(|| anyhow!("missing required argument `out`"))?;
-    let mut argv = vec!["apply".to_string(), input.to_string()];
+    let mut argv = vec![input.to_string()];
     push_opt(&mut argv, "model", Some(model));
     push_opt(&mut argv, "out", Some(out));
     push_num(&mut argv, "pixel", num_arg(args, "pixel"));
     push_num(&mut argv, "min-conf", num_arg(args, "min_conf"));
     push_u64(&mut argv, "tile-xy", args.get("tile_xy").and_then(Value::as_u64));
     push_u64(&mut argv, "tile-z", args.get("tile_z").and_then(Value::as_u64));
-    exec_for_mcp("seg", &argv)
+    exec_for_mcp("seg-apply", &argv)
 }
 
 fn run_seg_eval_tool(args: &Value) -> Result<Value> {
     let pred = str_arg(args, "pred").ok_or_else(|| anyhow!("missing required argument `pred`"))?;
     let gt = str_arg(args, "gt").ok_or_else(|| anyhow!("missing required argument `gt`"))?;
-    let mut argv = vec!["eval".to_string(), pred.to_string()];
+    let mut argv = vec![pred.to_string()];
     push_opt(&mut argv, "gt", Some(gt));
     push_num(&mut argv, "pixel", num_arg(args, "pixel"));
     push_opt(&mut argv, "json", str_arg(args, "json"));
-    exec_for_mcp("seg", &argv)
+    exec_for_mcp("seg-eval", &argv)
 }
 
 fn run_ncc_tool(args: &Value) -> Result<Value> {
@@ -1206,5 +1206,92 @@ mod tests {
         assert_eq!(r2["structuredContent"]["trainSeconds"], 0.0);
         let out2 = r2["structuredContent"]["output"].as_str().unwrap();
         assert!(Path::new(out2).is_file());
+    }
+
+    #[test]
+    fn mcp_seg_learn_apply_eval_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let dims = [20usize, 20, 12];
+        let plane = dims[0] * dims[1];
+        let mut vol = vec![0.0f32; plane * dims[2]];
+        let mut gt_slices: Vec<(usize, Vec<u16>)> = Vec::new();
+        for z in 0..dims[2] {
+            let mut sl = vec![0u16; plane];
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    let inside = (5..=14).contains(&x) && (5..=14).contains(&y) && (2..=9).contains(&z);
+                    vol[z * plane + y * dims[0] + x] = if inside { -4.0 } else { 2.0 };
+                    sl[y * dims[0] + x] = if inside { 1 } else { 2 };
+                }
+            }
+            gt_slices.push((z, sl));
+        }
+        let vol_path = dir.path().join("synth.mrc");
+        crate::tomo::output::write_mrc(vol_path.to_str().unwrap(), &vol, dims, 10.0, false).unwrap();
+
+        let mut scrib = crate::labels::Labels::new(dims[0], dims[1], dims[2]);
+        let mut s5 = vec![0u16; plane];
+        for y in 7..=12 {
+            for x in 7..=12 {
+                s5[y * dims[0] + x] = 1;
+            }
+        }
+        for y in 0..=3 {
+            for x in 0..=3 {
+                s5[y * dims[0] + x] = 2;
+            }
+        }
+        scrib.apply_classes(&[(5, s5)], 0);
+        let scrib_path = dir.path().join("scribbles.labels.tif");
+        scrib.write_stack(&scrib_path).unwrap();
+
+        let mut gt = crate::labels::Labels::new(dims[0], dims[1], dims[2]);
+        gt.apply_classes(&gt_slices, 0);
+        let gt_path = dir.path().join("gt.labels.tif");
+        gt.write_stack(&gt_path).unwrap();
+
+        let model_path = dir.path().join("forest.tmvseg.json");
+        let pred_path = dir.path().join("pred.labels.tif");
+        let eval_json = dir.path().join("eval.json");
+
+        let reqs = [
+            json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"tmv_seg_learn","arguments":{
+                "input": vol_path.to_str().unwrap(),
+                "scribbles": scrib_path.to_str().unwrap(),
+                "out": model_path.to_str().unwrap(),
+                "trees": 8
+            }}}),
+            json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"tmv_seg_apply","arguments":{
+                "input": vol_path.to_str().unwrap(),
+                "model": model_path.to_str().unwrap(),
+                "out": pred_path.to_str().unwrap(),
+                "tile_xy": 16,
+                "tile_z": 8
+            }}}),
+            json!({"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"tmv_seg_eval","arguments":{
+                "pred": pred_path.to_str().unwrap(),
+                "gt": gt_path.to_str().unwrap(),
+                "pixel": 10.0,
+                "json": eval_json.to_str().unwrap()
+            }}}),
+        ];
+        let payload = reqs.iter().map(|v| serde_json::to_string(v).unwrap()).collect::<Vec<_>>().join("\n") + "\n";
+        let mut reader = Cursor::new(payload.as_bytes());
+        let mut out = Vec::new();
+        serve_io(&mut reader, &mut out).unwrap();
+        let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 3);
+
+        assert_eq!(lines[0]["result"]["isError"], false, "seg_learn err: {}", lines[0]);
+        assert_eq!(lines[0]["result"]["structuredContent"]["command"], "seg-learn");
+        assert!(model_path.is_file());
+
+        assert_eq!(lines[1]["result"]["isError"], false, "seg_apply err: {}", lines[1]);
+        assert_eq!(lines[1]["result"]["structuredContent"]["command"], "seg-apply");
+        assert!(pred_path.is_file());
+
+        assert_eq!(lines[2]["result"]["isError"], false, "seg_eval err: {}", lines[2]);
+        assert!(eval_json.is_file());
+        assert!(lines[2]["result"]["structuredContent"]["classes"].as_array().is_some_and(|c| !c.is_empty()));
     }
 }
