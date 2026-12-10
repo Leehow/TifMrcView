@@ -766,6 +766,8 @@ void main() { outColor = vec4(1.0); }`;
         vp: this.last.vp, eye: this.last.eye, extent: ext, slice: f && f.slice === false ? null : slice,
         colorOf: this.objectColor, selected: this.exporting ? -1 : this.selected,
         ortho: s.ortho, ao: f ? f.ao : 0, quick: !!this.quick && !this.exporting, gloss: f ? f.gloss : 0.35, labels,
+        showMolecules: s.showMolecules !== false,
+        molColorOf: this.molColorOf,
       };
     }
 
@@ -774,6 +776,13 @@ void main() { outColor = vec4(1.0); }`;
       if (!this.scene && mesh) this.scene = new window.TifMrcViewPro.surfaces.SurfaceScene(this.gl);
       if (this.scene) this.scene.setMesh(mesh);
       this.selected = -1;
+      this.draw();
+    }
+
+    /// Molecular mesh parsed by surfaces.js `parseMolecules`, or null.
+    setMolecules(mol) {
+      if (!this.scene && mol) this.scene = new window.TifMrcViewPro.surfaces.SurfaceScene(this.gl);
+      if (this.scene) this.scene.setMolecules(mol);
       this.draw();
     }
 
@@ -886,6 +895,24 @@ void main() { outColor = vec4(1.0); }`;
         <button id="vp-export-png" title="把当前 3D 画面存成 PNG 图片">保存图片</button>
       </div>
     </div>
+    <div class="vp-mol" id="vp-mol-box">
+      <div class="vp-row">
+        <button id="vp-pdb-open" title="叠加 PDB / mmCIF 原子结构，自动按像素尺寸与 MRC 原点对齐当前 3D 断层">叠加分子 (PDB)</button>
+        <button id="vp-pdb-clear" hidden title="清除当前叠加的分子结构">清除</button>
+      </div>
+      <div id="vp-pdb-ctrl" hidden>
+        <div class="vp-mol-name" id="vp-pdb-name"></div>
+        <label class="vp-check"><input type="checkbox" id="vp-pdb-show" checked> 显示分子</label>
+        <label>分子配色
+          <select id="vp-pdb-color">
+            <option value="pair">二聚体金青 (链对)</option>
+            <option value="chain">按链区分</option>
+            <option value="bfactor">按置信度 (B-factor)</option>
+          </select>
+        </label>
+        <label>骨架管径 (<span id="vp-pdb-rad-val">4.0</span> Å)<input type="range" id="vp-pdb-rad" min="1.5" max="12" step="0.5" value="4"></label>
+      </div>
+    </div>
     <label id="vp-br-row">亮度 <input type="range" id="vp-br" min="0.2" max="4" step="0.05" value="1.2"></label>
     <label>Z 比例 <input type="range" id="vp-z" min="0.1" max="5" step="0.05" value="1"></label>
     <div id="vp-lab-rows" hidden>
@@ -905,11 +932,17 @@ void main() { outColor = vec4(1.0); }`;
 
   function syncRows() {
     const mode = view ? view.settings.mode : 0;
+    const labels = window.TifMrcViewPro.labels;
+    const hasLab = !!(labels && labels.token() === S.token && labels.any());
+    const hasMol = !!(molecules && molToken === S.token);
+    $("vp-mode-seg").hidden = !(hasLab || hasMol);
+    $("vp-mode-seg").textContent = hasMol ? (hasLab ? "分割表面 + 分子" : "切片 + 分子") : "分割表面";
     $("vp-op-row").hidden = mode !== 1;
     $("vp-levels").hidden = mode === 3;
     $("vp-br-row").hidden = mode === 3;
     $("vp-seg-rows").hidden = mode !== 3;
-    $("vp-lab-rows").hidden = mode === 3 || $("vp-mode-seg").hidden;
+    $("vp-export-obj").hidden = !hasLab;
+    $("vp-lab-rows").hidden = mode === 3 || !hasLab;
     $("vp-hi").hidden = mode === 2;
     $("vp-lo-label").textContent = mode === 2 ? "等值面" : "范围";
     syncLevels();
@@ -1136,8 +1169,8 @@ void main() { outColor = vec4(1.0); }`;
   async function loadLabels() {
     const labels = window.TifMrcViewPro.labels;
     const has = !!(labels && labels.token() === S.token && labels.any());
-    $("vp-mode-seg").hidden = !has;
-    if (!has && view && view.settings.mode === 3) setMode(0);
+    const hasMol = !!(molecules && molToken === S.token);
+    if (!has && !hasMol && view && view.settings.mode === 3) setMode(0);
     syncRows();
     if (!view || !view.vol) return;
     if (!has) { view.setLabels(null); return; }
@@ -1154,12 +1187,113 @@ void main() { outColor = vec4(1.0); }`;
     }
   }
 
-  // --- segmentation surfaces (mode 3) ---
+  // --- segmentation surfaces & PDB molecular overlay (mode 3) ---
   let surfaces = null; // parsed mesh shown
   let surfToken = 0;
   let surfStale = true; // the labels changed since the surfaces were made
   const hiddenObjects = new Set();
   let dust = 0; // objects of fewer pixels are not drawn (figure.js)
+
+  let molecules = null; // parsed PDB/mmCIF backbone mesh
+  let molToken = 0;
+  let molPath = "";
+  let molColorMode = "pair";
+  let molRadius = 4.0;
+  const CHAIN_PALETTE = [
+    [1.00, 0.82, 0.40], [0.00, 0.96, 0.83], [1.00, 0.42, 0.55], [0.45, 0.78, 1.00],
+    [0.68, 0.92, 0.36], [0.85, 0.58, 1.00], [1.00, 0.62, 0.28], [0.36, 0.88, 0.62],
+    [0.98, 0.48, 0.82], [0.58, 0.68, 1.00], [0.95, 0.90, 0.35], [0.30, 0.82, 0.95],
+  ];
+
+  function molColorOf(ch, i) {
+    if (molColorMode === "pair") {
+      return i % 2 === 0 ? [1.00, 0.82, 0.40] : [0.00, 0.96, 0.83];
+    }
+    if (molColorMode === "bfactor" && molecules && molecules.chains.length) {
+      let lo = Infinity, hi = -Infinity;
+      for (const c of molecules.chains) { lo = Math.min(lo, c.bMean); hi = Math.max(hi, c.bMean); }
+      const t = hi > lo + 1e-3 ? Math.max(0, Math.min(1, (ch.bMean - lo) / (hi - lo))) : 0.7;
+      // Plasma-inspired ramp: deep purple -> coral -> bright gold
+      const r = Math.min(1, 0.35 + 0.85 * t);
+      const g = Math.min(1, Math.max(0, 1.25 * t - 0.15));
+      const b = Math.min(1, Math.max(0.12, 0.72 - 0.58 * t));
+      return [r, g, b];
+    }
+    return CHAIN_PALETTE[i % CHAIN_PALETTE.length];
+  }
+
+  function currentPixelSizeA() {
+    if (!S.info) return null;
+    const unitScale = (u) => (u === "nm" ? 10 : (u === "µm" || u === "μm" || u === "um") ? 10000 : 1);
+    const pz = S.info.pixelSize && S.info.pixelSize[2];
+    if (S.px && S.px.x > 0 && S.px.y > 0) {
+      const s = unitScale(S.px.unit);
+      const z = pz > 0 ? pz * unitScale(S.info.unit) : S.px.x * s;
+      return [S.px.x * s, S.px.y * s, z];
+    }
+    if (S.info.pixelSize && S.info.pixelSize[0] > 0) {
+      const s = unitScale(S.info.unit);
+      const [x, y, z] = S.info.pixelSize;
+      return [x * s, y * s, (z > 0 ? z : x) * s];
+    }
+    return null;
+  }
+
+  async function loadMoleculePath(path) {
+    if (!view || !view.vol || !path) return;
+    const token = S.token;
+    status("正在解析分子骨架…");
+    const started = performance.now();
+    try {
+      const buf = await invoke("pdb_overlay_mesh", {
+        token, path, radiusA: molRadius, pixelSizeA: currentPixelSizeA(),
+      });
+      if (token !== S.token || !view || !view.vol) return;
+      const mol = window.TifMrcViewPro.surfaces.parseMolecules(buf);
+      molecules = mol;
+      molToken = token;
+      molPath = path;
+      view.molColorOf = molColorOf;
+      view.settings.showMolecules = $("vp-pdb-show").checked;
+      view.setMolecules(mol);
+      $("vp-pdb-clear").hidden = false;
+      $("vp-pdb-ctrl").hidden = false;
+      $("vp-pdb-name").textContent = `${mol.name} (${mol.chains.length} 链 · ${mol.nResidues.toLocaleString()} 残基)`;
+      $("vp-pdb-name").title = path;
+      if (view.settings.mode !== 3) {
+        setMode(3);
+        const labels = window.TifMrcViewPro.labels;
+        if (labels && labels.token() === S.token && labels.any() && (surfStale || surfToken !== S.token)) {
+          await loadSurfaces();
+        }
+      } else {
+        syncRows();
+        view.draw();
+      }
+      const secs = ((performance.now() - started) / 1000).toFixed(2);
+      if (mol.inBounds === 0) {
+        status(`已载入 ${mol.chains.length} 链，但坐标超出当前断层范围（请确认 PDB 已与当前 MRC 对齐）`);
+      } else {
+        status(`分子 ${mol.chains.length} 链 · ${(mol.tri.length / 3).toLocaleString()} 三角形 · ${secs} 秒`);
+      }
+    } catch (e) {
+      status(String(e));
+    }
+  }
+
+  function clearMolecules() {
+    molecules = null;
+    molToken = 0;
+    molPath = "";
+    $("vp-pdb-clear").hidden = true;
+    $("vp-pdb-ctrl").hidden = true;
+    $("vp-pdb-name").textContent = "";
+    if (view) view.setMolecules(null);
+    const labels = window.TifMrcViewPro.labels;
+    const hasLab = !!(labels && labels.token() === S.token && labels.any());
+    if (!hasLab && view && view.settings.mode === 3) setMode(0);
+    syncRows();
+  }
 
   function setMode(m) {
     view.settings.mode = m;
@@ -1171,6 +1305,12 @@ void main() { outColor = vec4(1.0); }`;
   /// Rebuilds the surfaces of the labels (labels_surfaces) and shows them.
   async function loadSurfaces() {
     if (!view || !view.vol || view.settings.mode !== 3) return;
+    const labels = window.TifMrcViewPro.labels;
+    if (!labels || labels.token() !== S.token || !labels.any()) {
+      surfaces = null;
+      if (view) view.setSurfaces(null);
+      return;
+    }
     const token = S.token;
     status("正在生成分割表面…");
     const started = performance.now();
@@ -1348,6 +1488,7 @@ void main() { outColor = vec4(1.0); }`;
       try {
         view = new VolumeView(canvas3d);
         view.objectColor = objectColor;
+        view.molColorOf = molColorOf;
       } catch (e) {
         alert(String(e.message || e));
         return;
@@ -1372,6 +1513,12 @@ void main() { outColor = vec4(1.0); }`;
     dust = 0;
     if (window.TifMrcViewPro.figure) window.TifMrcViewPro.figure.closed3d();
     surfaces = null;
+    molecules = null;
+    molToken = 0;
+    molPath = "";
+    $("vp-pdb-clear").hidden = true;
+    $("vp-pdb-ctrl").hidden = true;
+    $("vp-pdb-name").textContent = "";
     hiddenObjects.clear();
     $("vp-obj").hidden = true;
     canvas3d.hidden = true;
@@ -1497,6 +1644,30 @@ void main() { outColor = vec4(1.0); }`;
   });
   $("vp-export-obj").addEventListener("click", () => exportMesh());
   $("vp-export-png").addEventListener("click", exportPicture);
+  $("vp-pdb-open").addEventListener("click", async () => {
+    if (!S.info) return;
+    const dir = dirname(S.info.path) || saveDir();
+    const path = await invoke("pick_pdb", { dir }).catch(() => null);
+    if (path) await loadMoleculePath(path);
+  });
+  $("vp-pdb-clear").addEventListener("click", clearMolecules);
+  $("vp-pdb-show").addEventListener("change", (e) => {
+    if (!view) return;
+    view.settings.showMolecules = e.target.checked;
+    view.draw();
+  });
+  $("vp-pdb-color").addEventListener("change", (e) => {
+    molColorMode = e.target.value;
+    if (view) view.draw();
+  });
+  let pdbRadTimer = 0;
+  $("vp-pdb-rad").addEventListener("input", (e) => {
+    molRadius = parseFloat(e.target.value);
+    $("vp-pdb-rad-val").textContent = molRadius.toFixed(1);
+    if (!molPath) return;
+    clearTimeout(pdbRadTimer);
+    pdbRadTimer = setTimeout(() => loadMoleculePath(molPath), 120);
+  });
   bind("vp-op", "opacity", parseFloat);
   bind("vp-br", "brightness", parseFloat);
   bind("vp-z", "zScale", parseFloat);

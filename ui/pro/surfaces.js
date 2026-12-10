@@ -150,6 +150,28 @@ void main() {
     return { dims: [w, h, d], objects, pos, nrm, tri };
   }
 
+  /// Parses the reply of `pdb_overlay_mesh` (see pdb_mesh.rs PdbMesh::encode).
+  function parseMolecules(buf) {
+    const dv = new DataView(buf);
+    const [w, h, d, nChains, nVert, nTri, metaLen] = [0, 4, 8, 12, 16, 20, 24].map((o) => dv.getUint32(o, true));
+    const metaBytes = new Uint8Array(buf, 28, metaLen);
+    const meta = JSON.parse(new TextDecoder().decode(metaBytes));
+    let off = 28 + ((metaLen + 3) & ~3);
+    const pos = new Float32Array(buf, off, nVert * 3);
+    off += nVert * 12;
+    const nrm = new Int8Array(buf, off, nVert * 4);
+    off += nVert * 4;
+    const tri = new Uint32Array(buf, off, nTri * 3);
+    return {
+      dims: [w, h, d],
+      name: meta.name || "molecule.pdb",
+      nResidues: meta.nResidues || 0,
+      inBounds: meta.inBounds || 0,
+      chains: meta.chains || [],
+      pos, nrm, tri,
+    };
+  }
+
   class SurfaceScene {
     constructor(gl) {
       this.gl = gl;
@@ -178,7 +200,36 @@ void main() {
       this.emptyVao = gl.createVertexArray();
       this.buffers = [];
       this.data = null;
+      this.molVao = gl.createVertexArray();
+      this.molBuffers = [];
+      this.molData = null;
       this.pickFbo = null;
+    }
+
+    /// Molecular backbone mesh from `parseMolecules`, or null.
+    setMolecules(m) {
+      const gl = this.gl;
+      this.molBuffers.forEach((b) => gl.deleteBuffer(b));
+      this.molBuffers = [];
+      this.molData = m;
+      if (!m || !m.pos.length) return;
+      gl.bindVertexArray(this.molVao);
+      const attr = (name, data, size, type, norm, stride) => {
+        const b = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, b);
+        gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+        const loc = gl.getAttribLocation(this.mesh, name);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, size, type, norm, stride, 0);
+        this.molBuffers.push(b);
+      };
+      attr("pos", m.pos, 3, gl.FLOAT, false, 12);
+      attr("nrm", m.nrm, 3, gl.BYTE, true, 4);
+      const ib = gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, m.tri, gl.STATIC_DRAW);
+      this.molBuffers.push(ib);
+      gl.bindVertexArray(null);
     }
 
     /// Mesh from `parse`, or null.
@@ -272,6 +323,30 @@ void main() {
         });
         gl.bindVertexArray(null);
       }
+      const mol = this.molData;
+      if (!pick && mol && mol.chains.length && o.showMolecules !== false) {
+        gl.useProgram(this.mesh);
+        gl.bindVertexArray(this.molVao);
+        gl.uniformMatrix4fv(this.um.viewProj, false, o.vp);
+        gl.uniform3fv(this.um.dims, mol.dims);
+        gl.uniform3fv(this.um.extent, o.extent);
+        gl.uniform3fv(this.um.eye, o.eye);
+        gl.uniform1i(this.um.pickPass, 0);
+        gl.uniform1i(this.um.ortho, o.ortho ? 1 : 0);
+        gl.uniform1f(this.um.gloss, Math.max(0.50, o.gloss ?? 0.35));
+        gl.uniform1f(this.um.ao, 0.0);
+        gl.uniform1i(this.um.quick, 0);
+        gl.uniform1i(this.um.labels, 13);
+        gl.uniform1i(this.um.lut, 14);
+        gl.uniform1f(this.um.glow, 0.0);
+        mol.chains.forEach((ch, i) => {
+          const c = o.molColorOf ? o.molColorOf(ch, i) : [1.0, 0.82, 0.4];
+          if (!c || !ch.tris) return;
+          gl.uniform3fv(this.um.color, c);
+          gl.drawElements(gl.TRIANGLES, ch.tris * 3, gl.UNSIGNED_INT, ch.firstTri * 12);
+        });
+        gl.bindVertexArray(null);
+      }
       gl.disable(gl.DEPTH_TEST);
     }
 
@@ -310,6 +385,7 @@ void main() {
 
     dispose() {
       this.setMesh(null);
+      this.setMolecules(null);
     }
   }
 
@@ -456,5 +532,5 @@ void main() {
     }
   }
 
-  window.TifMrcViewPro.surfaces = { SurfaceScene, FigureTarget, parse };
+  window.TifMrcViewPro.surfaces = { SurfaceScene, FigureTarget, parse, parseMolecules };
 })();

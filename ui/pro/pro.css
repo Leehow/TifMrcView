@@ -33,6 +33,8 @@
 #vol-panel .vp-class::before { content: ""; width: 9px; height: 9px; border-radius: 2px; background: var(--c); }
 #vol-panel .vp-class.on { border-color: var(--accent); color: var(--accent); }
 #vol-panel .vp-swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+#vol-panel .vp-mol { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+#vol-panel .vp-mol-name { font-size: 11px; color: var(--fg); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Segmentation labels (labels.js). */
 #lab-tools { gap: 4px; }

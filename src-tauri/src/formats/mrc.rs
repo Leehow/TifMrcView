@@ -443,6 +443,48 @@ impl MrcSource {
 
 }
 
+/// Reads the MRC2014 physical origin in Angstroms (`origin` header bytes 196..208;
+/// if all zero, falls back to `nxstart/nystart/nzstart * apix`, matching ChimeraX).
+/// Returns `[0.0; 3]` for non-MRC files or headers with zero origin.
+pub fn read_mrc_origin(path: &Path) -> [f32; 3] {
+    use std::io::Read;
+    let Ok(mut f) = File::open(path) else { return [0.0; 3] };
+    let mut h = [0u8; 256];
+    if f.read_exact(&mut h).is_err() {
+        return [0.0; 3];
+    }
+    if &h[208..212] != b"MAP " {
+        // Accept legacy MRC files without MAP stamp if extension looks like MRC
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "mrc" | "map" | "rec" | "st" | "ali" | "mrcs") {
+            return [0.0; 3];
+        }
+    }
+    let little = h[212] != 0x11;
+    let rd = |off: usize| -> i32 {
+        let b = [h[off], h[off + 1], h[off + 2], h[off + 3]];
+        if little { i32::from_le_bytes(b) } else { i32::from_be_bytes(b) }
+    };
+    let rf = |off: usize| -> f32 {
+        let b = [h[off], h[off + 1], h[off + 2], h[off + 3]];
+        if little { f32::from_le_bytes(b) } else { f32::from_be_bytes(b) }
+    };
+    let ox = rf(196);
+    let oy = rf(200);
+    let oz = rf(204);
+    if ox.is_finite() && oy.is_finite() && oz.is_finite() && (ox != 0.0 || oy != 0.0 || oz != 0.0) {
+        return [ox, oy, oz];
+    }
+    let (nxs, nys, nzs) = (rd(16), rd(20), rd(24));
+    if nxs == 0 && nys == 0 && nzs == 0 {
+        return [0.0; 3];
+    }
+    let (mx, my, mz) = (rd(28), rd(32), rd(36));
+    let (cx, cy, cz) = (rf(40), rf(44), rf(48));
+    let apix = |c: f32, m: i32| if m > 0 && c > 0.0 { c / m as f32 } else { 1.0 };
+    [nxs as f32 * apix(cx, mx), nys as f32 * apix(cy, my), nzs as f32 * apix(cz, mz)]
+}
+
 #[cfg(test)]
 mod format_fix_tests {
     use super::*;

@@ -387,6 +387,7 @@ mod tests {
         assert!(spectrum(f, [0, 0, 20, 300], 512).is_err());
     }
 
+    #[cfg(feature = "pro")]
     #[test]
     fn power_spectrum_stack_avg_averages_multiple_slices() {
         let (w, h, d) = (64usize, 64usize, 16usize);

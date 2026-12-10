@@ -3723,6 +3723,62 @@ async fn load_model(path: String) -> CmdResult<imod::Model> {
     blocking(move || imod::load(Path::new(&path))).await
 }
 
+/// Loads a PDB / mmCIF atomic structure and meshes its protein (CA) / nucleic (P)
+/// backbones as smooth 3D tubes registered to the open image's voxel grid.
+#[tauri::command]
+async fn pdb_overlay_mesh(
+    state: State<'_, AppState>,
+    token: u64,
+    path: String,
+    radius_a: Option<f32>,
+    pixel_size_a: Option<[f32; 3]>,
+) -> CmdResult<Response> {
+    let img = current(&state, token)?;
+    let info = img.info().clone();
+    let bytes = blocking(move || {
+        let dims = [info.width, info.height, info.size_z];
+        let unit_scale = match info.unit.trim() {
+            "nm" => 10.0f64,
+            "µm" | "μm" | "um" => 10_000.0f64,
+            _ => 1.0f64,
+        };
+        let apix_a = match pixel_size_a {
+            Some(p) if p[0] > 0.0 && p[1] > 0.0 && p[2] > 0.0 => p,
+            _ => match info.pixel_size {
+                Some([x, y, z]) if x > 0.0 && y > 0.0 => [
+                    (x * unit_scale) as f32,
+                    (y * unit_scale) as f32,
+                    ((if z > 0.0 { z } else { x }) * unit_scale) as f32,
+                ],
+                _ => [1.0, 1.0, 1.0],
+            },
+        };
+        let origin_a = crate::formats::mrc::read_mrc_origin(Path::new(&info.path));
+        let mesh = crate::pdb_mesh::load_and_mesh(
+            Path::new(&path),
+            dims,
+            apix_a,
+            origin_a,
+            radius_a.unwrap_or(4.0),
+        )?;
+        mesh.encode()
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+async fn pick_pdb(app: AppHandle, dir: String) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog()
+        .file()
+        .add_filter("分子结构 (PDB / mmCIF)", &["pdb", "cif", "mmcif", "ent", "gz"])
+        .set_directory(dir)
+        .blocking_pick_file()
+        .and_then(|f| f.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
 #[tauri::command]
 async fn pick_model(app: AppHandle, dir: String) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;
@@ -4169,6 +4225,8 @@ pub fn run() {
             find_models,
             load_model,
             pick_model,
+            pick_pdb,
+            pdb_overlay_mesh,
         ])
         .build(tauri::generate_context!())
         .expect("error while building TifMrcView")
