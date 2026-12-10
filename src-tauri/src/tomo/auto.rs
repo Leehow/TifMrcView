@@ -174,6 +174,9 @@ pub struct AutoReq {
     pub membranes: bool,
     /// Optional `.icosym` model path for ~2s Zero-Shot denoising in the pipeline.
     pub denoise_model: Option<String>,
+    /// Enable holdout-gated Tier-3A differentiable 3D half-set alignment refinement.
+    #[serde(default)]
+    pub high_precision: bool,
 }
 
 #[derive(Serialize)]
@@ -317,7 +320,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         have.sort_unstable();
         if have != out {
             let grown = have.iter().all(|z| out.contains(z));
-            let again = super::AlignReq { token: 0, c: 0, t: 0, angles: d.angles.clone(), start: None, step: None, axis: Some(a.axis), bin: a.bin, sweep: false, patch: Some(a.patch), excluded: out.clone(), groups: None, previous: grown.then_some(a) };
+            let again = super::AlignReq { token: 0, c: 0, t: 0, angles: d.angles.clone(), start: None, step: None, axis: Some(a.axis), bin: a.bin, sweep: false, patch: Some(a.patch), excluded: out.clone(), groups: None, previous: grown.then_some(a), high_precision: false };
             d.alignment = Some(super::align(&img, &again, &|i, n| stage(1)("倾转对齐", i, n))?);
             d.aligned = None;
             moved = true;
@@ -330,20 +333,38 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     if fresh_alignment {
         d.fine_aligned = None;
     }
-    let align_req = super::AlignReq { token: 0, c: 0, t: 0, angles: d.angles.clone(), start: None, step: None, axis: d.axis_hint, bin: 0, sweep: true, patch: None, excluded: out, groups: None, previous: None };
+    let align_req = super::AlignReq { token: 0, c: 0, t: 0, angles: d.angles.clone(), start: None, step: None, axis: d.axis_hint, bin: 0, sweep: true, patch: None, excluded: out, groups: None, previous: None, high_precision: false };
     match (d.alignment.is_none(), d.ctf.is_none()) {
         // With the acquisition's axis known, the CTF does not wait for the
         // alignment: both run at once (the CTF on a copy of the dataset).
         (true, true) if d.axis_hint.is_some() => {
+            let hint = d.axis_hint.unwrap();
             let mut copy = d.clone();
             let (a, c) = std::thread::scope(|s| {
                 let c = s.spawn(|| pipeline::ctf(&mut copy, &params, 512, &stage(2)));
                 let a = super::align(&img, &align_req, &|i, n| stage(1)("倾转对齐", i, n));
                 (a, c.join().unwrap_or_else(|_| Err(anyhow::anyhow!("CTF 拟合线程崩溃"))))
             });
-            d.alignment = Some(a?);
-            d.ctf = Some(c?);
-            d.save()?;
+            let aligned = a?;
+            let fitted_ctf = c?;
+            d.alignment = Some(aligned);
+            // Reconcile concurrent CTF if alignment flipped the axis convention (e.g. 90°).
+            let axis_diff = {
+                let diff = (d.alignment.as_ref().unwrap().axis - hint).rem_euclid(180.0);
+                diff.min(180.0 - diff)
+            };
+            if axis_diff > 3.0 {
+                eprintln!(
+                    "tomo: aligned axis {:.2}° differs from hint {:.2}° by {:.2}°; refitting CTF",
+                    d.alignment.as_ref().unwrap().axis,
+                    hint,
+                    axis_diff
+                );
+                pipeline::ctf(d, &params, 512, &stage(2))?;
+            } else {
+                d.ctf = Some(fitted_ctf);
+                d.save()?;
+            }
         }
         (need_align, need_ctf) => {
             if need_align {
@@ -357,9 +378,8 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         }
     }
     check_cancel()?;
-    // Views that make the tomogram worse are left out, judged by quick
-    // tomograms in batches (`select`): 精对齐. Not again for an alignment
-    // it already went over with these views.
+    // Early rough specimen slab probe + tilted-plane re-tracking + CV patch/view selection +
+    // Tier-2 LOO-gated 3D deformation + optional Tier-3A differentiable 3D half-set NCC (`精对齐`).
     let mut selection = vec![];
     let mut done = vec![];
     let out_now = |d: &Dataset| -> Vec<usize> { d.alignment.as_ref().map(|a| a.views.iter().filter(|v| v.excluded).map(|v| v.file_index).collect()).unwrap_or_default() };
@@ -367,14 +387,84 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         done.push("精对齐".to_string());
     } else if st.fine_align {
         done.push("精对齐".to_string());
-        let (chosen, batches) = super::select::choose_patches(&img, d, d.alignment.as_ref().unwrap(), &stage(3))?;
+        let probe_bin = 8usize;
+        let rough = probe_slab(&img, d.alignment.as_ref().unwrap(), px, probe_bin, &stage(3)).ok();
+        if let Some(rp) = rough {
+            let tilt_x_deg = -rp.sx.atan().to_degrees();
+            if tilt_x_deg.abs() > 3.0 || rp.sy.abs() > 0.04 {
+                let base_a = d.alignment.as_ref().unwrap().clone();
+                let plane = super::track::Plane {
+                    tilt_x_deg,
+                    y_slope: rp.sy,
+                    thickness_px: rp.thickness as f64 * (probe_bin as f64 / base_a.bin as f64),
+                };
+                if let Ok(st_tr) = super::read_stack(&img, 0, 0, base_a.bin, &d.angles) {
+                    let excluded: Vec<usize> = base_a.views.iter().filter(|v| v.excluded).map(|v| v.file_index).collect();
+                    if let Ok((tr, sol)) = super::track_and_solve_plane(
+                        &st_tr,
+                        base_a.axis,
+                        base_a.patch,
+                        &excluded,
+                        plane,
+                        true,
+                        &|_, _| {},
+                    ) {
+                        let groups = super::model::Groups::default_for(st_tr.angles.len());
+                        let mut cand_sol = sol;
+                        if let Ok(ref_s) = super::model::solve(&tr, &st_tr.angles, cand_sol.axis, groups) {
+                            if ref_s.residual < cand_sol.residual
+                                && ref_s.gcv <= cand_sol.gcv * 1.02
+                                && super::model::plausible(&ref_s)
+                            {
+                                cand_sol = ref_s;
+                            }
+                        }
+                        let mut cand = base_a.clone();
+                        cand.axis = cand_sol.axis;
+                        cand.residual = cand_sol.residual * base_a.bin as f64;
+                        cand.quality = super::quality(cand.residual).into();
+                        cand.tracks = tr;
+                        for (i, v) in cand.views.iter_mut().enumerate() {
+                            v.residual = cand_sol.per_view[i] * base_a.bin as f64;
+                            v.shift = cand_sol.shifts[i].map(|x| x * base_a.bin as f64);
+                            v.mag = cand_sol.magnifications[i];
+                            v.rotation = cand_sol.rotations[i];
+                            v.tilt = st_tr.angles[i] + cand_sol.tilts[i];
+                            v.tilt_set = true;
+                        }
+                        let ctf_ref = d.ctf.as_ref().map(|c| (c, &d.optics, px));
+                        let held = super::quality::spread_views(&base_a, 6, &[]);
+                        if held.len() >= 2 {
+                            if let (Ok(sb), Ok(sc)) = (
+                                super::quality::held_out_views(&img, &base_a, ctf_ref, probe_bin, rp.thickness, rp.z_offset, &held),
+                                super::quality::held_out_views(&img, &cand, ctf_ref, probe_bin, rp.thickness, rp.z_offset, &held),
+                            ) {
+                                let (gain, se) = sc.better(&sb);
+                                if gain > se && se.is_finite() {
+                                    d.alignment = Some(cand);
+                                    moved = true;
+                                    d.save()?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (cv_depth, cv_zoff) = rough.map_or(
+            (((3000.0 / (px * 8.0)).ceil() as usize).clamp(16, 256), 0.0),
+            |rp| (rp.thickness, rp.z_offset),
+        );
+        let (chosen, batches) =
+            super::select::choose_patches_slab(&img, d, d.alignment.as_ref().unwrap(), cv_depth, cv_zoff, &stage(3))?;
         if batches.iter().any(|b| b.kept.is_some()) {
             d.alignment = Some(chosen);
             moved = true;
             d.save()?;
         }
         selection.extend(batches);
-        let (picked, batches) = super::select::exclude_views(&img, d, d.alignment.as_ref().unwrap(), &stage(3))?;
+        let (picked, batches) =
+            super::select::exclude_views_slab(&img, d, d.alignment.as_ref().unwrap(), cv_depth, cv_zoff, &stage(3))?;
         if batches.iter().any(|b| b.kept.is_some()) {
             d.alignment = Some(picked);
             moved = true;
@@ -397,6 +487,76 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
             d.verdict = Some(super::triage::verdict(&d.checks, &dropped));
             d.aligned = None;
             d.save()?;
+        }
+
+        // Local 1D-operator reprojection matching + LOO-gated Tier-2 3D deformation.
+        let ref_bin = output_bin(w, h, px, req.purpose.voxel()).max(4);
+        let ref_scale = 8.0 / ref_bin as f64;
+        let ref_depth = ((cv_depth as f64 * ref_scale).round() as usize).clamp(16, 512);
+        let ref_zoff = cv_zoff * ref_scale;
+        let ctf_ref = d.ctf.as_ref().map(|c| (c, &d.optics, px));
+        let mut refined_al = d.alignment.clone().unwrap();
+        if let Ok(r) = super::refine::refine_with_ctf(
+            &img,
+            &mut refined_al,
+            ctf_ref,
+            &d.pre_exposure,
+            ref_bin,
+            ref_depth,
+            ref_zoff,
+            2,
+            true,
+            &stage(3),
+        ) {
+            if !r.rounds.is_empty() || r.deform_accepted {
+                d.alignment = Some(refined_al);
+                moved = true;
+                d.save()?;
+            }
+        }
+        // Optional High-Precision Mode: holdout-gated Tier-3A differentiable 3D half-set NCC.
+        if req.high_precision {
+            let mut neural_al = d.alignment.clone().unwrap();
+            let ncfg = super::neural::Config {
+                mode: super::neural::Mode::DiffHalfNcc,
+                bin: ref_bin,
+                thickness: ref_depth,
+                z_offset: ref_zoff,
+                cube: 32,
+                patches: 16,
+                lbfgs_iters: 20,
+                fit_deform: true,
+                iterative_anchoring: false,
+                deform_reg: 0.002,
+                require_holdout_gate: true,
+                ..Default::default()
+            };
+            if let Ok(nr) = super::neural::align_neural(
+                dev,
+                &img,
+                &mut neural_al,
+                ctf_ref,
+                &d.pre_exposure,
+                &ncfg,
+                &stage(3),
+            ) {
+                if nr.accepted {
+                    if let Some((res, per_view)) = super::deform::track_reprojection_residual(&neural_al) {
+                        if res < neural_al.residual && per_view.len() == neural_al.views.len() {
+                            neural_al.residual = res;
+                            neural_al.quality = super::quality(res).into();
+                            for (v, r) in neural_al.views.iter_mut().zip(per_view) {
+                                if !v.excluded {
+                                    v.residual = r;
+                                }
+                            }
+                        }
+                    }
+                    d.alignment = Some(neural_al);
+                    moved = true;
+                    d.save()?;
+                }
+            }
         }
         d.fine_aligned = Some(out_now(d));
         d.save()?;
@@ -440,6 +600,9 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     if place.tilt_offset != 0.0 {
         d.alignment = Some(leveled);
         moved = true;
+        if let Some(c) = d.ctf.as_mut() {
+            c.pretilt_x = place.tilt_offset;
+        }
         d.save()?;
     }
     let thickness = place.thickness;
@@ -847,6 +1010,7 @@ pub fn level_as(
         }
         for v in &mut a.views {
             v.tilt = v.refined() + turn;
+            v.tilt_set = true;
         }
         a.tilt_offset += turn;
         offset += turn;
@@ -863,9 +1027,79 @@ pub fn level_as(
     Ok(Placement { thickness: thickness.div_ceil(8) * 8, z_offset: centre, y_slope, tilt_offset: offset })
 }
 
+/// Rough single-pass specimen slab estimate (`sx`, `sy`, thickness & z_offset at `probe_bin`).
+#[derive(Clone, Copy, Debug)]
+struct RoughSlab {
+    sx: f64,
+    sy: f64,
+    thickness: usize,
+    z_offset: f64,
+}
+
+fn probe_slab(
+    img: &std::sync::Arc<crate::image::OpenImage>,
+    a: &super::Alignment,
+    px: f64,
+    probe: usize,
+    progress: pipeline::Progress,
+) -> Result<RoughSlab> {
+    let depth = ((6000.0 / (px * probe as f64)).ceil() as usize).clamp(16, 512);
+    let (stack, w, h, angles) = output::aligned(img, a, probe, 0, 0, &|i, n| progress("预估样品平面", i, n))?;
+    let params = recon::Params { thickness: depth, ..Default::default() };
+    let how = pipeline::Build { alignment: a, bin: probe, params: &params, ctf: None, ctf_3d: false };
+    let vol = pipeline::volume(&how, stack, w, h, &angles)?;
+    let [sx, sy, _] = plane(&vol, w, h, depth).unwrap_or([0.0; 3]);
+    let (lo, hi) = specimen_extent(&vol, w, h, depth);
+    let margin = ((hi - lo) as f64 / 4.0).max(200.0 / (px * probe as f64));
+    let thickness = (((hi - lo) as f64 + 2.0 * margin).round() as usize).clamp(16, depth);
+    let z_offset = (lo + hi) as f64 / 2.0 - (depth as f64 - 1.0) / 2.0;
+    Ok(RoughSlab { sx, sy, thickness, z_offset })
+}
+
+/// Computes the specimen's robust intensity scale across the whole volume (90th
+/// percentile of per-section MADNs) so outlier clipping never clips normal tilted
+/// specimen structure on mostly-empty upper/lower slices.
+fn volume_scale(vol: &[f32], w: usize, h: usize, z: usize) -> f64 {
+    let plane = w * h;
+    if plane < 16 || z == 0 {
+        return f64::INFINITY;
+    }
+    let step = (plane / 1024).max(1);
+    let mut madns: Vec<f64> = (0..z)
+        .map(|k| {
+            let s = &vol[k * plane..(k + 1) * plane];
+            let mut samp: Vec<f64> = s.iter().step_by(step).map(|&v| v as f64).collect();
+            samp.sort_by(f64::total_cmp);
+            let med = samp[samp.len() / 2];
+            let mut devs: Vec<f64> = samp.iter().map(|v| (v - med).abs()).collect();
+            devs.sort_by(f64::total_cmp);
+            devs[devs.len() / 2] * 1.4826
+        })
+        .collect();
+    madns.sort_by(f64::total_cmp);
+    let p90 = madns[(madns.len() * 9) / 10];
+    p90.max(1e-6)
+}
+
+/// Clips extreme high-density outliers (> 8 specimen MADN from section median, e.g.
+/// surface crystalline ice or gold beads) before band-passing.
+fn clip_outliers(s: &[f32], specimen_madn: f64) -> Vec<f32> {
+    if s.len() < 16 || !specimen_madn.is_finite() {
+        return s.to_vec();
+    }
+    let step = (s.len() / 1024).max(1);
+    let mut samp: Vec<f64> = s.iter().step_by(step).map(|&v| v as f64).collect();
+    samp.sort_by(f64::total_cmp);
+    let med = samp[samp.len() / 2];
+    let lo = (med - 8.0 * specimen_madn) as f32;
+    let hi = (med + 8.0 * specimen_madn) as f32;
+    s.iter().map(|&v| v.clamp(lo, hi)).collect()
+}
+
 /// Band-pass of one section (Gaussian σ 1 minus σ 4 pixels): particle-sized
 /// detail, neither pixel noise nor slow shading.
-fn band_pass(s: &[f32], w: usize, h: usize) -> Vec<f32> {
+fn band_pass(s: &[f32], w: usize, h: usize, specimen_madn: f64) -> Vec<f32> {
+    let s = clip_outliers(s, specimen_madn);
     let blur = |s: &[f32], sigma: f32| -> Vec<f32> {
         let r = (3.0 * sigma).ceil() as isize;
         let k: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp()).collect();
@@ -884,7 +1118,7 @@ fn band_pass(s: &[f32], w: usize, h: usize) -> Vec<f32> {
         };
         pass(&pass(s, 1, 0), 0, 1)
     };
-    let (a, b) = (blur(s, 1.0), blur(s, 4.0));
+    let (a, b) = (blur(&s, 1.0), blur(&s, 4.0));
     a.iter().zip(&b).map(|(a, b)| a - b).collect()
 }
 
@@ -901,9 +1135,10 @@ pub fn plane(vol: &[f32], w: usize, h: usize, z: usize) -> Option<[f64; 3]> {
 fn plane_masked(vol: &[f32], w: usize, h: usize, z: usize, valid_xz: Option<&[bool]>) -> Option<[f64; 3]> {
     use rayon::prelude::*;
     let plane = w * h;
+    let scale = volume_scale(vol, w, h, z);
     let power: Vec<Vec<f32>> = (0..z)
         .into_par_iter()
-        .map(|k| band_pass(&vol[k * plane..(k + 1) * plane], w, h).into_iter().map(|v| v * v).collect())
+        .map(|k| band_pass(&vol[k * plane..(k + 1) * plane], w, h, scale).into_iter().map(|v| v * v).collect())
         .collect();
     // About 12 blocks along the longer side, at least 16 pixels each.
     let side = (w.max(h) / 12).max(16);
@@ -1050,14 +1285,15 @@ fn specimen_extent_masked(vol: &[f32], w: usize, h: usize, z: usize, valid_xz: O
     use rayon::prelude::*;
     let plane = w * h;
     // Exclude outer 15% X/Y border when unmasked so WBP side-edge backprojection fan rays
-    // never inflate empty Z-slice variance.
+    // never inflate empty Z-slice variance, and clamp gold beads via `volume_scale`.
+    let scale = volume_scale(vol, w, h, z);
     let (mx, my) = if w >= 48 && h >= 48 { (w * 15 / 100, h * 15 / 100) } else { (0, 0) };
     let (x0, x1, y0, y1) = (mx, w - mx, my, h - my);
     let min_cols = (w / 2).max(16).min(w);
     let raw_opt: Vec<Option<f64>> = (0..z)
         .into_par_iter()
         .map(|k| {
-            let d = band_pass(&vol[k * plane..(k + 1) * plane], w, h);
+            let d = band_pass(&vol[k * plane..(k + 1) * plane], w, h, scale);
             let (mut sum, mut sum2, mut cnt) = (0.0f64, 0.0f64, 0usize);
             match valid_xz {
                 Some(mask) => {

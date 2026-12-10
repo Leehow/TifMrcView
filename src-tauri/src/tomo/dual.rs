@@ -2673,6 +2673,7 @@ pub fn run_dual_auto(
         fresh: req.fresh,
         membranes: false,
         denoise_model: req.denoise_model.clone(),
+        high_precision: req.high_precision,
     };
     progress("双轴 · 第 1/4 步：对齐并重构 A 轴", 0, 2);
     let _ra = super::auto::run(dev, ds_a, &sub_req, &|s, i, n| progress(&format!("A 轴 · {s}"), i, n))?;
@@ -4234,6 +4235,7 @@ mod tests {
             views: vec![],
             tracks: super::super::track::Tracks {
                 observations: vec![],
+                edges: vec![],
                 points: 0,
                 cc: vec![],
                 counts: vec![],
@@ -4244,6 +4246,7 @@ mod tests {
             },
             ms: 0.0,
             tilt_offset: 0.0,
+            deform: None,
         };
         let params = super::super::recon::Params {
             thickness: nz,
@@ -4373,6 +4376,7 @@ mod tests {
                 shift: [0.0, 0.0],
                 residual: 0.0,
                 tilt: 0.0,
+                tilt_set: false,
                 cc: 1.0,
                 contours: 0,
                 flagged: false,
@@ -4390,6 +4394,7 @@ mod tests {
             views,
             tracks: super::super::track::Tracks {
                 observations: vec![],
+                edges: vec![],
                 points: 0,
                 cc: vec![],
                 counts: vec![],
@@ -4400,6 +4405,7 @@ mod tests {
             },
             ms: 0.0,
             tilt_offset: 0.0,
+            deform: None,
         };
         let ctf = super::super::dataset::Ctf {
             tilts: (0..angles.len())
@@ -4414,6 +4420,8 @@ mod tests {
                 })
                 .collect(),
             gradient: -1,
+            gradient_confidence: 0.0,
+            pretilt_x: 0.0,
         };
         let optics = super::super::dataset::Optics { kv: 300.0, cs_mm: 2.7, amplitude: 0.07, pixel_a: Some(pixel_a) };
         let params = super::super::recon::Params {

@@ -165,6 +165,83 @@ pub fn relion_pose(a: &Alignment, v: &View, pixel_a: f64) -> [f64; 3] {
     [z, v.shift[0] * pixel_a, v.shift[1] * pixel_a]
 }
 
+/// Catmull–Rom bicubic weight vector for fractional offset t ∈ [0, 1).
+fn catmull_rom(t: f64) -> [f64; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t3 + t2 - 0.5 * t,
+        1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+        0.5 * t3 - 0.5 * t2,
+    ]
+}
+
+fn sample_bicubic(src: &[f32], w: usize, h: usize, x: f64, y: f64, fill: f32) -> f32 {
+    if x < 0.0 || y < 0.0 || x > (w - 1) as f64 || y > (h - 1) as f64 {
+        return fill;
+    }
+    let ix = x.floor() as isize;
+    let iy = y.floor() as isize;
+    let kx = catmull_rom(x - ix as f64);
+    let ky = catmull_rom(y - iy as f64);
+    let mut acc = 0.0;
+    for (j, &wy) in ky.iter().enumerate() {
+        let yy = (iy + j as isize - 1).clamp(0, h as isize - 1) as usize;
+        let row = &src[yy * w..(yy + 1) * w];
+        let mut rx = 0.0;
+        for (i, &wx) in kx.iter().enumerate() {
+            let xx = (ix + i as isize - 1).clamp(0, w as isize - 1) as usize;
+            rx += wx * row[xx] as f64;
+        }
+        acc += wy * rx;
+    }
+    acc as f32
+}
+
+/// Applies ONLY the residual magnification + 3D deformation warp in raw-frame
+/// coordinates so that RELION 5's rigid pose `x_rel = R u + t` maps every 3D
+/// point to the exact same image content as our full model `x_raw = m R (u + du) + t`.
+fn residual_warp_frame(src: &[f32], w: usize, h: usize, a: &Alignment, v: &View) -> Vec<f32> {
+    use rayon::prelude::*;
+    let mean = (src.iter().map(|&x| x as f64).sum::<f64>() / src.len().max(1) as f64) as f32;
+    let cx = (w - 1) as f64 / 2.0;
+    let cy = (h - 1) as f64 / 2.0;
+    let r = geometry::rotation(a.axis + v.rotation);
+    let theta_ref = v.refined();
+    let deform = a.deform.as_ref();
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let dy = y as f64 - cy - v.shift[1];
+        for (x, o) in row.iter_mut().enumerate() {
+            let dx = x as f64 - cx - v.shift[0];
+            let (sx, sy) = if let Some(df) = deform {
+                let u0 = [r[0][0] * dx + r[1][0] * dy, r[0][1] * dx + r[1][1] * dy];
+                let du = df.projected_shift(u0[0], u0[1], theta_ref, w, h, v.file_index);
+                (
+                    v.mag * (dx + r[0][0] * du[0] + r[0][1] * du[1]) + v.shift[0] + cx,
+                    v.mag * (dy + r[1][0] * du[0] + r[1][1] * du[1]) + v.shift[1] + cy,
+                )
+            } else {
+                (v.mag * dx + v.shift[0] + cx, v.mag * dy + v.shift[1] + cy)
+            };
+            *o = sample_bicubic(src, w, h, sx, sy, mean);
+        }
+    });
+    out
+}
+
+/// RELION 5 handedness from our fitted CTF defocus gradient:
+/// our beam-height defocus is `-gradient * px * h` (`tests::depth_and_strip_defocus_make_the_beam_height`),
+/// matching RELION's `rlnTomoHand * px * z_proj` iff `rlnTomoHand = -gradient`.
+pub fn relion_hand(ctf: Option<&super::dataset::Ctf>) -> i8 {
+    match ctf.map(|c| c.gradient).unwrap_or(0) {
+        1 => -1,
+        -1 => 1,
+        _ => -1,
+    }
+}
+
 /// A STAR loop: `data_<block>`, the labels, the rows.
 fn star(block: &str, labels: &[&str], rows: &[Vec<String>]) -> String {
     let mut s = format!("# version 50001\n\ndata_{block}\n\nloop_\n");
@@ -203,7 +280,13 @@ pub fn relion5(d: &Dataset, dir: &str, progress: &(dyn Fn(usize, usize) + Sync))
             let (page, s) = info.locate(0, v.file_index, 0);
             let p = img.page(page)?;
             let p = &p[s.min(p.len() - 1)];
-            let data: Vec<f32> = (0..p.w * p.h).map(|i| p.data.get_f64(i) as f32).collect();
+            let raw: Vec<f32> = (0..p.w * p.h).map(|i| p.data.get_f64(i) as f32).collect();
+            let needs_warp = (v.mag - 1.0).abs() > 1e-4 || a.deform.is_some();
+            let data = if needs_warp {
+                residual_warp_frame(&raw, p.w, p.h, a, v)
+            } else {
+                raw
+            };
             super::output::write_mrc(&root.join(frame(v, suffix)).to_string_lossy(), &data, [p.w, p.h, 1], px, false)?;
             done += 1;
             progress(done, total);
@@ -224,11 +307,25 @@ pub fn relion5(d: &Dataset, dir: &str, progress: &(dyn Fn(usize, usize) + Sync))
         .map(|v| {
             let [z, sx, sy] = relion_pose(a, v, px);
             let ctf = d.ctf.as_ref().and_then(|c| c.tilts.iter().find(|f| f.z == v.file_index));
-            let (du, dv, da, res) = ctf.map_or((0.0, 0.0, 0.0, 0.0), |f| (f.df1, f.df2, f.angle, f.fit_res));
+            let grad = d.ctf.as_ref().map(|c| c.gradient).unwrap_or(0);
+            let (mut du, mut dv, da, res) = ctf.map_or((0.0, 0.0, 0.0, 0.0), |f| (f.df1, f.df2, f.angle, f.fit_res));
+            if (v.mag - 1.0).abs() > 1e-4 && ctf.is_some() {
+                let m2 = v.mag * v.mag;
+                let r = geometry::rotation(a.axis + v.rotation);
+                let across_dot_t = r[0][0] * v.shift[0] + r[1][0] * v.shift[1];
+                let d_shift = grad as f64
+                    * (px / v.mag)
+                    * v.refined().to_radians().tan()
+                    * (1.0 - v.mag)
+                    * across_dot_t;
+                du = du / m2 + d_shift;
+                dv = dv / m2 + d_shift;
+            }
             let pre_dose = d
-                .prior_doses
+                .pre_exposure
                 .get(v.file_index)
-                .and_then(|x| *x)
+                .copied()
+                .or_else(|| d.prior_doses.get(v.file_index).and_then(|x| *x))
                 .or_else(|| cum_doses.get(v.file_index).and_then(|x| *x))
                 .unwrap_or(0.0);
             let mut r = vec![
@@ -267,7 +364,7 @@ pub fn relion5(d: &Dataset, dir: &str, progress: &(dyn Fn(usize, usize) + Sync))
             format!("{:.3}", d.optics.cs_mm),
             format!("{:.3}", d.optics.amplitude),
             format!("{px:.4}"),
-            "-1".into(),
+            relion_hand(d.ctf.as_ref()).to_string(),
             "optics1".into(),
             format!("{px:.4}"),
             w.to_string(),

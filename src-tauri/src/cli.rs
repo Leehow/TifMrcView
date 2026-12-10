@@ -694,7 +694,7 @@ fn tomo(o: &Opts) -> Result<Value> {
         eprintln!("note: no MemBrain-seg model set, membranes are skipped (tmv setup --membrane <file.ckpt>)");
     }
     let (dev, backend) = device();
-    let req = auto::AutoReq { pixel_a: pixel, purpose, fresh: o.flag("fresh"), membranes: o.flag("membranes"), denoise_model };
+    let req = auto::AutoReq { pixel_a: pixel, purpose, fresh: o.flag("fresh"), membranes: o.flag("membranes"), denoise_model, high_precision: o.flag("high-precision") };
     if let Some(pair) = crate::tomo::dual::detect_pair(Path::new(&d.stack)) {
         let a_str = pair.axis_a.to_string_lossy().into_owned();
         let b_str = pair.axis_b.to_string_lossy().into_owned();

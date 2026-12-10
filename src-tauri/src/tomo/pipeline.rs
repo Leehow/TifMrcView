@@ -1427,7 +1427,7 @@ mod wedge_acceptance {
         let dir = tempfile::tempdir().unwrap();
         let mut d = fixture(dir.path(), true);
         let raw = d.tomograms[0].path.clone();
-        d.ctf = Some(Ctf { gradient:0, tilts:vec![TiltCtf { z:0,df1:20000.0,df2:20000.0,angle:0.0,fit_res:30.0,score:1.0,estimated:false }] });
+        d.ctf = Some(Ctf { gradient: 0, gradient_confidence: 0.0, pretilt_x: 0.0, tilts: vec![TiltCtf { z: 0, df1: 20000.0, df2: 20000.0, angle: 0.0, fit_res: 30.0, score: 1.0, estimated: false }] });
         let denoised = denoise(&dev, &mut d, &DenoiseStep { source: Some(raw.clone()), steps: 10, method: Some("icosym".into()), ..Default::default() }, &|_, _, _| {}).unwrap().paths.remove(0);
         let display = deconvolve(&mut d, Some(&denoised), &|_,_,_| {}).unwrap().paths.remove(0);
         assert!(d.tomograms.last().unwrap().halves.is_none());
@@ -1538,6 +1538,8 @@ mod wedge_acceptance {
         d.optics = super::super::dataset::Optics { kv: 300.0, cs_mm: 2.7, amplitude: 0.07, pixel_a: Some(5.4) };
         d.ctf = Some(super::super::dataset::Ctf {
             gradient: 1,
+            gradient_confidence: 0.0,
+            pretilt_x: 0.0,
             tilts: vec![
                 super::super::dataset::TiltCtf { z: 0, df1: 38_000.0, df2: 38_400.0, angle: 0.0, fit_res: 10.0, score: 0.5, estimated: false },
                 super::super::dataset::TiltCtf { z: 1, df1: 39_500.0, df2: 39_700.0, angle: 0.0, fit_res: 10.0, score: 0.5, estimated: false },

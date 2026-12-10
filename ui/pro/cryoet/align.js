@@ -17,6 +17,7 @@
       <label>计算 binning<select id="ta-bin"><option value="0" selected>自动（短边约 1024）</option><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
       <label class="al-check al-wide"><input id="ta-sweep" type="checkbox" checked>自动扫描轴角和图块配置</label>
       <label class="al-check al-wide"><input id="ta-groups" type="checkbox" checked>分组求解面内旋转、倾角修正、放大率</label>
+      <label class="al-check al-wide" title="叠加 1D-LOO 重投影精修、全倾角 3D 形变拟合与带安全门控的可微 3D 半集精修（Tier 3A）"><input id="ta-high-precision" type="checkbox">高精 3D 精修（自动门控防退化）</label>
     </div>
     <div class="al-row"><button id="ta-run" class="small primary">对齐</button></div>
     <div id="ta-result" hidden>
@@ -39,7 +40,7 @@
     }
     $("ta-result").hidden = false;
     $("ta-axis").value = a.axis.toFixed(2);
-    $("ta-summary").textContent = `加权残差 ${a.residual.toFixed(2)} px（${a.quality}）· 轴 ${a.axis.toFixed(2)}° · 图块 ${a.patch.nx}×${a.patch.ny} / ${a.patch.size} px · bin ${a.bin} · ${(a.ms / 1000).toFixed(1)} s`;
+    $("ta-summary").textContent = `加权残差 ${a.residual.toFixed(2)} px（${a.quality}）· 轴 ${a.axis.toFixed(2)}° · 图块 ${a.patch.nx}×${a.patch.ny} / ${a.patch.size} px · bin ${a.bin}${a.deform ? " · 3D 形变已启用" : ""} · ${(a.ms / 1000).toFixed(1)} s`;
     const table = document.createElement("table");
     table.innerHTML = "<thead><tr><th>排除</th><th>层</th><th>倾角 °</th><th>修正后 °</th><th>旋转 °</th><th>放大率</th><th>残差 px</th><th>轮廓</th></tr></thead>";
     const body = document.createElement("tbody");
@@ -54,7 +55,7 @@
       cb.onchange = () => { v.excluded = cb.checked; A.dirty = true; W.status("排除已更改，请重新求解"); };
       td.append(cb);
       row.append(td);
-      const refined = v.tilt || v.angle;
+      const refined = v.tiltSet ? v.tilt : (v.tilt || v.angle);
       for (const x of [v.fileIndex + 1, v.angle.toFixed(1), refined.toFixed(2), v.rotation.toFixed(2), v.mag.toFixed(3), v.residual.toFixed(2), v.contours]) {
         const c = document.createElement("td");
         c.textContent = x;
@@ -109,6 +110,7 @@
       excluded: previous ? previous.views.filter((v) => v.excluded).map((v) => v.fileIndex) : [],
       groups: $("ta-groups").checked ? null : { rotation: 0, tilt: 0, mag: 0 },
       previous,
+      highPrecision: $("ta-high-precision").checked,
     };
     const next = await W.run("倾转对齐", () => invoke("tomo_align", { stack: d.stack, req }));
     if (!next) return;

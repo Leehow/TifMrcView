@@ -298,8 +298,10 @@ fn gpu_matches_cpu() {
 
 #[test]
 fn patch_spacing_and_quality() {
-    let p = track::PatchConfig::default_for(2048, 2048);
-    assert_eq!(p.nx, 20);
+    let p2k = track::PatchConfig::default_for(2048, 2048);
+    assert_eq!(p2k, track::PatchConfig { nx: 10, ny: 10, size: 160 });
+    let p4k = track::PatchConfig::default_for(4096, 4096);
+    assert_eq!(p4k, track::PatchConfig { nx: 10, ny: 10, size: 320 });
     for p in track::PatchConfig::candidates(1024, 1024) {
         assert!(p.size <= 1024 / p.nx);
     }
@@ -368,6 +370,7 @@ fn sorted_input_and_shared_even_odd_geometry() {
                 mag: 1.0,
                 rotation: 0.0,
                 tilt: angle,
+                tilt_set: true,
                 cc: 1.0,
                 contours: 10,
                 flagged: false,
@@ -376,6 +379,7 @@ fn sorted_input_and_shared_even_odd_geometry() {
             .collect(),
         tracks: track::Tracks {
             observations: vec![],
+            edges: vec![],
             points: 0,
             cc: vec![],
             counts: vec![],
@@ -386,6 +390,7 @@ fn sorted_input_and_shared_even_odd_geometry() {
         },
         ms: 0.0,
         tilt_offset: 0.0,
+        deform: None,
     };
     // The dataset finds the half stacks motion correction leaves beside the
     // stack; one alignment reconstructs all three.
@@ -493,16 +498,16 @@ fn rectangular_tracking_and_working_pixel_configs() {
     assert_eq!(
         track::PatchConfig::default_for(2048, 2048),
         track::PatchConfig {
-            nx: 20,
-            ny: 20,
-            size: 80
+            nx: 10,
+            ny: 10,
+            size: 160
         }
     );
-    for b in [1, 2, 4, 8] {
+    for (b, want_size) in [(1, 320), (2, 320), (4, 160), (8, 80)] {
         let p = track::PatchConfig::default_for(8192 / b, 8192 / b);
-        assert_eq!(p.size, 80);
+        assert_eq!(p.size, want_size);
     }
-    assert_eq!(auto_bin(3838, 1024), 1);
+    assert_eq!(auto_bin(3838, 1024), 2);
     assert_eq!(auto_bin(4096, 2048), 2);
     assert_eq!(auto_bin(8192, 8192), 8);
 }
@@ -538,8 +543,8 @@ fn batched_patch_cc_matches_cached_cpu() {
 fn relion_pose_is_the_relion_projection() {
     // RELION 5 projects X to Rz(ZRot)·[cos YTilt·x + sin YTilt·z, y] + shift
     // (its rlnTomoProjX/Y rows); ours is m·R(axis + ρ)·[…] + shift.
-    let v = View { file_index: 0, angle: 30.0, residual: 0.0, shift: [3.5, -2.0], mag: 1.0, rotation: 0.7, tilt: 30.4, cc: 1.0, contours: 1, flagged: false, excluded: false };
-    let a = Alignment { width: 64, height: 64, bin: 1, axis: 84.6, patch: track::PatchConfig { nx: 2, ny: 2, size: 8 }, residual: 0.0, quality: String::new(), views: vec![v.clone()], tracks: track::Tracks { observations: vec![], points: 0, cc: vec![], counts: vec![], ms: 0.0, cpu_pair_ms: 0.0, gpu_pair_ms: None, backend: String::new() }, ms: 0.0, tilt_offset: 0.0 };
+    let v = View { file_index: 0, angle: 30.0, residual: 0.0, shift: [3.5, -2.0], mag: 1.0, rotation: 0.7, tilt: 30.4, tilt_set: true, cc: 1.0, contours: 1, flagged: false, excluded: false };
+    let a = Alignment { width: 64, height: 64, bin: 1, axis: 84.6, patch: track::PatchConfig { nx: 2, ny: 2, size: 8 }, residual: 0.0, quality: String::new(), views: vec![v.clone()], tracks: track::Tracks { observations: vec![], edges: vec![], points: 0, cc: vec![], counts: vec![], ms: 0.0, cpu_pair_ms: 0.0, gpu_pair_ms: None, backend: String::new() }, ms: 0.0, tilt_offset: 0.0, deform: None };
     let [z, sx, sy] = export::relion_pose(&a, &v, 2.0);
     let x = [10.0, -7.0, 4.0];
     let (s, c) = v.tilt.to_radians().sin_cos();
@@ -651,11 +656,12 @@ fn look_mapping(w: usize, h: usize, thickness: usize, z_offset: f64) {
         views: angles
             .iter()
             .enumerate()
-            .map(|(i, &angle)| View { file_index: i, angle, residual: 0.0, shift: [0.0; 2], mag: 1.0, rotation: 0.0, tilt: angle, cc: 1.0, contours: 10, flagged: false, excluded: false })
+            .map(|(i, &angle)| View { file_index: i, angle, residual: 0.0, shift: [0.0; 2], mag: 1.0, rotation: 0.0, tilt: angle, tilt_set: true, cc: 1.0, contours: 10, flagged: false, excluded: false })
             .collect(),
-        tracks: track::Tracks { observations: vec![], points: 0, cc: vec![], counts: vec![], ms: 0.0, cpu_pair_ms: 0.0, gpu_pair_ms: None, backend: String::new() },
+        tracks: track::Tracks { observations: vec![], edges: vec![], points: 0, cc: vec![], counts: vec![], ms: 0.0, cpu_pair_ms: 0.0, gpu_pair_ms: None, backend: String::new() },
         ms: 0.0,
         tilt_offset: 0.0,
+        deform: None,
     });
     let raw_step = pipeline::ReconStep {
         bin: 2,
@@ -769,4 +775,664 @@ fn parallel_axis_hypotheses_preserve_geometry_and_progress() {
         assert!((a.axis-b.axis).abs()<0.01,"axis {} vs {}",a.axis,b.axis);
         assert!((a.residual-b.residual).abs()<0.005,"residual {} vs {}",a.residual,b.residual);
     }
+}
+
+#[test]
+fn mdoc_dose_symmetric_pre_exposure_and_prior_dose() {
+    // 1) Dose-symmetric series ordered by DateTime (acquired 0°, +3°, -3°, +6°).
+    let text = "\
+PixelSpacing = 2.0
+[ZValue = 0]
+TiltAngle = -3.0
+ExposureDose = 3.0
+DateTime = 10-Nov-26  12:00:20
+[ZValue = 1]
+TiltAngle = 0.0
+ExposureDose = 3.0
+DateTime = 10-Nov-26  12:00:00
+[ZValue = 2]
+TiltAngle = 3.0
+ExposureDose = 3.0
+DateTime = 10-Nov-26  12:00:10
+[ZValue = 3]
+TiltAngle = 6.0
+ExposureDose = 3.5
+DateTime = 10-Nov-26  12:00:30
+";
+    let m = geometry::parse_mdoc(text).unwrap();
+    assert_eq!(m.pre_exposures, vec![Some(6.0), Some(0.0), Some(3.0), Some(9.0)]);
+
+    // 2) Explicit PriorRecordDose takes precedence directly.
+    let text2 = "\
+[ZValue = 0]
+TiltAngle = 0.0
+PriorRecordDose = 1.5
+[ZValue = 1]
+TiltAngle = 3.0
+PriorRecordDose = 4.5
+";
+    let m2 = geometry::parse_mdoc(text2).unwrap();
+    assert_eq!(m2.pre_exposures, vec![Some(1.5), Some(4.5)]);
+}
+
+#[test]
+fn odd_remainder_binning_matches_output_alignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h, nz) = (67usize, 65usize, 3usize);
+    let mut frames = vec![0.0f32; w * h * nz];
+    for z in 0..nz {
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f64 - 33.0;
+                let dy = y as f64 - 32.0;
+                // Smooth linear ramp + off-center Gaussian peak.
+                frames[(z * h + y) * w + x] =
+                    (0.1 * x as f64 - 0.07 * y as f64 + 5.0 * (-((dx - 4.3).powi(2) + (dy + 2.7).powi(2)) / 18.0).exp()) as f32;
+            }
+        }
+    }
+    let path = dir.path().join("odd.mrc");
+    output::write_mrc(path.to_str().unwrap(), &frames, [w, h, nz], 2.0, false).unwrap();
+    let img = OpenImage::new(1, crate::formats::open(&path).unwrap(), 1 << 20);
+    let angles = [-3.0, 0.0, 3.0];
+    let st = read_stack(&img, 0, 0, 2, &angles).unwrap();
+    let a = Alignment {
+        width: w,
+        height: h,
+        bin: 2,
+        axis: 90.0,
+        patch: track::PatchConfig { nx: 2, ny: 2, size: 16 },
+        residual: 0.0,
+        quality: String::new(),
+        views: (0..nz)
+            .map(|i| View {
+                file_index: i,
+                angle: angles[i],
+                residual: 0.0,
+                shift: [0.0; 2],
+                mag: 1.0,
+                rotation: 0.0,
+                tilt: angles[i],
+                tilt_set: true,
+                cc: 1.0,
+                contours: 4,
+                flagged: false,
+                excluded: false,
+            })
+            .collect(),
+        tracks: track::Tracks {
+            observations: vec![],
+            edges: vec![],
+            points: 0,
+            cc: vec![],
+            counts: vec![],
+            ms: 0.0,
+            cpu_pair_ms: 0.0,
+            gpu_pair_ms: None,
+            backend: String::new(),
+        },
+        ms: 0.0,
+        tilt_offset: 0.0,
+        deform: None,
+    };
+    let (ali, aw, ah, _) = output::aligned(&img, &a, 2, 0, 0, &|_, _| {}).unwrap();
+    assert_eq!((aw, ah), (st.w, st.h));
+    let max_diff = st.views[1]
+        .iter()
+        .zip(&ali[aw * ah..2 * aw * ah])
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff < 1e-4, "odd-remainder half-pixel mismatch: max_diff={max_diff}");
+}
+
+#[test]
+fn relion5_export_roundtrip_mag_deform_hand_and_sentinel() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (96usize, 96usize);
+    let angles = [-30.0, 3.0, 30.0];
+    // View 1 has nominal angle 3.0° leveled to refined tilt 0.0° (tests the 0.0 sentinel fix!).
+    let refined_tilts = [-33.0, 0.0, 27.0];
+    let mags = [1.018, 1.0, 0.985];
+    let shifts = [[4.2, -3.1], [0.0, 0.0], [-3.7, 2.5]];
+    let rots = [0.6, 0.0, -0.5];
+    // Smooth 3D deformation field active on views 0 and 2.
+    let mut coeff = vec![[0.0; 3]; 9];
+    // Center control point (ix=1, iy=1) moves by (+2.0, -1.5, +3.0) at s = 1.
+    coeff[4] = [2.0, -1.5, 3.0];
+    let deform = deform::Field {
+        nx: 3,
+        ny: 3,
+        kt: 1,
+        coeff,
+        dose_norm: vec![1.0, 0.0, 0.7],
+        loo_gain: 0.5,
+        eff_dof: 6.0,
+    };
+    let a = Alignment {
+        width: w,
+        height: h,
+        bin: 1,
+        axis: 84.6,
+        patch: track::PatchConfig { nx: 2, ny: 2, size: 16 },
+        residual: 0.1,
+        quality: "<3 px".into(),
+        views: (0..3)
+            .map(|i| View {
+                file_index: i,
+                angle: angles[i],
+                residual: 0.1,
+                shift: shifts[i],
+                mag: mags[i],
+                rotation: rots[i],
+                tilt: refined_tilts[i],
+                tilt_set: true,
+                cc: 0.9,
+                contours: 16,
+                flagged: false,
+                excluded: false,
+            })
+            .collect(),
+        tracks: track::Tracks {
+            observations: vec![],
+            edges: vec![],
+            points: 0,
+            cc: vec![],
+            counts: vec![],
+            ms: 0.0,
+            cpu_pair_ms: 0.0,
+            gpu_pair_ms: None,
+            backend: String::new(),
+        },
+        ms: 0.0,
+        tilt_offset: -3.0,
+        deform: Some(deform),
+    };
+    // Verify 0.0° refined tilt does NOT revert to nominal 3.0°.
+    assert_eq!(a.views[1].refined(), 0.0);
+
+    // Render a single 3D fiducial blob at (x, y, z) = (12.0, -8.0, 0.0) using exact project_raw.
+    let pt = [12.0, -8.0, 0.0];
+    let cx = (w - 1) as f64 / 2.0;
+    let cy = (h - 1) as f64 / 2.0;
+    let mut stack = vec![0.0f32; w * h * 3];
+    for v_idx in 0..3 {
+        let p = a.project_raw(v_idx, pt);
+        let q = [p[0] + cx, p[1] + cy];
+        for y in 0..h {
+            for x in 0..w {
+                let r2 = (x as f64 - q[0]).powi(2) + (y as f64 - q[1]).powi(2);
+                stack[(v_idx * h + y) * w + x] = (10.0 * (-r2 / 8.0).exp()) as f32;
+            }
+        }
+    }
+    let stack_path = dir.path().join("sta.mrc");
+    output::write_mrc(stack_path.to_str().unwrap(), &stack, [w, h, 3], 2.0, false).unwrap();
+
+    for &(grad, want_hand) in &[(1i8, "-1"), (-1i8, "1")] {
+        let out_dir = dir.path().join(format!("out_{grad}"));
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let mut d = dataset::Dataset::open(&stack_path.to_string_lossy(), angles.len(), Some(2.0)).unwrap();
+        d.angles = angles.to_vec();
+        d.pre_exposure = vec![12.0, 0.0, 6.0];
+        d.axis_hint = Some(84.6);
+        d.optics = dataset::Optics { kv: 300.0, cs_mm: 2.7, amplitude: 0.07, pixel_a: Some(2.0) };
+        d.alignment = Some(a.clone());
+        d.ctf = Some(dataset::Ctf {
+            gradient: grad,
+            gradient_confidence: 5.0,
+            pretilt_x: 0.0,
+            tilts: (0..3)
+                .map(|z| dataset::TiltCtf {
+                    z,
+                    df1: 30000.0,
+                    df2: 30000.0,
+                    angle: 0.0,
+                    fit_res: 6.0,
+                    score: 0.3,
+                    estimated: false,
+                })
+                .collect(),
+        });
+        let files = export::run(&d, "relion5", out_dir.to_str().unwrap(), 1, &|_, _| {}).unwrap();
+        let global_star = std::fs::read_to_string(&files[0]).unwrap();
+        let series_star = std::fs::read_to_string(&files[1]).unwrap();
+        assert!(global_star.contains(&format!("  {want_hand}  optics1")), "hand check failed: {global_star}");
+        assert!(series_star.contains("12.000") && series_star.contains("6.000"), "pre_exposure missing: {series_star}");
+        // Verify view 1 kept YTilt = 0.000 (not reverted to 3.000).
+        let row1 = series_star.lines().find(|l| l.contains("_001_3.0.mrc")).unwrap();
+        let cols: Vec<&str> = row1.split_whitespace().collect();
+        assert_eq!(cols[9], "0.000", "view 1 YTilt reverted: {row1}");
+
+        // Check that in exported frame 0 (mag=1.018 + 3D doming), RELION's rigid pose
+        // hits the exact blob centroid in the exported MRC frame!
+        let f0_path = out_dir.join("sta_relion5/frames/sta_000_-30.0.mrc");
+        let f0 = OpenImage::new(2, crate::formats::open(&f0_path).unwrap(), 1 << 20);
+        let plane = &f0.page(0).unwrap()[0];
+        let (mut sx_c, mut sy_c, mut sw) = (0.0, 0.0, 0.0);
+        for y in 0..h {
+            for x in 0..w {
+                let v = plane.data.get_f64(y * w + x);
+                if v > 2.0 {
+                    sx_c += x as f64 * v;
+                    sy_c += y as f64 * v;
+                    sw += v;
+                }
+            }
+        }
+        let got = [sx_c / sw - cx, sy_c / sw - cy];
+        let [zrot, rx, ry] = export::relion_pose(&a, &a.views[0], 2.0);
+        let (st, ct) = a.views[0].refined().to_radians().sin_cos();
+        let q = [ct * pt[0] + st * pt[2], pt[1]];
+        let (zs, zc) = zrot.to_radians().sin_cos();
+        let want = [zc * q[0] - zs * q[1] + rx / 2.0, zs * q[0] + zc * q[1] + ry / 2.0];
+        let err = (got[0] - want[0]).hypot(got[1] - want[1]);
+        assert!(err < 0.25, "RELION-5 residual warp error {err:.3} px: got {got:?} vs want {want:?}");
+    }
+}
+
+#[test]
+fn tilted_thick_lamella_plane_affine_and_smooth_spline_ba() {
+    let (w, h) = (256usize, 128usize);
+    let mut seed = 987654321u64;
+    let angles: Vec<f64> = (-20..=20).map(|i| i as f64 * 3.0).collect(); // n=41 (triggers old orphan stub!)
+    let p_slope = 12.0f64.to_radians().tan();
+    let q_slope = 0.08;
+    let mut beads = Vec::new();
+    for iy in 0..4 {
+        for ix in 0..8 {
+            let x = (ix as f64 + 0.5) * 32.0 - w as f64 / 2.0 + (rng(&mut seed) - 0.5) * 4.0;
+            let y = (iy as f64 + 0.5) * 32.0 - h as f64 / 2.0 + (rng(&mut seed) - 0.5) * 4.0;
+            let z = p_slope * x + q_slope * y + (rng(&mut seed) - 0.5) * 8.0;
+            beads.push(([x, y, z], 2.0 + rng(&mut seed)));
+        }
+    }
+    let shifts: Vec<[f64; 2]> = angles
+        .iter()
+        .map(|&a| if a == 0.0 { [0.0; 2] } else { [(rng(&mut seed) - 0.5) * 4.0, (rng(&mut seed) - 0.5) * 4.0] })
+        .collect();
+    let mut views = Vec::new();
+    for (i, &a) in angles.iter().enumerate() {
+        let rot = 0.03 * (i as f64 - 20.0);
+        let p = geometry::projection(a, 84.6 + rot);
+        let mut v = vec![0.0f32; w * h];
+        for (x, amp) in &beads {
+            let q: [f64; 2] = std::array::from_fn(|k| {
+                (0..3).map(|j| p[k][j] * x[j]).sum::<f64>() + ([w, h][k] - 1) as f64 / 2.0 + shifts[i][k]
+            });
+            for y in (q[1] as isize - 7).max(0)..(q[1] as isize + 8).min(h as isize) {
+                for x in (q[0] as isize - 7).max(0)..(q[0] as isize + 8).min(w as isize) {
+                    let r2 = (x as f64 - q[0]).powi(2) + (y as f64 - q[1]).powi(2);
+                    v[y as usize * w + x as usize] += (amp * (-r2 / 5.0).exp()) as f32;
+                }
+            }
+        }
+        for val in &mut v {
+            *val += ((rng(&mut seed) - 0.5) * 0.03) as f32;
+        }
+        views.push(v);
+    }
+    let st = Stack { w, h, views, angles, file_order: (0..41).collect() };
+    let plane = track::Plane { tilt_x_deg: 12.0, y_slope: 0.08, thickness_px: 10.0 };
+    let patch = track::PatchConfig { nx: 8, ny: 4, size: 30 };
+    let (tr, rigid) = track_and_solve_plane(&st, 87.5, patch, &[], plane, true, &|_, _| {}).unwrap();
+    assert!((rigid.axis - 84.6).abs() < 0.25, "tilted lamella axis {}", rigid.axis);
+    // Solve with default_for(41) (g = 5, which previously created orphan 1-view stub on view 40!).
+    let groups = model::Groups::default_for(41);
+    let spline = model::solve(&tr, &st.angles, rigid.axis, groups).unwrap();
+    assert!(model::plausible(&spline), "smooth spline must stay plausible on n=41 (no orphan stub blowup)");
+    assert!(spline.residual < rigid.residual, "spline {} vs rigid {}", spline.residual, rigid.residual);
+    assert!(spline.residual < 0.15, "tilted lamella spline residual {}", spline.residual);
+}
+
+#[test]
+fn loo_1d_operator_matches_3d_wbp_and_edge_cases() {
+    let (w, h, z) = (64usize, 48usize, 24usize);
+    let angles: Vec<f64> = (-10..=10).map(|i| i as f64 * 6.0).collect();
+    let g = Geometry::new(w, z, &angles, 0.0).unwrap();
+    let mut vol = vec![0.0f32; w * h * z];
+    for &(bx, by, bz, r) in &[(22.0, 18.0, 9.0, 3.0), (42.0, 30.0, 15.0, 3.5), (32.0, 24.0, 12.0, 2.5)] {
+        for k in 0..z {
+            for y in 0..h {
+                for x in 0..w {
+                    let r2 = (x as f64 - bx).powi(2) + (y as f64 - by).powi(2) + (k as f64 - bz).powi(2);
+                    vol[(k * h + y) * w + x] += (-r2 / (2.0 * r * r)).exp() as f32;
+                }
+            }
+        }
+    }
+    // Forward project to build aligned stack [view][y][x].
+    let mut stack = vec![0.0f32; angles.len() * w * h];
+    for y in 0..h {
+        let slice: Vec<f32> = (0..z).flat_map(|k| vol[(k * h + y) * w..(k * h + y + 1) * w].iter().copied()).collect();
+        let sino = recon::forward(&g, &slice);
+        for v in 0..angles.len() {
+            stack[(v * h + y) * w..(v * h + y + 1) * w].copy_from_slice(&sino[v * w..(v + 1) * w]);
+        }
+    }
+    let proj_op = quality::LooProjector::new(&stack, w, h, &angles).unwrap();
+    for &target in &[2usize, 10, 16] {
+        // 1D operator LOO projection.
+        let p1d = proj_op.project_loo(target, z as f64, 0.0, None);
+        // Full 3D WBP LOO + forward project reference.
+        let other_angles: Vec<f64> = angles.iter().enumerate().filter(|&(i, _)| i != target).map(|(_, &a)| a).collect();
+        let other_stack: Vec<f32> = (0..angles.len())
+            .filter(|&i| i != target)
+            .flat_map(|i| stack[i * w * h..(i + 1) * w * h].iter().copied())
+            .collect();
+        let g_loo = Geometry::new(w, z, &other_angles, 0.0).unwrap();
+        let views = recon::Views { data: &other_stack, w, h, views: other_angles.len() };
+        let p = Params { thickness: z, method: Method::Wbp, backend: "cpu".into(), ..Default::default() };
+        let mut vol3d = vec![0.0f32; w * h * z];
+        recon::reconstruct(&views, &g_loo, &p, &mut |y0, n, slab| {
+            for yy in 0..n {
+                for kk in 0..z {
+                    let dst = (kk * h + y0 + yy) * w;
+                    vol3d[dst..dst + w].copy_from_slice(&slab[(yy * z + kk) * w..(yy * z + kk + 1) * w]);
+                }
+            }
+            Ok(())
+        }, &|_, _| {}).unwrap();
+        let p3d = quality::project(&vol3d, w, h, z, angles[target], 0.0).unwrap();
+        let cc = corr(&p1d, &p3d);
+        assert!(cc > 0.985, "1D LOO vs 3D WBP correlation too low at tilt {}°: cc={cc:.4}", angles[target]);
+    }
+
+    // Verify spread_views and HeldOut::better edge-case safety.
+    let empty_a = Alignment {
+        width: 16, height: 16, bin: 1, axis: 90.0,
+        patch: track::PatchConfig { nx: 2, ny: 2, size: 8 },
+        residual: 0.0, quality: String::new(), views: vec![],
+        tracks: track::Tracks { observations: vec![], edges: vec![], points: 0, cc: vec![], counts: vec![], ms: 0.0, cpu_pair_ms: 0.0, gpu_pair_ms: None, backend: String::new() },
+        ms: 0.0, tilt_offset: 0.0, deform: None,
+    };
+    assert!(quality::spread_views(&empty_a, 6, &[]).is_empty());
+    let h1 = quality::HeldOut { resolution_a: 20.0, frc: 0.5, views: vec![0], per_view: vec![0.5] };
+    let h2 = quality::HeldOut { resolution_a: 25.0, frc: 0.4, views: vec![0], per_view: vec![0.4] };
+    let (_, se) = h1.better(&h2);
+    assert!(!se.is_finite(), "1 common view must not report finite/zero SE");
+}
+
+#[test]
+fn bad_view_coasting_and_self_loo_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut st, _) = bead_series();
+    // Corrupt view 24 (+12°) with pure high-amplitude noise!
+    let bad_view = 24usize;
+    let mut seed = 11223344u64;
+    for v in &mut st.views[bad_view] {
+        *v = ((rng(&mut seed) - 0.5) * 8.0) as f32;
+    }
+    let patch = track::PatchConfig { nx: 4, ny: 4, size: 30 };
+    let (tr, s) = track_and_solve(&st, 87.0, patch, &[], true, &|_, _| {}).unwrap();
+    // Downstream views after the corrupted view must still be tracked via coasting!
+    assert!(tr.counts[bad_view + 2] >= 10, "coasting failed after bad view: {:?}", tr.counts);
+    assert!((s.axis - 84.6).abs() < 0.3, "axis corrupted by bad view: {}", s.axis);
+
+    // Save stack to disk and check that self-LOO coherent-wedge FRC flags view 24 as the worst view!
+    let n = st.views.len();
+    let mut ordered = vec![0.0f32; n * st.w * st.h];
+    for (i, &fi) in st.file_order.iter().enumerate() {
+        ordered[fi * st.w * st.h..(fi + 1) * st.w * st.h].copy_from_slice(&st.views[i]);
+    }
+    let path = dir.path().join("badview.mrc");
+    output::write_mrc(path.to_str().unwrap(), &ordered, [st.w, st.h, n], 4.0, false).unwrap();
+    let img = OpenImage::new(3, crate::formats::open(&path).unwrap(), 1 << 20);
+    let al = Alignment {
+        width: st.w,
+        height: st.h,
+        bin: 1,
+        axis: s.axis,
+        patch,
+        residual: s.residual,
+        quality: quality(s.residual).into(),
+        views: (0..n)
+            .map(|i| View {
+                file_index: st.file_order[i],
+                angle: st.angles[i],
+                residual: s.per_view[i],
+                shift: s.shifts[i],
+                mag: s.magnifications[i],
+                rotation: s.rotations[i],
+                tilt: st.angles[i] + s.tilts[i],
+                tilt_set: true,
+                cc: tr.cc[i],
+                contours: tr.counts[i],
+                flagged: false,
+                excluded: false,
+            })
+            .collect(),
+        tracks: tr,
+        ms: 0.0,
+        tilt_offset: 0.0,
+        deform: None,
+    };
+    let scores = quality::per_view_loo_scores(&img, &al, None, 1, 24, 0.0).unwrap();
+    let worst = scores
+        .iter()
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .unwrap();
+    assert_eq!(worst.0, st.file_order[bad_view], "self-LOO did not flag corrupted view #1: worst={worst:?}");
+}
+
+#[test]
+fn dose_symmetric_3d_doming_deformation_and_rigid_rejection() {
+    let (w, h) = (1024usize, 1024usize);
+    let angles: Vec<f64> = (-10..=10).map(|i| i as f64 * 6.0).collect();
+    // Dose-symmetric cumulative pre-exposure.
+    let pre: Vec<f64> = angles.iter().map(|a| a.abs() * 1.5).collect();
+    let dose_norm = deform::dose_coords(&angles, &pre);
+
+    // True smooth 3D doming + lateral stretch growing with √(D/D_max).
+    let true_disp = |xi: f64, eta: f64, s: f64| -> [f64; 3] {
+        let dome = 1.0 - 0.75 * (xi * xi + eta * eta);
+        [2.2 * xi * s, -1.8 * eta * s, 5.0 * dome * s]
+    };
+
+    let mut seed = 555666777u64;
+    let gauss = |sd: &mut u64| -> f64 {
+        // Sum of 6 uniforms -> approx N(0, 0.5).
+        ((0..6).map(|_| rng(sd) - 0.5).sum::<f64>()) * 1.414
+    };
+
+    let mut obs = Vec::new();
+    let grid = [-0.75, -0.375, 0.0, 0.375, 0.75];
+    for (v, &ang) in angles.iter().enumerate() {
+        let (st, ct) = ang.to_radians().sin_cos();
+        let s = dose_norm[v];
+        for &eta in &grid {
+            for &xi in &grid {
+                let d = true_disp(xi, eta, s);
+                let u = xi * (w as f64 * 0.5) * ct;
+                let vv = eta * (h as f64 * 0.5);
+                let mut du = ct * d[0] + st * d[2] + 0.25 * gauss(&mut seed);
+                let mut dv = d[1] + 0.25 * gauss(&mut seed);
+                // Inject 5% gross outlier patches (+12 px).
+                if rng(&mut seed) < 0.05 {
+                    du += 12.0;
+                    dv -= 9.0;
+                }
+                obs.push(deform::LocalObs {
+                    view: v,
+                    file_index: v,
+                    uv: [u, vv],
+                    theta: ang,
+                    shift: [du, dv],
+                    cc: 0.45,
+                    curv: [0.02, 0.0, 0.02],
+                });
+            }
+        }
+    }
+    let field = deform::fit(&obs, w, h, &dose_norm).expect("must recover genuine 3D doming");
+    assert!(field.loo_gain > 0.35, "loo_gain too small: {}", field.loo_gain);
+
+    // Evaluate held-out prediction accuracy at off-grid coordinates.
+    let (mut sq_fit, mut sq_zero, mut cnt) = (0.0, 0.0, 0usize);
+    for (v, &ang) in angles.iter().enumerate() {
+        let (st, ct) = ang.to_radians().sin_cos();
+        let s = dose_norm[v];
+        for &eta in &[-0.6, -0.2, 0.2, 0.6] {
+            for &xi in &[-0.6, -0.2, 0.2, 0.6] {
+                let d_true = true_disp(xi, eta, s);
+                let want = [ct * d_true[0] + st * d_true[2], d_true[1]];
+                let u = xi * (w as f64 * 0.5) * ct;
+                let vv = eta * (h as f64 * 0.5);
+                let got = field.projected_shift(u, vv, ang, w, h, v);
+                sq_fit += (got[0] - want[0]).powi(2) + (got[1] - want[1]).powi(2);
+                sq_zero += want[0].powi(2) + want[1].powi(2);
+                cnt += 1;
+            }
+        }
+    }
+    let rmse_fit = (sq_fit / cnt as f64).sqrt();
+    let rmse_zero = (sq_zero / cnt as f64).sqrt();
+    assert!(rmse_fit < 0.35 && rmse_fit < 0.25 * rmse_zero, "doming RMSE {rmse_fit:.3} vs zero {rmse_zero:.3}");
+
+    // Negative control: pure zero-mean noise on a rigid specimen MUST be rejected by LOO-CV!
+    let mut noise_obs = Vec::new();
+    for (v, &ang) in angles.iter().enumerate() {
+        let (_, ct) = ang.to_radians().sin_cos();
+        for &eta in &grid {
+            for &xi in &grid {
+                noise_obs.push(deform::LocalObs {
+                    view: v,
+                    file_index: v,
+                    uv: [xi * (w as f64 * 0.5) * ct, eta * (h as f64 * 0.5)],
+                    theta: ang,
+                    shift: [0.5 * gauss(&mut seed), 0.5 * gauss(&mut seed)],
+                    cc: 0.45,
+                    curv: [0.02, 0.0, 0.02],
+                });
+            }
+        }
+    }
+    assert!(deform::fit(&noise_obs, w, h, &dose_norm).is_none(), "LOO-CV must reject pure noise on rigid specimen");
+}
+
+#[test]
+fn refine_square_detector_and_3d_gauge() {
+    let (w, h) = (128usize, 128usize);
+    let mut seed = 424242u64;
+    let base: Vec<f32> = (0..w * h).map(|_| (rng(&mut seed) - 0.5) as f32).collect();
+    let blur = |x: f64, y: f64| -> f32 {
+        let mut s = 0.0;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let xx = (x + dx as f64).rem_euclid(w as f64);
+                let yy = (y + dy as f64).rem_euclid(h as f64);
+                s += track::sample(&base, w, h, xx.min((w - 1) as f64), yy.min((h - 1) as f64));
+            }
+        }
+        s
+    };
+    let proj: Vec<f32> = (0..w * h).map(|i| blur((i % w) as f64, (i / w) as f64)).collect();
+    let view: Vec<f32> = (0..w * h).map(|i| blur((i % w) as f64 - 2.4, (i / w) as f64 + 1.7)).collect();
+    let patches = refine::measure_patches(&proj, &view, w, h, 0.0);
+    assert!(patches.len() >= 4, "square detector must produce multiple overlapping patches, got {}", patches.len());
+    let d = refine::offset(&proj, &view, w, h).unwrap();
+    assert!((d[0] - 2.4).abs() < 0.2 && (d[1] + 1.7).abs() < 0.2, "got {d:?}");
+}
+
+#[test]
+fn ba_tracks_3d_doming_recovery_and_rigid_rejection() {
+    let (w, h) = (1024usize, 1024usize);
+    let angles: Vec<f64> = (-10..=10).map(|i| i as f64 * 5.0).collect(); // 21 views, -50°..+50°
+    let nv = angles.len();
+    let pre_exp: Vec<f64> = angles.iter().map(|a| a.abs() * 2.0).collect();
+    let dose_norm = deform::dose_coords(&angles, &pre_exp);
+    let mut seed = 135792468u64;
+    let gauss = |s: &mut u64| -> f64 {
+        let u1 = rng(s).max(1e-12);
+        let u2 = rng(s);
+        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+    };
+
+    let make_alignment = |doming: bool, seed: &mut u64| -> Alignment {
+        let mut obs = Vec::new();
+        let mut pts = 0usize;
+        for gy in -2..=2 {
+            for gx in -2..=2 {
+                let x = gx as f64 * 165.0;
+                let y = gy as f64 * 165.0;
+                let z = (rng(seed) - 0.5) * 60.0;
+                let xi = x / (w as f64 * 0.5);
+                let eta = y / (h as f64 * 0.5);
+                let dome = 1.0 - 0.8 * (xi * xi + eta * eta);
+                for (v, &ang) in angles.iter().enumerate() {
+                    let (st, ct) = ang.to_radians().sin_cos();
+                    let s = dose_norm[v];
+                    let (dx, dy, dz) = if doming {
+                        (3.0 * xi * s, -2.5 * eta * s, 5.0 * dome * s)
+                    } else {
+                        (0.0, 0.0, 0.0)
+                    };
+                    let u = ct * (x + dx) + st * (z + dz) + 0.3 * gauss(seed);
+                    let vv = y + dy + 0.3 * gauss(seed);
+                    obs.push(track::Observation { view: v, point: pts, xy: [u, vv], cc: 0.7 });
+                }
+                pts += 1;
+            }
+        }
+        Alignment {
+            width: w,
+            height: h,
+            bin: 1,
+            axis: 90.0,
+            patch: track::PatchConfig { nx: 5, ny: 5, size: 64 },
+            residual: 2.0,
+            quality: "<3 px".into(),
+            views: (0..nv)
+                .map(|i| View {
+                    file_index: i,
+                    angle: angles[i],
+                    residual: 2.0,
+                    shift: [0.0; 2],
+                    mag: 1.0,
+                    rotation: 0.0,
+                    tilt: angles[i],
+                    tilt_set: true,
+                    cc: 0.7,
+                    contours: pts,
+                    flagged: false,
+                    excluded: false,
+                })
+                .collect(),
+            tracks: track::Tracks {
+                observations: obs,
+                edges: vec![],
+                points: pts,
+                cc: vec![0.7; nv],
+                counts: vec![pts; nv],
+                ms: 0.0,
+                cpu_pair_ms: 0.0,
+                gpu_pair_ms: None,
+                backend: "cpu".into(),
+            },
+            ms: 0.0,
+            tilt_offset: 0.0,
+            deform: None,
+        }
+    };
+
+    // 1) Genuine 5 px 3D doming: full-tilt Schur-complement BA must recover it and drop residual > 3×!
+    let mut a_dome = make_alignment(true, &mut seed);
+    let (res_before, _) = deform::track_reprojection_residual(&a_dome).unwrap();
+    let field = deform::fit_from_tracks(&a_dome, &dose_norm)
+        .expect("full-tilt BA Schur solver must recover 5 px 3D doming");
+    let peak = deform::peak_displacement(&field);
+    assert!(peak > 3.5 && peak < 8.5, "unexpected peak doming displacement: {peak:.2} px");
+    a_dome.deform = Some(field);
+    let (res_after, _) = deform::track_reprojection_residual(&a_dome).unwrap();
+    // Noise floor of 2D N(0, 0.3) Rayleigh errors is 0.3 * sqrt(pi/2) = 0.376 px.
+    assert!(
+        res_after < 0.42 && res_after < 0.75 * res_before,
+        "post-deform track residual must reach noise floor: {res_before:.3} -> {res_after:.3} px"
+    );
+
+    // 2) Pure noise on rigid tracks: 5-fold view CV must strictly reject deformation!
+    let a_rigid = make_alignment(false, &mut seed);
+    assert!(
+        deform::fit_from_tracks(&a_rigid, &dose_norm).is_none(),
+        "5-fold view CV must reject pure noise on rigid tracks"
+    );
 }

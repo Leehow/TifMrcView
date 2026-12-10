@@ -53,6 +53,12 @@ pub struct Ctf {
     /// +1 or −1: whether defocus grows (+1) or shrinks across the axis
     /// toward +x of the aligned view for positive tilts; 0 when unknown.
     pub gradient: i8,
+    /// Paired z-score confidence of the gradient sign determination.
+    #[serde(default)]
+    pub gradient_confidence: f64,
+    /// Optional specimen pretilt across the tilt axis inferred from CTF defocus plane (°).
+    #[serde(default)]
+    pub pretilt_x: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -175,6 +181,9 @@ pub struct Dataset {
     #[serde(default)]
     pub odd: Option<String>,
     pub angles: Vec<f64>,
+    /// Cumulative pre-exposure dose per stack section (e⁻/Å²), empty when unknown.
+    #[serde(default)]
+    pub pre_exposure: Vec<f64>,
     /// Axis angle from the acquisition metadata, our convention (see geometry).
     #[serde(default)]
     pub axis_hint: Option<f64>,
@@ -256,6 +265,15 @@ impl Dataset {
                         d.dual_partner = Some(p.to_string_lossy().into_owned());
                     }
                 }
+                if d.pre_exposure.is_empty() {
+                    if let Ok(meta) = geometry::metadata(stack, sections) {
+                        if meta.pre_exposures.len() == sections
+                            && meta.pre_exposures.iter().all(|v| v.is_some())
+                        {
+                            d.pre_exposure = meta.pre_exposures.into_iter().map(Option::unwrap).collect();
+                        }
+                    }
+                }
                 return Ok(d);
             }
             eprintln!("tomo: {} does not match the stack, starting over", file.display());
@@ -265,12 +283,20 @@ impl Dataset {
             let p = if pair.axis_a == Path::new(stack) { pair.axis_b } else { pair.axis_a };
             p.to_string_lossy().into_owned()
         });
+        let pre_exposure = if meta.pre_exposures.len() == sections
+            && meta.pre_exposures.iter().all(|v| v.is_some())
+        {
+            meta.pre_exposures.into_iter().map(Option::unwrap).collect()
+        } else {
+            Vec::new()
+        };
         Ok(Dataset {
             version: VERSION,
             stack: stack.into(),
             even: sibling(stack, "even"),
             odd: sibling(stack, "odd"),
             angles: meta.angles,
+            pre_exposure,
             axis_hint: meta.axis,
             optics: Optics {
                 pixel_a: pixel_a.or(meta.pixel_a),
