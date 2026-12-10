@@ -86,6 +86,8 @@ pub mod segpick;
 pub mod structure;
 pub mod thumb;
 
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
+mod web_access;
 #[cfg(feature = "desktop")]
 include!("desktop.rs");
 #[cfg(all(feature = "desktop", feature = "pro"))]

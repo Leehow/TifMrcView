@@ -37,6 +37,13 @@ struct AppState {
 #[derive(Default)]
 struct SavePaths(Mutex<HashSet<PathBuf>>);
 
+/// The web page's own save picker chose `path` (see `web_access`), as the
+/// save dialog does on the desktop.
+#[cfg(not(target_os = "android"))]
+fn allow_save_path(app: &AppHandle, path: &str) {
+    app.state::<AppState>().save_paths.allow(path);
+}
+
 impl SavePaths {
     fn allow(&self, path: &str) {
         let mut set = self.0.lock().unwrap();
@@ -1355,16 +1362,17 @@ fn membrane_status() -> MembraneStatus {
 /// Asks for the MemBrain-seg checkpoint the user downloaded, checks that it
 /// loads and remembers it. `None` when the user cancels.
 #[tauri::command]
-async fn membrane_choose(app: AppHandle) -> CmdResult<Option<String>> {
+async fn membrane_choose(app: AppHandle, path: Option<String>) -> CmdResult<Option<String>> {
     #[cfg(not(feature = "pro"))]
     {
-        let _ = app;
+        let _ = (app, path);
         pro_only()
     }
     #[cfg(feature = "pro")]
     {
         use tauri_plugin_dialog::DialogExt;
-        let picked = app.dialog().file().set_title("选择 MemBrain-seg 模型（.ckpt）").add_filter("MemBrain-seg 模型", &["ckpt", "safetensors"]).blocking_pick_file().and_then(|f| f.into_path().ok());
+        // The web page brings a path from its own picker (web_access).
+        let picked = if let Some(p) = path { Some(PathBuf::from(p)) } else { app.dialog().file().set_title("选择 MemBrain-seg 模型（.ckpt）").add_filter("MemBrain-seg 模型", &["ckpt", "safetensors"]).blocking_pick_file().and_then(|f| f.into_path().ok()) };
         let Some(path) = picked else { return Ok(None) };
         blocking(move || {
             crate::classify::on_device(|dev| crate::membrane::choose(&path, dev))?;
@@ -3803,7 +3811,10 @@ fn target_window(app: &AppHandle, path: &str) -> String {
     let dir = Path::new(path).parent();
     let showing = state.showing.lock().unwrap();
     let pending = state.pending.lock().unwrap();
-    let windows = app.webview_windows();
+    let mut windows = app.webview_windows();
+    // Browser tabs' hidden windows never take files opened on this computer.
+    #[cfg(not(target_os = "android"))]
+    windows.retain(|l, _| !web_access::is_web_window(l));
     // On a cold start macOS hands over the file before the main window
     // exists; it is about to be created, so give the file to it. Android
     // shows a single window.
@@ -3847,6 +3858,8 @@ fn handle_links(app: &AppHandle, urls: impl IntoIterator<Item = String>) {
     *app.state::<InstallRequest>().0.lock().unwrap() = Some(link);
     let windows = app.webview_windows();
     let mut labels: Vec<&String> = windows.keys().collect();
+    #[cfg(not(target_os = "android"))]
+    labels.retain(|l| !web_access::is_web_window(l));
     labels.sort_by_key(|l| (l.as_str() != "main", l.as_str()));
     // With no window yet, the main window picks the link up when it loads.
     if let Some(w) = labels.first().and_then(|l| windows.get(*l)) {
@@ -3924,6 +3937,8 @@ pub fn run() {
             plugins::registry::Registry::global().configure(dir.clone(), &app.package_info().version.to_string());
             app.manage(plugins::Plugins::new(dir));
             plugins::configure_ssh_engine(app.handle());
+            #[cfg(not(target_os = "android"))]
+            web_access::init(app.handle());
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 // Windows / Linux: a link to a running app comes through the
@@ -4168,8 +4183,16 @@ pub fn run() {
                 state.showing.lock().unwrap().remove(label);
                 state.side.lock().unwrap().remove(label);
                 prune_labels(&state);
+                // Browser tabs' hidden windows do not keep the app running:
+                // closing the last real window ends the web service too.
+                #[cfg(not(target_os = "android"))]
+                if !web_access::is_web_window(label) && !_app.webview_windows().keys().any(|l| !web_access::is_web_window(l)) {
+                    web_access::shutdown();
+                }
             }
             if let tauri::RunEvent::Exit = &_event {
+                #[cfg(not(target_os = "android"))]
+                web_access::shutdown();
                 let state = _app.state::<AppState>();
                 state.current.lock().unwrap().clear();
                 #[cfg(feature = "pro")]

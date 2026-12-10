@@ -1,0 +1,29 @@
+{
+  "id": "web",
+  "name": "网页访问",
+  "version": "1.0.0",
+  "description": "在浏览器里使用这台电脑上的 TifMrcView：看图、处理数据都在这台电脑（比如 Linux 服务器）上进行",
+  "main": "index.js",
+  "apiVersion": 1,
+  "minAppVersion": "0.7.338",
+  "author": "TifMrcView",
+  "native": true,
+  "i18n": {
+    "en": {
+      "name": "Web access",
+      "description": "Use TifMrcView on this computer from a web browser: viewing and processing run on this computer (for example a Linux server)"
+    }
+  },
+  "details": {
+    "zh": [
+      "可选插件，软件默认不附带。安装后顶部工具栏出现「网页」按钮，里面只有一个开关。",
+      "打开后软件在这台电脑上开一个网页服务（端口被占用时自动换一个），别的电脑用浏览器打开显示的地址，就能看到同样的界面，看图和处理都在这台电脑上跑，数据不用拷来拷去。",
+      "没有登录密码：同一网络里知道地址的人都能打开。插件里有教程，讲怎么用 SSH 隧道、nginx 或 Caddy 从外网访问并自己加上密码和 HTTPS。"
+    ],
+    "en": [
+      "Optional: not bundled with the app. Once installed, a Web button appears in the toolbar with a single switch.",
+      "Switched on, the app serves its interface on this computer (moving to another port if the usual one is taken). Open the address shown in a browser on another computer: viewing and processing run here, next to the data.",
+      "There is no login: anyone on the network who knows the address can open it. The plugin's guide shows how to reach it from outside with an SSH tunnel, nginx or Caddy, and how to add a password and HTTPS there."
+    ]
+  }
+}

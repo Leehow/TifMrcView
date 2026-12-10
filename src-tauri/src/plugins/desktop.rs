@@ -33,6 +33,8 @@ impl Plugins {
         list.push(Arc::new(ssh::Ssh::default()));
         #[cfg(feature = "recorder")]
         list.push(Arc::new(recorder::Recorder::default()));
+        #[cfg(not(target_os = "android"))]
+        list.push(Arc::new(crate::web_access::Web));
         Plugins { native: list.into_iter().map(|p| (p.id(), p)).collect(), dir }
     }
 
@@ -414,20 +416,30 @@ pub fn serve<R: Runtime>(ctx: UriSchemeContext<'_, R>, req: tauri::http::Request
     if path.starts_with("__sandbox/") {
         return not_found();
     }
-    // Never walks out of the folder (see `package::resolve`).
-    let Some((file, mime)) = package::resolve(&dir, &path) else {
-        return not_found();
-    };
-    match std::fs::read(file) {
-        Ok(data) => Response::builder()
+    match plugin_file(&dir, &path) {
+        Some((data, mime)) => Response::builder()
             .header(header::CONTENT_TYPE, mime)
             .header(header::CACHE_CONTROL, "no-store")
             // The page (tauri://localhost) is another origin; lets plugins fetch their own files.
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .body(data)
             .unwrap(),
-        Err(_) => not_found(),
+        None => not_found(),
     }
+}
+
+/// A file of an installed plugin (`<id>/<path>` or a loose `.js`) and its
+/// type; never outside the plugin folder (see `package::resolve`). Also
+/// serves the web page (`web_access`), with the sandbox runtime.
+pub fn plugin_file(dir: &Path, path: &str) -> Option<(Vec<u8>, String)> {
+    if path == "__sandbox/runtime.js" {
+        return Some((include_bytes!("../../../ui/sandbox/tmv-plugin-api.js").to_vec(), "text/javascript; charset=utf-8".into()));
+    }
+    if path.starts_with("__sandbox/") {
+        return None;
+    }
+    let (file, mime) = package::resolve(dir, path)?;
+    Some((std::fs::read(file).ok()?, mime.to_string()))
 }
 
 #[cfg(test)]

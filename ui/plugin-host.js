@@ -367,7 +367,9 @@ function loadScript(src, from) {
 
 /** URL of a file in the user plugin folder; `path` is "file.js" or "<id>/<path>". */
 function userPluginUrl(path) {
-  const scheme = navigator.userAgent.includes("Windows") ? "http://tmvplugin.localhost/" : "tmvplugin://localhost/";
+  // In a browser (网页访问 plugin) the app's web server hands them out.
+  const scheme = window.TMV_WEB ? new URL("tmvplugin/", location.href).href
+    : navigator.userAgent.includes("Windows") ? "http://tmvplugin.localhost/" : "tmvplugin://localhost/";
   return scheme + path.split("/").map(encodeURIComponent).join("/");
 }
 
