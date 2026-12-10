@@ -131,6 +131,25 @@ pub mod sta;
 #[cfg(feature = "pro")]
 pub mod cli;
 
+/// Artifact safety, write confinement, `.tmv-meta.json` provenance & unified memory accounting.
+pub mod artifacts;
+
+/// Pure-Rust visual QC sheets, Conical Z-FSC, and shared engine diagnostics.
+#[cfg(feature = "pro")]
+pub mod qc;
+
+/// Single-source 3-tier MCP contract (profiles, closed schemas, errors, L3 ops, docs).
+#[cfg(feature = "pro")]
+pub mod contract;
+
+/// Isolated background job supervisor & detached CLI/DAG worker runtime.
+#[cfg(feature = "pro")]
+pub mod jobs;
+
+/// Strongly-typed L3 operator & zero-I/O DAG execution engine.
+#[cfg(feature = "pro")]
+pub mod pipeline_dag;
+
 /// Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`tmv mcp`).
 #[cfg(feature = "pro")]
 pub mod mcp;

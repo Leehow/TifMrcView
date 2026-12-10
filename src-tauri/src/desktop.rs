@@ -2471,19 +2471,24 @@ fn tomo_cancel() {
 #[cfg(feature = "pro")]
 static TOMO_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "pro")]
-struct TomoJob;
+struct TomoJob {
+    _gpu_turn: Option<crate::cli::GpuTurn>,
+}
 #[cfg(feature = "pro")]
 impl TomoJob {
     fn begin() -> CmdResult<Self> {
         use std::sync::atomic::Ordering;
         TOMO_BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).map_err(|_| "断层任务正在运行".to_string())?;
+        let gpu_turn = match crate::cli::try_acquire_gpu_turn_nonblocking("desktop:tomo") {
+            Ok(t) => t,
+            Err(e) => {
+                TOMO_BUSY.store(false, Ordering::SeqCst);
+                return Err(format!("GPU 正被其他进程占用（{e:#}）"));
+            }
+        };
         // Everything `tomo_cancel` raises: a stop of the last job must not stop this one.
-        crate::tomo::CANCEL.store(false, Ordering::SeqCst);
-        crate::denoise_learn::CANCEL.store(false, Ordering::SeqCst);
-        crate::denoise_icosym::clear_cancel();
-        crate::wedge::CANCEL.store(false, Ordering::SeqCst);
-        crate::ctf::CANCEL.store(false, Ordering::SeqCst);
-        Ok(Self)
+        crate::jobs::clear_all_cancel();
+        Ok(Self { _gpu_turn: gpu_turn })
     }
 }
 #[cfg(feature = "pro")]

@@ -519,13 +519,13 @@ pub fn segment_file(
     cancel: &AtomicBool,
     progress: &(dyn Fn(&str, usize, usize) + Sync),
 ) -> Result<AutoSegReport> {
-    let default_manual = PathBuf::from(crate::labels::labels_path(input_path, 0));
-    if !allow_overwrite_source_labels && out_labels_path == default_manual {
-        bail!(
-            "refusing to overwrite manual label path `{}` without --merge-into-labels; pass --out <new_path.labels.tif>",
-            out_labels_path.display()
-        );
-    }
+    let guarded_out = crate::artifacts::guard_output(
+        None,
+        out_labels_path,
+        Some(Path::new(input_path)),
+        allow_overwrite_source_labels,
+    )?;
+    let out_labels_path = guarded_out.as_path();
     let t_load = Instant::now();
     let img = crate::tomo::pipeline::open(input_path)
         .with_context(|| format!("failed to open tomogram header `{input_path}`"))?;

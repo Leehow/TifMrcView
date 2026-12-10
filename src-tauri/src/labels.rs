@@ -1002,8 +1002,8 @@ impl Labels {
     pub fn write_stack(&mut self, path: &Path) -> Result<()> {
         use tiff::encoder::{colortype::Gray16, compression::DeflateLevel, Compression, TiffEncoder};
         use tiff::tags::Tag;
-        let tmp = path.with_extension("tif.tmp");
-        {
+        let tmp = crate::artifacts::pid_temp_path(path);
+        let write_res: Result<()> = (|| {
             let file = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
             let mut enc = TiffEncoder::new(file)?.with_compression(Compression::Deflate(DeflateLevel::Fast));
             let zero = vec![0u16; self.w * self.h];
@@ -1021,8 +1021,16 @@ impl Labels {
                 }
                 img.write_data(self.slices[z].as_deref().unwrap_or(&zero))?;
             }
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, path)?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e
+        })?;
         self.dirty = false;
         Ok(())
     }

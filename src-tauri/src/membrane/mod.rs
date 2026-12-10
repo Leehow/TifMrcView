@@ -839,15 +839,48 @@ pub fn write_labels(image: &str, n: [usize; 3], mask: &[bool], tubes: Option<&[b
 
 /// `write_labels`, also returning the vesicles found.
 fn write_labels_found(image: &str, n: [usize; 3], mask: &[bool], tubes: Option<&[bool]>, pixel_a: f32) -> Result<(String, Vec<vesicles::Vesicle>)> {
-    let path = crate::labels::labels_path(image, 0);
-    let mut l = if Path::new(&path).exists() {
-        crate::labels::Labels::load(Path::new(&path), n[0], n[1], n[2])?
+    write_labels_found_at(image, None, n, mask, tubes, pixel_a, true)
+}
+
+/// Writes membrane/vesicle/microtubule labels to an explicit `out_labels` path (or
+/// an isolated `<image>.membranes.labels.tif` path when `allow_overwrite_manual` is false
+/// and a manual `.labels.tif` already exists beside `image`), never silently clobbering
+/// manual annotations.
+fn write_labels_found_at(
+    image: &str,
+    out_labels: Option<&Path>,
+    n: [usize; 3],
+    mask: &[bool],
+    tubes: Option<&[bool]>,
+    pixel_a: f32,
+    allow_overwrite_manual: bool,
+) -> Result<(String, Vec<vesicles::Vesicle>)> {
+    let default_path = PathBuf::from(crate::labels::labels_path(image, 0));
+    let target = match out_labels {
+        Some(p) => {
+            crate::artifacts::guard_output(None, p, Some(Path::new(image)), allow_overwrite_manual)?
+        }
+        None => {
+            if !allow_overwrite_manual && default_path.exists() {
+                PathBuf::from(format!("{image}.membranes.labels.tif"))
+            } else {
+                default_path
+            }
+        }
+    };
+    let mut l = if allow_overwrite_manual && target.exists() {
+        crate::labels::Labels::load(&target, n[0], n[1], n[2])?
     } else {
         crate::labels::Labels::new(n[0], n[1], n[2])
     };
     let (_, _, ves) = apply(&mut l, mask, tubes, n, pixel_a, 0);
-    l.write_stack(Path::new(&path))?;
-    Ok((path, ves))
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    l.write_stack(&target)?;
+    Ok((target.to_string_lossy().into_owned(), ves))
 }
 
 /// What `segment_file` found and wrote.
@@ -883,11 +916,20 @@ pub struct FileResult {
 /// beside it with a summary (`<image>.membranes.json`) and a vesicle table
 /// (`<image>.vesicles.csv`). `progress` gets (stage, done, total).
 pub fn segment_file(dev: &Device, model: &Path, image: &str, progress: &(dyn Fn(&str, usize, usize) + Sync)) -> Result<FileResult> {
-    segment_file_pass(dev, model, image, Pass::Official, progress)
+    segment_file_to(dev, model, image, None, Pass::Official, false, progress)
 }
 
-/// `segment_file` going over the volume as `pass` says.
-pub fn segment_file_pass(dev: &Device, model: &Path, image: &str, pass: Pass, progress: &(dyn Fn(&str, usize, usize) + Sync)) -> Result<FileResult> {
+/// Segments membranes into an explicit output `.labels.tif` path (or isolated sibling
+/// `.membranes.labels.tif` when manual `.labels.tif` exists and `allow_overwrite_manual` is false).
+pub fn segment_file_to(
+    dev: &Device,
+    model: &Path,
+    image: &str,
+    out_labels: Option<&Path>,
+    pass: Pass,
+    allow_overwrite_manual: bool,
+    progress: &(dyn Fn(&str, usize, usize) + Sync),
+) -> Result<FileResult> {
     let now = Instant::now();
     CANCEL.store(false, Ordering::SeqCst);
     progress("膜分割：读取", 0, 1);
@@ -907,14 +949,14 @@ pub fn segment_file_pass(dev: &Device, model: &Path, image: &str, pass: Pass, pr
     let tubes = crate::filaments::mask(&fils, shape, px as f32);
     drop(v);
     progress("膜分割：囊泡", 0, 1);
-    let (labels, vesicles) = write_labels_found(image, shape, &seg.mask, Some(&tubes), px as f32)?;
+    let (labels, vesicles) = write_labels_found_at(image, out_labels, shape, &seg.mask, Some(&tubes), px as f32, allow_overwrite_manual)?;
     let summary = format!("{image}.membranes.json");
     let vesicles_csv = format!("{image}.vesicles.csv");
     let mut csv = String::from("id,x_px,y_px,z_px,diameter_nm,voxels\n");
     for (i, ve) in vesicles.iter().enumerate() {
         csv += &format!("{},{:.1},{:.1},{:.1},{:.2},{}\n", i + 1, ve.center[0], ve.center[1], ve.center[2], ve.diameter, ve.voxels);
     }
-    std::fs::write(&vesicles_csv, csv)?;
+    crate::artifacts::atomic_write_bytes(Path::new(&vesicles_csv), csv.as_bytes())?;
     let r = FileResult {
         image: image.into(),
         labels,
@@ -930,8 +972,13 @@ pub fn segment_file_pass(dev: &Device, model: &Path, image: &str, pass: Pass, pr
         copies: seg.stats.copies,
         note: seg.stats.cut_short.clone(),
     };
-    std::fs::write(&summary, serde_json::to_vec_pretty(&r)?)?;
+    crate::artifacts::atomic_write_json(Path::new(&summary), &r, true)?;
     Ok(r)
+}
+
+/// `segment_file` going over the volume as `pass` says.
+pub fn segment_file_pass(dev: &Device, model: &Path, image: &str, pass: Pass, progress: &(dyn Fn(&str, usize, usize) + Sync)) -> Result<FileResult> {
+    segment_file_to(dev, model, image, None, pass, false, progress)
 }
 
 #[cfg(test)]

@@ -1113,12 +1113,24 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
                 bail!("两半体积与原始重构的尺寸或像素标定不一致，不能训练缺失楔补偿");
             }
             let tilts: Vec<f32> = used.iter().map(|&t| t as f32).collect();
-            let mut cfg = req.cfg.clone().unwrap_or_else(|| halves_config(card_mb()));
-            if req.cfg.is_none() {
-                apply_dataset_ctf(&mut cfg, d, &src, px);
-            } else if cfg.display_bfactor > 0.0 && cfg.ctf_pixel_a <= 0.0 && px.is_finite() && px > 0.0 {
-                cfg.ctf_pixel_a = px as f32;
-            }
+            // Always resolve production defaults + dataset CTF first, so an L2 override
+            // never silently drops CTF calibration unless the caller explicitly sets CTF params.
+            let cfg = match &req.cfg {
+                Some(custom) => {
+                    let mut base = custom.clone();
+                    if base.ctf_defocus_um <= 0.0 && base.ctf_pixel_a <= 0.0 {
+                        apply_dataset_ctf(&mut base, d, &src, px);
+                    } else if base.display_bfactor > 0.0 && base.ctf_pixel_a <= 0.0 && px.is_finite() && px > 0.0 {
+                        base.ctf_pixel_a = px as f32;
+                    }
+                    base
+                }
+                None => {
+                    let mut base = halves_config(card_mb());
+                    apply_dataset_ctf(&mut base, d, &src, px);
+                    base
+                }
+            };
             let prefer_wiener = req.self_wiener || cfg.self_wiener;
             let method = if cfg.refill { "halves-refill" } else if cfg.equivariant > 0.0 { "icecream" } else { "halves" };
             // The check on views kept back: part of the step, however long

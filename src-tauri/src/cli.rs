@@ -94,10 +94,23 @@ USAGE
         [--dust-size Å] [--glass A] [--slice Z] [--colormap NAME] [--range lo,hi] [--roi ...]
         [--pixel Å] [--size PX] [--no-legend] [--no-bar] [--transparent]
         [--bundle DIR | --render-bundle DIR] [--dry-run] [--glb out.glb]
-  tmv info [--capabilities]      Version, GPU, models & headless WebGL2 renderer capabilities
+  tmv view <vol.mrc>             Pure-Rust visual QC sheet (XY/XZ/YZ + 5-decade log10 XZ FFT)
+        [--preset audit|slices|fft|overlay|compare|ctf] [--labels seg.tif] [--compare other.mrc]
+        [--slab-nm N] [--pixel Å] [--size PX] [--inline] [--out audit.png]
+  tmv wedge <vol.mrc>            Production missing-wedge compensation (never wedge_d1)
+        [--even e.mrc --odd o.mrc | --single] [--self-wiener] [--bfactor Å²] [--pixel Å]
+        [--tilt-min -60] [--tilt-max 60] [--iterations N] [--steps N] [--out out.mrc]
+  tmv motion <mdoc|folder>       Movie frame motion correction & dose weighting
+        [--pixel Å] [--kv kV] [--dose e/Å²] [--gain file] [--fresh] [--out out.mrc]
+  tmv info [--capabilities] [--no-gpu-init]
+                                 Version, GPU, models & headless WebGL2 renderer capabilities
   tmv setup [--membrane tmv-seg-m.safetensors|membrain.ckpt]
                                  Remember the native TmvSegNet-M or optional MemBrain-seg model
-  tmv mcp                        Run Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
+  tmv mcp [--profile standard|l1|l2|legacy|l3-native] [--root DIR]... [--workspace DIR]
+        [--default-wait-s 20] [--max-wait-s 45]
+                                 Run 3-tier Agent-First MCP JSON-RPC 2.0 stdio server
+  tmv docs-mcp [--out docs/mcp.md]
+                                 Emit single-source Markdown reference from `contract/`
 
   Every choice is made automatically, as in the app. --for picks what the
   tomogram is for: display (default: clearest picture, denoised, missing
@@ -217,7 +230,35 @@ pub fn main(args: Vec<String>) -> i32 {
         return 0;
     }
     if cmd == "mcp" {
-        return crate::mcp::serve_stdio();
+        let opts = match crate::mcp::McpOptions::parse_cli_args(&args[1..]) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("tmv mcp: {e:#}");
+                return 2;
+            }
+        };
+        return crate::mcp::serve_stdio_with(opts);
+    }
+    if cmd == "job-worker" {
+        let Some(dir) = args.get(1) else {
+            eprintln!("tmv job-worker: missing job directory");
+            return 2;
+        };
+        return crate::jobs::run_job_worker(Path::new(dir));
+    }
+    if cmd == "docs-mcp" {
+        let md = crate::contract::render_mcp_markdown();
+        if let Some(pos) = args.iter().position(|a| a == "--out") {
+            if let Some(p) = args.get(pos + 1) {
+                if let Err(e) = crate::artifacts::atomic_write_bytes(Path::new(p), md.as_bytes()) {
+                    eprintln!("tmv docs-mcp: {e:#}");
+                    return 1;
+                }
+                return 0;
+            }
+        }
+        print!("{md}");
+        return 0;
     }
     if args[1..].iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         print!("{HELP}");
@@ -243,7 +284,14 @@ pub fn main(args: Vec<String>) -> i32 {
     }
     let started = Instant::now();
     // Held until this job ends (note: `figure` acquires GPU lock internally only during `--autoseg`, never while waiting on Chrome).
-    let _turn = if needs_gpu(cmd) { gpu_turn() } else { None };
+    let _turn = if needs_gpu(cmd) {
+        match acquire_gpu_turn_checked(cmd, true) {
+            Ok(t) => t,
+            Err(e) => return fail(cmd, &e, result_file(cmd, &opts)),
+        }
+    } else {
+        None
+    };
     let result = dispatch(cmd, &opts);
     match result {
         Ok(mut v) => {
@@ -271,13 +319,16 @@ pub fn main(args: Vec<String>) -> i32 {
 }
 
 fn needs_gpu(cmd: &str) -> bool {
-    matches!(cmd, "run" | "tomo" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise" | "autoseg")
+    matches!(cmd, "run" | "tomo" | "wedge" | "motion" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise" | "autoseg")
 }
 
 fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
     match cmd {
         "run" => run(opts),
         "tomo" => tomo(opts),
+        "wedge" => wedge_cmd(opts),
+        "motion" => motion_cmd(opts),
+        "view" => view_cmd(opts),
         "sta" => sta(opts),
         "membranes" | "membrane" => membranes(opts),
         "autoseg" => autoseg_cmd(opts),
@@ -299,7 +350,7 @@ fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
     }
 }
 
-/// Runs a `tmv` command in-process for `tmv mcp` without writing anything to stdout.
+/// Runs a `tmv` command in-process for `tmv mcp` / `job-worker` without writing anything to stdout.
 pub(crate) fn exec_for_mcp(cmd: &str, args: &[String]) -> Result<Value> {
     init_runtime();
     let opts = Opts::parse_for(cmd, args)?;
@@ -309,7 +360,11 @@ pub(crate) fn exec_for_mcp(cmd: &str, args: &[String]) -> Result<Value> {
         }
     }
     let started = Instant::now();
-    let _turn = if needs_gpu(cmd) { gpu_turn() } else { None };
+    let _turn = if needs_gpu(cmd) {
+        acquire_gpu_turn_checked(cmd, true)?
+    } else {
+        None
+    };
     let mut v = dispatch(cmd, &opts)?;
     let status_ok = v.get("needsChoice").and_then(Value::as_bool) != Some(true)
         && v.get("code").and_then(Value::as_str) != Some("RENDERER_UNAVAILABLE");
@@ -360,7 +415,7 @@ fn hint(msg: &str) -> Option<&'static str> {
 /// `INPUT.survey.tmv.json`), so the results for one stack do not overwrite
 /// each other.
 fn result_file(cmd: &str, o: &Opts) -> Option<PathBuf> {
-    if matches!(cmd, "iso" | "mol" | "fitmap" | "autoseg" | "seg-learn" | "seg-apply" | "seg-eval" | "ncc" | "figure" | "info" | "inspect" | "setup") {
+    if matches!(cmd, "iso" | "mol" | "fitmap" | "autoseg" | "seg-learn" | "seg-apply" | "seg-eval" | "ncc" | "figure" | "info" | "inspect" | "setup" | "view" | "wedge" | "motion") {
         return None;
     }
     let input = o.input.as_deref()?;
@@ -431,6 +486,11 @@ impl Opts {
                 | "--merge-into-labels"
                 | "--capabilities"
                 | "--strict"
+                | "--single"
+                | "--self-wiener"
+                | "--halves"
+                | "--no-gpu-init"
+                | "--inline"
         )
     }
 
@@ -579,14 +639,19 @@ fn gpu() -> Option<&'static (burn::tensor::Device, &'static str)> {
 }
 
 /// This job's turn on the GPU: two jobs at once on one GPU run it out of
-/// memory, and the one that fails may be hours in. So a job waits for the
-/// one before it (a lock file in the temporary folder, one per choice of
-/// CUDA_VISIBLE_DEVICES, released when the job ends however it ends).
-/// None when there is no GPU, when TMV_GPU_SHARE is set, or when the lock
-/// cannot be had at all (the job then runs as before).
-pub(crate) struct GpuTurn { _files: Vec<std::fs::File>, card: Option<String> }
+/// memory. Acquires cross-process physical-card flock BEFORE initializing Burn/GPU
+/// (preventing VRAM/context leaks while waiting), writes holder metadata for
+/// diagnostics, and fails CLOSED on lock errors (`E_GPU_LOCK_ERROR`).
+pub(crate) struct GpuTurn {
+    _files: Vec<std::fs::File>,
+    holder_paths: Vec<PathBuf>,
+    card: Option<String>,
+}
 impl Drop for GpuTurn {
     fn drop(&mut self) {
+        for hp in &self.holder_paths {
+            let _ = std::fs::remove_file(hp);
+        }
         if let Some(c) = &self.card {
             let mut held = crate::resources::HELD_HERE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(i) = held.iter().position(|h| h == c) {
@@ -595,43 +660,141 @@ impl Drop for GpuTurn {
         }
     }
 }
-pub(crate) fn gpu_turn() -> Option<GpuTurn> {
-    gpu()?;
-    if std::env::var_os("TMV_GPU_SHARE").is_some(){return None;}
-    let mask=std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_default();let first=mask.split(',').next().unwrap_or("");
-    let devices=crate::resources::discover();
-    let selected=devices.iter().find(|g|first==g.uuid||first==g.index.to_string()).or_else(||devices.first());
-    let mut names=vec![];
-    if let Some(g)=selected{
-      names.push(format!("tifmrcview-gpu-{}.lock",g.uuid.chars().filter(char::is_ascii_alphanumeric).collect::<String>()));
-      names.push(format!("tifmrcview-gpu-{}.lock",g.index));
-      if g.index==0{names.push("tifmrcview-gpu.lock".into());}
-    }else{
-      let which:String=mask.chars().filter(char::is_ascii_alphanumeric).collect();names.push(if which.is_empty(){"tifmrcview-gpu.lock".into()}else{format!("tifmrcview-gpu-{which}.lock")});
+
+/// Checks whether this host has a GPU configured WITHOUT initializing a Burn GPU context.
+fn gpu_likely_present_without_init() -> bool {
+    if std::env::var("TMV_GPU")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("cpu"))
+    {
+        return false;
     }
-    names.sort();names.dedup();let mut files=vec![];
-    for name in names{files.push(take_turn(&std::env::temp_dir().join(name),&||eprintln!("等待该 GPU 的已有任务释放资源"))?);}
-    let card=selected.map(|g|g.uuid.clone());
-    if let Some(c)=&card{crate::resources::HELD_HERE.lock().unwrap_or_else(|e|e.into_inner()).push(c.clone());}
-    Some(GpuTurn{_files:files,card})
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    !crate::resources::discover().is_empty()
+        || Path::new("/dev/nvidiactl").exists()
+        || Path::new("/dev/dxg").exists()
 }
 
-/// The lock on `path`, waiting for whoever holds it (`waiting` is called
-/// once before the wait). None when the file cannot be opened or locked.
-fn take_turn(path: &Path, waiting: &dyn Fn()) -> Option<std::fs::File> {
-    // Another user's file can be read, and a lock needs no more.
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).or_else(|_| std::fs::File::open(path)).ok()?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            waiting();
-            if let Some(cancel)=std::env::var_os("TMV_CANCEL_FILE") {
-                loop { if Path::new(&cancel).exists(){return None} if file.try_lock().is_ok(){break} std::thread::sleep(Duration::from_millis(200)); }
-            } else { file.lock().ok()?; }
-        }
-        Err(_) => return None,
+pub(crate) fn gpu_turn() -> Option<GpuTurn> {
+    acquire_gpu_turn_checked("cli", true).ok().flatten()
+}
+
+#[allow(dead_code)]
+pub(crate) fn try_acquire_gpu_turn_nonblocking(label: &str) -> Result<Option<GpuTurn>> {
+    acquire_gpu_turn_checked(label, false)
+}
+
+pub(crate) fn acquire_gpu_turn_checked(label: &str, blocking: bool) -> Result<Option<GpuTurn>> {
+    if !gpu_likely_present_without_init() {
+        return Ok(None);
     }
-    Some(file)
+    if std::env::var_os("TMV_GPU_SHARE").is_some() {
+        return Ok(None);
+    }
+    let mask = std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_default();
+    let first = mask.split(',').next().unwrap_or("");
+    let devices = crate::resources::discover();
+    let selected = devices
+        .iter()
+        .find(|g| first == g.uuid || first == g.index.to_string())
+        .or_else(|| devices.first());
+    let mut names = vec![];
+    if let Some(g) = selected {
+        names.push(format!(
+            "tifmrcview-gpu-{}.lock",
+            g.uuid.chars().filter(char::is_ascii_alphanumeric).collect::<String>()
+        ));
+        names.push(format!("tifmrcview-gpu-{}.lock", g.index));
+        if g.index == 0 {
+            names.push("tifmrcview-gpu.lock".into());
+        }
+    } else {
+        let which: String = mask.chars().filter(char::is_ascii_alphanumeric).collect();
+        names.push(if which.is_empty() {
+            "tifmrcview-gpu.lock".into()
+        } else {
+            format!("tifmrcview-gpu-{which}.lock")
+        });
+    }
+    names.sort();
+    names.dedup();
+
+    let mut files = vec![];
+    let mut holder_paths = vec![];
+    for name in &names {
+        let lock_path = std::env::temp_dir().join(name);
+        let holder_path = std::env::temp_dir().join(format!("{name}.holder.json"));
+        let f = take_turn_checked(&lock_path, &holder_path, blocking, &|| {
+            eprintln!("等待该 GPU 的已有任务释放资源");
+        })?;
+        let holder = json!({
+            "pid": std::process::id(),
+            "label": label,
+            "jobId": std::env::var("TMV_JOB_ID").ok(),
+            "acquiredUtcS": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        });
+        let _ = crate::artifacts::atomic_write_json(&holder_path, &holder, false);
+        files.push(f);
+        holder_paths.push(holder_path);
+    }
+    let card = selected.map(|g| g.uuid.clone());
+    if let Some(c) = &card {
+        crate::resources::HELD_HERE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(c.clone());
+    }
+    Ok(Some(GpuTurn {
+        _files: files,
+        holder_paths,
+        card,
+    }))
+}
+
+fn take_turn_checked(
+    path: &Path,
+    holder_path: &Path,
+    blocking: bool,
+    waiting: &dyn Fn(),
+) -> Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .or_else(|_| std::fs::File::open(path))
+        .map_err(|e| anyhow!("E_GPU_LOCK_ERROR: cannot open GPU lock `{}`: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            if !blocking {
+                let who = std::fs::read_to_string(holder_path).unwrap_or_else(|_| "unknown holder".into());
+                bail!("E_GPU_BUSY: GPU lock `{}` is held by {}", path.display(), who.trim());
+            }
+            waiting();
+            if let Some(cancel) = std::env::var_os("TMV_CANCEL_FILE") {
+                loop {
+                    if Path::new(&cancel).exists() || crate::jobs::CLI_CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
+                        bail!("E_CANCELLED: cancelled while waiting for GPU lock");
+                    }
+                    if file.try_lock().is_ok() {
+                        return Ok(file);
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            } else {
+                file.lock()
+                    .map_err(|e| anyhow!("E_GPU_LOCK_ERROR: failed to acquire GPU lock `{}`: {e}", path.display()))?;
+                Ok(file)
+            }
+        }
+        Err(e) => bail!("E_GPU_LOCK_ERROR: failed to lock `{}`: {e}", path.display()),
+    }
 }
 
 /// The GPU (CPU with a warning when there is none).
@@ -711,10 +874,9 @@ fn run(o: &Opts) -> Result<Value> {
         let nz = img.info().size_z;
         if has_tilts(input, nz) {
             ("tomo", "a tilt series (tilt angles found beside it)")
-        } else if nz >= 8 && crate::membrane::model_path().is_some() && img.info().width >= 64 {
-            ("membranes", "a tomogram (3D volume without tilt angles)")
         } else {
-            ("denoise", "an image or stack")
+            // Non-destructive default: never silently overwrite manual `.labels.tif` via `membranes`.
+            ("denoise", if nz >= 16 { "a 3D tomogram (routed to non-destructive IcoSym-3D denoising)" } else { "an image or stack" })
         }
     };
     eprintln!("tmv run: {why} → tmv {cmd}");
@@ -1351,9 +1513,21 @@ fn membrane_model(o: &Opts) -> Result<PathBuf> {
 fn membranes(o: &Opts) -> Result<Value> {
     let input = o.input()?;
     let model = membrane_model(o)?;
+    let out_labels = o.get("out").map(Path::new);
+    let allow_merge = o.flag("merge-into-labels");
     let progress = Progress::new();
     let (dev, backend) = device();
-    let r = crate::ctf_gpu::guarded(|| crate::membrane::segment_file(dev, &model, input, &|s, i, n| progress.report(s, i, n)))??;
+    let r = crate::ctf_gpu::guarded(|| {
+        crate::membrane::segment_file_to(
+            dev,
+            &model,
+            input,
+            out_labels,
+            crate::membrane::Pass::Official,
+            allow_merge,
+            &|s, i, n| progress.report(s, i, n),
+        )
+    })??;
     progress.done();
     if let Some(note) = &r.note {
         eprintln!("tmv membranes: {note}");
@@ -1388,10 +1562,11 @@ fn membranes(o: &Opts) -> Result<Value> {
 fn spa_project(o: &Opts) -> Result<crate::spa::project::Project> {
     let input = o.input()?;
     if o.flag("fresh") {
-        // Start over: motion sums, CTF and particles made before go.
+        // Start over: motion sums, CTF and particles made before go (strictly guarded).
         let old = std::path::Path::new(input).join(crate::spa::project::DIR);
         if old.join("spa.json").is_file() {
-            std::fs::remove_dir_all(&old).with_context(|| format!("cannot remove {}", old.display()))?;
+            let safe_dir = crate::artifacts::guard_delete(None, &old, Some("spa.json"))?;
+            std::fs::remove_dir_all(&safe_dir).with_context(|| format!("cannot remove {}", safe_dir.display()))?;
         }
     }
     let mut p = crate::spa::project::Project::open(input)?;
@@ -1943,9 +2118,22 @@ fn denoise_icosym_cli(o: &Opts, inputs: &[String]) -> Result<Value> {
 
 /// `tmv info`: what this server offers.
 fn info(o: &Opts) -> Result<Value> {
-    let (gpu, card) = match gpu() {
-        Some((dev, name)) => (*name, crate::ctf_gpu::guarded(|| dev.identity().map(|i| i.name)).ok().flatten()),
-        None => ("CPU", None),
+    let no_gpu_init = o.flag("no-gpu-init") || std::env::var_os("TMV_NO_GPU_INIT").is_some();
+    let (gpu, card) = if no_gpu_init {
+        let devs = crate::resources::discover();
+        let name = if cfg!(target_os = "macos") {
+            "Metal (deferred)"
+        } else if !devs.is_empty() {
+            "CUDA/GPU (deferred)"
+        } else {
+            "CPU"
+        };
+        (name, devs.first().map(|g| g.name.clone()))
+    } else {
+        match gpu() {
+            Some((dev, name)) => (*name, crate::ctf_gpu::guarded(|| dev.identity().map(|i| i.name)).ok().flatten()),
+            None => ("CPU", None),
+        }
     };
     let renderer = if o.flag("capabilities") {
         serde_json::to_value(crate::figure_render::probe_renderer())?
@@ -2142,7 +2330,6 @@ fn parse_autoseg_opts(o: &Opts) -> Result<crate::autoseg::AutoSegOpts> {
 }
 
 fn autoseg_cmd(o: &Opts) -> Result<Value> {
-    use std::sync::atomic::AtomicBool;
     let input = o.input()?;
     let merge = o.flag("merge-into-labels");
     let out_path = match o.get("out") {
@@ -2151,9 +2338,8 @@ fn autoseg_cmd(o: &Opts) -> Result<Value> {
         None => bail!("tmv autoseg requires --out <labels.tif> (or pass --merge-into-labels to overwrite beside input)"),
     };
     let opts = parse_autoseg_opts(o)?;
-    let cancel = AtomicBool::new(false);
     let prog = Progress::new();
-    let rep = crate::autoseg::segment_file(input, &out_path, &opts, merge, &cancel, &|stage, done, total| {
+    let rep = crate::autoseg::segment_file(input, &out_path, &opts, merge, &crate::jobs::CLI_CANCEL, &|stage, done, total| {
         prog.report(stage, done, total);
     })?;
     prog.done();
@@ -2217,7 +2403,6 @@ fn seg_learn_cmd(o: &Opts) -> Result<Value> {
 
 /// `tmv seg apply <vol.mrc> --model <model.tmvseg.json> --out <pred.labels.tif> [--pixel <A>] [--min-conf 0.5] [--tile-xy 256] [--tile-z 64]`
 fn seg_apply_cmd(o: &Opts) -> Result<Value> {
-    use std::sync::atomic::AtomicBool;
     let input = o.input()?;
     let model_path = o.get("model").context("tmv seg apply requires --model <model.tmvseg.json>")?;
     let out_path = o.get("out").context("tmv seg apply requires --out <pred.labels.tif>")?;
@@ -2238,8 +2423,7 @@ fn seg_apply_cmd(o: &Opts) -> Result<Value> {
     }
     let (raw, dims, _) = crate::tomo::pipeline::load(input)?;
     let prog = Progress::new();
-    let cancel = AtomicBool::new(false);
-    let mut labels = c3.predict_volume_tiled(&raw, dims, affine.spacing_a, tile_xy, tile_z, min_conf, &cancel, &|done, total| {
+    let mut labels = c3.predict_volume_tiled(&raw, dims, affine.spacing_a, tile_xy, tile_z, min_conf, &crate::jobs::CLI_CANCEL, &|done, total| {
         prog.report("3D 物理森林分块预测", done, total);
     })?;
     prog.done();
@@ -2269,17 +2453,27 @@ fn seg_apply_cmd(o: &Opts) -> Result<Value> {
 fn seg_eval_cmd(o: &Opts) -> Result<Value> {
     let pred_path = o.input()?;
     let gt_path = o.get("gt").context("tmv seg eval requires --gt <gt.labels.tif>")?;
-    let px = o.number("pixel")?.map(|v| v as f32).unwrap_or(10.0);
+    let pixel_given = o.number("pixel")?.map(|v| v as f32);
+    let spacing_calibrated = pixel_given.is_some_and(|v| v.is_finite() && v > 0.0);
+    let px = pixel_given.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(10.0);
     let (pred, p_dims) = crate::autoseg::eval::load_labels_u16(Path::new(pred_path))?;
     let (gt, g_dims) = crate::autoseg::eval::load_labels_u16(Path::new(gt_path))?;
     if p_dims != g_dims {
-        bail!("pred dims {:?} != gt dims {:?}", p_dims, g_dims);
+        bail!("E_FRAME_MISMATCH: pred dims {:?} != gt dims {:?}", p_dims, g_dims);
     }
     let report = crate::autoseg::eval::evaluate_volumes(&pred, &gt, p_dims, [px, px, px], pred_path, gt_path)?;
     if let Some(jp) = o.get("json").or_else(|| o.get("out")) {
-        std::fs::write(jp, serde_json::to_vec_pretty(&report)?)?;
+        let guarded = crate::artifacts::guard_output(None, Path::new(jp), Some(Path::new(pred_path)), false)?;
+        crate::artifacts::atomic_write_json(&guarded, &report, true)?;
     }
-    Ok(serde_json::to_value(report)?)
+    let mut val = serde_json::to_value(report)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("spacingCalibrated".into(), json!(spacing_calibrated));
+        if !spacing_calibrated {
+            obj.insert("warning".into(), json!("F_NO_PIXEL_SIZE: `--pixel` was omitted; physical 2nm tolerance defaulted to 10.0 Å/px — pass calibrated `--pixel <Å>` for publication metrics."));
+        }
+    }
+    Ok(val)
 }
 
 fn ncc_cmd(o: &Opts) -> Result<Value> {
@@ -2370,7 +2564,6 @@ fn extract_xy_slice_u8(img: &std::sync::Arc<OpenImage>, z_frac: f32) -> Result<c
 }
 
 fn iso_cmd(o: &Opts) -> Result<Value> {
-    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     let from_spec = match o.get("from") {
         Some(p) => Some(crate::figure_spec::load_figure_spec(Path::new(p))?.0),
@@ -2417,10 +2610,9 @@ fn iso_cmd(o: &Opts) -> Result<Value> {
         from_spec.as_ref().map(|s| s.surface.threshold.invert).unwrap_or(true)
     };
     let cap = o.flag("cap") || from_spec.as_ref().is_some_and(|s| s.surface.cap);
-    let cancel = AtomicBool::new(false);
 
     let grid = Arc::new(crate::density_grid::DensityGrid::load(
-        &img, 1, 0, 0, roi, bin_override, smooth_sigma, apix_override, &cancel,
+        &img, 1, 0, 0, roi, bin_override, smooth_sigma, apix_override, &crate::jobs::CLI_CANCEL,
     )?);
 
     let zone_radius = o
@@ -2451,7 +2643,7 @@ fn iso_cmd(o: &Opts) -> Result<Value> {
     if o.flag("fitmap") {
         if let Some(ref st) = pdb_opt {
             let start = pdb_transform.unwrap_or(crate::geom3::MAT4_IDENTITY);
-            let fit = run_fit_rigid_helper(&grid, st, o, start, &cancel)?;
+            let fit = run_fit_rigid_helper(&grid, st, o, start, &crate::jobs::CLI_CANCEL)?;
             pdb_transform = Some(fit.transform);
         }
     }
@@ -2459,7 +2651,7 @@ fn iso_cmd(o: &Opts) -> Result<Value> {
     let scalar_grid_opt = if let Some(ref spath) = scalar_vol_path {
         let simg = open_image(spath)?;
         Some(Arc::new(crate::density_grid::DensityGrid::load(
-            &simg, 2, 0, 0, None, None, 0.0, apix_override, &cancel,
+            &simg, 2, 0, 0, None, None, 0.0, apix_override, &crate::jobs::CLI_CANCEL,
         )?))
     } else {
         None
@@ -2538,7 +2730,7 @@ fn iso_cmd(o: &Opts) -> Result<Value> {
         labels_opt.as_ref(),
         pdb_opt.as_ref(),
         scalar_grid_opt.as_deref(),
-        &cancel,
+        &crate::jobs::CLI_CANCEL,
     )?;
 
     let out_tmvm = o.get("out").map(PathBuf::from);
@@ -2676,7 +2868,6 @@ fn mol_cmd(o: &Opts) -> Result<Value> {
 }
 
 fn fitmap_cmd(o: &Opts) -> Result<Value> {
-    use std::sync::atomic::AtomicBool;
     let vol_path = o.input()?;
     let pdb_path = o
         .more
@@ -2691,12 +2882,11 @@ fn fitmap_cmd(o: &Opts) -> Result<Value> {
         Some(sp) => parse_transform_file(sp)?,
         None => crate::geom3::MAT4_IDENTITY,
     };
-    let cancel = AtomicBool::new(false);
     let grid = crate::density_grid::DensityGrid::load(
-        &img, 1, 0, 0, None, None, smooth_sigma, apix_override, &cancel,
+        &img, 1, 0, 0, None, None, smooth_sigma, apix_override, &crate::jobs::CLI_CANCEL,
     )?;
     let st = crate::pdb_mesh::parse_structure(Path::new(pdb_path))?;
-    let fit = run_fit_rigid_helper(&grid, &st, o, start, &cancel)?;
+    let fit = run_fit_rigid_helper(&grid, &st, o, start, &crate::jobs::CLI_CANCEL)?;
     let (apix_a, origin_a) = crate::iso_pipeline::image_physical_frame(&img, apix_override);
     let mol_to_pixel = crate::iso_pipeline::mol_to_pixel_mat4(apix_a, origin_a, &fit.transform);
     let mol_normal_mat = crate::iso_pipeline::mol_normal_mat3(apix_a, &fit.transform);
@@ -2732,15 +2922,27 @@ fn fitmap_cmd(o: &Opts) -> Result<Value> {
 
 fn figure_cmd(o: &Opts) -> Result<Value> {
     use sha2::{Digest, Sha256};
-    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     use crate::figure_render::{load_bundle, render_headless, write_bundle, RenderAssets};
     use crate::figure_spec::{fast_file_fingerprint, load_figure_spec, semantic_scene_hash, FigureSpecV2, MoleculeSpec};
 
     // Fast path: render an existing portable bundle exported on a headless compute node
     if let Some(bdir) = o.get("render-bundle") {
+        let assets = load_bundle(Path::new(bdir))?;
+        // CRITICAL: check `--dry-run` BEFORE launching Chromium or writing any files!
+        if o.flag("dry-run") {
+            return Ok(json!({
+                "command": "figure",
+                "dryRun": true,
+                "fromBundle": bdir,
+                "out": o.get("out"),
+                "spec": assets.spec,
+                "sceneHash": semantic_scene_hash(&assets.spec),
+                "sideEffects": "none",
+            }));
+        }
+        let mut assets = assets;
         let out_png = o.get("out").ok_or_else(|| anyhow!("--render-bundle requires --out <fig.png>"))?;
-        let mut assets = load_bundle(Path::new(bdir))?;
         let outcome = match render_headless(&assets, Duration::from_secs(120)) {
             Ok(r) => r,
             Err(e) if e.to_string().contains("RENDERER_UNAVAILABLE") => {
@@ -2956,7 +3158,7 @@ fn figure_cmd(o: &Opts) -> Result<Value> {
         }));
     }
 
-    let cancel = AtomicBool::new(false);
+    let cancel = &crate::jobs::CLI_CANCEL;
     let apix_override = o.number("pixel")?.map(|p| [p as f32; 3]);
     let mut autoseg_report: Option<Value> = None;
     let mut fit_report: Option<Value> = None;
@@ -3041,7 +3243,7 @@ fn figure_cmd(o: &Opts) -> Result<Value> {
         if o.flag("fitmap") {
             if let Some(ref st) = pdb_struct {
                 let start = pdb_transform.unwrap_or(crate::geom3::MAT4_IDENTITY);
-                let fit = run_fit_rigid_helper(&grid, st, o, start, &cancel)?;
+                let fit = run_fit_rigid_helper(&grid, st, o, start, &crate::jobs::CLI_CANCEL)?;
                 pdb_transform = Some(fit.transform);
                 fit_report = Some(serde_json::to_value(&fit)?);
             }
@@ -3061,7 +3263,7 @@ fn figure_cmd(o: &Opts) -> Result<Value> {
                 if let Some(ref sp) = spec.color.scalar_volume_path {
                     let simg = open_image(sp)?;
                     Some(Arc::new(crate::density_grid::DensityGrid::load(
-                        &simg, 2, 0, 0, None, None, 0.0, apix_override, &cancel,
+                        &simg, 2, 0, 0, None, None, 0.0, apix_override, &crate::jobs::CLI_CANCEL,
                     )?))
                 } else {
                     None
@@ -3329,6 +3531,203 @@ fn figure_cmd(o: &Opts) -> Result<Value> {
         "obj": exported_obj,
         "warnings": warnings,
     }))
+}
+
+/// `tmv view <vol.mrc> [--preset audit|slices|fft|overlay|compare|ctf] [--labels <tif>] [--compare <mrc>] [--out <png>]`
+fn view_cmd(o: &Opts) -> Result<Value> {
+    let input = o.input()?;
+    let preset = crate::qc::ViewPreset::parse(o.get("preset").unwrap_or("audit"))?;
+    let vr = crate::qc::render_view_sheet(
+        &crate::qc::ViewRequest {
+            input: input.to_string(),
+            preset,
+            at: None,
+            slab_nm: o.number("slab-nm")?,
+            roi: None,
+            labels: o.get("labels").map(str::to_string),
+            compare: o.get("compare").map(str::to_string),
+            pixel_override: o.number("pixel")?,
+            max_size: o.number("size")?.map(|v| v.round() as u32).unwrap_or(768),
+            inline: o.flag("inline"),
+            save: o.get("out").map(str::to_string),
+        },
+        None,
+    )?;
+    Ok(serde_json::to_value(vr)?)
+}
+
+/// `tmv wedge <vol.mrc> [--even <e.mrc> --odd <o.mrc>] [--out <out.mrc>] [--single] [--self-wiener] [--bfactor N]`
+/// Routes strictly through production missing-wedge routines (never `wedge_d1`) and tags `NON_DEFAULT_CONFIG`
+/// whenever non-default hyperparameters are supplied.
+fn wedge_cmd(o: &Opts) -> Result<Value> {
+    let input = o.input()?;
+    let single = o.flag("single");
+    let even_p = o.get("even");
+    let odd_p = o.get("odd");
+    let out_p = o
+        .get("out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("{input}.wedge.mrc")));
+    let guarded = crate::artifacts::guard_output(None, &out_p, Some(Path::new(input)), false)?;
+
+    let mut cfg = crate::wedge::TrainConfig::default();
+    let mut non_default = false;
+    if let Some(it) = o.number("iterations")? {
+        cfg.iterations = (it.round() as usize).clamp(1, 20);
+        non_default = true;
+    }
+    if let Some(st) = o.number("steps")? {
+        cfg.steps = (st.round() as usize).clamp(50, 20000);
+        non_default = true;
+    }
+    if o.flag("self-wiener") {
+        cfg.self_wiener = true;
+        non_default = true;
+    }
+    if let Some(bf) = o.number("bfactor")? {
+        cfg.display_bfactor = bf as f32;
+        non_default = true;
+    }
+    let tmin = o.signed_f32("tilt-min")?.unwrap_or(-60.0);
+    let tmax = o.signed_f32("tilt-max")?.unwrap_or(60.0);
+    let (dev, backend) = device();
+    let progress = Progress::new();
+
+    if !single && even_p.is_some() && odd_p.is_some() {
+        let (a, shape, px_file) = crate::tomo::pipeline::load(even_p.unwrap())?;
+        let (b, b_shape, _) = crate::tomo::pipeline::load(odd_p.unwrap())?;
+        if shape != b_shape {
+            bail!("E_FRAME_MISMATCH: even {:?} != odd {:?}", shape, b_shape);
+        }
+        let px = o.number("pixel")?.unwrap_or(px_file);
+        if cfg.display_bfactor > 0.0 && px.is_finite() && px > 0.0 {
+            cfg.ctf_pixel_a = px as f32;
+        }
+        let tilts: Vec<f32> = (0..=40)
+            .map(|i| tmin + (tmax - tmin) * (i as f32 / 40.0))
+            .collect();
+        let dual = crate::ctf_gpu::guarded(|| {
+            crate::wedge::train_halves_and_apply_dual(
+                dev,
+                false,
+                &a,
+                &b,
+                shape,
+                &tilts,
+                &cfg,
+                None,
+                cfg.self_wiener,
+                |p| progress.report("缺失楔补偿", p.step, p.steps),
+            )
+        })??;
+        progress.done();
+        let vol_out: &[f32] = dual.wiener.as_deref().unwrap_or(&dual.raw);
+        let tmp = crate::artifacts::pid_temp_path(&guarded);
+        crate::tomo::output::write_mrc(tmp.to_str().unwrap(), vol_out, shape, px.max(1.0), false)?;
+        std::fs::rename(&tmp, &guarded)?;
+        Ok(json!({
+            "command": "wedge",
+            "mode": "halves",
+            "output": guarded.to_string_lossy(),
+            "dims": shape,
+            "pixelA": px,
+            "backend": backend,
+            "nonDefaultConfig": non_default,
+            "halfOrigin": "manual_half_files",
+        }))
+    } else {
+        let (vol, shape, px_file) = crate::tomo::pipeline::load(input)?;
+        let px = o.number("pixel")?.unwrap_or(px_file);
+        let restored = crate::ctf_gpu::guarded(|| {
+            crate::wedge::train_and_apply(dev, &vol, shape, [tmin, tmax], &cfg, |p| {
+                progress.report("缺失楔补偿（单体积）", p.step, p.steps);
+            })
+        })??;
+        progress.done();
+        let tmp = crate::artifacts::pid_temp_path(&guarded);
+        crate::tomo::output::write_mrc(tmp.to_str().unwrap(), &restored, shape, px.max(1.0), false)?;
+        std::fs::rename(&tmp, &guarded)?;
+        Ok(json!({
+            "command": "wedge",
+            "mode": "single",
+            "output": guarded.to_string_lossy(),
+            "dims": shape,
+            "pixelA": px,
+            "backend": backend,
+            "nonDefaultConfig": non_default,
+            "halfOrigin": "unavailable",
+        }))
+    }
+}
+
+/// `tmv motion <mdoc|folder> [--pixel <A>] [--kv <kV>] [--dose <e/A2>] [--gain <path>] [--fresh]`
+fn motion_cmd(o: &Opts) -> Result<Value> {
+    let input = o.input()?;
+    let p = Path::new(input);
+    if p.is_dir() {
+        let mut proj = spa_project(o)?;
+        let progress = Progress::new();
+        crate::motion::begin();
+        crate::spa::project::motion(&mut proj, &Default::default(), &|s, i, n| progress.report(s, i, n))?;
+        progress.done();
+        return Ok(json!({
+            "command": "motion",
+            "input": input,
+            "micrographs": proj.mics.len(),
+            "pixelA": proj.optics.pixel_a,
+        }));
+    }
+    if ext(input) == "mdoc" {
+        let stem = input.strip_suffix(".mdoc").unwrap_or(input);
+        let stem = stem.strip_suffix(".mrc").unwrap_or(stem);
+        let output = o
+            .get("out")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{stem}.mrc"));
+        let guarded = crate::artifacts::guard_output(None, Path::new(&output), Some(Path::new(input)), false)?;
+        let mut params = crate::motion::Params::default();
+        if let Some(d) = o.number("dose")? {
+            params.total_dose = Some(d);
+        }
+        if let Some(kv) = o.number("kv")? {
+            params.voltage_kv = kv;
+        }
+        if let Some(px) = o.number("pixel")? {
+            params.pixel_a = Some(px);
+        }
+        if let Some(g) = o.get("gain") {
+            params.gain_path = Some(g.to_string());
+        }
+        let req = crate::motion::series::SeriesReq {
+            mdoc: input.into(),
+            folder: None,
+            output: guarded.to_string_lossy().into_owned(),
+            params,
+            drop_tilts: true,
+            fresh: o.flag("fresh"),
+            preview: false,
+        };
+        let progress = Progress::new();
+        crate::motion::begin();
+        let out = crate::motion::series::run(&req, &|s, i, n| progress.report(s, i, n))?;
+        progress.done();
+        return Ok(json!({
+            "command": "motion",
+            "input": input,
+            "stack": out.path,
+            "even": out.even,
+            "odd": out.odd,
+            "tilts": out.angles.len(),
+            "warnings": out.warnings,
+        }));
+    }
+    bail!("tmv motion requires an `.mdoc` tilt-series file or a folder of movies")
+}
+
+#[cfg(test)]
+fn take_turn(path: &Path, waiting: &dyn Fn()) -> Option<std::fs::File> {
+    let holder = path.with_extension("lock.holder.json");
+    take_turn_checked(path, &holder, true, waiting).ok()
 }
 
 #[cfg(test)]

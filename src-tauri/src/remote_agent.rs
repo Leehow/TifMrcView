@@ -257,12 +257,20 @@ fn submit(v: &Value) -> Result<Value> {
                     .all(|k| previous[*k] == v[*k]),
                 "request id already belongs to different parameters"
             );
+            let st = read(&dir.join("state.json")).unwrap_or_else(|_| json!({}));
+            let st_name = st["state"].as_str().unwrap_or("");
+            // Terminal failed/cancelled jobs must NOT permanently poison a retry with the same requestId:
+            // re-queue cleanly if worker.lock is not held.
+            if matches!(st_name, "failed" | "cancelled") && !crate::jobs::JobStore::is_worker_lock_held(&dir) {
+                let _ = fs::remove_file(dir.join("cancel"));
+                write(&dir.join("state.json"), &json!({"state":"queued"}))?;
+                launch(&id, &dir)?;
+                return Ok(json!({"job":id,"reused":false}));
+            }
             // A disconnect can kill the control process after persisting the request
             // but before spawning a worker. Re-spawn only this pre-execution state;
             // the worker lock makes concurrent retries harmless.
-            if read(&dir.join("state.json"))
-                .is_ok_and(|s| s["state"] == "queued" && s["pid"].is_null())
-            {
+            if st_name == "queued" && st["pid"].is_null() {
                 launch(&id, &dir)?;
             }
             return Ok(json!({"job":id,"reused":true}));
@@ -353,15 +361,7 @@ fn worker(id: &str) -> Result<Value> {
         &json!({"state":"queued","pid":pid}),
     )?;
     let cancel = dir.join("cancel");
-    std::thread::spawn(move || loop {
-        if cancel.exists() {
-            crate::motion::cancel();
-            crate::tomo::CANCEL.store(true, Ordering::SeqCst);
-            crate::spa::CANCEL.store(true, Ordering::SeqCst);
-            crate::ctf::CANCEL.store(true, Ordering::SeqCst);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    });
+    crate::jobs::spawn_cancel_watcher(cancel, None);
     let command = string(&v, "command")?;
     let args = &v["args"];
     let project = string(&v, "project")?;

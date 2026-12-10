@@ -92,9 +92,9 @@ ssh = ["dep:ssh2", "dep:base64"]
 # The static Linux helper `tmv-ssh-preview` run on SSH servers.
 ssh-preview-helper = []
 # TifMrcView Pro: build with --config tauri.pro.conf.json (see src/edition.rs).
-pro = ["dep:tmv-sam", "dep:burn", "dep:burn-store", "dep:burn-cubecl", "dep:cubek"]
+pro = ["dep:tmv-sam", "dep:burn", "dep:burn-store", "dep:burn-cubecl", "dep:cubek", "dep:base64"]
 # The `tmv` command-line tool (Pro without the desktop parts).
-cli = ["pro"]
+cli = ["pro", "dep:base64"]
 # Training the membrane network (examples/membrane_train.rs) on CUDA or LibTorch.
 train-cuda = ["pro", "burn/cuda"]
 train-tch = ["pro", "burn/tch"]

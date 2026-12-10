@@ -56,15 +56,27 @@ pub fn fsc(a: &[f32], b: &[f32], shape: [usize; 3], pixel_a: f64) -> Vec<(f64, f
         .collect()
 }
 
-/// The frequency (1/Å) where the curve first drops below `threshold`.
-pub fn crossing(curve: &[(f64, f64)], threshold: f64) -> f64 {
+/// The frequency (1/Å) where the curve first drops below `threshold`, or `None` if
+/// the curve never crosses `threshold` (avoiding misreporting Nyquist as a valid crossing).
+pub fn crossing_opt(curve: &[(f64, f64)], threshold: f64) -> Option<f64> {
+    if curve.is_empty() {
+        return None;
+    }
+    if curve[0].1 < threshold {
+        return Some(curve[0].0);
+    }
     for w in curve.windows(2) {
         if w[1].1 < threshold {
             let t = (w[0].1 - threshold) / (w[0].1 - w[1].1).max(1e-12);
-            return w[0].0 + t * (w[1].0 - w[0].0);
+            return Some(w[0].0 + t * (w[1].0 - w[0].0));
         }
     }
-    curve.last().map_or(0.0, |c| c.0)
+    None
+}
+
+/// The frequency (1/Å) where the curve first drops below `threshold`.
+pub fn crossing(curve: &[(f64, f64)], threshold: f64) -> f64 {
+    crossing_opt(curve, threshold).unwrap_or_else(|| curve.last().map_or(0.0, |c| c.0))
 }
 
 /// Mean FSC/FRC between two frequencies (1/Å): a steadier single number than a crossing.
