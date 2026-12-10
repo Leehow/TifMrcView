@@ -712,7 +712,7 @@ fn stem_suffix(path: &str, stack: &str) -> String {
     name.strip_prefix(stem).map(|s| s.trim_start_matches('_').to_string()).unwrap_or_else(|| name.to_string())
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WedgeStep {
     #[serde(default)]
@@ -735,6 +735,16 @@ pub struct WedgeStep {
     /// always written from the same single training pass.
     #[serde(default)]
     pub self_wiener: bool,
+    /// Tri-Party Option 3 Hybrid Display: when true in halves mode (on GPU with `nz >= 16`),
+    /// runs `IcoSym-3D` strictly on the SAME raw uncoupled halves (zero leakage into `Wedge3D`),
+    /// fuses `IcoSym-3D` inside the measured support `M(k)` with `Wedge3D` inside `1 - M(k)`,
+    /// and applies truth-anchored CTF-LF + RH-Guard + linear gold-bead split to `_wedge_wiener.mrc`
+    /// while leaving full-bandwidth quantitative `_wedge.mrc` untouched.
+    #[serde(default)]
+    pub hybrid_icosym: bool,
+    /// Optional `.icosym` model bundle for zero-shot Option 3 Hybrid display.
+    #[serde(default)]
+    pub denoise_model: Option<String>,
 }
 
 /// `wedge` stopped because its training would overrun `budget_s`.
@@ -1135,7 +1145,55 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
                     dual
                 }
             };
-            (dual.raw, dual.wiener, shape, px, method, prefer_wiener)
+            let mut wiener_disp = dual.wiener;
+            if req.hybrid_icosym && shape[2] >= 16 && *dev != burn::tensor::Device::flex() {
+                use crate::denoise_icosym::{self as ico, IcoSymConfig, IcoSymInferMode};
+                ico::clear_cancel();
+                let folds: [&[f32]; 2] = [&a[..], &b[..]];
+                let tilt_range = range;
+                let ico_res = if let Some(mp) = req.denoise_model.as_deref().filter(|s| !s.trim().is_empty()) {
+                    progress("混合展示：IcoSym-3D 加载零样本模型", 0, 1);
+                    ico::load_icosym_bundle(dev, Path::new(mp)).and_then(|active| {
+                        ico::apply_icosym_zeroshot_with_progress(
+                            dev,
+                            &active.model,
+                            &folds,
+                            shape,
+                            IcoSymInferMode::SinglePassFull,
+                            true,
+                            &mut |done, tot| progress("混合展示：IcoSym-3D 零样本推理", done, tot),
+                        )
+                    })
+                } else {
+                    let ico_cfg = IcoSymConfig::for_dims(shape, 150, tilt_range);
+                    ico::train_icosym_with_progress(dev, &folds, shape, &ico_cfg, &mut |s, n, _| {
+                        progress("混合展示：IcoSym-3D 训练", s, n);
+                    })
+                    .and_then(|trained| {
+                        ico::apply_icosym_full_dose_with_progress(
+                            dev,
+                            &trained,
+                            &folds,
+                            shape,
+                            IcoSymInferMode::CrossFold,
+                            &mut |done, tot| progress("混合展示：IcoSym-3D 推理", done, tot),
+                        )
+                    })
+                };
+                if let Ok(ico_vol) = ico_res {
+                    progress("混合展示：融合实测锥与缺失楔", 0, 1);
+                    wiener_disp = Some(crate::wedge::fuse_measured_and_missing_display_buf(
+                        &ico_vol,
+                        &dual.raw,
+                        &a,
+                        &b,
+                        shape,
+                        &tilts,
+                        &cfg,
+                    ));
+                }
+            }
+            (dual.raw, wiener_disp, shape, px, method, prefer_wiener)
         }
         _ => {
             let (v, shape, px) = load(&src.path)?;
@@ -1299,7 +1357,7 @@ mod wedge_acceptance {
             let mut d = fixture(dir.path(), halves);
             let original = std::fs::read(&d.tomograms[0].path).unwrap();
             let cfg = if method == "halves-refill" { crate::wedge::TrainConfig { refill:true, equivariant:0.0, ..settings() } } else { settings() };
-            let req = WedgeStep { source:None, cfg:Some(cfg), single, budget_s:None, self_wiener:false };
+            let req = WedgeStep { source:None, cfg:Some(cfg), single, budget_s:None, self_wiener:false, ..Default::default() };
             let made = wedge(&dev, &mut d, &req, &|_,_,_| {}).unwrap();
             let (values, shape, px) = load(&made.paths[0]).unwrap();
             assert_eq!(shape, [16;3]);
@@ -1388,7 +1446,7 @@ mod wedge_acceptance {
             "tomograms":[{"path":path("source.mrc"),"kind":"full","bin":1,"thickness":z,"method":"wbp","zOffset":0.0,"halves":[path("even.mrc"),path("odd.mrc")]}]
         })).unwrap();
         let cfg = crate::wedge::TrainConfig { cube:16, count:4, iterations:1, steps:10, batch:2, base:4, levels:2, seed:7, refill:true, lr:1e-3, ..Default::default() };
-        let made = wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None, self_wiener:false }, &|_,_,_| {}).unwrap();
+        let made = wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None, self_wiener:false, ..Default::default() }, &|_,_,_| {}).unwrap();
         let saved = d.tomograms.last().unwrap();
         assert_eq!((saved.kind.as_str(), saved.method.as_str()), ("wedge", "halves-refill"));
         let t = saved.trust.as_ref().expect("a trust record");
@@ -1415,7 +1473,7 @@ mod wedge_acceptance {
         // Without half stacks the step still runs, and says why it made no check.
         d.even = None;
         let cfg = crate::wedge::TrainConfig { cube:16, count:2, iterations:1, steps:2, batch:2, base:2, levels:2, seed:7, refill:true, ..Default::default() };
-        wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None, self_wiener:false }, &|_,_,_| {}).unwrap();
+        wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None, self_wiener:false, ..Default::default() }, &|_,_,_| {}).unwrap();
         let t = d.tomograms.last().unwrap().trust.clone().unwrap();
         assert!(!t.checked && t.reason.is_some() && t.line.contains("未做留出倾转验证"), "{t:?}");
     }
@@ -1433,7 +1491,7 @@ mod wedge_acceptance {
         assert!(d.tomograms.last().unwrap().halves.is_none());
         let (selected, paired) = super::super::auto::display_wedge_source(&d, &raw, &display);
         assert!(paired);
-        let req = WedgeStep { source:Some(selected.to_owned()),cfg:Some(crate::wedge::TrainConfig { refill:true, equivariant:0.0, ..settings() }),single:false,budget_s:None,self_wiener:false };
+        let req = WedgeStep { source:Some(selected.to_owned()),cfg:Some(crate::wedge::TrainConfig { refill:true, equivariant:0.0, ..settings() }),single:false,budget_s:None,self_wiener:false, ..Default::default() };
         // The step's result is the display tomogram: nothing deconvolved after it.
         let final_path = wedge(&dev, &mut d, &req, &|_,_,_| {}).unwrap().paths.remove(0);
         assert_eq!(d.tomograms.last().unwrap().method, "halves-refill");
@@ -1455,7 +1513,7 @@ mod wedge_acceptance {
             d.save().unwrap();
             let metadata = super::super::dataset::path_for(&d.stack);
             let before = std::fs::read(&metadata).unwrap();
-            let req = WedgeStep { source:None,cfg:Some(settings()),single:false,budget_s:None,self_wiener:false };
+            let req = WedgeStep { source:None,cfg:Some(settings()),single:false,budget_s:None,self_wiener:false, ..Default::default() };
             let err = wedge(&burn::tensor::Device::flex(), &mut d, &req, &|_,_,_| {}).err().expect("incompatible half grid must fail");
             assert!(err.to_string().contains("尺寸或像素标定不一致"),"{err:#}");
             assert_eq!(d.tomograms.len(),1);
@@ -1474,14 +1532,14 @@ mod wedge_acceptance {
         let before = std::fs::read(super::super::dataset::path_for(&d.stack)).unwrap();
         let mut cfg = settings();
         cfg.steps = 1_000_000;
-        let req = WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:Some(0.001), self_wiener:false };
+        let req = WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:Some(0.001), self_wiener:false, ..Default::default() };
         let err = wedge(&burn::tensor::Device::flex(), &mut d, &req, &|_,_,_| {}).err().expect("budget should stop training");
         assert!(err.downcast_ref::<TooSlow>().is_some(), "{err:#}");
         assert_eq!(d.tomograms.len(), 1);
         assert_eq!(std::fs::read(super::super::dataset::path_for(&d.stack)).unwrap(), before);
         assert!(!std::fs::read_dir(dir.path()).unwrap().any(|p| p.unwrap().file_name().to_string_lossy().contains("wedge")));
         assert!(!crate::wedge::CANCEL.load(Ordering::SeqCst));
-        let req = WedgeStep { source:None, cfg:Some(settings()), single:false, budget_s:None, self_wiener:false };
+        let req = WedgeStep { source:None, cfg:Some(settings()), single:false, budget_s:None, self_wiener:false, ..Default::default() };
         assert!(wedge(&burn::tensor::Device::flex(), &mut d, &req, &|_,_,_| {}).is_ok());
     }
 
@@ -1514,7 +1572,7 @@ mod wedge_acceptance {
             let dir = tempfile::tempdir().unwrap();
             let mut d = fixture(dir.path(), true);
             let cfg = crate::wedge::TrainConfig { refill: true, equivariant: 0.0, ..settings() };
-            let req = WedgeStep { source: None, cfg: Some(cfg), single: false, budget_s: None, self_wiener: prefer_wiener };
+            let req = WedgeStep { source: None, cfg: Some(cfg), single: false, budget_s: None, self_wiener: prefer_wiener, ..Default::default() };
             let made = wedge(&dev, &mut d, &req, &|_, _, _| {}).unwrap();
             assert_eq!(made.paths.len(), 2, "halves mode must produce both high-freq and Self-Wiener display files");
             assert!(made.paths.iter().all(|p| std::path::Path::new(p).exists()));

@@ -7987,6 +7987,168 @@ pub(crate) fn apply_truth_anchored_display_buf(
     out
 }
 
+/// Halo-cropped overlap-save 3D FFT Fourier support fusion (`128³` tile -> `64³` core,
+/// `< 160 MB` peak RAM): takes the measured wedge/dual-axis support `M(k)` from `measured_src`
+/// (e.g. `IcoSym-3D` directional 3D denoiser trained on raw uncoupled halves) and the complementary
+/// missing wedge/cone `1 - M(k)` from `missing_src` (e.g. `Wedge3D` 3-level pyramid output),
+/// with a smooth `0.08` raised-cosine angular transition across the support boundary.
+pub(crate) fn fuse_support_tiled_into(
+    measured_src: &[f32],
+    missing_src: &[f32],
+    dst: &mut [f32],
+    dims: [usize; 3],
+    tilts: &[f32],
+    dual_axis: Option<SecondAxis>,
+) {
+    let [w, h, d] = dims;
+    if w == 0 || h == 0 || d == 0 || measured_src.len() != missing_src.len() {
+        dst.copy_from_slice(missing_src);
+        return;
+    }
+    let (lo, hi) = tilts.iter().fold((f32::MAX, f32::MIN), |(l, h), &t| (l.min(t), h.max(t)));
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        dst.copy_from_slice(measured_src);
+        return;
+    }
+    let max_d = w.max(h).max(d);
+    let (tn, core, halo) = if max_d <= 32 {
+        (32usize, 16usize, 8usize)
+    } else if max_d <= 64 {
+        (64usize, 32usize, 16usize)
+    } else {
+        (128usize, 64usize, 32usize)
+    };
+    let tn3 = tn * tn * tn;
+    let gc = Geometry { beam: 2, tilt: 1, max_tilt: hi, min_tilt: Some(lo) };
+    let keep_m = build_keep_mask_dual(tn, &gc, tilts, MaskKind::Envelope, 0.08, dual_axis);
+    let mut tiles: Vec<[usize; 3]> = Vec::new();
+    for z0 in (0..d).step_by(core) {
+        for y0 in (0..h).step_by(core) {
+            for x0 in (0..w).step_by(core) {
+                tiles.push([x0, y0, z0]);
+            }
+        }
+    }
+    let plane = w * h;
+    for z0 in (0..d).step_by(core) {
+        let cz = (d - z0).min(core);
+        let slab_tiles: Vec<[usize; 3]> = tiles.iter().copied().filter(|t| t[2] == z0).collect();
+        let blocks: Vec<([usize; 3], Vec<f32>)> = slab_tiles
+            .into_par_iter()
+            .map_init(
+                || (Fft::new(tn), vec![0.0f32; tn3], vec![0.0f32; tn3], vec![0.0f32; tn3], vec![0.0f32; tn3]),
+                |(fft, re_a, im_a, re_b, im_b), [x0, y0, z0]| {
+                    let cx = (w - x0).min(core);
+                    let cy = (h - y0).min(core);
+                    for tz in 0..tn {
+                        let zz = reflect_idx(z0 as isize + tz as isize - halo as isize, d);
+                        let zbase = zz * plane;
+                        for ty in 0..tn {
+                            let yy = reflect_idx(y0 as isize + ty as isize - halo as isize, h);
+                            let ybase = zbase + yy * w;
+                            let dst_row = (tz * tn + ty) * tn;
+                            for tx in 0..tn {
+                                let xx = reflect_idx(x0 as isize + tx as isize - halo as isize, w);
+                                let va = measured_src[ybase + xx];
+                                let vb = missing_src[ybase + xx];
+                                re_a[dst_row + tx] = if va.is_finite() { va } else { 0.0 };
+                                im_a[dst_row + tx] = 0.0;
+                                re_b[dst_row + tx] = if vb.is_finite() { vb } else { 0.0 };
+                                im_b[dst_row + tx] = 0.0;
+                            }
+                        }
+                    }
+                    fft3(fft, tn, re_a, im_a, false);
+                    fft3(fft, tn, re_b, im_b, false);
+                    for i in 0..tn3 {
+                        let m = keep_m[i].clamp(0.0, 1.0);
+                        let c = 1.0 - m;
+                        re_a[i] = m * re_a[i] + c * re_b[i];
+                        im_a[i] = m * im_a[i] + c * im_b[i];
+                    }
+                    fft3(fft, tn, re_a, im_a, true);
+                    let mut out_blk = vec![0.0f32; cx * cy * cz];
+                    for dz in 0..cz {
+                        for dy in 0..cy {
+                            let src_row = ((halo + dz) * tn + (halo + dy)) * tn + halo;
+                            let dst_row = (dz * cy + dy) * cx;
+                            out_blk[dst_row..dst_row + cx].copy_from_slice(&re_a[src_row..src_row + cx]);
+                        }
+                    }
+                    ([x0, y0, z0], out_blk)
+                },
+            )
+            .collect();
+        for ([x0, y0, z0], blk) in blocks {
+            let cx = (w - x0).min(core);
+            let cy = (h - y0).min(core);
+            for dz in 0..cz {
+                for dy in 0..cy {
+                    let dst_off = ((z0 + dz) * h + (y0 + dy)) * w + x0;
+                    let src_off = (dz * cy + dy) * cx;
+                    dst[dst_off..dst_off + cx].copy_from_slice(&blk[src_off..src_off + cx]);
+                }
+            }
+        }
+    }
+}
+
+/// Tri-Party Option 3 Hybrid Display:
+/// Fuses leak-free `IcoSym-3D` (measured cone `M(k)`) with `Wedge3D` (missing wedge/cone `1 - M(k)`),
+/// then applies the truth-anchored minimal-signal-loss display transfer
+/// `H_hyb(r) = A(r) · sqrt(W_post(r)) · b_safe(r) · C_LF(s)` + linear gold-bead split.
+/// Uses `sqrt(W_post)` rather than full `W_post` because `IcoSym-3D` already performs 3D directional
+/// MMSE denoising inside `M(k)`, avoiding double-damping of `31-50 A` real biological detail while
+/// still killing out-of-band pure shot noise (`r >= r_rh + 0.06`) and restoring CTF-suppressed `60-400 A` membranes.
+pub(crate) fn fuse_measured_and_missing_display_buf(
+    icosym: &[f32],
+    wedge_raw: &[f32],
+    even: &[f32],
+    odd: &[f32],
+    dims: [usize; 3],
+    tilts: &[f32],
+    cfg: &TrainConfig,
+) -> crate::bigbuf::Buf {
+    let n_vox = dims[0] * dims[1] * dims[2];
+    let mut fused = crate::bigbuf::Buf::zeros(n_vox);
+    fuse_support_tiled_into(icosym, wedge_raw, &mut fused, dims, tilts, cfg.dual_axis);
+
+    // Anchor cutoff `r_rh`, `r_0143`, and `W_post` strictly to raw uncoupled `(even, odd)` truth.
+    let mut spec = measure_truth_anchored_spectrum(even, odd, even, odd, 1.0, dims, tilts, cfg.dual_axis);
+    for w in &mut spec.w_post {
+        *w = w.clamp(0.0, 1.0).sqrt();
+    }
+    let (h_curve, stats) = build_optimal_display_transfer_with_ctf(
+        &spec,
+        cfg.display_bfactor,
+        cfg.ctf_pixel_a,
+        cfg.ctf_defocus_um,
+        cfg.ctf_kv,
+        cfg.ctf_cs_mm,
+        cfg.ctf_amp_contrast,
+    );
+    let at_w = |r: f32| interp_radial(&h_curve, r);
+    eprintln!(
+        "option3_hybrid: r_rh={:.3} r_0143={:.3} H[0.02/0.05/0.10/0.20]=[{:.3},{:.3},{:.3},{:.3}] B_eff={:.1}A^2(px={:.2}A,df={:.2}um) nu_ring={:.4}",
+        stats.r_rh,
+        stats.r_0143,
+        at_w(0.02),
+        at_w(0.05),
+        at_w(0.10),
+        at_w(0.20),
+        stats.b_eff_a2,
+        cfg.ctf_pixel_a,
+        cfg.ctf_defocus_um,
+        stats.nu_ring,
+    );
+    let mut out = crate::bigbuf::Buf::zeros(n_vox);
+    apply_optimal_display_with_gold_split_into(&fused, &mut out, dims, &h_curve);
+    fused.trim();
+    drop(fused);
+    out.trim();
+    out
+}
+
 /// Applies the minimal-signal-loss optimal Wiener display filter (`H = A · W · b_safe` +
 /// linear gold-bead zero-ringing split + halo-cropped 3D FFT) from a radial `FSC(r)` curve.
 fn apply_self_wiener_into_ex(src: &[f32], dst: &mut [f32], dims: [usize; 3], fsc_curve: &[f32], display_bfactor: f32, pixel_a: f32) {
@@ -10269,6 +10431,60 @@ mod bench {
         assert!(interp_radial(&h_ctf, 0.12) > 10.0 * g45(0.12), "32 A detail must still beat Gaussian >10x");
         assert!(interp_radial(&h_ctf, 0.35) < 1e-5, "CTF LF boost must never leak out-of-band noise");
         assert!(st_ctf.nu_ring < 0.60, "CTF LF-balanced display must stay ultra-low ringing: nu_ring={}", st_ctf.nu_ring);
+    }
+
+    #[test]
+    fn option3_hybrid_fuses_icosym_measured_and_wedge_missing_without_leakage() {
+        let dims = [32, 32, 32];
+        let n3 = 32 * 32 * 32;
+        let tilts: Vec<f32> = (-60..=60).step_by(3).map(|t| t as f32).collect();
+        // Measured wave along X (kx = 4/32, kz = 0 -> inside measured cone M = 1) lives ONLY in `ico`.
+        // Missing-wedge wave along Z (kx = 0, kz = 4/32 -> inside missing wedge 1-M = 1) lives ONLY in `wedge`.
+        let mut ico = vec![0.0f32; n3];
+        let mut wedge = vec![0.0f32; n3];
+        let mut x_ref = vec![0.0f32; n3];
+        let mut z_ref = vec![0.0f32; n3];
+        for z in 0..32 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    let i = (z * 32 + y) * 32 + x;
+                    let wx = (2.0 * std::f32::consts::PI * 4.0 * x as f32 / 32.0).cos();
+                    let wz = (2.0 * std::f32::consts::PI * 4.0 * z as f32 / 32.0).cos();
+                    ico[i] = wx;
+                    wedge[i] = wz;
+                    x_ref[i] = wx;
+                    z_ref[i] = wz;
+                }
+            }
+        }
+        let mut fused = vec![0.0f32; n3];
+        fuse_support_tiled_into(&ico, &wedge, &mut fused, dims, &tilts, None);
+        let dot = |a: &[f32], b: &[f32]| -> f64 { a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum() };
+        let corr = |a: &[f32], b: &[f32]| -> f64 { dot(a, b) / (dot(a, a) * dot(b, b)).sqrt().max(1e-12) };
+        let expected: Vec<f32> = x_ref.iter().zip(&z_ref).map(|(&a, &b)| a + b).collect();
+        assert!(corr(&fused, &expected) > 0.98, "single-axis fusion must combine X from ico and Z from wedge: corr={}", corr(&fused, &expected));
+
+        // Dual-axis fusion: wave along Y+Z (ky=5, kz=3 -> angle 31° << 60° measured by Axis B!) comes from `ico`,
+        // while pure apex wave along Z (kx=0, ky=0, kz=4 -> inside missing cone!) comes from `wedge`!
+        let mut ico_d = vec![0.0f32; n3];
+        let mut wedge_d = vec![0.0f32; n3];
+        let mut exp_d = vec![0.0f32; n3];
+        for z in 0..32 {
+            for y in 0..32 {
+                for x in 0..32 {
+                    let i = (z * 32 + y) * 32 + x;
+                    let wyz = (2.0 * std::f32::consts::PI * (5.0 * y as f32 + 3.0 * z as f32) / 32.0).cos();
+                    let wz = (2.0 * std::f32::consts::PI * 4.0 * z as f32 / 32.0).cos();
+                    ico_d[i] = wyz;
+                    wedge_d[i] = wz;
+                    exp_d[i] = wyz + wz;
+                }
+            }
+        }
+        let sec = SecondAxis { min_tilt: -60.0, max_tilt: 60.0, azimuth_deg: 90.0 };
+        let mut fused_d = vec![0.0f32; n3];
+        fuse_support_tiled_into(&ico_d, &wedge_d, &mut fused_d, dims, &tilts, Some(sec));
+        assert!(corr(&fused_d, &exp_d) > 0.96, "dual-axis fusion must take Axis-B support from ico and missing cone from wedge: corr={}", corr(&fused_d, &exp_d));
     }
 
     #[test]

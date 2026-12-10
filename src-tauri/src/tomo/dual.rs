@@ -2850,11 +2850,61 @@ pub fn run_dual_auto(
             let cone_path = clean_dir.join(format!("{base_stem}_dual_b{bin}_cone.mrc")).to_string_lossy().into_owned();
             super::output::write_mrc(&cone_path, &res.raw, dims_a, px_out, false)?;
             final_path = cone_path.clone();
-            if let Some(wiener) = &res.wiener {
+            let mut disp_opt = res.wiener;
+            let mut hybrid_used = false;
+            if steps.denoise && steps.denoise_method == super::auto::DenoiseMethod::IcoSym && dims_a[2] >= 16 && *dev != burn::tensor::Device::flex() {
+                use crate::denoise_icosym::{self as ico, IcoSymConfig, IcoSymInferMode};
+                ico::clear_cancel();
+                let folds: [&[f32]; 2] = [&dual_ev[..], &dual_od[..]];
+                let tilt_range = [range_a[0].min(range_b[0]), range_a[1].max(range_b[1])];
+                let ico_res = if let Some(mp) = req.denoise_model.as_deref().filter(|s| !s.trim().is_empty()) {
+                    progress("双轴混合展示：IcoSym-3D 加载零样本模型", 0, 1);
+                    ico::load_icosym_bundle(dev, Path::new(mp)).and_then(|active| {
+                        ico::apply_icosym_zeroshot_with_progress(
+                            dev,
+                            &active.model,
+                            &folds,
+                            dims_a,
+                            IcoSymInferMode::SinglePassFull,
+                            true,
+                            &mut |done, tot| progress("双轴混合展示：IcoSym-3D 零样本推理", done, tot),
+                        )
+                    })
+                } else {
+                    let ico_cfg = IcoSymConfig::for_dims(dims_a, 150, tilt_range);
+                    ico::train_icosym_with_progress(dev, &folds, dims_a, &ico_cfg, &mut |s, n, _| {
+                        progress("双轴混合展示：IcoSym-3D 训练", s, n);
+                    })
+                    .and_then(|trained| {
+                        ico::apply_icosym_full_dose_with_progress(
+                            dev,
+                            &trained,
+                            &folds,
+                            dims_a,
+                            IcoSymInferMode::CrossFold,
+                            &mut |done, tot| progress("双轴混合展示：IcoSym-3D 推理", done, tot),
+                        )
+                    })
+                };
+                if let Ok(ico_vol) = ico_res {
+                    progress("双轴混合展示：融合实测锥与缺失锥", 0, 1);
+                    disp_opt = Some(crate::wedge::fuse_measured_and_missing_display_buf(
+                        &ico_vol,
+                        &res.raw,
+                        &dual_ev,
+                        &dual_od,
+                        dims_a,
+                        &tilts_a,
+                        &cfg,
+                    ));
+                    hybrid_used = true;
+                }
+            }
+            if let Some(wiener) = &disp_opt {
                 let sw_path = clean_dir.join(format!("{base_stem}_dual_b{bin}_cone_wiener.mrc")).to_string_lossy().into_owned();
                 super::output::write_mrc(&sw_path, wiener, dims_a, px_out, false)?;
                 final_path = sw_path;
-                done.push("Self-Wiener 降噪".into());
+                done.push(if hybrid_used { "IcoSym-3D 混合降噪" } else { "Self-Wiener 降噪" }.into());
             }
             done.push("去缺失锥".into());
         }

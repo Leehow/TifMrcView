@@ -660,7 +660,16 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
             check_cancel()?;
             k += 1;
             let (source, paired) = display_wedge_source(d, &raw, &path);
-            let step = pipeline::WedgeStep { source: Some(source.to_owned()), cfg: None, single: false, budget_s: None, self_wiener: false };
+            let hybrid_icosym = paired && st.denoise && st.denoise_method == DenoiseMethod::IcoSym;
+            let step = pipeline::WedgeStep {
+                source: Some(source.to_owned()),
+                cfg: None,
+                single: false,
+                budget_s: None,
+                self_wiener: hybrid_icosym,
+                hybrid_icosym,
+                denoise_model: req.denoise_model.clone(),
+            };
             match pipeline::wedge(dev, d, &step, &stage(k)) {
                 Ok(mut m) => {
                     // The network's result as it is: no deconvolution
