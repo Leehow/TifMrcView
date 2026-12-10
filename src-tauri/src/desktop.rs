@@ -969,7 +969,21 @@ async fn trained_model_restore(window: WebviewWindow, app: AppHandle, token: u64
                     *img.denoise_icosym.lock().unwrap() = None;
                 }
                 crate::trained_models::Model::Unet(m) => labels_entry(&state, token).map_err(anyhow::Error::msg)?.lock().unwrap().unet = Some(Arc::new(m)),
-                crate::trained_models::Model::Classifier(m) => labels_entry(&state, token).map_err(anyhow::Error::msg)?.lock().unwrap().classifier = Some(Arc::new(m)),
+                crate::trained_models::Model::Classifier(m) => {
+                    let entry = labels_entry(&state, token).map_err(anyhow::Error::msg)?;
+                    let mut g = entry.lock().unwrap();
+                    g.classifier = Some(Arc::new(m));
+                    g.classifier3d = None;
+                }
+                crate::trained_models::Model::Classifier3d(m) => {
+                    let entry = labels_entry(&state, token).map_err(anyhow::Error::msg)?;
+                    let mut g = entry.lock().unwrap();
+                    g.classifier3d = Some(Arc::new(m));
+                    g.classifier = None;
+                    if g.features3d_cache.is_none() {
+                        g.features3d_cache = Some(Arc::new(Mutex::new(crate::autoseg::features3d::Feature3dCache::new(512 * 1024 * 1024))));
+                    }
+                }
             }
             Ok(Some(serde_json::to_value(saved)?))
         }).await
@@ -1029,18 +1043,66 @@ async fn classify_scribbles(state: State<'_, AppState>, token: u64, z: usize) ->
 #[tauri::command]
 async fn classify_clear(state: State<'_, AppState>, token: u64) -> CmdResult<()> {
     #[cfg(feature = "pro")]
-    crate::model_store::disable(current(&state, token)?.as_ref(), "classifier").map_err(err)?;
+    {
+        let img = current(&state, token)?;
+        crate::model_store::disable(img.as_ref(), "classifier").map_err(err)?;
+        let _ = crate::model_store::disable(img.as_ref(), "classifier3d");
+    }
     let e = labels_entry(&state, token)?;
     let mut e = e.lock().unwrap();
     e.scribbles = None;
     #[cfg(feature = "pro")]
     {
         e.classifier = None;
+        e.classifier3d = None;
+        e.features3d_cache = None;
     }
     Ok(())
 }
 
+#[cfg(feature = "pro")]
+static NEXT_RAW3D_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Maximum volume voxels for resident 3D physical-scale forest caching (~1 GiB f32).
+#[cfg(feature = "pro")]
+const MAX_3D_CLASSIFY_VOXELS: usize = 256_000_000;
+
+#[cfg(feature = "pro")]
+fn load_or_cached_raw3d(
+    e: &Arc<Mutex<crate::labels::Entry>>,
+    img: &Arc<OpenImage>,
+    c: usize,
+    t: usize,
+) -> anyhow::Result<Arc<crate::labels::RawVolumeCache>> {
+    use crate::labels::Values;
+    if let Some(cached) = e.lock().unwrap().raw3d_cache.clone() {
+        if cached.c == c && cached.t == t {
+            return Ok(cached);
+        }
+    }
+    let info = img.info();
+    let dims = [info.width, info.height, info.size_z];
+    let plane = dims[0] * dims[1];
+    let total = plane.saturating_mul(dims[2]);
+    let mut raw = Vec::with_capacity(total);
+    let vals = crate::labels::ChannelValues { img: img.clone(), c, t };
+    for z in 0..dims[2] {
+        raw.extend_from_slice(&vals.slice(z)?);
+    }
+    let apix_a = match crate::autoseg::grid::VolumeAffine::from_image(img, None) {
+        Ok(aff) if aff.spacing_calibrated => aff.spacing_a,
+        _ => [10.0, 10.0, 10.0],
+    };
+    let norm = crate::autoseg::features3d::RobustNorm::from_volume(&raw);
+    let vol_gen = NEXT_RAW3D_GEN.fetch_add(1, Ordering::Relaxed);
+    let cache = Arc::new(crate::labels::RawVolumeCache { c, t, dims, apix_a, norm, vol_gen, raw });
+    e.lock().unwrap().raw3d_cache = Some(cache.clone());
+    Ok(cache)
+}
+
 /// Trains a random forest on the scribbled pixels of every slice.
+/// Uses the 37-channel physical-scale 3D pyramid forest (`Classifier3d`, pure CPU) on 3D stacks
+/// (`size_z >= 4`, `<= 256M` voxels), and preserves legacy 2D `Classifier` for 2D images.
 #[tauri::command]
 async fn classify_train(state: State<'_, AppState>, req: ClassifyReq) -> CmdResult<ClassifierInfo> {
     #[cfg(not(feature = "pro"))]
@@ -1062,6 +1124,57 @@ async fn classify_train(state: State<'_, AppState>, req: ClassifyReq) -> CmdResu
             };
             let info = img.info();
             let (w, h) = (info.width, info.height);
+            let total_vox = w.saturating_mul(h).saturating_mul(info.size_z);
+            if info.size_z >= 4 && total_vox <= MAX_3D_CLASSIFY_VOXELS {
+                let rc = load_or_cached_raw3d(&e, &img, req.c, req.t)?;
+                let scrib_refs: Vec<(usize, &[u16])> = scrib.iter().map(|(z, v)| (*z, v.as_slice())).collect();
+                let cfg = crate::classify::Classifier3d::default_config();
+                let session = crate::model_store::Session::start(
+                    &img,
+                    "classifier3d",
+                    req.c,
+                    req.t,
+                    crate::trained_models::CLASSIFIER_3D,
+                    serde_json::json!({
+                        "requested": req,
+                        "effective": {
+                            "config": cfg,
+                            "schema": crate::autoseg::features3d::SCHEMA_3D_V1,
+                            "sigmasNm": crate::autoseg::features3d::SIGMAS_NM,
+                            "apixA": rc.apix_a,
+                            "maxSamplesPerClass": crate::classify::MAX_3D_PER_CLASS
+                        },
+                        "trainingSlices": scrib.iter().map(|(z, _)| *z).collect::<Vec<_>>(),
+                        "trainingLabelsSha256": crate::model_store::training_labels_sha256(&scrib),
+                        "normalization": {"median": rc.norm.median, "std": rc.norm.std}
+                    }),
+                )?;
+                let c3d = crate::classify::Classifier3d::train_from_volume(&rc.raw, rc.dims, rc.apix_a, &scrib_refs, &cfg)?;
+                let backend = "3D森林 (CPU, 37特征)";
+                let persistence = crate::trained_models::Persistence::from_result(
+                    crate::trained_models::save_classifier3d(&session, &c3d, backend),
+                );
+                let out = ClassifierInfo {
+                    labels: c3d.labels.clone(),
+                    samples: c3d.samples,
+                    accuracy: c3d.forest.oob_accuracy,
+                    backend: backend.to_string(),
+                    seconds: started.elapsed().as_secs_f32(),
+                    persistence,
+                };
+                eprintln!(
+                    "classifier3d: {} samples, {} labels, oob {:.3}, apix={:?} Å, {} in {:.2} s",
+                    out.samples, out.labels.len(), out.accuracy, rc.apix_a, out.backend, out.seconds
+                );
+                let mut g = e.lock().unwrap();
+                g.classifier3d = Some(Arc::new(c3d));
+                g.classifier = None;
+                if g.features3d_cache.is_none() {
+                    g.features3d_cache = Some(Arc::new(Mutex::new(crate::autoseg::features3d::Feature3dCache::new(512 * 1024 * 1024))));
+                }
+                return Ok(out);
+            }
+
             let vals = crate::labels::ChannelValues { img: img.clone(), c: req.c, t: req.t };
             let mut slices = Vec::with_capacity(scrib.len());
             for (z, s) in &scrib {
@@ -1081,7 +1194,9 @@ async fn classify_train(state: State<'_, AppState>, req: ClassifyReq) -> CmdResu
                 persistence,
             };
             eprintln!("classifier: {} samples, {} labels, oob {:.3}, {} in {:.2} s", out.samples, out.labels.len(), out.accuracy, out.backend, out.seconds);
-            e.lock().unwrap().classifier = Some(Arc::new(c));
+            let mut g = e.lock().unwrap();
+            g.classifier = Some(Arc::new(c));
+            g.classifier3d = None;
             Ok(out)
         })
         .await
@@ -1103,11 +1218,27 @@ async fn classify_predict(state: State<'_, AppState>, req: ClassifyReq, z: usize
         let img = current(&state, req.token)?;
         let bytes = blocking(move || {
             use crate::labels::Values;
-            let Some(c) = e.lock().unwrap().classifier.clone() else { anyhow::bail!("还没有训练分类器") };
+            let (c3d_opt, fcache_opt, c2d_opt) = {
+                let g = e.lock().unwrap();
+                (g.classifier3d.clone(), g.features3d_cache.clone(), g.classifier.clone())
+            };
             let info = img.info();
             let (w, h) = (info.width, info.height);
-            let values = crate::labels::ChannelValues { img: img.clone(), c: req.c, t: req.t }.slice(z)?;
-            let ((labels, conf), _) = crate::classify::on_device(|dev| Ok(c.predict(dev, &values, w, h)))?;
+            let (labels, conf) = if let Some(c3d) = c3d_opt {
+                let rc = load_or_cached_raw3d(&e, &img, req.c, req.t)?;
+                if let Some(fcache) = fcache_opt {
+                    let mut guard = fcache.lock().unwrap();
+                    c3d.predict_roi(&rc.raw, rc.dims, rc.apix_a, Some(rc.norm), [0, 0, z], [w, h, 1], Some(&mut guard), rc.vol_gen)
+                } else {
+                    c3d.predict_roi(&rc.raw, rc.dims, rc.apix_a, Some(rc.norm), [0, 0, z], [w, h, 1], None, rc.vol_gen)
+                }
+            } else if let Some(c) = c2d_opt {
+                let values = crate::labels::ChannelValues { img: img.clone(), c: req.c, t: req.t }.slice(z)?;
+                let (res, _) = crate::classify::on_device(|dev| Ok(c.predict(dev, &values, w, h)))?;
+                res
+            } else {
+                anyhow::bail!("还没有训练分类器");
+            };
             let mut out = Vec::with_capacity(8 + labels.len() * 3);
             out.extend_from_slice(&(w as u32).to_le_bytes());
             out.extend_from_slice(&(h as u32).to_le_bytes());
@@ -1141,26 +1272,59 @@ async fn classify_apply(app: AppHandle, req: ClassifyReq, z0: usize, z1: usize, 
         crate::classify::CANCEL.store(false, Ordering::SeqCst);
         blocking(move || {
             use crate::labels::Values;
-            let Some(c) = e.lock().unwrap().classifier.clone() else { anyhow::bail!("还没有训练分类器") };
+            let (c3d_opt, c2d_opt) = {
+                let g = e.lock().unwrap();
+                (g.classifier3d.clone(), g.classifier.clone())
+            };
             let info = img.info();
             let (w, h) = (info.width, info.height);
             let z1 = z1.min(info.size_z);
-            let vals = crate::labels::ChannelValues { img: img.clone(), c: req.c, t: req.t };
             let total = z1.saturating_sub(z0);
             let mut out = Vec::with_capacity(total);
-            for (i, z) in (z0..z1).enumerate() {
-                if crate::classify::CANCEL.load(Ordering::SeqCst) {
-                    anyhow::bail!("已取消");
-                }
-                let values = vals.slice(z)?;
-                let ((mut labels, conf), _) = crate::classify::on_device(|dev| Ok(c.predict(dev, &values, w, h)))?;
-                for (l, p) in labels.iter_mut().zip(&conf) {
-                    if *p < min_conf {
-                        *l = 0;
+
+            if let Some(c3d) = c3d_opt {
+                let rc = load_or_cached_raw3d(&e, &img, req.c, req.t)?;
+                let plane = w * h;
+                let slab_z = (2_500_000 / plane.max(1)).clamp(1, 16);
+                let mut done = 0usize;
+                let mut z = z0;
+                while z < z1 {
+                    if crate::classify::CANCEL.load(Ordering::SeqCst) {
+                        anyhow::bail!("已取消");
                     }
+                    let sz = slab_z.min(z1 - z);
+                    let (mut labels, conf) = c3d.predict_roi(&rc.raw, rc.dims, rc.apix_a, Some(rc.norm), [0, 0, z], [w, h, sz], None, rc.vol_gen);
+                    for (l, p) in labels.iter_mut().zip(&conf) {
+                        if *p < min_conf {
+                            *l = 0;
+                        }
+                    }
+                    for dz in 0..sz {
+                        let start = dz * plane;
+                        out.push((z + dz, labels[start..start + plane].to_vec()));
+                    }
+                    done += sz;
+                    let _ = app2.emit("classify-apply", serde_json::json!({ "done": done, "total": total }));
+                    z += sz;
                 }
-                out.push((z, labels));
-                let _ = app2.emit("classify-apply", serde_json::json!({ "done": i + 1, "total": total }));
+            } else if let Some(c) = c2d_opt {
+                let vals = crate::labels::ChannelValues { img: img.clone(), c: req.c, t: req.t };
+                for (i, z) in (z0..z1).enumerate() {
+                    if crate::classify::CANCEL.load(Ordering::SeqCst) {
+                        anyhow::bail!("已取消");
+                    }
+                    let values = vals.slice(z)?;
+                    let ((mut labels, conf), _) = crate::classify::on_device(|dev| Ok(c.predict(dev, &values, w, h)))?;
+                    for (l, p) in labels.iter_mut().zip(&conf) {
+                        if *p < min_conf {
+                            *l = 0;
+                        }
+                    }
+                    out.push((z, labels));
+                    let _ = app2.emit("classify-apply", serde_json::json!({ "done": i + 1, "total": total }));
+                }
+            } else {
+                anyhow::bail!("还没有训练分类器");
             }
             let mut e = e.lock().unwrap();
             let zs = e.labels.apply_classes(&out, guard);

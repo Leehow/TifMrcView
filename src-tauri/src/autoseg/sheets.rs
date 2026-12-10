@@ -256,15 +256,18 @@ pub fn detect_membranes(
         if mp.is_file() && mean_px >= 1.5 {
             let run_mb = crate::classify::on_device(|dev| {
                 let net = crate::membrane::load(mp, dev)?;
-                crate::membrane::segment_with_cancel(dev, &net, raw_vol, n, mean_px, pass, Some(cancel), &mut |p| {
-                    progress("自动分割：MemBrain 膜检测", p.done, p.total);
-                })
+                let tag = net.tag().to_string();
+                let label = if tag == "tmvseg-m" { "自动分割：TmvSegNet-M 膜检测" } else { "自动分割：MemBrain 膜检测" };
+                let seg = crate::membrane::segment_with_cancel(dev, &net, raw_vol, n, mean_px, pass, Some(cancel), &mut |p| {
+                    progress(label, p.done, p.total);
+                })?;
+                Ok((seg, tag))
             });
             match run_mb {
-                Ok((seg, _backend)) => {
+                Ok(((seg, det_tag), _backend)) => {
                     let fg = seg.mask.iter().filter(|&&b| b).count();
                     let frac = fg as f32 / (n[0] * n[1] * n[2]).max(1) as f32;
-                    // Out-of-domain credibility check: compare sheetness on MemBrain positives vs background
+                    // Out-of-domain credibility check: compare sheetness on neural membrane positives vs background
                     let (m, work_apix) = work_grid_dims(n, apix_a, 16.0, 8_000_000);
                     let work = resample_box(pos_std_vol, n, m);
                     let (sh, _) = compute_sheetness_field(&work, m, work_apix, &[2.5, 4.0]);
@@ -299,7 +302,7 @@ pub fn detect_membranes(
                     if credible {
                         return Ok(SheetResult {
                             mask: seg.mask,
-                            detector: "membrain".into(),
+                            detector: det_tag,
                             components: seg.components,
                             fraction: frac,
                             sheetness_ratio: ratio,
@@ -307,16 +310,16 @@ pub fn detect_membranes(
                         });
                     }
                     warnings.push(format!(
-                        "MemBrain-seg credibility gate fallback (frac={:.4}, sheetness_ratio={:.2} < {:.2}); switched to 3D Hessian sheetness",
+                        "{det_tag} credibility gate fallback (frac={:.4}, sheetness_ratio={:.2} < {:.2}); switched to 3D Hessian sheetness",
                         frac, ratio, min_ratio
                     ));
                 }
                 Err(e) => {
-                    warnings.push(format!("MemBrain-seg failed ({e:#}); fell back to 3D Hessian sheetness"));
+                    warnings.push(format!("Neural membrane model failed ({e:#}); fell back to 3D Hessian sheetness"));
                 }
             }
         } else {
-            warnings.push("MemBrain-seg checkpoint unavailable or spacing out of range; using 3D Hessian sheetness".into());
+            warnings.push("Neural membrane checkpoint unavailable or spacing out of range; using 3D Hessian sheetness".into());
         }
     } else {
         warnings.push("MemBrain-seg checkpoint not configured; using pure-math 3D Hessian sheetness".into());

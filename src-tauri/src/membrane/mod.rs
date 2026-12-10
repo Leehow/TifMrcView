@@ -69,11 +69,32 @@ fn choice_file() -> Option<PathBuf> {
     Some(crate::plugins::paths::user_dir()?.parent()?.join("models").join("membrane-model.txt"))
 }
 
-/// The model file the user picked, while it is still there.
+/// The model file to use for 3D membrane segmentation.
+/// Priority:
+/// 1. Explicit env override `TMV_MEMBRANE_MODEL` or `TMV_SEGNET_M_MODEL`
+/// 2. Built-in / installed Apache-2.0 `tmv-seg-m-v1.safetensors` (zero external MemBrain dependency!)
+/// 3. Optional user-picked checkpoint saved in `models/membrane-model.txt`
 pub fn model_path() -> Option<PathBuf> {
-    // The command-line tool (`crate::cli`) can name the model for one run.
-    if let Some(p) = std::env::var_os("TMV_MEMBRANE_MODEL").map(PathBuf::from).filter(|p| p.is_file()) {
-        return Some(p);
+    for env_key in ["TMV_MEMBRANE_MODEL", "TMV_SEGNET_M_MODEL"] {
+        if let Some(p) = std::env::var_os(env_key).map(PathBuf::from).filter(|p| p.is_file()) {
+            return Some(p);
+        }
+    }
+    if let Some(dir) = crate::plugins::paths::user_dir().and_then(|d| d.parent().map(Path::to_path_buf)) {
+        let own = dir.join("models").join("tmv-seg-m-v1.safetensors");
+        if own.is_file() {
+            return Some(own);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            for rel in ["models/tmv-seg-m-v1.safetensors", "../Resources/models/tmv-seg-m-v1.safetensors"] {
+                let p = parent.join(rel);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
     }
     let p = PathBuf::from(std::fs::read_to_string(choice_file()?).ok()?.trim());
     p.is_file().then_some(p)
@@ -90,17 +111,37 @@ pub fn choose(path: &Path, dev: &Device) -> Result<()> {
 
 /// A loaded membrane network.
 pub enum Model {
-    /// The published MemBrain-seg model.
+    /// Native TifMrcView Pro Apache-2.0 custom-op fused 3D U-Net (`TmvSegNetM`, 5.44M params, 10.4 MB fp16).
+    TmvSegM(crate::autoseg::segnet::TmvSegNetM),
+    /// The published MemBrain-seg model (optional external user checkpoint).
     MemBrain(DynUNet),
-    /// Ours.
+    /// Legacy Burn MemNet.
     Own(MemNet),
 }
 
 impl Model {
     pub fn align(&self) -> usize {
         match self {
+            Model::TmvSegM(n) => n.align(),
             Model::MemBrain(n) => n.align(),
             Model::Own(n) => n.align(),
+        }
+    }
+
+    /// Native sliding-window cube side for this architecture (128 for TmvSegNetM, 160 for MemBrain/Own).
+    pub fn window(&self) -> usize {
+        match self {
+            Model::TmvSegM(_) => 128,
+            Model::MemBrain(_) | Model::Own(_) => WINDOW,
+        }
+    }
+
+    /// Provenance tag reported in manifests & UI.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Model::TmvSegM(_) => "tmvseg-m",
+            Model::MemBrain(_) => "membrain",
+            Model::Own(_) => "tmv-own",
         }
     }
 
@@ -114,15 +155,14 @@ impl Model {
     /// Logits for [n, 1, …] in the network's axis order (`xyz`).
     pub fn forward(&self, x: Tensor<5>) -> Tensor<5> {
         match self {
+            Model::TmvSegM(n) => n.forward(x),
             Model::MemBrain(n) => n.forward(x),
             Model::Own(n) => n.forward(x),
         }
     }
 }
 
-/// Whether a safetensors file stores half-precision weights (the published
-/// model does, to halve the download).
-fn is_half(path: &Path) -> Result<bool> {
+fn read_safetensors_header(path: &Path) -> Result<String> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
     let mut len = [0u8; 8];
@@ -130,17 +170,61 @@ fn is_half(path: &Path) -> Result<bool> {
     let n = u64::from_le_bytes(len).min(16 << 20) as usize;
     let mut head = vec![0u8; n];
     f.read_exact(&mut head)?;
-    Ok(String::from_utf8_lossy(&head).contains("\"F16\""))
+    Ok(String::from_utf8_lossy(&head).into_owned())
 }
 
-/// Loads a MemBrain-seg checkpoint (.ckpt) or our weights (.safetensors).
+/// Whether a safetensors file stores half-precision weights (the published
+/// model does, to halve the download).
+fn is_half(path: &Path) -> Result<bool> {
+    Ok(read_safetensors_header(path)?.contains("\"F16\""))
+}
+
+/// Loads our Apache-2.0 `TmvSegNetM` (`.safetensors`), legacy `MemNet` (`.safetensors`),
+/// or an optional user-supplied MemBrain-seg checkpoint (`.ckpt`/`.pt`/`.pth`).
 pub fn load(path: &Path, dev: &Device) -> Result<Model> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "ckpt" | "pt" | "pth" => Ok(Model::MemBrain(dynunet::load(path, dev)?)),
-        "safetensors" => Ok(Model::Own(load_own(path, dev)?)),
-        _ => bail!("膜分割模型应是 MemBrain-seg 的 .ckpt 文件"),
+        "safetensors" => {
+            let header = read_safetensors_header(path)?;
+            if header.contains("\"down.0.c1.weight\"") {
+                Ok(Model::TmvSegM(load_segnet_m(path, &header, dev)?))
+            } else {
+                Ok(Model::Own(load_own(path, dev)?))
+            }
+        }
+        _ => bail!("膜分割模型应是 .safetensors（内置 TmvSegNet-M）或 .ckpt 文件"),
     }
+}
+
+/// Loads native Apache-2.0 `TmvSegNetM` weights (auto-detecting Batch/Instance/None norm, heads, and fp16).
+pub fn load_segnet_m(path: &Path, header: &str, dev: &Device) -> Result<crate::autoseg::segnet::TmvSegNetM> {
+    use crate::autoseg::segnet::{SegNetMConfig, SegNormKind, TmvSegNetM};
+    let norm = if header.contains("\"down.0.n1.bn.gamma\"") {
+        SegNormKind::Batch
+    } else if header.contains("\"down.0.n1.inorm.gamma\"") {
+        SegNormKind::Instance
+    } else {
+        SegNormKind::None
+    };
+    let mut heads = 1usize;
+    for h in 1..4 {
+        if header.contains(&format!("\"heads.{h}.weight\"")) {
+            heads = h + 1;
+        }
+    }
+    let mut cfg = SegNetMConfig::compact_with_norm(norm, 1);
+    cfg.heads = heads;
+    let mut net = TmvSegNetM::new(&cfg, dev);
+    let mut store = SafetensorsStore::from_file(path);
+    if header.contains("\"F16\"") {
+        store = store.with_from_adapter(burn_store::HalfPrecisionAdapter::new());
+    }
+    let r = net.load_from(&mut store).map_err(|e| anyhow!("读取 TmvSegNet-M 膜分割模型失败：{e:?}"))?;
+    if !r.missing.is_empty() {
+        bail!("TmvSegNet-M 模型不完整（缺 {} 个参数）", r.missing.len());
+    }
+    Ok(net)
 }
 
 /// Loads weights saved by `save` (single or half precision).
@@ -308,7 +392,7 @@ fn starts_official(n: usize, side: usize) -> Vec<isize> {
 /// where the volume is thinner (as MemBrain-seg; tomograms on the 10 Å
 /// grid are often thinner than a window).
 pub fn score(dev: &Device, net: &Model, v: &[f32], n: [usize; 3], pass: Pass, progress: &mut dyn FnMut(Progress)) -> Result<(Vec<f32>, Stats)> {
-    score_patches_with_cancel(dev, net, v, n, pass, WINDOW, None, progress)
+    score_patches_with_cancel(dev, net, v, n, pass, net.window(), None, progress)
 }
 
 fn score_patches_with_cancel(
@@ -330,12 +414,13 @@ fn score_patches_with_cancel(
     }
     let _clear_busy = ClearBusy;
     let t0 = Instant::now();
-    if !WINDOW.is_multiple_of(net.align()) {
+    let win = net.window();
+    if !win.is_multiple_of(net.align()) {
         bail!("模型的窗口对齐不符");
     }
     let official = matches!(pass, Pass::Official | Pass::Copies(_));
     let side = [patch; 3];
-    let resize = (patch != WINDOW).then(|| rescale::FourierResize::new(patch, WINDOW));
+    let resize = (patch != win).then(|| rescale::FourierResize::new(patch, win));
     let st: [Vec<isize>; 3] = std::array::from_fn(|a| if official { starts_official(n[a], side[a]) } else { starts(n[a], side[a]) });
     let windows = st[0].len() * st[1].len() * st[2].len();
     // Gaussian importance (σ = side/8) so window edges count little, at
@@ -402,12 +487,12 @@ fn score_patches_with_cancel(
     };
     // Interpolate only native voxels actually covered by this window, rather
     // than allocating a fine-grid patch³ logit cube (which can exceed100GB).
-    let fine_axis: Vec<_> = if patch > WINDOW {
-        let factor = WINDOW as f32 / patch as f32;
+    let fine_axis: Vec<_> = if patch > win {
+        let factor = win as f32 / patch as f32;
         (0..patch).map(|i| {
-            let p = ((i as f32 + 0.5) * factor - 0.5).clamp(0.0, (WINDOW - 1) as f32);
+            let p = ((i as f32 + 0.5) * factor - 0.5).clamp(0.0, (win - 1) as f32);
             let lo = p.floor() as usize;
-            (lo, (lo + 1).min(WINDOW - 1), p - lo as f32)
+            (lo, (lo + 1).min(win - 1), p - lo as f32)
         }).collect()
     } else { Vec::new() };
     let len = n[0] * n[1] * n[2];
@@ -443,9 +528,9 @@ fn score_patches_with_cancel(
                             lv.busy = Some([bx0, by0, bz0, bx1, by1, bz1]);
                         }
                     });
-                    let dims = [1, 1, WINDOW, WINDOW, WINDOW];
+                    let dims = [1, 1, win, win, win];
                     let r = read_window(|| {
-                        let input = if patch > WINDOW {
+                        let input = if patch > win {
                             fine_tile([x0, y0, z0], m)
                         } else {
                             let input = tile([x0, y0, z0], m);
@@ -465,14 +550,14 @@ fn score_patches_with_cancel(
                         }
                         Err(e) => return Err(e).with_context(|| format!("膜分割计算失败（窗口 {}/{}），结果未保存", done + 1, windows * copies)),
                     };
-                    let r = if patch < WINDOW { resample_linear(&r, [WINDOW; 3], side, false) } else { r };
+                    let r = if patch < win { resample_linear(&r, [win; 3], side, false) } else { r };
                     let value = |x: usize, y: usize, z: usize| {
-                        if patch <= WINDOW { return r[at(m, x, y, z)]; }
+                        if patch <= win { return r[at(m, x, y, z)]; }
                         let mut q = [x, y, z];
                         for a in 0..3 { if m[a] { q[a] = patch - 1 - q[a]; } }
                         if xyz { q.swap(0, 2); }
                         let [(x0, x1, tx), (y0, y1, ty), (z0, z1, tz)] = q.map(|i| fine_axis[i]);
-                        let at = |x, y, z| r[(z * WINDOW + y) * WINDOW + x];
+                        let at = |x, y, z| r[(z * win + y) * win + x];
                         let l = |x| {
                             let a = at(x, y0, z0) * (1.0 - ty) + at(x, y1, z0) * ty;
                             let b = at(x, y0, z1) * (1.0 - ty) + at(x, y1, z1) * ty;
@@ -488,8 +573,8 @@ fn score_patches_with_cancel(
                             return;
                         }
                         let z = z as usize;
-                        let yr = if patch > WINDOW { (by0 as isize - y0) as usize..(by1 as isize - y0) as usize } else { 0..side[1] };
-                        let xr = if patch > WINDOW { (bx0 as isize - x0) as usize..(bx1 as isize - x0) as usize } else { 0..side[0] };
+                        let yr = if patch > win { (by0 as isize - y0) as usize..(by1 as isize - y0) as usize } else { 0..side[1] };
+                        let xr = if patch > win { (bx0 as isize - x0) as usize..(bx1 as isize - x0) as usize } else { 0..side[0] };
                         for y in yr {
                             let Some(yy) = inside(1, y0, y) else { continue };
                             let wzy = g[2][z] * g[1][y];
@@ -696,7 +781,7 @@ pub fn segment_with_cancel(
     let (m2, s2) = exact_stats(&small);
     let small: Vec<f32> = small.into_par_iter().map(|x| (x - m2) / s2).collect();
     check_cancel_with(cancel)?;
-    let (logits, stats) = score_patches_with_cancel(dev, net, &small, m, pass, WINDOW, cancel, progress)?;
+    let (logits, stats) = score_patches_with_cancel(dev, net, &small, m, pass, net.window(), cancel, progress)?;
     let min = (MIN_NM3 / (PIXEL_A / 10.0).powi(3)).round() as usize;
     let (kept, components) = clean(&logits.iter().map(|&s| s > 0.0).collect::<Vec<_>>(), m, min);
     let score = resample(&logits, m, n);
@@ -1047,5 +1132,29 @@ mod tests {
         let y = Tensor::<5>::ones([1, 1, 8, 12, 16], &dev);
         let s = net::skeleton_loss(o[0].clone(), y);
         assert!(s.into_scalar::<f32>().is_finite());
+    }
+
+    #[test]
+    fn tmv_segnet_m_fp16_auto_load_and_parity() {
+        use crate::autoseg::segnet::{SegNetMConfig, SegNormKind, TmvSegNetM};
+        let dev = Device::flex();
+        let cfg = SegNetMConfig::compact_with_norm(SegNormKind::Batch, 1);
+        let net = TmvSegNetM::new(&cfg, &dev);
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("tmv-seg-m-test.safetensors");
+        let mut store = SafetensorsStore::from_file(&p)
+            .overwrite(true)
+            .with_to_adapter(burn_store::HalfPrecisionAdapter::new());
+        net.save_into(&mut store).unwrap();
+
+        let loaded = load(&p, &dev).unwrap();
+        assert_eq!(loaded.tag(), "tmvseg-m");
+        assert_eq!(loaded.window(), 128);
+        assert!(!loaded.xyz());
+        let x = Tensor::<5>::random([1, 1, 16, 16, 16], burn::tensor::Distribution::Normal(0.0, 1.0), &dev);
+        let y_ref = net.forward(x.clone());
+        let y_got = loaded.forward(x);
+        let max_diff = (y_ref - y_got).abs().max().into_scalar::<f32>();
+        assert!(max_diff.is_finite() && max_diff < 2e-2, "fp16 roundtrip max_diff={max_diff}");
     }
 }

@@ -1885,6 +1885,15 @@
     cx.putImageData(img, 0, 0);
   }
 
+  let clsPredTimer = 0;
+  function scheduleClsPredict() {
+    clearTimeout(clsPredTimer);
+    clsPredTimer = setTimeout(() => {
+      const C = L.cls;
+      if (C.info && C.preview && !C.busy && !C.stroke && C.predZ !== S.z) clsPredict();
+    }, 60);
+  }
+
   async function clsFetch() {
     const C = L.cls;
     if (C.fetching || !L.token) return;
@@ -1894,7 +1903,7 @@
       C.scribbles = new Uint16Array(await invoke("classify_scribbles", { token, z }));
       C.z = z;
       paintLabels(clsCanvas, clsCtx, C.scribbles);
-      if (C.info && C.preview && C.predZ !== z) clsPredict();
+      if (C.info && C.preview && C.predZ !== z) scheduleClsPredict();
     } catch (_) {
       // Image changed; the next draw asks again.
     } finally {
@@ -1928,6 +1937,7 @@
       C.busy = false;
       syncCls();
       draw();
+      if (C.info && C.preview && !C.stroke && C.predZ !== S.z) scheduleClsPredict();
     }
   }
 

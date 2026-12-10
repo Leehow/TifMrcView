@@ -1081,6 +1081,17 @@ pub fn is_labels_file(path: &Path) -> bool {
 }
 
 /// Label maps of the open images, by image token.
+#[cfg(feature = "pro")]
+pub struct RawVolumeCache {
+    pub c: usize,
+    pub t: usize,
+    pub dims: [usize; 3],
+    pub apix_a: [f32; 3],
+    pub norm: crate::autoseg::features3d::RobustNorm,
+    pub vol_gen: u64,
+    pub raw: Vec<f32>,
+}
+
 pub struct Entry {
     pub labels: Labels,
     pub path: String,
@@ -1088,6 +1099,12 @@ pub struct Entry {
     pub scribbles: Option<Labels>,
     #[cfg(feature = "pro")]
     pub classifier: Option<Arc<crate::classify::Classifier>>,
+    #[cfg(feature = "pro")]
+    pub classifier3d: Option<Arc<crate::classify::Classifier3d>>,
+    #[cfg(feature = "pro")]
+    pub features3d_cache: Option<Arc<Mutex<crate::autoseg::features3d::Feature3dCache>>>,
+    #[cfg(feature = "pro")]
+    pub raw3d_cache: Option<Arc<RawVolumeCache>>,
     #[cfg(feature = "pro")]
     pub unet: Option<Arc<crate::unet::Trained>>,
     /// The surfaces last shown in 3D, for picking objects and exporting.
@@ -1102,6 +1119,12 @@ impl Entry {
             scribbles: None,
             #[cfg(feature = "pro")]
             classifier: None,
+            #[cfg(feature = "pro")]
+            classifier3d: None,
+            #[cfg(feature = "pro")]
+            features3d_cache: None,
+            #[cfg(feature = "pro")]
+            raw3d_cache: None,
             #[cfg(feature = "pro")]
             unet: None,
             surfaces: None,
