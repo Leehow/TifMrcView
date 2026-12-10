@@ -524,7 +524,12 @@ async fn labels_surfaces_export(
     let e = labels_entry(&state, token)?;
     blocking(move || {
         let s = e.lock().unwrap().surfaces.clone().ok_or_else(|| anyhow::anyhow!("3D 表面已过期，请刷新"))?;
-        s.write_obj(Path::new(&path), &materials, &skip, scale, &unit)
+        let p = Path::new(&path);
+        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("glb")) {
+            s.write_glb(p, &materials, &skip, scale, &unit)
+        } else {
+            s.write_obj(p, &materials, &skip, scale, &unit)
+        }
     })
     .await
 }
