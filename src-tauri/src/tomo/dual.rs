@@ -2620,6 +2620,255 @@ pub fn wbp_roi_streaming(
     )
 }
 
+/// Streams a single tilt-series stack one view at a time to reconstruct ONE native-resolution
+/// ROI volume with exact per-slab 3D-CTF phase-flipping (`slab_defocus_a`, typically 150 Å),
+/// full-width 1D ramp filtering (zero horizontal truncation), and exact `z_offset` + `y_slope`
+/// specimen flattening. Designed for both full and independent movie-frame `even`/`odd` stacks
+/// up to full 4096×4096 native camera `bin1` with < 3 GB RAM overhead.
+#[allow(clippy::too_many_arguments)]
+pub fn wbp_roi_streaming_single_ctf3d(
+    img: &std::sync::Arc<crate::image::OpenImage>,
+    a: &super::Alignment,
+    bin: usize,
+    ctf: Option<super::output::FlipWith<'_>>,
+    ctf_3d: bool,
+    slab_defocus_a: f64,
+    roi: RoiBox,
+    z_offset: f64,
+    y_slope: f64,
+    filter: super::recon::Filter,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<Buf> {
+    super::output::validate(img, a, bin)?;
+    let info = img.info();
+    let (w, h) = (info.width / bin, info.height / bin);
+    if roi.nx == 0 || roi.ny == 0 || roi.nz == 0 || roi.x0 + roi.nx > w || roi.y0 + roi.ny > h {
+        bail!("ROI 范围超出图像尺寸 ({w}x{h})");
+    }
+    let kept: Vec<&super::View> = a.views.iter().filter(|v| !v.excluded).collect();
+    let nv = kept.len();
+    if nv < 3 {
+        bail!("ROI WBP 需要至少 3 个可用倾角");
+    }
+    let angles: Vec<f64> = kept.iter().map(|v| v.refined()).collect();
+    let g_full = super::recon::Geometry::new(w, roi.nz, &angles, z_offset)?;
+    let scale_full: Vec<f32> = g_full.weight.iter().map(|&k| (k / nv as f64) as f32).collect();
+
+    let n_fft = (2 * w).next_power_of_two();
+    let fft1 = Fft::new(n_fft);
+    let ramp = super::recon::ramp(n_fft, filter);
+    let hw = (w - 1) as f64 / 2.0;
+    let hh = (h - 1) as f64 / 2.0;
+    let hz = (roi.nz - 1) as f64 / 2.0;
+    let row_dz: Vec<f64> = (0..roi.ny)
+        .map(|iy| {
+            let y_full = roi.y0 + iy;
+            if y_slope != 0.0 {
+                (y_slope * (y_full as f64 - hh)).round()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    // Compute exact global depth range covered by all ROI voxels and partition into 3D-CTF slabs.
+    let min_dz = row_dz.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_dz = row_dz.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let d_min = -hz + z_offset + min_dz;
+    let d_max = hz + z_offset + max_dz;
+
+    let slab_bounds: Vec<(f64, f64)> = if let Some((_, _, pixel_a)) = ctf.filter(|_| ctf_3d) {
+        let px_out = pixel_a * bin as f64;
+        let steep = angles.iter().map(|t| t.to_radians().cos()).fold(1.0, f64::min);
+        let slab_px = (slab_defocus_a.max(50.0) * steep / px_out).floor().max(4.0);
+        let mut bs = Vec::new();
+        let mut lo = d_min - 1e-6;
+        while lo <= d_max + 1e-6 {
+            let hi = (lo + slab_px).min(d_max + 1e-3);
+            bs.push((lo, hi));
+            lo += slab_px;
+        }
+        bs
+    } else {
+        vec![(d_min - 1.0, d_max + 1.0)]
+    };
+
+    // Precompute exact (z -> Vec<iy>) active map per slab so every (z, iy) is back-projected ONCE.
+    struct SlabPlan {
+        d_mid: f64,
+        active_iys: Vec<usize>,
+        iy_to_slot: Vec<usize>,
+        z_rows: Vec<(usize, Vec<usize>)>,
+    }
+    let slab_plans: Vec<SlabPlan> = slab_bounds
+        .iter()
+        .enumerate()
+        .filter_map(|(si, &(d_lo, d_hi))| {
+            let is_last = si + 1 == slab_bounds.len();
+            let mut iy_used = vec![false; roi.ny];
+            let mut z_rows = Vec::new();
+            for z in 0..roi.nz {
+                let z_base = z as f64 - hz + z_offset;
+                let mut iys = Vec::new();
+                for iy in 0..roi.ny {
+                    let depth = z_base + row_dz[iy];
+                    if depth >= d_lo && (depth < d_hi || (is_last && depth <= d_hi)) {
+                        iy_used[iy] = true;
+                        iys.push(iy);
+                    }
+                }
+                if !iys.is_empty() {
+                    z_rows.push((z, iys));
+                }
+            }
+            if z_rows.is_empty() {
+                return None;
+            }
+            let mut active_iys = Vec::new();
+            let mut iy_to_slot = vec![usize::MAX; roi.ny];
+            for (iy, &u) in iy_used.iter().enumerate() {
+                if u {
+                    iy_to_slot[iy] = active_iys.len();
+                    active_iys.push(iy);
+                }
+            }
+            Some(SlabPlan { d_mid: 0.5 * (d_lo + d_hi), active_iys, iy_to_slot, z_rows })
+        })
+        .collect();
+
+    // Crop Y-strip with generous ±64 px CTF delocalization margin (X stays full width `w`).
+    let y_margin = 64usize;
+    let y_s0 = roi.y0.saturating_sub(y_margin);
+    let y_s1 = (roi.y0 + roi.ny + y_margin).min(h);
+    let h_strip = y_s1 - y_s0;
+    let roi_y_in_strip = roi.y0 - y_s0;
+
+    let mut vol = Buf::zeros(roi.nx * roi.ny * roi.nz);
+    let plane_roi = roi.nx * roi.ny;
+    let x_c = (info.width - 1) as f64 / 2.0;
+    let y_c = (info.height - 1) as f64 / 2.0;
+    let x_pad = (info.width - w * bin) as f64 / 2.0;
+    let y_pad = (info.height - h * bin) as f64 / 2.0;
+
+    for (k, &v) in kept.iter().enumerate() {
+        super::check_cancel()?;
+        let r = super::geometry::rotation(a.axis + v.rotation);
+        let (page, s) = info.locate(0, v.file_index, 0);
+        let pp = img.page(page)?;
+        let pp = &pp[s.min(pp.len() - 1)];
+        let src: Vec<f32> = (0..pp.w * pp.h).map(|i| pp.data.get_f64(i) as f32).collect();
+        let mean = (src.iter().map(|&x| x as f64).sum::<f64>() / src.len() as f64) as f32;
+        let fill = |x: f64, y: f64| {
+            if x < 0.0 || y < 0.0 || x > (pp.w - 1) as f64 || y > (pp.h - 1) as f64 {
+                mean
+            } else {
+                super::track::sample(&src, pp.w, pp.h, x, y)
+            }
+        };
+        // Resample ONLY the Y-strip [y_s0..y_s1] × [0..w] (exact full-frame coordinates & mean)!
+        let mut base_strip = vec![0.0f32; w * h_strip];
+        base_strip.par_chunks_mut(w).enumerate().for_each(|(sy_loc, row)| {
+            let y = y_s0 + sy_loc;
+            for (x, o) in row.iter_mut().enumerate() {
+                let mut sum = 0.0f32;
+                for dy in 0..bin {
+                    let vv = (y * bin + dy) as f64 + y_pad - y_c;
+                    for dx in 0..bin {
+                        let u = (x * bin + dx) as f64 + x_pad - x_c;
+                        let sx = v.mag * (r[0][0] * u + r[0][1] * vv) + v.shift[0] + x_c;
+                        let sy = v.mag * (r[1][0] * u + r[1][1] * vv) + v.shift[1] + y_c;
+                        sum += fill(sx, sy);
+                    }
+                }
+                *o = sum / (bin * bin) as f32 - mean;
+            }
+        });
+        drop(src);
+
+        let [cos_t, sin_t] = g_full.trig[k];
+        let sf = scale_full[k];
+        let x0_base = cos_t * (roi.x0 as f64 - hw) + hw;
+
+        for sp in &slab_plans {
+            // Slice ONLY the active Y sub-band of this slab (+ 32 px CTF delocalization margin)
+            // so tilted-lamella slabs run 2-4x smaller 2D FFTs with identical phase-flip physics.
+            let iy_min = *sp.active_iys.first().unwrap();
+            let iy_max = *sp.active_iys.last().unwrap();
+            let sub_y0 = (roi_y_in_strip + iy_min).saturating_sub(32);
+            let sub_y1 = (roi_y_in_strip + iy_max + 1 + 32).min(h_strip);
+            let sub_h = sub_y1 - sub_y0;
+            let mut strip = base_strip[sub_y0 * w..sub_y1 * w].to_vec();
+            if let Some((fits, optics, pixel_a)) = ctf {
+                if let Some(f) = fits.tilts.iter().find(|f| f.z == v.file_index) {
+                    let psi = 90.0 - (a.axis + v.rotation);
+                    let px = pixel_a * bin as f64;
+                    let offset = if ctf_3d {
+                        super::ctf::depth_defocus(sp.d_mid, v.refined(), fits.gradient, px)
+                    } else {
+                        0.0
+                    };
+                    super::ctf::flip(&mut strip, w, sub_h, &super::ctf::Flip {
+                        optics: crate::ctf::Optics::of(optics.kv, optics.cs_mm, optics.amplitude),
+                        df1: f.df1,
+                        df2: f.df2,
+                        angle: (f.angle - psi).to_radians(),
+                        theta: v.refined(),
+                        gradient: fits.gradient,
+                        pixel_a: px,
+                        offset,
+                    });
+                }
+            }
+            // Full-width 1D ramp filter on ONLY the active ROI rows in this slab.
+            let mut filt = vec![0.0f32; sp.active_iys.len() * w];
+            filt.par_chunks_mut(w).enumerate().for_each(|(slot, dst)| {
+                let iy = sp.active_iys[slot];
+                let local_y = roi_y_in_strip + iy - sub_y0;
+                let src_row = &strip[local_y * w..(local_y + 1) * w];
+                let mut re = vec![0.0f32; n_fft];
+                let mut im = vec![0.0f32; n_fft];
+                re[..w].copy_from_slice(src_row);
+                fft1.run(&mut re, &mut im);
+                for kk in 0..n_fft {
+                    let g = ramp[kk.min(n_fft - kk)];
+                    re[kk] *= g;
+                    im[kk] *= -g;
+                }
+                fft1.run(&mut re, &mut im);
+                let inv_n = 1.0f32 / n_fft as f32;
+                for x in 0..w {
+                    dst[x] = re[x] * inv_n;
+                }
+            });
+            drop(strip);
+
+            // Back-project ONLY the (z, iy) voxels assigned to this slab (disjoint Z slices -> lock-free!).
+            let vol_ptr = vol.as_mut_ptr() as usize;
+            sp.z_rows.par_iter().for_each(|(z, iys)| {
+                let z_base = *z as f64 - hz + z_offset;
+                let sl_base = *z * plane_roi;
+                // SAFETY: Every `z` in `sp.z_rows` is unique, so each rayon worker writes disjoint Z-planes.
+                let f_sl = unsafe { std::slice::from_raw_parts_mut((vol_ptr as *mut f32).add(sl_base), plane_roi) };
+                for &iy in iys {
+                    let slot = sp.iy_to_slot[iy];
+                    let depth = z_base + row_dz[iy];
+                    let d0 = x0_base + sin_t * depth;
+                    let f_row = &filt[slot * w..(slot + 1) * w];
+                    let dst_off = iy * roi.nx;
+                    let df = &mut f_sl[dst_off..dst_off + roi.nx];
+                    for ix in 0..roi.nx {
+                        df[ix] += sf * lerp_row(f_row, d0 + cos_t * ix as f64);
+                    }
+                }
+            });
+        }
+        progress(k + 1, nv);
+    }
+
+    vol.trim();
+    Ok(vol)
+}
+
 /// Refines an initial 3×4 centered ROI affine (`init_m`, e.g. 4×-scaled from `bin4` registration)
 /// directly at native `bin1` resolution via 2-pass 3D Hann-windowed patch cross-correlation,
 /// IRLS Huber affine estimation, and regularized 2D Thin-Plate Spline (TPS) local warping.
@@ -3426,5 +3675,136 @@ mod tests {
         assert!((reg.shift_xyz[1] - ty).abs() < 0.15, "expected ty ≈ {ty}, got {:.3}", reg.shift_xyz[1]);
         assert!((reg.shift_xyz[2] - tz).abs() < 0.15, "expected tz ≈ {tz}, got {:.3}", reg.shift_xyz[2]);
         assert!(reg.rms_voxels < 0.15, "expected refined RMS < 0.15 px, got {:.3}", reg.rms_voxels);
+    }
+
+    #[test]
+    fn wbp_roi_streaming_single_ctf3d_matches_pipeline_sheared() {
+        let (w, h, nz) = (64usize, 64usize, 16usize);
+        let angles: Vec<f64> = (-50..=50).step_by(10).map(|a| a as f64).collect();
+        let z_offset = -2.0;
+        let y_slope = -0.06;
+        let pixel_a = 8.0;
+        let mut stack = vec![0.0f32; angles.len() * w * h];
+        for (v, &ang) in angles.iter().enumerate() {
+            let rad = ang.to_radians();
+            for y in 0..h {
+                for x in 0..w {
+                    let xf = (x as f64 - 31.5) / 8.0;
+                    let yf = (y as f64 - 31.5) / 8.0;
+                    let val = (xf * rad.cos() + 0.5 * yf).sin() + 0.35 * (2.5 * xf - 1.3 * yf).cos();
+                    stack[(v * h + y) * w + x] = val as f32;
+                }
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!("tmv_test_ctf3d_roi_{}.mrc", std::process::id()));
+        super::super::output::write_mrc(tmp.to_str().unwrap(), &stack, [w, h, angles.len()], pixel_a, false).unwrap();
+        let img = super::super::pipeline::open(tmp.to_str().unwrap()).unwrap();
+        let views: Vec<super::super::View> = angles
+            .iter()
+            .enumerate()
+            .map(|(i, &a)| super::super::View {
+                file_index: i,
+                angle: a,
+                rotation: 0.0,
+                mag: 1.0,
+                shift: [0.0, 0.0],
+                residual: 0.0,
+                tilt: 0.0,
+                cc: 1.0,
+                contours: 0,
+                flagged: false,
+                excluded: false,
+            })
+            .collect();
+        let align = super::super::Alignment {
+            width: w,
+            height: h,
+            bin: 1,
+            axis: 90.0, // vertical axis => identity rotation!
+            patch: super::super::track::PatchConfig::default_for(w, h),
+            residual: 0.0,
+            quality: "ok".into(),
+            views,
+            tracks: super::super::track::Tracks {
+                observations: vec![],
+                points: 0,
+                cc: vec![],
+                counts: vec![],
+                ms: 0.0,
+                cpu_pair_ms: 0.0,
+                gpu_pair_ms: None,
+                backend: String::new(),
+            },
+            ms: 0.0,
+            tilt_offset: 0.0,
+        };
+        let ctf = super::super::dataset::Ctf {
+            tilts: (0..angles.len())
+                .map(|z| super::super::dataset::TiltCtf {
+                    z,
+                    df1: 30000.0,
+                    df2: 29800.0,
+                    angle: 15.0,
+                    fit_res: 16.0,
+                    score: 0.25,
+                    estimated: false,
+                })
+                .collect(),
+            gradient: -1,
+        };
+        let optics = super::super::dataset::Optics { kv: 300.0, cs_mm: 2.7, amplitude: 0.07, pixel_a: Some(pixel_a) };
+        let params = super::super::recon::Params {
+            thickness: nz,
+            method: super::super::recon::Method::Wbp,
+            iterations: 1,
+            lambda: 0.5,
+            non_negative: false,
+            z_offset,
+            y_slope,
+            filter: super::super::recon::Filter::Ramp,
+            backend: "cpu".into(),
+        };
+        let how = super::super::pipeline::Build {
+            alignment: &align,
+            bin: 1,
+            params: &params,
+            ctf: Some((&ctf, &optics, pixel_a)),
+            ctf_3d: true,
+        };
+        let (aligned_stack, aw, ah, al_angles) = super::super::output::aligned(&img, &align, 1, 0, 0, &|_, _| {}).unwrap();
+        let full_ref = super::super::pipeline::volume(&how, aligned_stack, aw, ah, &al_angles).unwrap();
+
+        let roi = RoiBox { x0: 12, y0: 12, nx: 40, ny: 40, nz };
+        let roi_got = wbp_roi_streaming_single_ctf3d(
+            &img,
+            &align,
+            1,
+            Some((&ctf, &optics, pixel_a)),
+            true,
+            150.0,
+            roi,
+            z_offset,
+            y_slope,
+            super::super::recon::Filter::Ramp,
+            &|_, _| {},
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        // Compare interior correlation (tiny boundary edge differences from 32px Y-substrip margin vs full-frame wrap)
+        let (mut dot, mut n1, mut n2) = (0.0f64, 0.0f64, 0.0f64);
+        for z in 1..nz - 1 {
+            for iy in 4..roi.ny - 4 {
+                for ix in 4..roi.nx - 4 {
+                    let g = roi_got[(z * roi.ny + iy) * roi.nx + ix] as f64;
+                    let e = full_ref[(z * h + (roi.y0 + iy)) * w + (roi.x0 + ix)] as f64;
+                    dot += g * e;
+                    n1 += g * g;
+                    n2 += e * e;
+                }
+            }
+        }
+        let corr = dot / (n1 * n2).sqrt();
+        assert!(corr > 0.995, "wbp_roi_streaming_single_ctf3d diverged from pipeline::volume(ctf_3d=true): corr={corr:.5}");
     }
 }
