@@ -358,9 +358,12 @@ fn recalibrate_bn(net: &TmvSegNetM, train_groups: &[Vec<Patch>], p: usize, batch
             bx.extend(xi);
         }
         let x = Tensor::<5>::from_data(TensorData::new(bx, [batch, 1, p, p, p]), ad);
-        let _ = net.forward(x);
+        // Drain output + sync every pass so Autodiff/CubeCL frees activation buffers immediately
+        // instead of queuing O(n_steps) forward graphs and OOM'ing!
+        let y = net.forward(x);
+        let _ = y.into_data();
+        let _ = ad.sync();
     }
-    let _ = ad.sync();
 }
 
 fn load_grouped_patches(pairs_list: &[(PathBuf, PathBuf)]) -> Result<Vec<Vec<Patch>>> {
@@ -685,9 +688,12 @@ fn main() -> Result<()> {
 
         let last = step + 1 == total;
         if a.bench == 0 && !val_crops.is_empty() && ((step + 1) % a.val_every == 0 || last) {
-            if last && a.recal_bn > 0 && a.norm == SegNormKind::Batch {
-                eprintln!("recalibrating BN running stats over {} patches...", a.recal_bn);
-                recalibrate_bn(&net, &train_groups, p, a.batch, a.recal_bn, a.seed + step as u64, &ad);
+            if a.recal_bn > 0 && a.norm == SegNormKind::Batch {
+                // Full BN sweep at final step, fast 64-patch sweep at intermediate vals to eliminate
+                // running-stat jitter from heavy WBP noise training batches!
+                let n_recal = if last { a.recal_bn } else { a.recal_bn.min(64) };
+                eprintln!("recalibrating BN running stats over {} patches...", n_recal);
+                recalibrate_bn(&net, &train_groups, p, a.batch, n_recal, a.seed + step as u64, &ad);
             }
             let valid = net.valid();
             let (d, sd2, cl) = eval_crops(&valid, &val_crops, p, &dev);
