@@ -36,7 +36,7 @@ Call `tmv_help({ topic })` or read `tmv://docs/<topic>`:
 - `op/<id>`: Full port types, execution class & memory formula for any L3 op (e.g. `op/seg.sheetness`).
 - `flag/<code>`: Meaning & remediation for diagnostic flags (`F_LAMELLA_TILT`, `F_Z_CLIPPED`, `F_OOD_MEMBRANE`, `F_DUAL_REG_WEAK`, `F_PSEUDO_HALVES`).
 - `error/<code>`: Recovery guide for error codes (`E_TYPE_MISMATCH`, `E_FRAME_MISMATCH`, `E_OVERWRITE_PROTECTED`, `E_MEMORY_BUDGET`, `E_PSEUDO_HALVES`).
-- `recipe/<name>`: End-to-end patterns (`lamella_audit`, `resin_seg_dag`, `dual_axis_repair`, `halfmap_fsc`)."#;
+- `recipe/<name>`: End-to-end patterns (`lamella_audit`, `resin_seg_dag`, `dual_axis_repair`, `halfmap_fsc`, `domain_training`)."#;
 
 pub fn help_page(topic: Option<&str>, profile: Profile) -> Result<Value> {
     let t = topic.unwrap_or("index").trim();
@@ -130,7 +130,7 @@ pub fn render_topic(topic: &str, profile: Profile) -> Result<(String, String)> {
         let body = match flag {
             "F_LAMELLA_TILT" => "# Flag `F_LAMELLA_TILT`\nFitted specimen mid-plane tilts >= 6 deg. Inspect via `tmv_view(preset=\"audit\")`, measure exact slope via `tmv_op(op=\"geometry.plane\")`, then either level via `geometry.level` or re-reconstruct with `recon.y_slope` in L2 `tmv_tomo`.",
             "F_Z_CLIPPED" => "# Flag `F_Z_CLIPPED`\nSpecimen density touches Z volume boundary. Increase `recon.thickness` or shift `recon.z_offset` in L2 `tmv_tomo` and re-check with `tmv_view(preset=\"audit\")`.",
-            "F_OOD_MEMBRANE" => "# Flag `F_OOD_MEMBRANE`\nNeural membrane detector fell back to 3D Hessian sheetness due to out-of-domain contrast (e.g. heavy-metal resin). Retry with `specimen_profile: \"resin\"`, train a 37-ch 3D Forest (`tmv_seg_learn`), or compose a custom `tmv_pipeline` (`seg.sheetness -> seg.score_to_logodds -> seg.cut_unary`).",
+            "F_OOD_MEMBRANE" => "# Flag `F_OOD_MEMBRANE`\nNeural membrane detector fell back to 3D Hessian sheetness due to out-of-domain contrast (e.g. heavy-metal resin). Retry with `specimen_profile: \"resin\"`, train a 37-ch 3D Forest (`tmv_seg_learn`), compose an L3 `tmv_pipeline` (`seg.sheetness -> seg.score_to_logodds -> seg.cut_unary`), or follow `tmv_help(topic=\"recipe/domain_training\")` to source specimen-matched CC0/CC-BY training data.",
             "F_DUAL_REG_WEAK" => "# Flag `F_DUAL_REG_WEAK`\nDual-axis A/B registration score was below safe merge threshold; single-axis A and B tomograms were preserved unmerged. Compare via `tmv_view(preset=\"compare\")` and refine via `dual.register` -> `dual.warp` -> `dual.combine`.",
             "F_PSEUDO_HALVES" => "# Flag `F_PSEUDO_HALVES`\nSelf-supervised denoising used single-volume Z-interleaved or adjacent-shift pseudo-halves. Visual SNR improves, but FSC resolution metrics are invalid until genuine split-tilt or split-frame halves are provided.",
             _ => bail!("E_INVALID_ARGS: unknown flag `{flag}`"),
@@ -152,7 +152,8 @@ pub fn render_topic(topic: &str, profile: Profile) -> Result<(String, String)> {
             "resin_seg_dag" => "# Recipe `resin_seg_dag` (L3 `tmv_pipeline`)\nNodes: `n1=vol.crop` -> `n2=seg.sheetness` (`ScoreField`) -> `n3=seg.score_to_logodds` (`LogOdds`) + `n4=seg.edge_weights` (`EdgeCost`) -> `n5=seg.cut_unary` (`Mask`) -> `n6=vol.save_labels` (`.labels.tif` + `.tmv-meta.json`).\nInspect result with `tmv_view({ input, preset: \"overlay\", labels })`.",
             "dual_axis_repair" => "# Recipe `dual_axis_repair`\n1. `tmv_op({ op: \"dual.detect\", input })`.\n2. `tmv_view({ input: axis_a, compare: axis_b, preset: \"compare\" })`.\n3. `tmv_pipeline`: `dual.register` -> `dual.warp` -> `dual.combine` -> `vol.save_mrc` -> `view.sheet(audit)`.",
             "halfmap_fsc" => "# Recipe `halfmap_fsc`\n1. Verify halves come from `true_tilt_split` or `true_movie_frame_split`.\n2. Run `tmv_op({ op: \"qc.fsc_radial\", input: even, input_b: odd, pixel, half_origin: \"true_tilt_split\" })`.\n3. Run `tmv_op({ op: \"qc.fsc_conical\", input: even, input_b: odd, pixel, cone_deg: 20, mode: \"conical_z\", half_origin: \"true_tilt_split\" })` to check Z missing-wedge closure.",
-            _ => bail!("E_INVALID_ARGS: unknown recipe `{rec}` (available: lamella_audit, resin_seg_dag, dual_axis_repair, halfmap_fsc)"),
+            "domain_training" => "# Recipe `domain_training` (Specimen-Matched Model Adaptation)\nWhen default `TmvSegNet-M` under-recalls a user's specimen, match open `CC0`/`CC-BY-4.0` corpora to the specimen before fine-tuning (never ship Apache-2.0 weights trained on non-commercial `MitoEM`/`CREMI`):\n1. Audit specimen via `tmv_inspect` + `tmv_view(preset=\"audit\")`: check pixel size, Cryo-ET vs resin contrast, raw-WBP vs denoised SNR, and target geometry.\n2. Match permissive datasets:\n   - General Cryo-ET organelles: Zenodo `15089686` (CC-BY-4.0) + CZI CryoET Data Portal `DS 10010` (organellar GT, CC0) + `DS 10301/10302` (*Chlamydomonas* lamellae).\n   - Tubular / densely packed plasma membranes (intestinal microvilli, axons, filopodia): CZI `DS 10512`/`DS 10515` (neuronal axons, 10.8 A/px, CC0) + `DS 10155`/`10226`/`10281` (high-curvature bacterial GT).\n   - Actin / cytoskeletal bundles: CZI `DS 10002` (manual actin GT, CC0) + user-tomogram bootstrapping via `tmv_seg_learn`.\n   - Room-temp heavy-metal resin sections: HHMI Janelia OpenOrganelle (CC-BY-4.0).\n3. Data hygiene: on partial CZI masks set `1=membrane surface`, `0=2-6 vox outer halo + annotated non-membranes`, `2=IGNORE` elsewhere so unlabeled organelles never become false negatives. Lock held-out specimen groups (`--val-names`), warm-start `segnet_train --v2`, and verify overlays via `tmv_view(preset=\"overlay\")`.",
+            _ => bail!("E_INVALID_ARGS: unknown recipe `{rec}` (available: lamella_audit, resin_seg_dag, dual_axis_repair, halfmap_fsc, domain_training)"),
         };
         return Ok((format!("recipe/{rec}"), body.into()));
     }
@@ -170,6 +171,7 @@ pub fn list_doc_resources() -> Vec<Value> {
         json!({ "uri": "tmv://docs/recipe/resin_seg_dag", "name": "Recipe: Resin Segmentation DAG", "mimeType": "text/markdown" }),
         json!({ "uri": "tmv://docs/recipe/dual_axis_repair", "name": "Recipe: Dual-Axis Repair", "mimeType": "text/markdown" }),
         json!({ "uri": "tmv://docs/recipe/halfmap_fsc", "name": "Recipe: Half-Map Conical FSC", "mimeType": "text/markdown" }),
+        json!({ "uri": "tmv://docs/recipe/domain_training", "name": "Recipe: Specimen-Matched Domain Training", "mimeType": "text/markdown" }),
     ]
 }
 
@@ -189,7 +191,12 @@ pub fn render_mcp_markdown() -> String {
     s.push_str(PROFILES_DOC);
     s.push_str("\n\n");
     s.push_str(CONVENTIONS_DOC);
-    s.push_str("\n\n## Tools by Profile\n\n");
+    s.push_str("\n\n");
+    if let Ok((_, dom)) = render_topic("recipe/domain_training", Profile::Standard) {
+        s.push_str(&dom);
+        s.push_str("\n\n");
+    }
+    s.push_str("## Tools by Profile\n\n");
     for prof in [Profile::L1, Profile::Standard, Profile::L2, Profile::Legacy] {
         let tools = tool_definitions_for_profile(prof);
         s.push_str(&format!("### Profile `{}` ({} tools)\n\n", prof.as_str(), tools.len()));
@@ -236,6 +243,7 @@ mod tests {
             "flag/F_LAMELLA_TILT",
             "error/E_TYPE_MISMATCH",
             "recipe/resin_seg_dag",
+            "recipe/domain_training",
         ] {
             let (_, body) = render_topic(topic, Profile::Standard).unwrap();
             let toks = estimate_tokens(&body);

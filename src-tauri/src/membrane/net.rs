@@ -248,6 +248,14 @@ impl MemNet {
 /// Masked Dice + binary cross-entropy of `logits` against `labels`
 /// (0 background, 1 membrane, 2 ignore), as one scalar.
 pub fn loss(logits: Tensor<5>, labels: Tensor<5>) -> Tensor<1> {
+    loss_tversky(logits, labels, 0.5, 0.5)
+}
+
+/// Masked recall-controllable Tversky + binary cross-entropy of `logits` against `labels`
+/// (0 background, 1 membrane, 2 ignore). With `alpha_fp = 0.5, beta_fn = 0.5` this reduces
+/// identically to standard Dice + BCE; `alpha_fp = 0.35, beta_fn = 0.65` gently boosts
+/// recall on faint/oblique microvillus walls and low-SNR raw WBP without flooding clefts.
+pub fn loss_tversky(logits: Tensor<5>, labels: Tensor<5>, alpha_fp: f32, beta_fn: f32) -> Tensor<1> {
     let keep = labels.clone().lower_elem(1.5).float();
     let t = labels.equal_elem(1.0).float();
     let n = keep.clone().sum().clamp_min(1.0);
@@ -255,10 +263,14 @@ pub fn loss(logits: Tensor<5>, labels: Tensor<5>) -> Tensor<1> {
     let bce = logits.clone().clamp_min(0.0) - logits.clone() * t.clone() + (logits.clone().abs().neg().exp() + 1.0).log();
     let bce = (bce * keep.clone()).sum() / n;
     let p = burn::tensor::activation::sigmoid(logits) * keep.clone();
-    let tk = t * keep;
-    let inter = (p.clone() * tk.clone()).sum();
-    let dice = (inter * 2.0 + 1.0) / (p.sum() + tk.sum() + 1.0);
-    bce + dice.neg() + 1.0
+    let tk = t * keep.clone();
+    let tp = (p.clone() * tk.clone()).sum();
+    let fp = (p.sum() - tp.clone()).clamp_min(0.0);
+    let fn_ = (tk.sum() - tp.clone()).clamp_min(0.0);
+    // Exact Tversky: (TP + 1) / (TP + alpha_fp * FP + beta_fn * FN + 1)
+    let denom = tp.clone() + fp * alpha_fp + fn_ * beta_fn + 1.0;
+    let tversky = (tp + 1.0) / denom;
+    bce + tversky.neg() + 1.0
 }
 
 /// Max over each voxel and its two neighbours along `axis` (edges repeated).
@@ -298,13 +310,15 @@ fn soft_skel(x: Tensor<5>, iters: usize) -> Tensor<5> {
 
 /// Masked skeleton ("surface") Dice loss: how much of each skeleton lies
 /// in the other mask; keeps membranes thin and unbroken, as MemBrain-seg's
-/// surface-Dice term does.
+/// surface-Dice term does. Uses an eroded valid-interior mask so `IGNORE=2`
+/// boundaries never fabricate synthetic skeleton edges.
 pub fn skeleton_loss(logits: Tensor<5>, labels: Tensor<5>) -> Tensor<1> {
     let keep = labels.clone().lower_elem(1.5).float();
+    let keep_inner = erode(erode(keep.clone()));
     let t = labels.equal_elem(1.0).float() * keep.clone();
-    let p = burn::tensor::activation::sigmoid(logits) * keep.clone();
-    let sp = soft_skel(p.clone(), 5) * keep.clone();
-    let st = soft_skel(t.clone(), 5) * keep;
+    let p = burn::tensor::activation::sigmoid(logits) * keep;
+    let sp = soft_skel(p.clone(), 5) * keep_inner.clone();
+    let st = soft_skel(t.clone(), 5) * keep_inner;
     let prec = ((sp.clone() * t).sum() + 1.0) / (sp.sum() + 1.0);
     let sens = ((st.clone() * p).sum() + 1.0) / (st.sum() + 1.0);
     (prec.clone() * sens.clone() * 2.0 / (prec + sens)).neg() + 1.0

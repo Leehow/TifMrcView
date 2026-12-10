@@ -112,7 +112,7 @@ impl Norm3d {
         match kind {
             SegNormKind::None => None,
             SegNormKind::Instance => Some(Self { inorm: Some(InstanceNormConfig::new(c).with_affine(true).init(dev)), bn: None }),
-            SegNormKind::Batch => Some(Self { inorm: None, bn: Some(BatchNormConfig::new(c).init(dev)) }),
+            SegNormKind::Batch => Some(Self { inorm: None, bn: Some(BatchNormConfig::new(c).with_momentum(0.01).init(dev)) }),
         }
     }
 
