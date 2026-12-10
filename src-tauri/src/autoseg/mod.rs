@@ -240,6 +240,7 @@ pub fn segment_volume(
             apix_a,
             mb_model.as_deref(),
             resin_mode,
+            opts.bright_density,
             mb_pass,
             cancel,
             progress,

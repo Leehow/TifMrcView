@@ -445,11 +445,14 @@ fn score_patches_with_cancel(
             (z * side[1] + y) * side[0] + x
         }
     };
+    let win_norm = matches!(net, Model::TmvSegM(_))
+        && std::env::var("TMV_SEG_WINNORM").ok().as_deref() == Some("1");
     let tile = |o: [isize; 3], m: [bool; 3]| -> Vec<f32> {
         // Filled in the network's order: its slowest axis in parallel.
         let ax = if xyz { [0, 1, 2] } else { [2, 1, 0] };
         let f = |a: usize, i: usize| if m[a] { side[a] - 1 - i } else { i };
         let mut t = vec![0f32; side[0] * side[1] * side[2]];
+        let mut valid = if win_norm { vec![false; side[0] * side[1] * side[2]] } else { Vec::new() };
         t.par_chunks_mut(side[ax[1]] * side[ax[2]]).enumerate().for_each(|(i, slab)| {
             let mut l = [0usize; 3];
             l[ax[0]] = f(ax[0], i);
@@ -463,6 +466,44 @@ fn score_patches_with_cancel(
                 }
             }
         });
+        if win_norm {
+            let mut sum = 0.0f64;
+            let mut cnt = 0usize;
+            for i in 0..side[ax[0]] {
+                let mut l = [0usize; 3];
+                l[ax[0]] = f(ax[0], i);
+                for j in 0..side[ax[1]] {
+                    l[ax[1]] = f(ax[1], j);
+                    for k in 0..side[ax[2]] {
+                        l[ax[2]] = f(ax[2], k);
+                        if inside(0, o[0], l[0]).is_some()
+                            && inside(1, o[1], l[1]).is_some()
+                            && inside(2, o[2], l[2]).is_some()
+                        {
+                            let idx = (i * side[ax[1]] + j) * side[ax[2]] + k;
+                            valid[idx] = true;
+                            sum += t[idx] as f64;
+                            cnt += 1;
+                        }
+                    }
+                }
+            }
+            if cnt > 64 {
+                let mu = sum / cnt as f64;
+                let var = t
+                    .iter()
+                    .zip(&valid)
+                    .filter(|(_, &ok)| ok)
+                    .map(|(&x, _)| (x as f64 - mu).powi(2))
+                    .sum::<f64>()
+                    / cnt as f64;
+                let sd = (var.sqrt() as f32).max(1e-4);
+                let mu = mu as f32;
+                for (x, &ok) in t.iter_mut().zip(&valid) {
+                    *x = if ok { (*x - mu) / sd } else { 0.0 };
+                }
+            }
+        }
         t
     };
     let fine_tile = |o: [isize; 3], mirrored: [bool; 3]| -> Vec<f32> {
@@ -771,6 +812,33 @@ pub fn segment_with_cancel(
         let (mask, components) = clean(&score.iter().map(|&s| s>0.0).collect::<Vec<_>>(), n, min);
         return Ok(Segmentation { score, mask, components, stats });
     }
+    let use_native_tmv = matches!(net, Model::TmvSegM(_))
+        && pixel_a >= 9.0
+        && pixel_a <= 16.5
+        && std::env::var("TMV_SEG_NATIVE").ok().as_deref() == Some("1");
+    let use_hyst = matches!(net, Model::TmvSegM(_))
+        && std::env::var("TMV_SEG_HYST").ok().as_deref() != Some("0");
+    if use_native_tmv {
+        let (mean, std) = exact_stats(values);
+        let norm: Vec<f32> = values.par_iter().map(|&x| if x.is_finite() { (x - mean) / std } else { 0.0 }).collect();
+        crate::live::with(|map| {
+            if map.full == n && map.grid != n {
+                map.grid = n;
+                map.cells = vec![0; values.len()];
+                map.busy = None;
+            }
+        });
+        check_cancel_with(cancel)?;
+        let (score, stats) = score_patches_with_cancel(dev, net, &norm, n, pass, net.window(), cancel, progress)?;
+        let raw_mask = if use_hyst {
+            hysteresis_bounded(&score, n, 0.0, -0.65, 3)
+        } else {
+            score.iter().map(|&s| s > 0.0).collect()
+        };
+        let min = (MIN_NM3 / (pixel_a / 10.0).powi(3)).round().max(1.0) as usize;
+        let (mask, components) = clean(&raw_mask, n, min);
+        return Ok(Segmentation { score, mask, components, stats });
+    }
     let (mean, std) = crate::wedge::stats(values);
     let norm: Vec<f32> = values.par_iter().map(|&x| if x.is_finite() { (x - mean) / std } else { 0.0 }).collect();
     let small = resample(&norm, n, m);
@@ -783,9 +851,16 @@ pub fn segment_with_cancel(
     check_cancel_with(cancel)?;
     let (logits, stats) = score_patches_with_cancel(dev, net, &small, m, pass, net.window(), cancel, progress)?;
     let min = (MIN_NM3 / (PIXEL_A / 10.0).powi(3)).round() as usize;
-    let (kept, components) = clean(&logits.iter().map(|&s| s > 0.0).collect::<Vec<_>>(), m, min);
-    let score = resample(&logits, m, n);
-    // Keep a voxel when its score is positive and the nearest network voxel
+    let raw_mask = if use_hyst {
+        hysteresis_bounded(&logits, m, 0.0, -0.65, 3)
+    } else {
+        logits.iter().map(|&s| s > 0.0).collect()
+    };
+    let (kept, components) = clean(&raw_mask, m, min);
+    // Return logits without destructive Gaussian pre-blur so thin tilted walls survive on coarse grids.
+    let score = resample_linear(&logits, m, n, false);
+    let ret_thr = if use_hyst { -0.25f32 } else { 0.0f32 };
+    // Keep a voxel when its returned score survives and the nearest network voxel
     // belongs to a kept component.
     let near: [Vec<usize>; 3] = std::array::from_fn(|a| (0..n[a]).map(|i| (((i as f32 + 0.5) * m[a] as f32 / n[a] as f32) as usize).min(m[a] - 1)).collect());
     let mut mask = vec![false; score.len()];
@@ -793,11 +868,64 @@ pub fn segment_with_cancel(
         for (y, row) in plane.chunks_mut(n[0]).enumerate() {
             for (x, o) in row.iter_mut().enumerate() {
                 let i = (z * n[1] + y) * n[0] + x;
-                *o = score[i] > 0.0 && kept[(near[2][z] * m[1] + near[1][y]) * m[0] + near[0][x]];
+                *o = score[i] > ret_thr && kept[(near[2][z] * m[1] + near[1][y]) * m[0] + near[0][x]];
             }
         }
     });
     Ok(Segmentation { score, mask, components, stats })
+}
+
+/// Seeded 26-connected hysteresis bounded to `max_hops` geodesic steps from high-confidence
+/// (`> hi`) seeds through weak (`> lo`) voxels. Closes narrow faint/oblique microvillus shaft
+/// gaps (2–4 nm) while physically preventing bridging across wider (15–25 nm) inter-microvillar clefts.
+fn hysteresis_bounded(logits: &[f32], n: [usize; 3], hi: f32, lo: f32, max_hops: u8) -> Vec<bool> {
+    let [nx, ny, nz] = n;
+    let total = nx * ny * nz;
+    let mut mask = vec![false; total];
+    let mut queue: std::collections::VecDeque<(usize, u8)> = std::collections::VecDeque::new();
+    for (i, &v) in logits.iter().enumerate() {
+        if v > hi {
+            mask[i] = true;
+            queue.push_back((i, 0));
+        }
+    }
+    while let Some((i, hops)) = queue.pop_front() {
+        if hops >= max_hops {
+            continue;
+        }
+        let z = i / (nx * ny);
+        let rem = i % (nx * ny);
+        let y = rem / nx;
+        let x = rem % nx;
+        let next_hops = hops + 1;
+        for dz in -1isize..=1 {
+            let zz = z as isize + dz;
+            if zz < 0 || zz >= nz as isize {
+                continue;
+            }
+            for dy in -1isize..=1 {
+                let yy = y as isize + dy;
+                if yy < 0 || yy >= ny as isize {
+                    continue;
+                }
+                for dx in -1isize..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 {
+                        continue;
+                    }
+                    let xx = x as isize + dx;
+                    if xx < 0 || xx >= nx as isize {
+                        continue;
+                    }
+                    let j = (zz as usize * ny + yy as usize) * nx + xx as usize;
+                    if !mask[j] && logits[j] > lo {
+                        mask[j] = true;
+                        queue.push_back((j, next_hops));
+                    }
+                }
+            }
+        }
+    }
+    mask
 }
 
 /// Material the vesicles found among the membranes go to.

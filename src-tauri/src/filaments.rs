@@ -221,7 +221,11 @@ pub fn find_detailed(values: &[f32], n: [usize; 3], pixel_a: f32, dark_density: 
                 if !overlaps(&l, &kept_hollow) {
                     kept_hollow.push(l);
                 }
-            } else if !overlaps(&l, &kept_hollow) && !overlaps(&l, &kept_bundles) {
+            } else if k >= 5.0
+                && accept_solid_bundle(&l, &light, m)
+                && !overlaps(&l, &kept_hollow)
+                && !overlaps(&l, &kept_bundles)
+            {
                 kept_bundles.push(l);
             }
         }
@@ -232,6 +236,8 @@ pub fn find_detailed(values: &[f32], n: [usize; 3], pixel_a: f32, dark_density: 
                 kept_hollow.push(line);
             }
         }
+        // Reconcile: drop any thick bundle candidate now claimed by a lumen-verified hollow MT.
+        kept_bundles.retain(|b| !overlaps(b, &kept_hollow));
     }
     let to_fil = |fl: Vec<[f32; 3]>| {
         let to = |p: [f32; 3]| std::array::from_fn(|a| (p[a] + 0.5) * n[a] as f32 / m[a] as f32 - 0.5);
@@ -489,6 +495,49 @@ fn accept(centre: &[[f32; 3]], light: &[f32], m: [usize; 3], lumen: bool) -> boo
         }
     }
     true
+}
+
+/// Positive cross-sectional contrast + missing-wedge Z-streak guard for non-hollow thick bundles.
+/// Rejects missing-wedge vertical noise columns (`|d_z| > 0.82`) and requires the solid core to
+/// be consistently denser than its surrounding 1.5R annulus (≥70% positive sections, t ≥ 4.0).
+fn accept_solid_bundle(centre: &[[f32; 3]], light: &[f32], m: [usize; 3]) -> bool {
+    if centre.len() < 4 {
+        return false;
+    }
+    let e2e = dir(centre[0], centre[centre.len() - 1]);
+    if e2e[2].abs() > 0.82 {
+        return false;
+    }
+    let r_out = 1.5 * RADIUS_NM / WORK_NM;
+    let mut diffs = Vec::with_capacity(centre.len());
+    for (k, p) in centre.iter().enumerate() {
+        let next = if k + 1 < centre.len() { centre[k + 1] } else { centre[k] };
+        let prev = if k > 0 { centre[k - 1] } else { centre[k] };
+        let mut d = [next[0] - prev[0], next[1] - prev[1], next[2] - prev[2]];
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        d = if l > 1e-6 { d.map(|x| x / l) } else { e2e };
+        let (u, v) = across(d);
+        let mut ring = 0.0;
+        for j in 0..8 {
+            let ang = j as f32 * std::f32::consts::FRAC_PI_4;
+            let q = [0, 1, 2].map(|i| p[i] + r_out * (ang.cos() * u[i] + ang.sin() * v[i]));
+            ring += sample(light, m, q) / 8.0;
+        }
+        diffs.push(sample(light, m, *p) - ring);
+    }
+    let step = (RADIUS_NM / WORK_NM).round().max(1.0) as usize;
+    let d: Vec<f32> = diffs.iter().copied().step_by(step).collect();
+    if d.len() < 3 {
+        return false;
+    }
+    let pos_frac = d.iter().filter(|&&x| x > 0.0).count() as f32 / d.len() as f32;
+    if pos_frac < 0.70 {
+        return false;
+    }
+    let mean = d.iter().sum::<f32>() / d.len() as f32;
+    let var = d.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / (d.len() as f32 - 1.0).max(1.0);
+    let t = mean / (var.sqrt() / (d.len() as f32).sqrt()).max(1e-12);
+    t >= 4.0
 }
 
 /// Marks the voxels within the microtubule radius of the centre lines

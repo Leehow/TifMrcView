@@ -22,6 +22,16 @@ Security flags: `--root <dir>` (repeatable write ceiling), `--workspace <dir>` (
 - Half-map FSC: ONLY genuine independent splits (`true_tilt_split`, `true_movie_frame_split`, `manual_half_files`) are valid; `z_interleaved` & `adjacent_slice_shift` pseudo-halves are rejected (`E_PSEUDO_HALVES`).
 - Provenance sidecar: `<artifact>.tmv-meta.json` (distinct from CLI `<input>.tmv.json`). Manual `.labels.tif` stacks are never silently overwritten.
 
+# Recipe `domain_training` (Specimen-Matched Model Adaptation)
+When default `TmvSegNet-M` under-recalls a user's specimen, match open `CC0`/`CC-BY-4.0` corpora to the specimen before fine-tuning (never ship Apache-2.0 weights trained on non-commercial `MitoEM`/`CREMI`):
+1. Audit specimen via `tmv_inspect` + `tmv_view(preset="audit")`: check pixel size, Cryo-ET vs resin contrast, raw-WBP vs denoised SNR, and target geometry.
+2. Match permissive datasets:
+   - General Cryo-ET organelles: Zenodo `15089686` (CC-BY-4.0) + CZI CryoET Data Portal `DS 10010` (organellar GT, CC0) + `DS 10301/10302` (*Chlamydomonas* lamellae).
+   - Tubular / densely packed plasma membranes (intestinal microvilli, axons, filopodia): CZI `DS 10512`/`DS 10515` (neuronal axons, 10.8 A/px, CC0) + `DS 10155`/`10226`/`10281` (high-curvature bacterial GT).
+   - Actin / cytoskeletal bundles: CZI `DS 10002` (manual actin GT, CC0) + user-tomogram bootstrapping via `tmv_seg_learn`.
+   - Room-temp heavy-metal resin sections: HHMI Janelia OpenOrganelle (CC-BY-4.0).
+3. Data hygiene: on partial CZI masks set `1=membrane surface`, `0=2-6 vox outer halo + annotated non-membranes`, `2=IGNORE` elsewhere so unlabeled organelles never become false negatives. Lock held-out specimen groups (`--val-names`), warm-start `segnet_train --v2`, and verify overlays via `tmv_view(preset="overlay")`.
+
 ## Tools by Profile
 
 ### Profile `l1` (11 tools)

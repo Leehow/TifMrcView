@@ -238,12 +238,20 @@ pub fn detect_membranes(
     apix_a: [f32; 3],
     model_path: Option<&Path>,
     resin_mode: bool,
+    bright_density: bool,
     pass: crate::membrane::Pass,
     cancel: &std::sync::atomic::AtomicBool,
     progress: &(dyn Fn(&str, usize, usize) + Sync),
 ) -> Result<SheetResult> {
     let mut warnings = Vec::new();
     let mean_px = (apix_a[0] + apix_a[1] + apix_a[2]) / 3.0;
+    // Neural membrane models expect Cryo-ET dark biological density; flip polarity once if bright.
+    let flipped_storage: Option<Vec<f32>> = if bright_density {
+        Some(raw_vol.par_iter().map(|&x| if x.is_finite() { -x } else { 0.0 }).collect())
+    } else {
+        None
+    };
+    let neural_vol: &[f32] = flipped_storage.as_deref().unwrap_or(raw_vol);
 
     if resin_mode {
         warnings.push("Resin/plastic-section profile: bypassing cryo-trained MemBrain-seg and using multi-scale 3D Hessian sheetness".into());
@@ -258,7 +266,7 @@ pub fn detect_membranes(
                 let net = crate::membrane::load(mp, dev)?;
                 let tag = net.tag().to_string();
                 let label = if tag == "tmvseg-m" { "自动分割：TmvSegNet-M 膜检测" } else { "自动分割：MemBrain 膜检测" };
-                let seg = crate::membrane::segment_with_cancel(dev, &net, raw_vol, n, mean_px, pass, Some(cancel), &mut |p| {
+                let seg = crate::membrane::segment_with_cancel(dev, &net, neural_vol, n, mean_px, pass, Some(cancel), &mut |p| {
                     progress(label, p.done, p.total);
                 })?;
                 Ok((seg, tag))
@@ -297,9 +305,17 @@ pub fn detect_membranes(
                     // Credibility criteria:
                     // - Non-empty (>= 0.03%) and not flooding the whole tomogram (<= 35%)
                     // - On resin mode require stronger physical sheetness agreement (>= 1.8x)
-                    let min_ratio = if resin_mode { 1.8 } else { 1.15 };
+                    // - On low-SNR raw Cryo-ET WBP (where Hessian itself degrades), accept >= 1.05x
+                    //   so valid neural masks are not silently replaced by an empty Hessian fallback.
+                    let min_ratio = if resin_mode { 1.8 } else { 1.05 };
                     let credible = frac >= 0.0003 && frac <= 0.35 && ratio >= min_ratio;
                     if credible {
+                        if !resin_mode && ratio < 1.15 {
+                            warnings.push(format!(
+                                "{det_tag} accepted under low-SNR WBP margin (frac={:.4}, sheetness_ratio={:.2})",
+                                frac, ratio
+                            ));
+                        }
                         return Ok(SheetResult {
                             mask: seg.mask,
                             detector: det_tag,

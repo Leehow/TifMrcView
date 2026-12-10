@@ -82,7 +82,7 @@ fn detect_total_ram_bytes() -> Option<u64> {
     }
     #[cfg(target_os = "linux")]
     {
-        let txt = fs::read_to_string("/proc/meminfo").ok()?;
+        let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
         for line in txt.lines() {
             if let Some(rest) = line.strip_prefix("MemTotal:") {
                 let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
