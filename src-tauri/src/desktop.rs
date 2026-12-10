@@ -4210,6 +4210,13 @@ async fn density_iso_recolor(
             structure_opt.as_deref(),
             aux_vol.as_ref(),
         )?;
+        let other_rgb = match &color {
+            crate::iso_pipeline::IsoColorSpec::Labels { other_rgb, .. }
+            | crate::iso_pipeline::IsoColorSpec::Pdb { other_rgb, .. }
+            | crate::iso_pipeline::IsoColorSpec::Scalar { other_rgb, .. }
+            | crate::iso_pipeline::IsoColorSpec::Volume { other_rgb, .. } => *other_rgb,
+            crate::iso_pipeline::IsoColorSpec::Uniform { .. } => prev.other_rgb,
+        };
         let updated = crate::iso_pipeline::CachedIsoMesh {
             mesh_id: prev.mesh_id,
             grid: prev.grid.clone(),
@@ -4220,9 +4227,12 @@ async fn density_iso_recolor(
             ctab: prev.ctab.clone(),
             color: new_color,
             color_mode: mode_name,
+            other_rgb,
+            requested_level: prev.requested_level,
             level: prev.level,
             sigma: prev.sigma,
             sign: prev.sign,
+            volume_frac: prev.volume_frac,
             stride: prev.stride,
             cap: prev.cap,
             smooth_sigma: prev.smooth_sigma,
@@ -4407,6 +4417,169 @@ async fn pick_pdb(app: AppHandle, dir: String) -> Option<String> {
         .blocking_pick_file()
         .and_then(|f| f.into_path().ok())
         .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn pick_figure_json(app: AppHandle, dir: String) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog()
+        .file()
+        .add_filter("3D 出图参数档 (.figure.json)", &["json"])
+        .set_directory(dir)
+        .blocking_pick_file()
+        .and_then(|f| f.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn pick_scalar_volume(app: AppHandle, dir: String) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog()
+        .file()
+        .add_filter("3D 标量体数据 (MRC / MAP / TIFF)", &["mrc", "map", "rec", "tif", "tiff"])
+        .set_directory(dir)
+        .blocking_pick_file()
+        .and_then(|f| f.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn read_text_file(path: String) -> CmdResult<String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("{e}"))?;
+    if meta.len() > 8 * 1024 * 1024 {
+        return Err("JSON 文件超过 8 MB 限制".into());
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("{e}"))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopAutoSegReq {
+    token: u64,
+    #[serde(default)]
+    c: usize,
+    #[serde(default)]
+    t: usize,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    quality: Option<String>,
+    #[serde(default)]
+    sam: Option<String>,
+    #[serde(default)]
+    pixel_a: Option<f32>,
+}
+
+#[tauri::command]
+fn autoseg_cancel() {
+    #[cfg(feature = "pro")]
+    crate::autoseg::CANCEL.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+async fn autoseg_run(app: AppHandle, req: DesktopAutoSegReq) -> CmdResult<serde_json::Value> {
+    #[cfg(not(feature = "pro"))]
+    {
+        let _ = (app, req);
+        pro_only()
+    }
+    #[cfg(feature = "pro")]
+    {
+        use crate::autoseg::{self, AutoSegOpts, AutoSegProfile, AutoSegQuality};
+        use crate::autoseg::sam_auto::SamPolicy;
+        use crate::labels::Values;
+
+        let state = app.state::<AppState>();
+        let e = labels_entry(&state, req.token)?;
+        let img = current(&state, req.token)?;
+        let app2 = app.clone();
+        autoseg::CANCEL.store(false, Ordering::SeqCst);
+
+        blocking(move || {
+            let info = img.info();
+            let n = [info.width, info.height, info.size_z];
+            let (apix_file, _) = crate::iso_pipeline::image_physical_frame(&img, req.pixel_a.map(|p| [p; 3]));
+            let vals = crate::labels::ChannelValues { img: img.clone(), c: req.c, t: req.t };
+            let mut v = Vec::with_capacity(n[0] * n[1] * n[2]);
+            for z in 0..n[2] {
+                if autoseg::CANCEL.load(Ordering::SeqCst) {
+                    anyhow::bail!("已取消");
+                }
+                v.extend(vals.slice(z)?);
+            }
+            let opts = AutoSegOpts {
+                profile: match req.profile.as_deref().unwrap_or("auto") {
+                    "cell" => AutoSegProfile::Cell,
+                    "complex" => AutoSegProfile::Complex,
+                    "resin" => AutoSegProfile::Resin,
+                    _ => AutoSegProfile::Auto,
+                },
+                quality: match req.quality.as_deref().unwrap_or("standard") {
+                    "fast" => AutoSegQuality::Fast,
+                    "full" => AutoSegQuality::Full,
+                    _ => AutoSegQuality::Standard,
+                },
+                sam: match req.sam.as_deref().unwrap_or("auto") {
+                    "off" => SamPolicy::Off,
+                    "2.1" | "sam21" => SamPolicy::Sam21,
+                    "3.1" | "sam31" => SamPolicy::Sam31,
+                    "hybrid" => SamPolicy::Hybrid,
+                    _ => SamPolicy::Auto,
+                },
+                pixel_a_override: req.pixel_a,
+                ..Default::default()
+            };
+            let emit = |stage: &str, done: usize, total: usize| {
+                let _ = app2.emit("autoseg-progress", serde_json::json!({ "stage": stage, "done": done, "total": total }));
+            };
+            let (auto_labels, _ves, report) = autoseg::segment_volume(
+                &v, n, apix_file, &info.path, &opts, &autoseg::CANCEL, &emit,
+            )?;
+            drop(v);
+
+            // Merge auto classes non-destructively into document labels:
+            // never overwrite existing manual voxels (only write into empty voxels `cur == 0`),
+            // and create dedicated materials tagged with `source`!
+            let mut e = e.lock().unwrap();
+            let mut remap: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
+            for m in &auto_labels.materials {
+                let rgb = m.color.unwrap_or([168, 200, 224]);
+                let id = e.labels.material_label(&m.name, rgb);
+                if let Some(dst_m) = e.labels.materials.iter_mut().find(|x| x.label == id) {
+                    if dst_m.source.is_empty() {
+                        dst_m.source = m.source.clone();
+                    }
+                }
+                remap.insert(m.label, id);
+            }
+            let plane = n[0] * n[1];
+            let mut changes: Vec<(usize, Vec<u16>)> = Vec::new();
+            for z in 0..n[2] {
+                if let Some(src_sl) = auto_labels.slice(z) {
+                    let existing = e.labels.slice(z);
+                    let mut merged = vec![0u16; plane];
+                    let mut any = false;
+                    for i in 0..plane {
+                        let cur = existing.map(|s| s[i]).unwrap_or(0);
+                        if cur != 0 {
+                            merged[i] = cur;
+                        } else if src_sl[i] != 0 {
+                            merged[i] = *remap.get(&src_sl[i]).unwrap_or(&0);
+                            if merged[i] != 0 { any = true; }
+                        }
+                    }
+                    if any {
+                        changes.push((z, merged));
+                    }
+                }
+            }
+            if !changes.is_empty() {
+                e.labels.apply_classes(&changes, 0);
+            }
+            Ok(serde_json::to_value(&report)?)
+        })
+        .await
+    }
 }
 
 #[tauri::command]
@@ -4860,6 +5033,11 @@ pub fn run() {
             load_model,
             pick_model,
             pick_pdb,
+            pick_figure_json,
+            pick_scalar_volume,
+            read_text_file,
+            autoseg_run,
+            autoseg_cancel,
             pdb_overlay_mesh,
             density_iso,
             density_iso_recolor,

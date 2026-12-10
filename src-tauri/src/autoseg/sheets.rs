@@ -1,0 +1,323 @@
+//! Automated 3D membrane & sheet detection:
+//! 1. Primary (when MemBrain-seg model is installed and in-domain): native Rust/Burn 3D DynUNet.
+//! 2. Out-of-domain credibility check: verifies foreground volume fraction sanity AND physical
+//!    3D Hessian sheetness enrichment so plastic-section resin tomograms or protein plaques
+//!    don't silently accept spurious out-of-distribution neural masks.
+//! 3. Pure-math multi-scale 3D Hessian sheetness detector (with eigenvector-3 non-maximum
+//!    suppression, hysteresis linking, and 3D volume filtering) as both a zero-checkpoint
+//!    fallback and a paired-sheet resin-section detector.
+
+use std::path::Path;
+
+use anyhow::Result;
+use rayon::prelude::*;
+use serde::Serialize;
+
+use super::scale_space::{
+    clean_components_26, eigen3_sorted, gauss3_aniso, hessian_at, resample_box, robust_pos,
+    upsample_mask, work_grid_dims,
+};
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetResult {
+    /// Full-resolution membrane/sheet voxel mask (`n[0] * n[1] * n[2]`).
+    pub mask: Vec<bool>,
+    /// Detector provenance (`"membrain"` | `"hessian-sheet"` | `"none"`).
+    pub detector: String,
+    /// Number of kept 3D sheet components.
+    pub components: usize,
+    /// Foreground fraction of membrane voxels.
+    pub fraction: f32,
+    /// Sheetness enrichment ratio (mean Hessian sheetness on positives vs background median).
+    pub sheetness_ratio: f32,
+    /// Warnings / fallback notes (e.g., MemBrain credibility gate trigger).
+    pub warnings: Vec<String>,
+}
+
+/// Computes multi-scale 3D Frangi-style sheetness score & principal normal on foreground-positive
+/// standardized volume `vol` (`dims`, physical `apix_a` Å/px).
+pub fn compute_sheetness_field(
+    vol: &[f32],
+    dims: [usize; 3],
+    apix_a: [f32; 3],
+    scales_nm: &[f32],
+) -> (Vec<f32>, Vec<[f32; 3]>) {
+    let [nx, ny, nz] = dims;
+    let apix_nm = [apix_a[0] * 0.1, apix_a[1] * 0.1, apix_a[2] * 0.1];
+    let n = nx * ny * nz;
+    let mut best_score = vec![0f32; n];
+    let mut best_norm = vec![[0f32; 3]; n];
+    let beta2 = 2.0 * 0.50f32 * 0.50f32; // tolerates mild sheet curvature
+
+    for &s_nm in scales_nm {
+        // Skip scales unresolved by sampling (< 0.85 voxels in XY)
+        let sx = (s_nm / apix_nm[0].max(0.05)) as f64;
+        let sy = (s_nm / apix_nm[1].max(0.05)) as f64;
+        let sz = (s_nm / apix_nm[2].max(0.05)) as f64;
+        if sx < 0.7 || sy < 0.7 {
+            continue;
+        }
+        let g = gauss3_aniso(vol, dims, [sx, sy, sz]);
+        let mut sc = vec![0f32; n];
+        let mut nm = vec![[0f32; 3]; n];
+        sc.par_chunks_mut(nx * ny)
+            .zip(nm.par_chunks_mut(nx * ny))
+            .enumerate()
+            .for_each(|(z, (sp, np))| {
+                if z == 0 || z + 1 >= nz {
+                    return;
+                }
+                for y in 1..ny.saturating_sub(1) {
+                    for x in 1..nx.saturating_sub(1) {
+                        let h = hessian_at(&g, dims, apix_nm, s_nm, x, y, z);
+                        let (l, _v0, v2) = eigen3_sorted(h);
+                        // Bright sheet (flipped Cryo-ET dark density): λ₃ << 0, |λ₁|, |λ₂| << |λ₃|
+                        if l[2] < 0.0 {
+                            let a2 = l[1].abs();
+                            let a3 = -l[2];
+                            let rb = a2 / (a3 + 1e-6);
+                            let plate = (-rb * rb / beta2).exp();
+                            let score = a3 * plate;
+                            let j = y * nx + x;
+                            sp[j] = score;
+                            np[j] = v2;
+                        }
+                    }
+                }
+            });
+        for i in 0..n {
+            if sc[i] > best_score[i] {
+                best_score[i] = sc[i];
+                best_norm[i] = nm[i];
+            }
+        }
+    }
+    (best_score, best_norm)
+}
+
+/// Pure-math 3D Hessian sheet detector with normal-direction non-maximum suppression,
+/// hysteresis growth, and physical minimum-volume cleanup.
+pub fn detect_hessian_sheets(
+    pos_std_vol: &[f32],
+    n: [usize; 3],
+    apix_a: [f32; 3],
+    resin_mode: bool,
+    min_nm3: f32,
+) -> SheetResult {
+    let target_a = if resin_mode { 12.0 } else { 14.0 };
+    let (m, work_apix) = work_grid_dims(n, apix_a, target_a, 16_000_000);
+    let work = resample_box(pos_std_vol, n, m);
+    let scales_nm: &[f32] = if resin_mode { &[2.2, 3.8, 5.5] } else { &[2.0, 3.4] };
+    let (score, norm) = compute_sheetness_field(&work, m, work_apix, scales_nm);
+    let (med, sd) = robust_pos(&score);
+    // Compute overall percentile anchor across ALL voxels so clean/high-SNR membranes aren't
+    // rejected when positive voxels are dominated by true sheets, while pure noise stays rejected.
+    let step = (score.len() / 250_000).max(1);
+    let mut all_s: Vec<f32> = score.iter().step_by(step).copied().filter(|x| x.is_finite()).collect();
+    if all_s.is_empty() {
+        return SheetResult {
+            mask: vec![false; n[0] * n[1] * n[2]],
+            detector: "hessian-sheet".into(),
+            components: 0,
+            fraction: 0.0,
+            sheetness_ratio: 0.0,
+            warnings: vec!["sheetness score field empty".into()],
+        };
+    }
+    all_s.sort_by(f32::total_cmp);
+    let p995 = all_s[((all_s.len() - 1) * 995) / 1000];
+    let p90 = all_s[((all_s.len() - 1) * 90) / 100];
+    let p50 = all_s[all_s.len() / 2];
+    if p995 <= 1e-6 || p995 < (p90 - p50).max(1e-4) * 3.5 {
+        return SheetResult {
+            mask: vec![false; n[0] * n[1] * n[2]],
+            detector: "hessian-sheet".into(),
+            components: 0,
+            fraction: 0.0,
+            sheetness_ratio: 0.0,
+            warnings: vec![],
+        };
+    }
+
+    let [mx, my, mz] = m;
+    // Combine positive-tail MAD gate with top-percentile dynamic floor (handles both noisy EM & clean slabs)
+    let hi_mad = med + if resin_mode { 3.5 } else { 4.2 } * sd;
+    let hi_thr = hi_mad.min(p995 * 0.62).max(p90 + 2.5 * (p90 - p50).max(sd * 0.5));
+    let lo_thr = (hi_thr * 0.58).max(p50 + 1.5 * sd.min(p995 * 0.2));
+
+    // Non-maximum suppression along principal sheet normal v₂ (suppresses thick blurry halos)
+    let is_ridge = |i: usize| -> bool {
+        let s0 = score[i];
+        if s0 < lo_thr {
+            return false;
+        }
+        let x = (i % mx) as f32;
+        let y = ((i / mx) % my) as f32;
+        let z = (i / (mx * my)) as f32;
+        let v = norm[i];
+        let sample_nn = |dir: f32| -> f32 {
+            let px = (x + dir * v[0]).round() as isize;
+            let py = (y + dir * v[1]).round() as isize;
+            let pz = (z + dir * v[2]).round() as isize;
+            if px < 0 || py < 0 || pz < 0 || px >= mx as isize || py >= my as isize || pz >= mz as isize {
+                return 0.0;
+            }
+            score[(pz as usize * my + py as usize) * mx + px as usize]
+        };
+        s0 >= sample_nn(1.0) && s0 >= sample_nn(-1.0)
+    };
+
+    let lo_mask: Vec<bool> = (0..score.len()).into_par_iter().map(is_ridge).collect();
+    // Hysteresis flood from high-confidence ridge seeds through low-threshold ridge voxels
+    let mut hyst = vec![false; score.len()];
+    let mut stack = Vec::new();
+    for i in 0..score.len() {
+        if lo_mask[i] && score[i] >= hi_thr && !hyst[i] {
+            hyst[i] = true;
+            stack.push(i);
+            while let Some(u) = stack.pop() {
+                let x = u % mx;
+                let y = (u / mx) % my;
+                let z = u / (mx * my);
+                for zz in z.saturating_sub(1)..=(z + 1).min(mz - 1) {
+                    let zoff = zz * my * mx;
+                    for yy in y.saturating_sub(1)..=(y + 1).min(my - 1) {
+                        let yoff = zoff + yy * mx;
+                        for xx in x.saturating_sub(1)..=(x + 1).min(mx - 1) {
+                            let j = yoff + xx;
+                            if lo_mask[j] && !hyst[j] {
+                                hyst[j] = true;
+                                stack.push(j);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Dilate 1 work voxel to restore full membrane wall thickness for clean Color-Zone coverage
+    let vox_nm3 = (work_apix[0] * 0.1) * (work_apix[1] * 0.1) * (work_apix[2] * 0.1);
+    let min_vox = ((min_nm3 / vox_nm3.max(1e-4)).round() as usize).max(12);
+    let (cleaned, comps) = clean_components_26(&hyst, m, min_vox);
+
+    // Measure sheetness enrichment on kept mask
+    let mut pos_sum = 0.0f64;
+    let mut pos_cnt = 0usize;
+    for (i, &b) in cleaned.iter().enumerate() {
+        if b {
+            pos_sum += score[i] as f64;
+            pos_cnt += 1;
+        }
+    }
+    let ratio = if pos_cnt > 0 && med > 1e-9 {
+        ((pos_sum / pos_cnt as f64) as f32) / med
+    } else {
+        0.0
+    };
+    let full_mask = upsample_mask(&cleaned, m, n);
+    let fg = full_mask.iter().filter(|&&b| b).count();
+    SheetResult {
+        mask: full_mask,
+        detector: "hessian-sheet".into(),
+        components: comps,
+        fraction: fg as f32 / (n[0] * n[1] * n[2]).max(1) as f32,
+        sheetness_ratio: ratio,
+        warnings: vec![],
+    }
+}
+
+/// Runs MemBrain-seg 3D DynUNet when `model_path` is available, performs an out-of-domain
+/// physical credibility check (foreground fraction sanity + Hessian sheetness enrichment),
+/// and falls back cleanly to `detect_hessian_sheets` when absent or out-of-domain.
+pub fn detect_membranes(
+    raw_vol: &[f32],
+    pos_std_vol: &[f32],
+    n: [usize; 3],
+    apix_a: [f32; 3],
+    model_path: Option<&Path>,
+    resin_mode: bool,
+    pass: crate::membrane::Pass,
+    progress: &(dyn Fn(&str, usize, usize) + Sync),
+) -> Result<SheetResult> {
+    let mut warnings = Vec::new();
+    let mean_px = (apix_a[0] + apix_a[1] + apix_a[2]) / 3.0;
+
+    if resin_mode {
+        warnings.push("Resin/plastic-section profile: bypassing cryo-trained MemBrain-seg and using multi-scale 3D Hessian sheetness".into());
+    } else if let Some(mp) = model_path {
+        if mp.is_file() && mean_px >= 1.5 && mean_px <= 40.0 {
+            let run_mb = crate::classify::on_device(|dev| {
+                let net = crate::membrane::load(mp, dev)?;
+                crate::membrane::segment(dev, &net, raw_vol, n, mean_px, pass, &mut |p| {
+                    progress("自动分割：MemBrain 膜检测", p.done, p.total);
+                })
+            });
+            match run_mb {
+                Ok((seg, _backend)) => {
+                    let fg = seg.mask.iter().filter(|&&b| b).count();
+                    let frac = fg as f32 / (n[0] * n[1] * n[2]).max(1) as f32;
+                    // Out-of-domain credibility check: compare sheetness on MemBrain positives vs background
+                    let (m, work_apix) = work_grid_dims(n, apix_a, 16.0, 8_000_000);
+                    let work = resample_box(pos_std_vol, n, m);
+                    let (sh, _) = compute_sheetness_field(&work, m, work_apix, &[2.5, 4.0]);
+                    let (med, _) = robust_pos(&sh);
+                    let [mx, my, mz] = m;
+                    let mut p_sum = 0.0f64;
+                    let mut p_cnt = 0usize;
+                    for z in 0..mz {
+                        let nz_i = ((z as f64 + 0.5) * n[2] as f64 / mz as f64) as usize;
+                        for y in 0..my {
+                            let ny_i = ((y as f64 + 0.5) * n[1] as f64 / my as f64) as usize;
+                            for x in 0..mx {
+                                let nx_i = ((x as f64 + 0.5) * n[0] as f64 / mx as f64) as usize;
+                                let orig_i = (nz_i.min(n[2] - 1) * n[1] + ny_i.min(n[1] - 1)) * n[0] + nx_i.min(n[0] - 1);
+                                if seg.mask[orig_i] {
+                                    p_sum += sh[(z * my + y) * mx + x] as f64;
+                                    p_cnt += 1;
+                                }
+                            }
+                        }
+                    }
+                    let ratio = if p_cnt > 0 && med > 1e-9 {
+                        ((p_sum / p_cnt as f64) as f32) / med
+                    } else {
+                        0.0
+                    };
+                    // Credibility criteria:
+                    // - Non-empty (>= 0.03%) and not flooding the whole tomogram (<= 35%)
+                    // - On resin mode require stronger physical sheetness agreement (>= 1.8x)
+                    let min_ratio = if resin_mode { 1.8 } else { 1.15 };
+                    let credible = frac >= 0.0003 && frac <= 0.35 && ratio >= min_ratio;
+                    if credible {
+                        return Ok(SheetResult {
+                            mask: seg.mask,
+                            detector: "membrain".into(),
+                            components: seg.components,
+                            fraction: frac,
+                            sheetness_ratio: ratio,
+                            warnings,
+                        });
+                    }
+                    warnings.push(format!(
+                        "MemBrain-seg credibility gate fallback (frac={:.4}, sheetness_ratio={:.2} < {:.2}); switched to 3D Hessian sheetness",
+                        frac, ratio, min_ratio
+                    ));
+                }
+                Err(e) => {
+                    warnings.push(format!("MemBrain-seg failed ({e:#}); fell back to 3D Hessian sheetness"));
+                }
+            }
+        } else {
+            warnings.push("MemBrain-seg checkpoint unavailable or spacing out of range; using 3D Hessian sheetness".into());
+        }
+    } else {
+        warnings.push("MemBrain-seg checkpoint not configured; using pure-math 3D Hessian sheetness".into());
+    }
+
+    progress("自动分割：3D Hessian 膜/片状检测", 0, 1);
+    let mut fallback = detect_hessian_sheets(pos_std_vol, n, apix_a, resin_mode, 1500.0);
+    fallback.warnings.extend(warnings);
+    Ok(fallback)
+}

@@ -20,11 +20,14 @@ use crate::cli::{exec_for_mcp, VERSION};
 const SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 
-const SERVER_INSTRUCTIONS: &str = "TifMrcView Pro (`tmv`) cryo-EM / cryo-ET processing server. \
-Use `tmv_info` to check GPU/models, `tmv_inspect` to inspect an MRC/TIFF file before running, \
-`tmv_denoise` for 3D zero-phase IcoSym-3D denoising (self-supervised or ~2s zero-shot via a 0.27 MB `.icosym` model) \
-or 2D N2V/NLM/NAD3D, `tmv_denoise_batch` to denoise many tomograms in ~2s each with one `.icosym` model, \
-and `tmv_tomo` / `tmv_membranes` / `tmv_ctf` / `tmv_sta` / `tmv_spa` for full pipelines.";
+const SERVER_INSTRUCTIONS: &str = "TifMrcView Pro (`tmv`) cryo-EM / cryo-ET processing & publication figure server. \
+Use `tmv_info` (with `capabilities: true` to probe headless WebGL2 rendering) to check GPU/models, \
+`tmv_inspect` to inspect an MRC/TIFF file before running, \
+`tmv_denoise` / `tmv_denoise_batch` for 3D zero-phase IcoSym-3D denoising, \
+`tmv_tomo` / `tmv_membranes` / `tmv_ctf` / `tmv_sta` / `tmv_spa` for reconstruction & averaging, \
+and the zero-click 3D publication figure suite: `tmv_autoseg` (automated MemBrain/Hessian/RANSAC/Filaments/DoG/SAM 3D segmentation), \
+`tmv_ncc` (streaming local half-map NCC), `tmv_fitmap` (bounded rigid-body PDB fit), `tmv_iso`, `tmv_mol`, \
+and `tmv_figure` (headless WebGL2 single-panel or 3-panel Goodsell panorama PNG + reproducible `.figure.json` v2).";
 
 /// Runs the MCP JSON-RPC 2.0 server over process stdin/stdout.
 pub fn serve_stdio() -> i32 {
@@ -207,7 +210,13 @@ fn push_opt(out: &mut Vec<String>, flag: &str, val: Option<&str>) {
 
 fn call_tool(name: &str, args: &Value) -> Value {
     let res: Result<Value> = match name {
-        "tmv_info" => exec_for_mcp("info", &[]),
+        "tmv_info" => {
+            let mut argv = Vec::new();
+            if bool_arg(args, "capabilities") {
+                argv.push("--capabilities".into());
+            }
+            exec_for_mcp("info", &argv)
+        }
         "tmv_inspect" => (|| {
             let path = str_arg(args, "path").ok_or_else(|| anyhow!("missing required argument `path`"))?;
             exec_for_mcp("inspect", &[path.to_string()])
@@ -221,6 +230,12 @@ fn call_tool(name: &str, args: &Value) -> Value {
             push_opt(&mut argv, "model", str_arg(args, "model"));
             exec_for_mcp("membranes", &argv)
         })(),
+        "tmv_autoseg" => run_autoseg_tool(args),
+        "tmv_ncc" => run_ncc_tool(args),
+        "tmv_iso" => run_iso_tool(args),
+        "tmv_mol" => run_mol_tool(args),
+        "tmv_fitmap" => run_fitmap_tool(args),
+        "tmv_figure" => run_figure_tool(args),
         "tmv_ctf" => (|| {
             let folder = str_arg(args, "folder").ok_or_else(|| anyhow!("missing required argument `folder`"))?;
             let mut argv = vec![folder.to_string()];
@@ -396,15 +411,188 @@ fn run_sta_tool(args: &Value) -> Result<Value> {
     exec_for_mcp("sta", &argv)
 }
 
+fn push_num(argv: &mut Vec<String>, flag: &str, v: Option<f64>) {
+    if let Some(x) = v {
+        argv.push(format!("--{flag}={x}"));
+    }
+}
+
+fn push_u64(argv: &mut Vec<String>, flag: &str, v: Option<u64>) {
+    if let Some(x) = v {
+        argv.push(format!("--{flag}"));
+        argv.push(x.to_string());
+    }
+}
+
+fn run_autoseg_tool(args: &Value) -> Result<Value> {
+    let input = str_arg(args, "input").ok_or_else(|| anyhow!("missing required argument `input`"))?;
+    let mut argv = vec![input.to_string()];
+    push_opt(&mut argv, "out", str_arg(args, "out"));
+    push_opt(&mut argv, "profile", str_arg(args, "profile"));
+    push_opt(&mut argv, "quality", str_arg(args, "quality"));
+    push_opt(&mut argv, "sam", str_arg(args, "sam"));
+    push_opt(&mut argv, "classes", str_arg(args, "classes"));
+    push_opt(&mut argv, "membrane-model", str_arg(args, "membrane_model"));
+    if bool_arg(args, "no_membrain") { argv.push("--no-membrain".into()); }
+    push_opt(&mut argv, "require", str_arg(args, "require"));
+    push_opt(&mut argv, "rename", str_arg(args, "rename"));
+    push_num(&mut argv, "pixel", num_arg(args, "pixel"));
+    if bool_arg(args, "bright") { argv.push("--bright".into()); }
+    push_num(&mut argv, "budget-s", num_arg(args, "budget_s"));
+    if bool_arg(args, "merge_into_labels") { argv.push("--merge-into-labels".into()); }
+    exec_for_mcp("autoseg", &argv)
+}
+
+fn run_ncc_tool(args: &Value) -> Result<Value> {
+    let even = str_arg(args, "even").ok_or_else(|| anyhow!("missing required argument `even`"))?;
+    let odd = str_arg(args, "odd").ok_or_else(|| anyhow!("missing required argument `odd`"))?;
+    let out = str_arg(args, "out").ok_or_else(|| anyhow!("missing required argument `out`"))?;
+    let mut argv = vec![even.to_string(), odd.to_string()];
+    push_opt(&mut argv, "out", Some(out));
+    push_num(&mut argv, "window-a", num_arg(args, "window_a"));
+    push_num(&mut argv, "pixel", num_arg(args, "pixel"));
+    exec_for_mcp("ncc", &argv)
+}
+
+fn run_iso_tool(args: &Value) -> Result<Value> {
+    let input = str_arg(args, "input").ok_or_else(|| anyhow!("missing required argument `input`"))?;
+    let mut argv = vec![input.to_string()];
+    push_opt(&mut argv, "out", str_arg(args, "out"));
+    push_opt(&mut argv, "from", str_arg(args, "from"));
+    push_num(&mut argv, "sigma", num_arg(args, "sigma"));
+    push_num(&mut argv, "level", num_arg(args, "level"));
+    push_num(&mut argv, "volume-frac", num_arg(args, "volume_frac"));
+    if bool_arg(args, "bright") { argv.push("--bright".into()); }
+    push_num(&mut argv, "smooth", num_arg(args, "smooth"));
+    push_u64(&mut argv, "stride", u64_arg(args, "stride"));
+    if bool_arg(args, "cap") { argv.push("--cap".into()); }
+    push_opt(&mut argv, "roi", str_arg(args, "roi"));
+    push_u64(&mut argv, "bin", u64_arg(args, "bin"));
+    push_num(&mut argv, "pixel", num_arg(args, "pixel"));
+    push_num(&mut argv, "dust-size", num_arg(args, "dust_size"));
+    push_opt(&mut argv, "labels", str_arg(args, "labels"));
+    push_opt(&mut argv, "pdb", str_arg(args, "pdb"));
+    push_opt(&mut argv, "transform", str_arg(args, "transform"));
+    if bool_arg(args, "fitmap") { argv.push("--fitmap".into()); }
+    push_opt(&mut argv, "scalar", str_arg(args, "scalar"));
+    push_opt(&mut argv, "scalar-volume", str_arg(args, "scalar_volume"));
+    push_num(&mut argv, "zone-radius", num_arg(args, "zone_radius"));
+    push_opt(&mut argv, "colormap", str_arg(args, "colormap"));
+    push_opt(&mut argv, "range", str_arg(args, "range"));
+    push_opt(&mut argv, "glb", str_arg(args, "glb"));
+    push_opt(&mut argv, "obj", str_arg(args, "obj"));
+    exec_for_mcp("iso", &argv)
+}
+
+fn run_mol_tool(args: &Value) -> Result<Value> {
+    let input = str_arg(args, "input").ok_or_else(|| anyhow!("missing required argument `input`"))?;
+    let mut argv = vec![input.to_string()];
+    push_opt(&mut argv, "out", str_arg(args, "out"));
+    push_opt(&mut argv, "ref", str_arg(args, "ref"));
+    push_opt(&mut argv, "repr", str_arg(args, "repr"));
+    push_num(&mut argv, "res", num_arg(args, "res"));
+    push_opt(&mut argv, "color", str_arg(args, "color"));
+    push_opt(&mut argv, "transform", str_arg(args, "transform"));
+    push_num(&mut argv, "scale", num_arg(args, "scale"));
+    push_num(&mut argv, "radius", num_arg(args, "radius"));
+    push_num(&mut argv, "pixel", num_arg(args, "pixel"));
+    exec_for_mcp("mol", &argv)
+}
+
+fn run_fitmap_tool(args: &Value) -> Result<Value> {
+    let volume = str_arg(args, "volume").ok_or_else(|| anyhow!("missing required argument `volume`"))?;
+    let pdb = str_arg(args, "pdb").ok_or_else(|| anyhow!("missing required argument `pdb`"))?;
+    let mut argv = vec![volume.to_string(), pdb.to_string()];
+    push_opt(&mut argv, "start", str_arg(args, "start"));
+    push_num(&mut argv, "res", num_arg(args, "res"));
+    push_num(&mut argv, "smooth", num_arg(args, "smooth"));
+    if bool_arg(args, "bright") { argv.push("--bright".into()); }
+    if bool_arg(args, "atoms") { argv.push("--atoms".into()); }
+    push_num(&mut argv, "max-shift", num_arg(args, "max_shift"));
+    push_num(&mut argv, "max-angle", num_arg(args, "max_angle"));
+    push_num(&mut argv, "pixel", num_arg(args, "pixel"));
+    push_opt(&mut argv, "out", str_arg(args, "out"));
+    push_opt(&mut argv, "out-pdb", str_arg(args, "out_pdb"));
+    exec_for_mcp("fitmap", &argv)
+}
+
+fn run_figure_tool(args: &Value) -> Result<Value> {
+    let mut argv: Vec<String> = Vec::new();
+    if let Some(input) = str_arg(args, "input") {
+        argv.push(input.to_string());
+    }
+    push_opt(&mut argv, "out", str_arg(args, "out"));
+    push_opt(&mut argv, "from", str_arg(args, "from"));
+    push_opt(&mut argv, "threshold", str_arg(args, "threshold"));
+    if bool_arg(args, "force_level") { argv.push("--force-level".into()); }
+    if bool_arg(args, "autoseg") { argv.push("--autoseg".into()); }
+    push_opt(&mut argv, "profile", str_arg(args, "profile"));
+    push_opt(&mut argv, "quality", str_arg(args, "quality"));
+    push_opt(&mut argv, "sam", str_arg(args, "sam"));
+    push_opt(&mut argv, "classes", str_arg(args, "classes"));
+    if bool_arg(args, "no_membrain") { argv.push("--no-membrain".into()); }
+    push_opt(&mut argv, "rename", str_arg(args, "rename"));
+    push_opt(&mut argv, "labels", str_arg(args, "labels"));
+    push_opt(&mut argv, "scalar", str_arg(args, "scalar"));
+    push_opt(&mut argv, "scalar-volume", str_arg(args, "scalar_volume"));
+    push_opt(&mut argv, "scalar-label", str_arg(args, "scalar_label"));
+    push_opt(&mut argv, "scalar-unit", str_arg(args, "scalar_unit"));
+    push_opt(&mut argv, "pdb", str_arg(args, "pdb"));
+    if bool_arg(args, "fitmap") { argv.push("--fitmap".into()); }
+    push_opt(&mut argv, "transform", str_arg(args, "transform"));
+    push_opt(&mut argv, "repr", str_arg(args, "repr"));
+    push_num(&mut argv, "res", num_arg(args, "res"));
+    push_opt(&mut argv, "mol-color", str_arg(args, "mol_color"));
+    push_opt(&mut argv, "preset", str_arg(args, "preset"));
+    push_opt(&mut argv, "view", str_arg(args, "view"));
+    if bool_arg(args, "panorama") { argv.push("--panorama".into()); }
+    push_num(&mut argv, "yaw", num_arg(args, "yaw"));
+    push_num(&mut argv, "pitch", num_arg(args, "pitch"));
+    push_num(&mut argv, "sigma", num_arg(args, "sigma"));
+    push_num(&mut argv, "level", num_arg(args, "level"));
+    push_num(&mut argv, "volume-frac", num_arg(args, "volume_frac"));
+    if bool_arg(args, "bright") { argv.push("--bright".into()); }
+    push_num(&mut argv, "smooth", num_arg(args, "smooth"));
+    push_u64(&mut argv, "stride", u64_arg(args, "stride"));
+    if bool_arg(args, "cap") { argv.push("--cap".into()); }
+    push_opt(&mut argv, "roi", str_arg(args, "roi"));
+    push_u64(&mut argv, "bin", u64_arg(args, "bin"));
+    push_num(&mut argv, "dust-size", num_arg(args, "dust_size"));
+    push_num(&mut argv, "glass", num_arg(args, "glass"));
+    push_num(&mut argv, "slice", num_arg(args, "slice"));
+    push_opt(&mut argv, "colormap", str_arg(args, "colormap"));
+    push_opt(&mut argv, "range", str_arg(args, "range"));
+    push_num(&mut argv, "zone-radius", num_arg(args, "zone_radius"));
+    push_num(&mut argv, "pixel", num_arg(args, "pixel"));
+    push_u64(&mut argv, "size", u64_arg(args, "size"));
+    if args.get("legend").and_then(Value::as_bool) == Some(false) {
+        argv.push("--no-legend".into());
+    } else if args.get("legend").and_then(Value::as_bool) == Some(true) {
+        argv.push("--legend".into());
+    }
+    if args.get("scale_bar").and_then(Value::as_bool) == Some(false) {
+        argv.push("--no-bar".into());
+    }
+    if bool_arg(args, "transparent") { argv.push("--transparent".into()); }
+    push_opt(&mut argv, "glb", str_arg(args, "glb"));
+    push_opt(&mut argv, "obj", str_arg(args, "obj"));
+    push_opt(&mut argv, "bundle", str_arg(args, "bundle"));
+    push_opt(&mut argv, "render-bundle", str_arg(args, "render_bundle"));
+    if bool_arg(args, "dry_run") { argv.push("--dry-run".into()); }
+    exec_for_mcp("figure", &argv)
+}
+
 fn tool_definitions() -> Value {
     let _ = Path::new("");
-    json!([
+    let mut tools: Vec<Value> = serde_json::from_value(json!([
         {
             "name": "tmv_info",
-            "description": "Report TifMrcView Pro (`tmv`) version, detected GPU backend/card (CUDA/Metal/Vulkan/CPU), CPU threads, supported denoising methods (including IcoSym-3D), and configured MemBrain/SAM models.",
+            "description": "Report TifMrcView Pro (`tmv`) version, detected GPU backend/card (CUDA/Metal/Vulkan/CPU), CPU threads, supported denoising methods, MemBrain/SAM 2.1/SAM 3.1 models, and headless WebGL2 figure renderer status.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "capabilities": { "type": "boolean", "description": "Run a live headless WebGL2 context probe and return glRenderer/maxTex." }
+                },
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "idempotentHint": true }
@@ -573,7 +761,203 @@ fn tool_definitions() -> Value {
                 "additionalProperties": false
             }
         }
-    ])
+    ])).unwrap_or_default();
+
+    tools.push(json!({
+        "name": "tmv_autoseg",
+        "description": "Zero-click 3D Cryo-ET morphological segmentation combining MemBrain-seg (with out-of-domain credibility check & pure-math 3D Hessian Sheetness fallback), RANSAC spherical vesicles, lumen-verified microtubules vs tube bundles, fine-scale thin filaments, multi-scale 3D DoG/Hessian particles, and bounded zero-click SAM 2.1/3.1 residual 2D→3D discovery. Writes isolated `.labels.tif` + `.autoseg.json` manifest without touching raw input folders.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input": { "type": "string", "description": "Path to 3D tomogram `.mrc` / `.tif`." },
+                "out": { "type": "string", "description": "Output `.labels.tif` path (required unless `merge_into_labels: true`)." },
+                "profile": { "type": "string", "enum": ["auto", "cell", "complex", "resin"], "description": "Specimen profile (`cell` cryo-FIB lamella, `complex` macromolecular/basal-body, `resin` plastic section)." },
+                "quality": { "type": "string", "enum": ["fast", "standard", "full"], "description": "Accuracy/speed budget (default: `standard`)." },
+                "sam": { "type": "string", "enum": ["auto", "2.1", "3.1", "hybrid", "off"], "description": "Zero-click SAM residual discovery policy (default: `auto`)." },
+                "classes": { "type": "string", "description": "Comma-separated morphological classes to enable: `membrane,vesicle,microtubule,bundle,filament,particle,object`." },
+                "membrane_model": { "type": "string", "description": "Optional explicit MemBrain-seg `.ckpt` path." },
+                "no_membrain": { "type": "boolean", "description": "Force pure-math 3D Hessian sheetness detector (skip MemBrain-seg)." },
+                "require": { "type": "string", "description": "Comma-separated required backends (`membrain`, `sam21`, `sam31`) that must fail fast if unavailable." },
+                "rename": { "type": "string", "description": "Comma-separated morphological-to-biological display renames, e.g. `膜=微绒毛质膜,丝束=肌动蛋白丝束`." },
+                "pixel": { "type": "number", "description": "Pixel size in Å if missing from header." },
+                "bright": { "type": "boolean", "description": "Set true if biological density is bright (positive) rather than dark EM density." },
+                "budget_s": { "type": "number", "description": "Time budget in seconds for SAM residual stage (default: 120)." },
+                "merge_into_labels": { "type": "boolean", "description": "Allow writing directly to the input's default `.labels.tif` path." }
+            },
+            "required": ["input"],
+            "additionalProperties": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "tmv_ncc",
+        "description": "Compute streaming Z-slab double-precision 3D Gaussian-weighted local half-map normalized cross-correlation (Even↔Odd) on two co-registered tomograms and write a float32 scalar `.mrc` map (invalid/zero-variance voxels written as NaN for honest no-data rendering).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "even": { "type": "string", "description": "Path to Even half-map `.mrc`." },
+                "odd": { "type": "string", "description": "Path to Odd half-map `.mrc`." },
+                "out": { "type": "string", "description": "Output local-NCC scalar `.mrc` path." },
+                "window_a": { "type": "number", "description": "Gaussian window FWHM in Å (default: `clamp(16 * apix, 40, 180)`)." },
+                "pixel": { "type": "number", "description": "Pixel size in Å override." }
+            },
+            "required": ["even", "odd", "out"],
+            "additionalProperties": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "tmv_iso",
+        "description": "Extract a raw-density Flying-Edges isosurface mesh (`.tmvm`, `.glb`, `.obj`) with optional Label Color-Zone, PDB Color-Zone, or Scalar/Volume colormap coloring.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input": { "type": "string", "description": "Path to 3D density volume `.mrc` / `.tif`." },
+                "out": { "type": "string", "description": "Optional output `.tmvm` mesh path." },
+                "from": { "type": "string", "description": "Optional reference `.figure.json` v2 to inherit threshold/smooth/color settings." },
+                "sigma": { "type": "number", "description": "Isosurface threshold in σ units." },
+                "level": { "type": "number", "description": "Explicit absolute density threshold." },
+                "volume_frac": { "type": "number", "description": "Foreground voxel fraction (0..1) for quantile-matched isosurface." },
+                "bright": { "type": "boolean", "description": "Positive-is-density polarity (default false = cryo-EM dark density)." },
+                "smooth": { "type": "number", "description": "3D Gaussian pre-smoothing σ in voxels (default 0)." },
+                "stride": { "type": "integer", "minimum": 1, "description": "Mesh extraction stride (1 = full resolution)." },
+                "cap": { "type": "boolean", "description": "Cap open volume boundary faces." },
+                "roi": { "type": "string", "description": "Sub-box ROI `x0,y0,z0,x1,y1,z1`." },
+                "bin": { "type": "integer", "minimum": 1, "description": "Override voxel binning factor." },
+                "pixel": { "type": "number", "description": "Pixel size override in Å." },
+                "dust_size": { "type": "number", "description": "Hide disconnected components smaller than this size in Å." },
+                "labels": { "type": "string", "description": "`.labels.tif` path for Label Color-Zone coloring." },
+                "pdb": { "type": "string", "description": "PDB/mmCIF path for atomic Color-Zone coloring." },
+                "transform": { "type": "string", "description": "JSON file with 4×4 physical rigid transform for `pdb`." },
+                "fitmap": { "type": "boolean", "description": "Run bounded rigid-body fitmap on `pdb` before coloring." },
+                "scalar": { "type": "string", "enum": ["height", "radial"], "description": "Analytic scalar coloring field." },
+                "scalar_volume": { "type": "string", "description": "External float32 scalar `.mrc` map (e.g. `tmv_ncc` or local resolution)." },
+                "zone_radius": { "type": "number", "description": "Color-Zone propagation radius in Å (default 18)." },
+                "colormap": { "type": "string", "enum": ["viridis", "magma", "turbo", "bwr", "locres"], "description": "Scalar colormap name." },
+                "range": { "type": "string", "description": "Scalar display range `lo,hi` (e.g. `0,0.85`)." },
+                "glb": { "type": "string", "description": "Optional glTF `.glb` export path." },
+                "obj": { "type": "string", "description": "Optional Wavefront `.obj` export path." }
+            },
+            "required": ["input"],
+            "additionalProperties": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "tmv_mol",
+        "description": "Generate an atomic molecular mesh (`.tmvm`) in Cartoon, Surface (MolMap), Tube, or Goodsell Spheres representation aligned to an optional reference density volume and rigid transform.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input": { "type": "string", "description": "Input `.pdb` or `.cif` file." },
+                "out": { "type": "string", "description": "Output `.tmvm` mesh path." },
+                "ref": { "type": "string", "description": "Optional reference density `.mrc` for coordinate frame alignment." },
+                "repr": { "type": "string", "enum": ["cartoon", "surface", "tube", "spheres", "goodsell"], "description": "Molecular representation." },
+                "res": { "type": "number", "description": "Gaussian surface resolution in Å (for `surface`)." },
+                "color": { "type": "string", "enum": ["chain", "ss", "bfactor", "goodsell", "element"], "description": "Molecular color scheme." },
+                "transform": { "type": "string", "description": "Optional JSON file with 4×4 physical Å rigid transform." },
+                "scale": { "type": "number", "description": "Ribbon width scale for `cartoon`." },
+                "radius": { "type": "number", "description": "Backbone radius in Å for `tube`." },
+                "pixel": { "type": "number", "description": "Pixel size override in Å." }
+            },
+            "required": ["input"],
+            "additionalProperties": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "tmv_fitmap",
+        "description": "Bounded local rigid-body correlation fitting of an atomic PDB/mmCIF model into a 3D density map. Can export both the transform JSON (`out`) and a provenance-tagged transformed PDB (`out_pdb`).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "volume": { "type": "string", "description": "Path to 3D density map `.mrc`." },
+                "pdb": { "type": "string", "description": "Path to atomic model `.pdb` or `.cif`." },
+                "start": { "type": "string", "description": "Optional initial 4×4 transform JSON." },
+                "res": { "type": "number", "description": "Simulated-map resolution in Å (default 10)." },
+                "smooth": { "type": "number", "description": "Optional Gaussian smoothing σ on target density." },
+                "bright": { "type": "boolean", "description": "Set true if target density is positive-bright." },
+                "atoms": { "type": "boolean", "description": "Fit raw heavy-atom positions instead of simulated map." },
+                "max_shift": { "type": "number", "description": "Maximum allowed translation in Å (default 20)." },
+                "max_angle": { "type": "number", "description": "Maximum allowed rotation in degrees (default 30)." },
+                "pixel": { "type": "number", "description": "Pixel size override in Å." },
+                "out": { "type": "string", "description": "Optional JSON output path for transform and correlation report." },
+                "out_pdb": { "type": "string", "description": "Optional transformed `.pdb` output path (applied once with SHA-256 REMARK)." }
+            },
+            "required": ["volume", "pdb"],
+            "additionalProperties": false
+        }
+    }));
+
+    let mut fig_props = serde_json::Map::new();
+    for (k, v) in [
+        ("input", json!({ "type": "string", "description": "Input 3D tomogram `.mrc` / `.tif` (optional if `from`, `pdb`, or `render_bundle` is provided)." })),
+        ("out", json!({ "type": "string", "description": "Output `.png` file path (also writes `<out>.figure.json`)." })),
+        ("from", json!({ "type": "string", "description": "Reference `.figure.json` v2 to replay camera, style, threshold, and annotations." })),
+        ("threshold", json!({ "type": "string", "enum": ["sigma", "volume", "level"], "description": "Threshold transfer mode when replaying `from` on a new volume (default: `sigma`)." })),
+        ("force_level", json!({ "type": "boolean", "description": "Explicitly allow absolute `level` lock across two different volumes." })),
+        ("autoseg", json!({ "type": "boolean", "description": "Run zero-click 3D morphological segmentation before Color-Zone rendering." })),
+        ("profile", json!({ "type": "string", "enum": ["auto", "cell", "complex", "resin"], "description": "Specimen profile for `autoseg`." })),
+        ("quality", json!({ "type": "string", "enum": ["fast", "standard", "full"], "description": "Quality tier for `autoseg`." })),
+        ("sam", json!({ "type": "string", "enum": ["auto", "2.1", "3.1", "hybrid", "off"], "description": "SAM policy for `autoseg`." })),
+        ("classes", json!({ "type": "string", "description": "Comma-separated classes for `autoseg`." })),
+        ("no_membrain", json!({ "type": "boolean", "description": "Force pure-math Hessian sheetness in `autoseg`." })),
+        ("rename", json!({ "type": "string", "description": "Comma-separated label renames for `autoseg`." })),
+        ("labels", json!({ "type": "string", "description": "Existing `.labels.tif` path for Color-Zone coloring." })),
+        ("scalar", json!({ "type": "string", "enum": ["height", "radial"], "description": "Analytic scalar field coloring." })),
+        ("scalar_volume", json!({ "type": "string", "description": "External float32 scalar `.mrc` map (e.g. from `tmv_ncc`)." })),
+        ("scalar_label", json!({ "type": "string", "description": "Custom colorbar title (e.g. `Even-Odd Local NCC`)." })),
+        ("scalar_unit", json!({ "type": "string", "description": "Optional colorbar unit string." })),
+        ("pdb", json!({ "type": "string", "description": "Atomic model `.pdb` or `.cif` overlay." })),
+        ("fitmap", json!({ "type": "boolean", "description": "Run rigid-body fitmap on `pdb` into `input` before rendering." })),
+        ("transform", json!({ "type": "string", "description": "Precomputed 4×4 transform JSON for `pdb`." })),
+        ("repr", json!({ "type": "string", "enum": ["cartoon", "surface", "tube", "spheres", "goodsell"], "description": "Atomic representation (default: `cartoon`)." })),
+        ("res", json!({ "type": "number", "description": "Surface / fitmap resolution in Å." })),
+        ("mol_color", json!({ "type": "string", "enum": ["chain", "ss", "bfactor", "goodsell", "element"], "description": "Atomic color mode." })),
+        ("preset", json!({ "type": "string", "enum": ["soft", "goodsell", "studio", "glass", "classic"], "description": "Lighting / rendering preset." })),
+        ("view", json!({ "type": "string", "enum": ["front", "oblique", "side", "yz", "panorama"], "description": "Camera view preset or 3-panel `panorama`." })),
+        ("panorama", json!({ "type": "boolean", "description": "Render calibrated 3-panel XY/XZ/YZ orthographic Goodsell panorama." })),
+        ("yaw", json!({ "type": "number", "description": "Camera yaw angle in radians." })),
+        ("pitch", json!({ "type": "number", "description": "Camera pitch angle in radians." })),
+        ("sigma", json!({ "type": "number", "description": "Isosurface threshold in σ." })),
+        ("level", json!({ "type": "number", "description": "Explicit absolute isosurface threshold." })),
+        ("volume_frac", json!({ "type": "number", "description": "Foreground voxel fraction (0..1) for quantile-matched isosurface." })),
+        ("bright", json!({ "type": "boolean", "description": "Positive-is-density polarity." })),
+        ("smooth", json!({ "type": "number", "description": "3D Gaussian pre-smoothing σ in voxels." })),
+        ("stride", json!({ "type": "integer", "minimum": 1, "description": "Mesh extraction stride." })),
+        ("cap", json!({ "type": "boolean", "description": "Cap open volume boundaries (leave false to demonstrate true wedge closure)." })),
+        ("roi", json!({ "type": "string", "description": "Sub-box ROI `x0,y0,z0,x1,y1,z1`." })),
+        ("bin", json!({ "type": "integer", "minimum": 1, "description": "Voxel binning factor override." })),
+        ("dust_size", json!({ "type": "number", "description": "Hide disconnected dust components smaller than this size in Å." })),
+        ("glass", json!({ "type": "number", "description": "Fresnel glass opacity (0..0.95) for density shell over docked PDB." })),
+        ("slice", json!({ "type": "number", "description": "Normalized Z position (0..1) to composite an XY tomogram slice plane." })),
+        ("colormap", json!({ "type": "string", "enum": ["viridis", "magma", "turbo", "bwr", "locres"], "description": "Scalar colormap name." })),
+        ("range", json!({ "type": "string", "description": "Scalar display range `lo,hi`." })),
+        ("zone_radius", json!({ "type": "number", "description": "Color-Zone propagation radius in Å." })),
+        ("pixel", json!({ "type": "number", "description": "Pixel size override in Å." })),
+        ("size", json!({ "type": "integer", "minimum": 256, "maximum": 8192, "description": "Output long-side resolution in pixels (default 2400)." })),
+        ("legend", json!({ "type": "boolean", "description": "Include automatic Color Legend / scalar colorbar (default true)." })),
+        ("scale_bar", json!({ "type": "boolean", "description": "Include calibrated physical scale bar (default true)." })),
+        ("transparent", json!({ "type": "boolean", "description": "Render with transparent background." })),
+        ("glb", json!({ "type": "string", "description": "Optional glTF `.glb` export alongside PNG." })),
+        ("obj", json!({ "type": "string", "description": "Optional `.obj` export alongside PNG." })),
+        ("bundle", json!({ "type": "string", "description": "Export portable offline render bundle directory (`scene.figure.json` + `.tmvm`)." })),
+        ("render_bundle", json!({ "type": "string", "description": "Render an existing portable bundle directory to `out` PNG." })),
+        ("dry_run", json!({ "type": "boolean", "description": "Resolve and return `FigureSpecV2` JSON without running autoseg or WebGL2." })),
+    ] {
+        fig_props.insert(k.to_string(), v);
+    }
+    tools.push(json!({
+        "name": "tmv_figure",
+        "description": "End-to-end headless WebGL2 publication 3D figure renderer (identical shaders, 64-dir AO, hybrid contours, Fresnel glass, scale bar, and calibrated Color Legend / Colorbar as Desktop Figure Studio). Supports zero-click `autoseg: true`, `from` `.figure.json` v2 cross-volume replay, 3-panel XY/XZ/YZ `panorama`, `scalar_volume` (NCC/LocRes), `pdb` + `fitmap`, `dry_run`, and portable `bundle`/`render_bundle` handoff.",
+        "inputSchema": {
+            "type": "object",
+            "properties": Value::Object(fig_props),
+            "additionalProperties": false
+        }
+    }));
+
+    Value::Array(tools)
 }
 
 #[cfg(test)]
@@ -605,13 +989,65 @@ mod tests {
         assert_eq!(lines[2]["id"], 3);
         let tools = lines[2]["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert!(names.contains(&"tmv_info"));
-        assert!(names.contains(&"tmv_inspect"));
-        assert!(names.contains(&"tmv_denoise"));
-        assert!(names.contains(&"tmv_denoise_batch"));
-        assert!(names.contains(&"tmv_tomo"));
+        for expected in [
+            "tmv_info", "tmv_inspect", "tmv_denoise", "tmv_denoise_batch", "tmv_tomo",
+            "tmv_autoseg", "tmv_ncc", "tmv_iso", "tmv_mol", "tmv_fitmap", "tmv_figure",
+        ] {
+            assert!(names.contains(&expected), "missing MCP tool `{expected}`");
+        }
+        // Every tool must enforce strict additionalProperties: false
+        for t in tools {
+            assert_eq!(
+                t["inputSchema"]["additionalProperties"],
+                json!(false),
+                "tool {} missing additionalProperties: false",
+                t["name"]
+            );
+        }
         assert_eq!(lines[3]["id"], 4);
         assert_eq!(lines[3]["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn mcp_ncc_and_figure_dry_run_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let dims = [16usize, 16, 12];
+        let vol: Vec<f32> = (0..dims[0] * dims[1] * dims[2])
+            .map(|i| ((i % 16) as f32 * 0.4).sin() + ((i / 16) as f32 * 0.3).cos())
+            .collect();
+        let ev = dir.path().join("ev.mrc");
+        let od = dir.path().join("od.mrc");
+        let ncc_out = dir.path().join("ncc.mrc");
+        crate::tomo::output::write_mrc(ev.to_str().unwrap(), &vol, dims, 10.0, false).unwrap();
+        crate::tomo::output::write_mrc(od.to_str().unwrap(), &vol, dims, 10.0, false).unwrap();
+
+        let reqs = [
+            json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"tmv_ncc","arguments":{
+                "even": ev.to_str().unwrap(),
+                "odd": od.to_str().unwrap(),
+                "out": ncc_out.to_str().unwrap(),
+                "window_a": 40.0
+            }}}),
+            json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"tmv_figure","arguments":{
+                "input": ev.to_str().unwrap(),
+                "preset": "goodsell",
+                "panorama": true,
+                "sigma": 1.8,
+                "dry_run": true
+            }}}),
+        ];
+        let payload = reqs.iter().map(|v| serde_json::to_string(v).unwrap()).collect::<Vec<_>>().join("\n") + "\n";
+        let mut reader = Cursor::new(payload.as_bytes());
+        let mut out = Vec::new();
+        serve_io(&mut reader, &mut out).unwrap();
+        let lines: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["result"]["isError"], false, "ncc err: {}", lines[0]);
+        assert!(ncc_out.is_file());
+        assert_eq!(lines[1]["result"]["isError"], false, "figure dry_run err: {}", lines[1]);
+        assert_eq!(lines[1]["result"]["structuredContent"]["dryRun"], true);
+        assert_eq!(lines[1]["result"]["structuredContent"]["spec"]["output"]["kind"], "panorama");
+        assert_eq!(lines[1]["result"]["structuredContent"]["spec"]["style"]["preset"], "goodsell");
     }
 
     #[test]

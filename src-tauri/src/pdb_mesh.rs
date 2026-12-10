@@ -2337,6 +2337,61 @@ impl PdbMesh {
     }
 }
 
+/// Applies rigid physical 4×4 transform `t` (in Ångströms) ONCE to a PDB file's ATOM/HETATM
+/// records and writes the result to `dst`. Rejects mmCIF or out-of-range coordinates (`|c| >= 9999`)
+/// cleanly and embeds a `REMARK TMV_FITMAP` provenance header with source SHA-256 to prevent
+/// accidental double transformation.
+pub fn write_transformed_pdb(
+    src: &Path,
+    dst: &Path,
+    t: &crate::geom3::Mat4d,
+    note: Option<&str>,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let text = std::fs::read_to_string(src)
+        .with_context(|| format!("failed to read source PDB `{}`", src.display()))?;
+    if text.lines().any(|l| l.starts_with("data_") || l.starts_with("_atom_site.")) {
+        bail!("--out-pdb currently supports PDB format inputs (mmCIF export not yet supported)");
+    }
+    let src_hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+    let mut out = String::with_capacity(text.len() + 256);
+    out.push_str(&format!("REMARK TMV_FITMAP SRC_SHA256={}\n", &src_hash[..16]));
+    if let Some(n) = note {
+        out.push_str(&format!("REMARK TMV_FITMAP {n}\n"));
+    }
+    let mut n_atoms = 0usize;
+    for line in text.lines() {
+        if (line.starts_with("ATOM  ") || line.starts_with("HETATM")) && line.len() >= 54 {
+            let x: f64 = line[30..38].trim().parse().context("invalid PDB X coordinate")?;
+            let y: f64 = line[38..46].trim().parse().context("invalid PDB Y coordinate")?;
+            let z: f64 = line[46..54].trim().parse().context("invalid PDB Z coordinate")?;
+            let p = crate::geom3::mat4_transform_point(t, [x, y, z]);
+            if p.iter().any(|c| !c.is_finite() || c.abs() >= 9999.0) {
+                bail!("transformed PDB coordinate out of fixed-column range (-999.999..9999.999): {p:?}");
+            }
+            out.push_str(&line[..30]);
+            out.push_str(&format!("{:8.3}{:8.3}{:8.3}", p[0], p[1], p[2]));
+            out.push_str(&line[54..]);
+            out.push('\n');
+            n_atoms += 1;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if n_atoms == 0 {
+        bail!("source PDB `{}` contained zero ATOM/HETATM records", src.display());
+    }
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let out_hash = format!("{:x}", Sha256::digest(out.as_bytes()));
+    std::fs::write(dst, out.as_bytes())?;
+    Ok(out_hash)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

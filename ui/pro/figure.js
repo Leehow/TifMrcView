@@ -1,29 +1,23 @@
 "use strict";
-// Pro "figure" flow: from a finished tomogram (or any Z stack) to the kind
-// of 3D picture papers show. One panel, top to bottom:
-//   ① the user names the structures and marks them (labels.js smart tool
-//     and "find similar": the program proposes, the user decides),
-//   ② the labels become 3D surfaces (volume.js / surfaces.js); a click on
-//     an object removes it or moves it to another structure,
-//   ③ a look is chosen from three rendered thumbnails,
-//   ④ a view is chosen from three rendered thumbnails (or dragged freely),
-//   ⑤ export: high-resolution PNG with a true scale bar, turntable MP4,
-//     OBJ mesh.
-// Shares app.js globals: S, T, invoke, $, toast, writeFile, saveDir,
-// setSaveDir, dirname, freeRect.
+// Unified Pro "3D Figure Studio" (`figure.js`):
+// One docked right-hand inspector adopting `#vp-iso-box`, `#vp-mol-box`, and `#vp-obj` from `volume.js`
+// (zero panel-fighting, zero state loss on 2D<->3D marking round-trips, zero duplicate controls!).
+//   - Step 1: One-click Zero-Click Automated 3D Segmentation (`autoseg_run`), structure visibility,
+//             optional manual refinement (`volume.suspend`), and adopted PDB + Fitmap accordion.
+//   - Step 2: Always-visible threshold + lock bar, 5-style strip (cached by `sceneRev`),
+//             adopted density/Color-Zone/NCC-scalar/Glass/Z-clip accordion, slice toggle, live Legend preview.
+//   - Step 3 (Sticky Footer): 4-view camera bar + `.figure.json` v2 (`rev: 2`) replay/lock +
+//             3600px single PNG, 1:1 physical XY+XZ+YZ panorama (with automatic Color Legend & scale bar),
+//             turntable MP4, and colored GLB/OBJ export.
 (() => {
   const P = window.TifMrcViewPro;
 
-  // Structures offered by name, coloured as in published segmentation
-  // figures (the same colours volume.js and membrane/mod.rs use).
   const PRESETS = [
-    ["膜", [255, 196, 0]], ["质膜", [86, 190, 233]], ["囊泡", [92, 190, 60]], ["线粒体", [240, 220, 40]],
-    ["内质网", [40, 60, 170]], ["微管", [240, 110, 20]], ["肌动蛋白", [200, 40, 40]], ["核糖体", [235, 100, 165]],
+    ["膜", [88, 174, 224]], ["质膜", [86, 190, 233]], ["囊泡", [118, 196, 108]], ["线粒体", [240, 220, 40]],
+    ["内质网", [40, 60, 170]], ["微管", [238, 132, 62]], ["肌动蛋白", [224, 98, 126]], ["核糖体", [242, 192, 72]],
   ];
-  // Colours for structures the user names, in turn.
-  const EXTRA = [[150, 110, 220], [0, 150, 136], [140, 140, 140], [170, 110, 40], [70, 240, 240], [128, 0, 0]];
+  const EXTRA = [[166, 132, 224], [0, 150, 136], [140, 140, 140], [170, 110, 40], [70, 240, 240], [128, 0, 0]];
 
-  // Five publication lighting & contour presets powered by 64-dir multishadow AO + hybrid contours + single-layer glass.
   const STYLES = [
     P.surfaces.LIGHTING_PRESETS.soft,
     P.surfaces.LIGHTING_PRESETS.goodsell,
@@ -31,31 +25,38 @@
     P.surfaces.LIGHTING_PRESETS.glass,
     P.surfaces.LIGHTING_PRESETS.classic,
   ];
-  // Views: [yaw, pitch]. Yaw 0, pitch 0 looks along the beam, like the 2D view.
   const VIEWS = [
-    { key: "front", name: "正面", tip: "沿电子束方向看，和二维切片同一个方向", at: [0, 0] },
-    { key: "oblique", name: "斜视", tip: "斜着看，立体感最强", at: [0.55, 0.42] },
-    { key: "side", name: "侧面", tip: "从侧面看，能看出样品的厚度", at: [0.25, 1.15] },
+    { key: "front", name: "正面", tip: "沿电子束方向看 (F)", at: [0, 0] },
+    { key: "oblique", name: "斜视", tip: "斜视立体视角 (O)", at: [0.55, 0.42] },
+    { key: "side", name: "侧面", tip: "侧视样品厚度 (S)", at: [0.25, 1.15] },
   ];
 
   const F = {
     open: false,
-    marking: 0,       // label being marked, 0 = none
-    made: new Set(),  // labels created here that have no pixels yet
+    marking: 0,
+    made: new Set(),
     style: "soft",
-    view: "",         // "" once the user has rotated by hand
-    three: false,     // the 3D figure is showing
-    busy: "",         // what is running (opening 3D, export)
-    stop: false,      // movie cancelled
-    mesh: null,       // surfaces the thumbnails were made from
+    view: "",
+    three: false,
+    busy: "",
+    stop: false,
+    framedTokens: new Set(),
+    lastThumbKey: "",
     bar: true,
-    clear: false,     // transparent background in the PNG
+    legend: true,
+    clear: false,
+    exportSize: 3600,
+    camLock: false,
+    thrLock: false,
+    thrMode: "sigma", // "sigma" | "volume" | "level"
+    lockedSource: "",
+    lockedLegendOrder: null,
   };
 
   const button = document.createElement("button");
   button.id = "btn-figure";
   button.className = "toggle";
-  button.title = "一键出图：标记结构，做成论文里那种三维图，导出高清图片、转圈视频和网格";
+  button.title = "3D 出图工作室：全自动三维分割、原始密度等值面、PDB 贴合、套用参数档与论文级三视图导出";
   button.innerHTML = '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 16l5-5 4 4 3-3 6 6"/><circle cx="16" cy="9" r="1.5"/></svg><span>出图</span>';
   button.disabled = true;
   $("quickbar").append(button);
@@ -64,55 +65,104 @@
   panel.id = "fig-panel";
   panel.hidden = true;
   panel.innerHTML = `
-    <div class="fig-head"><b>一键出图</b><button id="fig-close" class="small" title="关闭">✕</button></div>
-    <div class="fig-step" id="fig-s1">
-      <div class="fig-title"><span class="fig-n">1</span>图里要有哪些结构</div>
-      <div id="fig-list" role="list"></div>
-      <div id="fig-add" class="fig-chips"></div>
-      <div id="fig-other" class="fig-row" hidden>
-        <input id="fig-other-name" type="text" maxlength="24" placeholder="结构的名字" />
-        <button class="small primary" id="fig-other-ok">加上</button>
-      </div>
-      <p class="dim" id="fig-hint"></p>
-      <div class="fig-row" id="fig-fill-row" hidden><button class="small" id="fig-fill" title="隔几层标一次就够了：按这里，程序按形状把中间没标的层补上，三维里才是完整的一个物体，而不是几片叠起来">补齐中间的层</button></div>
+    <div class="fig-head">
+      <b>3D 出图</b>
+      <button id="fig-import-spec" class="small" title="导入已有 .figure.json，锁定完全相同的物理视角、阈值与渲染样式用于跨数据集对比 (⌘O)">套用参数档…</button>
+      <button id="fig-close" class="small" title="关闭 (Esc)">✕</button>
     </div>
+
+    <div class="fig-step" id="fig-s1">
+      <div class="fig-title"><span class="fig-n">1</span>场景内容与自动分割</div>
+      <div class="fig-row">
+        <button class="primary" id="fig-autoseg" title="全自动识别膜、囊泡、微管、丝束、大分子颗粒与 SAM 残余细胞器，零手工涂抹直接用于 Color Zone 渲染">⚡ 全自动分割</button>
+        <select id="fig-as-profile" title="自动分割场景配置" style="width:auto;font-size:11px;">
+          <option value="auto">通用自动</option>
+          <option value="cell">细胞薄片</option>
+          <option value="complex">复合物/基体</option>
+          <option value="resin">树脂双轴</option>
+        </select>
+        <select id="fig-as-sam" title="SAM 残余发现策略" style="width:auto;font-size:11px;">
+          <option value="auto">SAM 2.1</option>
+          <option value="hybrid">SAM 3.1+2.1</option>
+          <option value="off">仅数学/膜</option>
+        </select>
+      </div>
+      <div id="fig-list" role="list"></div>
+      <details class="fig-acc" id="fig-acc-manual">
+        <summary>手工微调标记（可选）</summary>
+        <div class="fig-acc-body">
+          <div id="fig-add" class="fig-chips"></div>
+          <div id="fig-other" class="fig-row" hidden>
+            <input id="fig-other-name" type="text" maxlength="24" placeholder="结构名称" />
+            <button class="small primary" id="fig-other-ok">加上</button>
+          </div>
+          <p class="dim" id="fig-hint"></p>
+          <div class="fig-row">
+            <button class="small" id="fig-back" hidden title="挂起 3D 回到二维切片微调标记（保留相机与 PDB 贴合）">去二维微调</button>
+            <button class="small" id="fig-fill" hidden title="按形状补齐未标中间层">补齐中间层</button>
+          </div>
+        </div>
+      </details>
+      <details class="fig-acc" id="fig-acc-mol">
+        <summary>🧬 叠加分子 (PDB) 与贴合密度</summary>
+        <div class="fig-acc-body" id="fig-mol-host"></div>
+      </details>
+    </div>
+
     <div class="fig-step" id="fig-s2">
-      <div class="fig-title"><span class="fig-n">2</span>做成三维图</div>
-      <div class="fig-row"><button class="primary" id="fig-make">生成三维图</button><button class="small" id="fig-back" hidden title="回到二维切片接着标记">继续标记</button></div>
-      <p class="dim" id="fig-check" hidden>拖动旋转，滚轮缩放。点图里的一个物体，可以把它删掉、隐藏，或者改成另一种结构。</p>
-      <label class="fig-slider" id="fig-dust-row" hidden title="分割里常有零碎的小块。往右拖，把小于这个大小的碎片从图里拿掉（标签不会被删）">不画小碎片 <input type="range" id="fig-dust" min="0" max="1" step="0.01" value="0" /><span id="fig-dust-n" class="dim"></span></label>
+      <div class="fig-title"><span class="fig-n">2</span>密度表面与顶刊样式</div>
+      <div class="fig-row" id="fig-open-row">
+        <button class="primary" id="fig-make">打开三维渲染</button>
+      </div>
+      <div class="fig-lock-bar" id="fig-thr-bar" hidden>
+        <span class="dim" style="white-space:nowrap;">阈值</span>
+        <input type="range" id="fig-sigma" min="0.2" max="4.5" step="0.05" value="1.5" title="等值面阈值 ([ / ] 微调 ±0.05σ)" />
+        <span id="fig-sigma-val" style="min-width:3.2em;text-align:right;font-variant-numeric:tabular-nums;">1.50σ</span>
+        <select id="fig-thr-mode" title="跨图对比锁定模式">
+          <option value="sigma">按 σ</option>
+          <option value="volume">按体积比</option>
+          <option value="level">绝对值</option>
+        </select>
+        <button class="small" id="fig-thr-lock" title="锁定当前阈值用于跨样品对比">🔓</button>
+      </div>
+      <div class="fig-styles" id="fig-styles"></div>
+      <details class="fig-acc" id="fig-acc-density">
+        <summary>密度、Color Zone 与标量场</summary>
+        <div class="fig-acc-body" id="fig-density-host"></div>
+      </details>
+      <div class="fig-row" id="fig-slice-row">
+        <label class="fig-check"><input type="checkbox" id="fig-slice-on" /> 带断层切片</label>
+        <input type="range" id="fig-slice" min="0" max="1" step="0.001" value="0.5" style="flex:1;" title="切片位置" />
+      </div>
       <div id="fig-obj"></div>
       <div class="fig-row"><button class="small" id="fig-show-all" hidden>显示隐藏的物体</button></div>
+      <div class="fig-legend-preview" id="fig-legend-preview" title="导出图片时将自动绘制的图例预览"></div>
     </div>
-    <div class="fig-step" id="fig-s3">
-      <div class="fig-title"><span class="fig-n">3</span>挑一种样式</div>
-      <div class="fig-thumbs" id="fig-styles"></div>
-      <label class="fig-check" id="fig-slice-row"><input type="checkbox" id="fig-slice-on" checked /> 带一张断层切片</label>
-      <input type="range" id="fig-slice" min="0" max="1" step="0.001" value="0.5" title="切片的位置" />
-    </div>
-    <div class="fig-step" id="fig-s4">
-      <div class="fig-title"><span class="fig-n">4</span>挑一个角度</div>
-      <div class="fig-thumbs" id="fig-views"></div>
-    </div>
-    <div class="fig-step" id="fig-s5">
-      <div class="fig-title"><span class="fig-n">5</span>导出</div>
+
+    <div class="fig-export-sticky" id="fig-s5">
+      <div class="fig-views" id="fig-views"></div>
       <div class="fig-row">
-        <label class="fig-check" title="在图片左下角画比例尺（需要文件里有像素大小）"><input type="checkbox" id="fig-bar" checked /> 比例尺</label>
-        <label class="fig-check" title="图片背景透明，方便放到任何底色上（视频不支持）"><input type="checkbox" id="fig-clear" /> 透明背景</label>
+        <label class="fig-check" title="绘制物理比例尺 (B)"><input type="checkbox" id="fig-bar" checked /> 比例尺</label>
+        <label class="fig-check" title="自动绘制分类图例或标量色带 (L)"><input type="checkbox" id="fig-legend" checked /> 图例</label>
+        <label class="fig-check" title="透明背景 PNG"><input type="checkbox" id="fig-clear" /> 透明</label>
+        <select id="fig-size" title="导出长边像素" style="width:auto;font-size:11px;margin-left:auto;">
+          <option value="2400">2400px</option>
+          <option value="3600" selected>3600px</option>
+        </select>
       </div>
       <div class="fig-row">
-        <button class="primary" id="fig-png" title="按现在的画面存一张高分辨率 PNG（长边约 3600 像素，同步保存 .figure.json 参数档案）">保存图片</button>
-        <button id="fig-pano" title="一键导出论文级 XY + XZ + YZ 三视图正交全景（强制物理等比例 1:1，附单一真比例尺与轴标）">三视图全景</button>
+        <button class="primary" id="fig-png" title="保存高分辨率 PNG + 完整 .figure.json v2 (⌘S)">保存单图</button>
+        <button class="primary" id="fig-pano" title="一键导出 1:1 物理三视图全景 XY+XZ+YZ + 自动图例 + 单一比例尺 (⌘⇧S)">三视图全景</button>
       </div>
       <div class="fig-row">
-        <button id="fig-mp4" title="结构转一整圈的 MP4 视频（8 秒），放在幻灯片或补充材料里">转圈视频</button>
-        <button id="fig-obj-export" title="导出带颜色和分区的 glTF 2.0 (.glb) / OBJ 网格，可在 Blender、ChimeraX 里继续编辑">导出网格</button>
+        <button class="small" id="fig-mp4" title="导出 8 秒转圈 MP4">转圈视频</button>
+        <button class="small" id="fig-obj-export" title="导出带颜色和分区的 GLB / OBJ 网格">导出网格</button>
+        <button class="small" id="fig-cam-lock" title="锁定当前相机视角">视角 🔓</button>
       </div>
-    </div>
-    <div class="fig-foot"><span id="fig-status" role="status" class="dim"></span><button id="fig-cancel" class="small" hidden>取消</button></div>`;
+      <div class="fig-foot"><span id="fig-status" role="status" class="dim"></span><button id="fig-cancel" class="small" hidden>取消</button></div>
+    </div>`;
   $("stage").append(panel);
 
-  // Scale bar over the 3D view, as it will be in the picture.
   const barBox = document.createElement("div");
   barBox.id = "fig-scalebar";
   barBox.hidden = true;
@@ -122,12 +172,20 @@
   const status = (t) => { $("fig-status").textContent = t || ""; };
   const labels = () => P.labels;
   const volume = () => P.volume;
+  const compose = () => P.figureCompose;
   const usable = () => !!(S.info && S.info.sizeZ > 1);
   const labelsHere = () => !!(labels() && labels().token() === S.token);
+  const styleOf = (key) => STYLES.find((s) => s.key === key) || STYLES[0];
 
-  // ---------- ① structures ----------
+  // Remember accordion expand states
+  for (const id of ["fig-acc-manual", "fig-acc-mol", "fig-acc-density"]) {
+    const el = $(id);
+    if (!el) continue;
+    const saved = localStorage.getItem(`tmv.fig.acc.${id}`);
+    if (saved === "1") el.open = true;
+    el.addEventListener("toggle", () => localStorage.setItem(`tmv.fig.acc.${id}`, el.open ? "1" : "0"));
+  }
 
-  /// Labels shown as structures: the ones in use and the ones just added.
   function structures() {
     if (!labelsHere()) return [];
     const ks = new Set(labels().used());
@@ -135,13 +193,22 @@
     return [...ks].sort((a, b) => a - b);
   }
 
-  /// Objects of each label in the 3D surfaces, when they are current.
   function objectCounts() {
     const m = F.three && volume().surfacesReady() ? volume().mesh() : null;
     if (!m) return null;
     const n = new Map();
     for (const o of m.objects) n.set(o.label, (n.get(o.label) || 0) + 1);
     return n;
+  }
+
+  function sourceBadgeOf(k) {
+    const lab = labels();
+    const mat = lab && lab.materialOf ? lab.materialOf(k) : null;
+    const src = mat && mat.source;
+    if (!src) return "";
+    if (src === "membrain") return "MemBrain";
+    if (src.startsWith("sam")) return src.toUpperCase();
+    return "数学";
   }
 
   function renderList() {
@@ -159,34 +226,37 @@
       const name = document.createElement("span");
       name.className = "fig-name";
       name.textContent = labels().nameOf(k);
+      name.title = "双击或点击标记微调";
+      const badgeTxt = sourceBadgeOf(k);
+      const badge = badgeTxt ? Object.assign(document.createElement("span"), { className: "fig-badge", textContent: badgeTxt }) : null;
       const n = document.createElement("span");
       n.className = "dim fig-count";
       const marked = labels().count(k) > 0;
-      n.textContent = !marked ? "还没标记" : counts ? `${counts.get(k) || 0} 个` : "已标记";
+      n.textContent = !marked ? "未标" : counts ? `${counts.get(k) || 0}` : "已标";
       const eye = document.createElement("button");
       eye.className = "small fig-eye" + (labels().hidden(k) ? " off" : "");
-      eye.title = "图里显示 / 不显示这种结构";
-      eye.textContent = labels().hidden(k) ? "不显示" : "显示";
+      eye.textContent = labels().hidden(k) ? "隐" : "显";
+      eye.title = "显示/隐藏此结构";
       eye.addEventListener("click", () => {
         labels().setMaterial(k, { hidden: !labels().hidden(k) });
         renderList();
-        thumbsSoon();
+        if (F.three && $("vp-iso-color").value === "labels") volume().recolorIsoMesh();
+        renderLegendPreview();
       });
       const mark = document.createElement("button");
       mark.className = "small" + (k === F.marking ? " primary" : "");
-      mark.textContent = k === F.marking ? "标记中" : marked ? "接着标" : "标记";
-      mark.title = "在二维切片上标记这种结构";
+      mark.textContent = k === F.marking ? "标中" : "标";
+      mark.title = "去二维切片微调此结构（保留三维视角）";
       mark.addEventListener("click", () => startMarking(k));
-      row.append(sw, name, n, eye, mark);
+      row.append(sw, name);
+      if (badge) row.append(badge);
+      row.append(n, eye, mark);
       list.append(row);
     }
+
     const names = new Set(ks.map((k) => labels().nameOf(k)));
     const add = $("fig-add");
     add.replaceChildren();
-    const lead = document.createElement("span");
-    lead.className = "dim";
-    lead.textContent = ks.length ? "再加一种：" : "加一种结构：";
-    add.append(lead);
     for (const [name, rgb] of PRESETS) {
       if (names.has(name)) continue;
       const b = document.createElement("button");
@@ -198,23 +268,21 @@
     }
     const other = document.createElement("button");
     other.className = "fig-chip fig-chip-other";
-    other.textContent = "其他…";
+    other.textContent = "+其他…";
     other.addEventListener("click", () => {
       $("fig-other").hidden = false;
       $("fig-other-name").focus();
     });
     add.append(other);
     $("fig-hint").textContent = !labelsHere()
-      ? "无需分割标签也可以直接按第 2 步「生成三维图」，使用原始密度等值面进行 ChimeraX / Goodsell 级渲染。"
+      ? "可点上方「⚡ 全自动分割」或直接用原始密度等值面出图。"
       : F.marking
-        ? `正在标记「${labels().nameOf(F.marking)}」：在图上点一下这种结构，或者拖一个圈把它圈出来。标好两三个，按旁边出现的「找同类」，程序会列出相似的候选，由你勾选要哪些。同一个物体隔几层标一次，再按下面的「补齐中间的层」，三维里就是完整的形状。`
-        : ks.length
-          ? "已标记结构会以 Color Zone / 分割表面着色；也可以直接按第 2 步生成三维图。"
-          : "可以直接按第 2 步「生成三维图」渲染原始密度等值面，也可以先在这里标记膜、囊泡、微管等结构。";
+        ? `正在二维切片标记「${labels().nameOf(F.marking)}」：标完直接点「打开三维渲染」瞬间恢复视角。`
+        : "点「⚡ 全自动分割」自动识别膜/囊泡/微管/丝束/颗粒并接入 Color Zone。";
   }
 
   function addStructure(name, rgb) {
-    if (!labelsHere()) return toast("这张图还不能标记");
+    if (!labelsHere()) return toast("这张图暂不支持标记");
     const k = labels().materialLabel(name, rgb);
     F.made.add(k);
     startMarking(k);
@@ -233,22 +301,64 @@
     e.stopPropagation();
   });
 
-  /// Back to the 2D slices with the smart tool on label k.
+  /// Suspends 3D (WITHOUT closing or losing camera/PDB/fitmap!) and jumps to 2D slice marking.
   function startMarking(k) {
-    if (!labelsHere()) return toast("这张图还不能标记");
-    if (F.busy) return;
-    if (F.three) leave3d();
+    if (!labelsHere() || F.busy) return;
+    if (F.three) {
+      volume().suspend();
+      F.three = false;
+      barBox.hidden = true;
+    }
     F.marking = k;
     labels().mark(k);
     renderList();
     sync();
   }
 
-  // ---------- ② the 3D figure ----------
+  // ---------- Auto-Seg 1-click integration ----------
 
-  const styleOf = (key) => STYLES.find((s) => s.key === key) || STYLES[0];
+  async function runAutoSeg() {
+    if (F.busy || !usable()) return;
+    F.busy = "autoseg";
+    const profile = $("fig-as-profile").value || "auto";
+    const sam = $("fig-as-sam").value || "auto";
+    status("正在运行全自动三维分割（膜 / 囊泡 / 微管 / 丝束 / 颗粒 / SAM）…");
+    sync();
+    try {
+      const rep = await invoke("autoseg_run", {
+        req: {
+          token: S.token,
+          c: 0,
+          t: S.t || 0,
+          profile,
+          quality: "standard",
+          sam,
+          pixelA: S.px && S.px.x > 0 ? (S.px.unit === "nm" ? S.px.x * 10 : S.px.x) : null,
+        },
+      });
+      if (labelsHere() && labels().reload) await labels().reload();
+      else if (labelsHere() && labels().refresh) await labels().refresh();
+      const clsCount = (rep && rep.classes ? rep.classes.length : 0);
+      status(`自动分割完成：识别 ${clsCount} 类结构（${(rep.seconds || 0).toFixed(1)} 秒），已接入 Color Zone`);
+      if (!F.three) {
+        await make3d();
+      }
+      if (F.three && clsCount > 0) {
+        await volume().setColorMode("labels");
+        if (F.style === "soft") pickStyle("goodsell");
+      }
+      renderList();
+      renderLegendPreview();
+    } catch (e) {
+      status(`自动分割失败：${e.message || e}`);
+    } finally {
+      F.busy = "";
+      sync();
+    }
+  }
 
-  /// Settings of the chosen look, with the user's slice choice.
+  // ---------- 3D figure lifecycle (adopt controls, preserve camera) ----------
+
   function figSettings() {
     return { ...styleOf(F.style).fig, slice: $("fig-slice-on").checked };
   }
@@ -257,104 +367,98 @@
     if (!F.three) return;
     const v = volume().view();
     if (!v) return;
-    v.settings.showSlice = true;
+    v.settings.showSlice = $("fig-slice-on").checked;
     v.settings.slice = parseFloat($("fig-slice").value);
     volume().setFigure(figSettings());
   }
 
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  function adoptControls() {
+    volume().adopt({
+      "vp-iso-box": $("fig-density-host"),
+      "vp-mol-box": $("fig-mol-host"),
+      "vp-obj": $("fig-obj"),
+    });
+  }
+
   async function make3d() {
-    if (F.busy) return;
-    if (!usable()) return toast("需要三维堆栈 (Z > 1) 才能生成三维图");
+    if (F.busy || !usable()) return;
     F.busy = "open";
     F.marking = 0;
+    const token = S.token;
     const hasLab = labelsHere() && labels().any();
-    status(hasLab ? "正在生成三维表面…" : "正在提取原始密度高精度等值面…");
+    status(volume().isSuspended() ? "正在恢复三维场景…" : hasLab ? "正在生成三维表面…" : "正在提取原始密度高精度等值面…");
     sync();
     try {
       if (hasLab) await labels().flush();
-      const token = S.token;
-      volume().openSurfaces();
-      // The volume and the surfaces/isosurface load in the background (volume.js).
-      for (let i = 0; i < 1500 && !volume().surfacesReady(); i++) {
-        await wait(200);
-        if (token !== S.token || !F.open || !volume().isOpen()) return;
+      const resumed = await volume().resume();
+      if (!resumed) {
+        volume().openSurfaces();
+        for (let i = 0; i < 600 && (!volume().surfacesReady() || volume().isBusy()); i++) {
+          await wait(150);
+          if (token !== S.token || !F.open) return;
+        }
+        if (!volume().surfacesReady()) throw new Error("三维模型没有生成，请重试");
       }
-      if (!volume().surfacesReady()) throw new Error("三维模型没有生成，请再试一次");
       F.three = true;
-      $("fig-obj").append($("vp-obj"));
+      adoptControls();
       $("fig-slice-on").checked = styleOf(F.style).fig.slice;
       applyFigure();
-      pickView(F.view || "oblique");
+      // Preserve user camera on subsequent re-entries! Auto-frame oblique ONLY once per document!
+      if (!F.framedTokens.has(token)) {
+        F.framedTokens.add(token);
+        pickView("oblique");
+      }
+      syncSigmaFromVolume();
       status("");
+      renderStyleButtons();
+      renderViewButtons();
+      renderLegendPreview();
     } catch (e) {
       status(String(e.message || e));
     } finally {
       F.busy = "";
       renderList();
       sync();
-      thumbsSoon();
     }
   }
 
-  /// Leaves the 3D figure (the labels stay).
-  function leave3d() {
-    if (!F.three && !volume().isOpen()) return;
-    F.three = false;
-    F.mesh = null;
-    const box = $("vp-obj");
-    if (box && box.parentElement === $("fig-obj")) {
-      box.hidden = true;
-      $("vp-seg-rows").insertBefore(box, $("vp-seg-rows").children[2] || null);
+  function syncSigmaFromVolume() {
+    const s = parseFloat($("vp-iso-sigma").value);
+    if (Number.isFinite(s)) {
+      $("fig-sigma").value = String(s);
+      $("fig-sigma-val").textContent = `${s.toFixed(2)}σ`;
     }
-    if (volume().isOpen()) volume().close();
-    barBox.hidden = true;
-  }
-
-  /// The dust slider: filters BOTH segmentation surfaces AND raw-density isosurface connected components!
-  function applyDust() {
-    const t = parseFloat($("fig-dust").value);
-    const iso = volume().isoMesh && volume().isoMesh();
-    if (iso && volume().setIsoDustFrac) {
-      volume().setIsoDustFrac(t);
-      const txt = $("vp-iso-dust-val") ? $("vp-iso-dust-val").textContent : "";
-      $("fig-dust-n").textContent = t > 0 && txt !== "关" ? txt : "";
-    }
-    const m = volume().mesh();
-    if (!m || !m.objects.length || !(t > 0)) {
-      volume().setDust(0);
-      if (!iso) $("fig-dust-n").textContent = "";
-      return;
-    }
-    let lo = Infinity, hi = 0;
-    for (const o of m.objects) { lo = Math.min(lo, o.pixels); hi = Math.max(hi, o.pixels); }
-    lo = Math.max(1, lo);
-    const top = Math.max(lo + 1, hi / 10);
-    const n = Math.round(lo * Math.pow(top / lo, t)) + 1;
-    volume().setDust(n);
-    const gone = m.objects.filter((o) => o.pixels < n).length;
-    if (!iso) $("fig-dust-n").textContent = gone ? `拿掉 ${gone} 个` : "";
   }
 
   function pickStyle(key) {
     F.style = key;
+    volume().clearGlassOverride();
     $("fig-slice-on").checked = styleOf(key).fig.slice;
     applyFigure();
+    renderStyleButtons();
     sync();
-    thumbsSoon();
   }
 
   function pickView(key) {
+    if (F.camLock) return toast("视角已锁定，请先解锁再切换");
     const v = volume().view();
+    if (!v) return;
+    if (key === "fit") {
+      v.resetView();
+      F.view = "";
+      sync();
+      return;
+    }
     const d = VIEWS.find((x) => x.key === key);
-    if (!v || !d) return;
+    if (!d) return;
     F.view = key;
     v.lookFrom(d.at[0], d.at[1]);
     sync();
   }
 
-  // ---------- ③ ④ thumbnails rendered from the real scene ----------
+  // ---------- Style & View strips (lazy cached thumbnails, ZERO slider-drag spam!) ----------
 
   function toCanvas(px, w, h) {
     const c = document.createElement("canvas");
@@ -364,75 +468,105 @@
     return c;
   }
 
-  let thumbTimer = 0;
-  function thumbsSoon() {
-    clearTimeout(thumbTimer);
-    thumbTimer = setTimeout(thumbs, 250);
-  }
-
-  function thumbs() {
+  function renderStyleButtons(forceThumbs = false) {
+    const host = $("fig-styles");
     const v = volume().view();
-    if (!F.three || !v || !volume().surfacesReady() || F.busy) return;
-    F.mesh = volume().mesh();
-    const h = 150, w = Math.round(Math.max(0.8, Math.min(2, v.aspect())) * h);
-    const keep = { fig: v.settings.fig, yaw: v.yaw, pitch: v.pitch, dist: v.dist, target: v.target.slice() };
-    const shot = () => {
-      const px = v.snapshot(w, h);
-      return px ? toCanvas(px, w, h) : null;
-    };
-    const fill = (host, items, current, make, pick) => {
-      host.replaceChildren();
-      for (const it of items) {
-        const b = document.createElement("button");
-        b.className = "fig-thumb" + (it.key === current ? " on" : "");
-        b.title = it.tip;
-        const c = make(it);
-        if (c) b.append(c);
-        const cap = document.createElement("span");
-        cap.textContent = it.name;
-        b.append(cap);
-        b.addEventListener("click", () => pick(it.key));
-        host.append(b);
+    const revKey = `${S.token}:${volume().sceneRev()}`;
+    const shouldRenderThumb = F.three && v && volume().surfacesReady() && !F.busy && (forceThumbs || revKey !== F.lastThumbKey || !host.children.length);
+
+    if (!shouldRenderThumb && host.children.length === STYLES.length) {
+      for (const b of host.children) b.classList.toggle("on", b.dataset.key === F.style);
+      return;
+    }
+
+    host.replaceChildren();
+    const keepFig = v ? v.settings.fig : null;
+    const h = 72, w = 84;
+    if (shouldRenderThumb) F.lastThumbKey = revKey;
+    for (const st of STYLES) {
+      const b = document.createElement("button");
+      b.className = "fig-thumb" + (st.key === F.style ? " on" : "");
+      b.dataset.key = st.key;
+      b.title = st.tip;
+      if (shouldRenderThumb) {
+        v.settings.fig = { ...st.fig, slice: false };
+        const px = v.snapshot(w, h);
+        if (px) b.append(toCanvas(px, w, h));
       }
-    };
-    fill($("fig-styles"), STYLES, F.style, (st) => {
-      v.settings.fig = { ...st.fig, slice: st.fig.slice && $("fig-slice-on").checked };
-      return shot();
-    }, pickStyle);
-    v.settings.fig = keep.fig;
-    // The views are framed for the thumbnail's own shape.
-    fill($("fig-views"), VIEWS, F.view, (d) => {
-      v.lookFrom(d.at[0], d.at[1]);
-      return shot();
-    }, (key) => { pickView(key); thumbsSoon(); });
-    Object.assign(v, { yaw: keep.yaw, pitch: keep.pitch, dist: keep.dist, target: keep.target });
-    v.settings.fig = keep.fig;
-    v.draw();
+      const cap = document.createElement("span");
+      cap.textContent = st.name;
+      b.append(cap);
+      b.addEventListener("click", () => pickStyle(st.key));
+      host.append(b);
+    }
+    if (shouldRenderThumb && v) {
+      v.settings.fig = keepFig;
+      v.draw();
+    }
   }
 
-  // ---------- scale bar ----------
+  function renderViewButtons() {
+    const host = $("fig-views");
+    host.replaceChildren();
+    const items = [...VIEWS, { key: "fit", name: "适合窗口", tip: "重新居中和缩放场景" }];
+    for (const it of items) {
+      const b = document.createElement("button");
+      b.className = "small" + (it.key === F.view ? " primary" : "");
+      b.textContent = it.name;
+      b.title = it.tip;
+      b.addEventListener("click", () => pickView(it.key));
+      host.append(b);
+    }
+  }
 
-  const TO_NM = { "Å": 0.1, A: 0.1, nm: 1, "µm": 1000, "μm": 1000, um: 1000, mm: 1e6 };
+  // ---------- Live Legend preview & Scale Bar ----------
 
-  /// A round bar of about `frac` of a picture w x h: {px, text}, or null
-  /// (perspective, or no pixel size).
-  function scaleBar(w, h, frac = 0.18) {
-    const v = volume().view();
-    const upp = v ? v.unitsPerPixel(h) : 0;
-    if (!(upp > 0)) return null;
-    const k = TO_NM[S.px.unit];
-    const per = k ? upp * k : upp; // nm (or the file's own unit) per pixel
-    const target = per * w * frac;
-    const e = Math.pow(10, Math.floor(Math.log10(target)));
-    const len = [5, 2, 1].map((m) => m * e).find((x) => x <= target) || e;
-    const text = !k ? `${+len.toPrecision(3)} ${S.px.unit}` : len >= 1000 ? `${+(len / 1000).toPrecision(3)} µm` : `${+len.toPrecision(3)} nm`;
-    return { px: len / per, text };
+  function currentLegendSpec() {
+    if (!compose()) return null;
+    const cMode = $("vp-iso-color") ? $("vp-iso-color").value : "uniform";
+    const cmap = $("vp-iso-cmap") ? $("vp-iso-cmap").value : "viridis";
+    const labelMap = { height: "Z 高度", radial: "径向距离", volume: "Local NCC" };
+    return compose().buildLegendSpec({
+      isoMesh: volume().isoMesh(),
+      dustFilter: volume().isoDustFilter(),
+      segMesh: volume().mesh(),
+      labelsApi: labelsHere() ? labels() : null,
+      molecules: volume().molecules(),
+      colorMode: cMode,
+      colormap: cmap,
+      scalarLabel: labelMap[cMode],
+      scalarUnit: cMode === "volume" ? "" : undefined,
+      lockedOrder: F.lockedLegendOrder,
+    });
+  }
+
+  function renderLegendPreview() {
+    const box = $("fig-legend-preview");
+    box.replaceChildren();
+    if (!F.three || !F.legend) return;
+    const spec = currentLegendSpec();
+    if (!spec) return;
+    if (spec.kind === "colorbar") {
+      const span = document.createElement("span");
+      span.textContent = `色带图例：${spec.title} [${spec.lo.toFixed(2)} .. ${spec.hi.toFixed(2)}]（含无数据色块）`;
+      box.append(span);
+      return;
+    }
+    for (const it of spec.items) {
+      const el = document.createElement("span");
+      el.className = "fig-leg-item";
+      const sw = document.createElement("i");
+      sw.style.background = `rgb(${it.rgb.join(",")})`;
+      el.append(sw, document.createTextNode(it.name));
+      box.append(el);
+    }
   }
 
   function syncBar() {
     const v = volume().view();
-    const show = F.three && F.bar && v && volume().isOpen();
-    const b = show ? scaleBar(v.aspect() * v.canvas.clientHeight, v.canvas.clientHeight) : null;
+    const show = F.three && F.bar && v && volume().isOpen() && compose();
+    const upp = show ? v.unitsPerPixel(v.canvas.clientHeight) : 0;
+    const b = show && upp > 0 ? compose().computeScaleBar(v.aspect() * v.canvas.clientHeight, upp, S.px.unit, 0.18) : null;
     barBox.hidden = !b;
     if (!b) return;
     barBox.style.left = `${freeRect().x0 + 24}px`;
@@ -442,13 +576,54 @@
     barBox.lastChild.style.width = `${b.px}px`;
   }
 
-  // ---------- ⑤ export ----------
+  // ---------- .figure.json v2 Import & Replay ----------
+
+  async function importSpec() {
+    if (F.busy || !usable()) return;
+    const dir = S.info ? dirname(S.info.path) : saveDir();
+    const path = await invoke("pick_figure_json", { dir }).catch(() => null);
+    if (!path) return;
+    try {
+      const rawBytes = await invoke("read_file_bytes", { path }).catch(() => null);
+      let text;
+      if (rawBytes) text = new TextDecoder().decode(new Uint8Array(rawBytes));
+      else text = await invoke("read_text_file", { path });
+      const parsed = JSON.parse(text);
+      if (!F.three) await make3d();
+      if (parsed.style && parsed.style.preset && STYLES.some((s) => s.key === parsed.style.preset)) {
+        F.style = parsed.style.preset;
+      }
+      const mode = F.thrMode || (parsed.surface && parsed.surface.threshold && parsed.surface.threshold.mode) || "sigma";
+      const { spec, warnings } = await volume().applySpec(parsed, { thresholdMode: mode });
+      if (spec.annotations) {
+        F.bar = spec.annotations.scaleBar !== false;
+        F.legend = spec.annotations.legend !== false;
+        F.clear = !!spec.annotations.transparentBg;
+        $("fig-bar").checked = F.bar;
+        $("fig-legend").checked = F.legend;
+        $("fig-clear").checked = F.clear;
+      }
+      if (spec.color && Array.isArray(spec.color.zones) && spec.color.zones.length) {
+        F.lockedLegendOrder = spec.color.zones.filter((z) => z.verts > 0).map((z) => ({ id: z.id, name: z.name, rgb: z.rgb }));
+      }
+      F.camLock = true;
+      F.thrLock = true;
+      F.lockedSource = path.split(/[\\/]/).pop();
+      applyFigure();
+      syncSigmaFromVolume();
+      renderStyleButtons(true);
+      renderLegendPreview();
+      sync();
+      status(`已套用 ${F.lockedSource}（视角+阈值已锁${warnings.length ? "；" + warnings[0] : ""}）`);
+    } catch (e) {
+      status(`套用参数档失败：${e.message || e}`);
+    }
+  }
+
+  // ---------- Export (PNG, Panorama, MP4, Mesh + visible sidecar provenance errors!) ----------
 
   const stem = () => S.info.path.split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
 
-  /// Asks where to save `name`: in a cryo-ET project the dialog starts in
-  /// its 5_figures folder, so the picture shows up in the side panel's
-  /// 出图 group; elsewhere in the usual save folder.
   async function askPath(name, filter) {
     const own = await invoke("figure_dir", { path: S.info.path }).catch(() => null);
     const path = await invoke("pick_save_path", { dir: own || saveDir(), name, ...filter }).catch(() => null);
@@ -457,11 +632,18 @@
   }
   const saved = () => document.dispatchEvent(new CustomEvent("tmv-folder-changed"));
 
-  /// The figure at w x h as a canvas, rendered at twice the size when the
-  /// GPU allows and scaled down (smooth edges), with the scale bar drawn in.
-  function picture(w, h, opts = {}) {
+  function sizeFor(long) {
     const v = volume().view();
-    const ss = Math.max(w, h) * 2 <= Math.min(v.maxSize(), 8192) ? 2 : 1;
+    const a = v.aspect();
+    const cap = Math.min(long, v.maxSize());
+    let w = a >= 1 ? cap : cap * a, h = a >= 1 ? cap / a : cap;
+    return [Math.max(2, Math.round(w / 2) * 2), Math.max(2, Math.round(h / 2) * 2)];
+  }
+
+  function renderRawPicture(w, h, opts = {}) {
+    const v = volume().view();
+    const maxPixels = 28_000_000;
+    let ss = Math.max(w, h) * 2 <= Math.min(v.maxSize(), 8192) && w * h * 4 <= maxPixels ? 2 : 1;
     const keep = v.settings.fig;
     const fig = { ...figSettings() };
     if (opts.clear) fig.bg = [fig.bg[0], fig.bg[1], fig.bg[2], 0];
@@ -479,89 +661,20 @@
       g.drawImage(c, 0, 0, w, h);
       c = d;
     }
-    const bgCss = opts.clear ? null : `rgb(${fig.bg.slice(0, 3).map((x) => Math.round(x * 255)).join(",")})`;
-    // A still picture is cut to what is drawn (plus a margin), whatever the
-    // shape of the 3D view; movie frames keep the whole frame.
-    if (opts.crop) {
-      const d = c.getContext("2d").getImageData(0, 0, w, h).data;
-      const bg = fig.bg.slice(0, 3).map((x) => Math.round(x * 255));
-      let x0 = w, y0 = h, x1 = -1, y1 = -1;
-      for (let y = 0; y < h; y++) {
-        for (let x = 0, i = y * w * 4; x < w; x++, i += 4) {
-          const empty = opts.clear ? d[i + 3] === 0 : Math.abs(d[i] - bg[0]) + Math.abs(d[i + 1] - bg[1]) + Math.abs(d[i + 2] - bg[2]) < 6;
-          if (empty) continue;
-          if (x < x0) x0 = x;
-          if (x > x1) x1 = x;
-          if (y < y0) y0 = y;
-          if (y > y1) y1 = y;
-        }
-      }
-      if (x1 >= x0) {
-        const m = Math.round(Math.max(x1 - x0, y1 - y0) * 0.05);
-        const cw = x1 - x0 + 1 + 2 * m, ch = y1 - y0 + 1 + 2 * m;
-        const out = document.createElement("canvas");
-        out.width = cw;
-        out.height = ch;
-        const g = out.getContext("2d");
-        if (bgCss) { g.fillStyle = bgCss; g.fillRect(0, 0, cw, ch); }
-        g.drawImage(c, x0 - m, y0 - m, cw, ch, 0, 0, cw, ch);
-        c = out;
-      }
-    }
-    // The bar's length follows the scale of the rendering (h), its place the final picture.
-    const b = F.bar ? scaleBar(c.width, h) : null;
-    if (b) {
-      const k = Math.max(c.width, c.height);
-      const m = Math.round(k * 0.03), t = Math.max(3, Math.round(k * 0.006)), font = Math.max(12, Math.round(k * 0.026));
-      if (opts.crop) {
-        // Room below the picture, so the bar never lies on a structure.
-        const out = document.createElement("canvas");
-        out.width = c.width;
-        out.height = c.height + t + Math.round(font * 1.5) + m;
-        const g = out.getContext("2d");
-        if (bgCss) { g.fillStyle = bgCss; g.fillRect(0, 0, out.width, out.height); }
-        g.drawImage(c, 0, 0);
-        c = out;
-      }
-      const g = c.getContext("2d");
-      const isDarkBg = (fig.bg[0] + fig.bg[1] + fig.bg[2]) < 1.2;
-      g.fillStyle = isDarkBg && !opts.clear ? "#fff" : "#000";
-      g.fillRect(m, c.height - m - t, b.px, t);
-      g.font = `600 ${font}px -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif`;
-      g.textAlign = "center";
-      g.textBaseline = "bottom";
-      g.fillText(b.text, m + b.px / 2, c.height - m - t - Math.round(font * 0.25));
-    }
-    return c;
-  }
-
-  /// Size with this long side and the shape of the 3D view (even numbers).
-  function sizeFor(long) {
-    const v = volume().view();
-    const a = v.aspect();
-    const cap = Math.min(long, v.maxSize());
-    let w = a >= 1 ? cap : cap * a, h = a >= 1 ? cap / a : cap;
-    return [Math.max(2, Math.round(w / 2) * 2), Math.max(2, Math.round(h / 2) * 2)];
+    return { canvas: c, fig, ss };
   }
 
   async function writeProvenance(pngPath, extra = {}) {
-    try {
-      const prov = {
-        schema: "tmv.figure.v2",
-        savedAt: new Date().toISOString(),
-        imagePng: pngPath,
-        preset: F.style,
-        style: figSettings(),
-        transparentBg: F.clear,
-        scaleBar: F.bar,
-        ...(volume().provenance ? volume().provenance() : {}),
-        ...extra,
-      };
-      const bytes = new TextEncoder().encode(JSON.stringify(prov, null, 2) + "\n");
-      await writeFile(`${pngPath}.figure.json`, bytes);
-    } catch (_) {
-      // Sidecar provenance is best-effort
-    }
+    const spec = volume().captureSpec({
+      thresholdMode: F.thrMode,
+      style: { preset: F.style, fig: figSettings() },
+      annotations: { scaleBar: F.bar, legend: F.legend, triad: true, transparentBg: F.clear },
+      output: extra.output || { kind: "single", longSidePx: F.exportSize, crop: true, supersample: extra.supersample || 2 },
+      locks: { camera: F.camLock, threshold: F.thrLock, appearance: false },
+      provenance: { imagePng: pngPath, ...extra.provenance },
+    });
+    const bytes = new TextEncoder().encode(JSON.stringify(spec, null, 2) + "\n");
+    await writeFile(`${pngPath}.figure.json`, bytes);
   }
 
   async function savePng() {
@@ -569,20 +682,36 @@
     const path = await askPath(`${stem()}_figure.png`);
     if (!path) return;
     F.busy = "png";
-    status("正在渲染高分辨率图片…");
+    status("正在渲染高分辨率论文单图…");
     sync();
-    await wait(30); // let the status show
+    await wait(25);
     try {
-      const [w, h] = sizeFor(3600);
-      const c = picture(w, h, { clear: F.clear, crop: true });
-      if (!c) throw new Error("三维图还没有准备好");
-      const blob = await new Promise((res) => c.toBlob(res, "image/png"));
+      const [w, h] = sizeFor(F.exportSize);
+      const raw = renderRawPicture(w, h, { clear: F.clear });
+      if (!raw) throw new Error("三维图尚未就绪");
+      const v = volume().view();
+      const composed = compose().composeStill(raw.canvas, {
+        bg: raw.fig.bg,
+        transparent: F.clear,
+        crop: true,
+        scaleBar: F.bar,
+        legend: F.legend,
+        legendSpec: currentLegendSpec(),
+        unitPerPx: v.unitsPerPixel(h),
+        unit: S.px ? S.px.unit : "Å",
+      });
+      const blob = await new Promise((res) => composed.canvas.toBlob(res, "image/png"));
       await writeFile(path, new Uint8Array(await blob.arrayBuffer()));
-      await writeProvenance(path, { kind: "single", widthPx: c.width, heightPx: c.height });
-      status(`已保存 ${c.width} × ${c.height} 像素（含 .figure.json）：${path}`);
+      let sidecarWarn = "";
+      try {
+        await writeProvenance(path, { supersample: raw.ss, output: { kind: "single", longSidePx: F.exportSize, crop: true, supersample: raw.ss }, provenance: { widthPx: composed.canvas.width, heightPx: composed.canvas.height } });
+      } catch (se) {
+        sidecarWarn = `（警告：.figure.json 写入失败：${se.message || se}）`;
+      }
+      status(`已保存 ${composed.canvas.width} × ${composed.canvas.height} px${sidecarWarn}：${path}`);
       saved();
     } catch (e) {
-      status(`没有保存：${e.message || e}`);
+      status(`保存失败：${e.message || e}`);
     } finally {
       F.busy = "";
       sync();
@@ -590,104 +719,53 @@
     }
   }
 
-  /// Draws a crisp 2-axis triad (e.g. x/y, x/z, z/y) in the bottom-left corner of a panorama panel.
-  function drawTriad(g, x0, y0, len, labelsPair, fg) {
-    g.save();
-    g.strokeStyle = fg;
-    g.fillStyle = fg;
-    g.lineWidth = Math.max(2, Math.round(len * 0.08));
-    g.lineCap = "round";
-    g.beginPath();
-    g.moveTo(x0, y0); g.lineTo(x0 + len, y0);
-    g.moveTo(x0, y0); g.lineTo(x0, y0 - len);
-    g.stroke();
-    const font = Math.max(14, Math.round(len * 0.55));
-    g.font = `600 ${font}px -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif`;
-    g.textBaseline = "middle";
-    g.textAlign = "left";
-    g.fillText(labelsPair[0], x0 + len + 5, y0);
-    g.textAlign = "center";
-    g.textBaseline = "bottom";
-    g.fillText(labelsPair[1], x0, y0 - len - 4);
-    g.restore();
-  }
-
-  /// One-click 3-Panel Orthogonal Panorama Export (XY main + XZ top + YZ right, det = +1, physical zScale = 1!).
   async function savePanorama() {
     if (!F.three || F.busy) return;
     const path = await askPath(`${stem()}_panorama_xy_xz_yz.png`);
     if (!path) return;
     F.busy = "pano";
-    status("正在渲染 XY + XZ + YZ 物理等比例三视图全景…");
+    status("正在渲染 1:1 物理三视图全景 (XY + XZ + YZ)…");
     sync();
-    await wait(30);
+    await wait(25);
     const v = volume().view();
     const keepZScale = v.settings.zScale;
     try {
-      // Enforce physical 1:1 aspect ratio so ONE scale bar is mathematically exact across XY, XZ, and YZ!
       v.settings.zScale = 1.0;
       const ext = v.extent();
-      const layout = P.surfaces.computePanoramaLayout(ext, 3600, 22, 36);
+      const layout = P.surfaces.computePanoramaLayout(ext, F.exportSize, 22, 36);
       const fig = { ...figSettings(), slice: false };
       if (F.clear) fig.bg = [fig.bg[0], fig.bg[1], fig.bg[2], 0];
-      const isDark = (fig.bg[0] + fig.bg[1] + fig.bg[2]) < 1.2;
-      const fg = isDark && !F.clear ? "#ffffff" : "#111111";
-      const bgCss = F.clear ? null : `rgb(${fig.bg.slice(0, 3).map((x) => Math.round(x * 255)).join(",")})`;
-
-      const out = document.createElement("canvas");
-      out.width = layout.totalW;
-      out.height = layout.totalH;
-      const g = out.getContext("2d");
-      g.imageSmoothingQuality = "high";
-      if (bgCss) {
-        g.fillStyle = bgCss;
-        g.fillRect(0, 0, out.width, out.height);
-      }
-
       const maxTex = Math.min(v.maxSize(), 8192);
-      const tLen = Math.max(24, Math.min(54, Math.round(layout.panels.xz.h * 0.22)));
+      const panelCanvases = {};
+      let minSS = 2;
       for (const key of ["xz", "xy", "yz"]) {
         const p = layout.panels[key];
-        const ss = Math.max(p.w, p.h) * 2 <= maxTex ? 2 : 1;
+        const ss = Math.max(p.w, p.h) * 2 <= maxTex && p.w * p.h * 4 <= 28_000_000 ? 2 : 1;
+        minSS = Math.min(minSS, ss);
         const px = v.snapshotWithBasis(p.w * ss, p.h * ss, p, fig);
-        if (!px) throw new Error(`渲染 ${p.name} 视图失败`);
-        const panelCanvas = toCanvas(px, p.w * ss, p.h * ss);
-        g.drawImage(panelCanvas, 0, 0, p.w * ss, p.h * ss, p.x, p.y, p.w, p.h);
-        g.strokeStyle = isDark ? "rgba(255,255,255,0.22)" : "rgba(0,0,0,0.18)";
-        g.lineWidth = 2;
-        g.strokeRect(p.x, p.y, p.w, p.h);
-        drawTriad(g, p.x + 18, p.y + p.h - 18, tLen, p.axes, fg);
+        if (!px) throw new Error(`渲染 ${p.name} 失败`);
+        panelCanvases[key] = toCanvas(px, p.w * ss, p.h * ss);
       }
-
-      // Single physical scale bar valid across all 3 panels (world units -> nm/µm)
-      if (F.bar && S.px && S.info && S.px.x > 0) {
-        const physWidth = S.px.x * S.info.width;
-        const unitPerWorld = physWidth / (2 * ext[0]);
-        const unitPerPx = unitPerWorld / layout.pxPerWorld;
-        const k = TO_NM[S.px.unit];
-        const per = k ? unitPerPx * k : unitPerPx;
-        const target = per * layout.panels.xy.w * 0.22;
-        const e = Math.pow(10, Math.floor(Math.log10(Math.max(1e-9, target))));
-        const len = [5, 2, 1].map((m) => m * e).find((x) => x <= target) || e;
-        const text = !k ? `${+len.toPrecision(3)} ${S.px.unit}` : len >= 1000 ? `${+(len / 1000).toPrecision(3)} µm` : `${+len.toPrecision(3)} nm`;
-        const barPx = len / per;
-        const pXY = layout.panels.xy;
-        const t = Math.max(6, Math.round(out.width * 0.0035));
-        const font = Math.max(22, Math.round(out.width * 0.015));
-        const bx = pXY.x + pXY.w - barPx - 36;
-        const by = pXY.y + pXY.h - 34;
-        g.fillStyle = fg;
-        g.fillRect(bx, by, barPx, t);
-        g.font = `700 ${font}px -apple-system, "Segoe UI", "Helvetica Neue", Arial, sans-serif`;
-        g.textAlign = "center";
-        g.textBaseline = "bottom";
-        g.fillText(text, bx + barPx / 2, by - 8);
-      }
-
-      const blob = await new Promise((res) => out.toBlob(res, "image/png"));
+      const unitPerPx = S.px && S.info && S.px.x > 0 ? ((S.px.x * S.info.width) / (2 * ext[0])) / layout.pxPerWorld : 0;
+      const composed = compose().composePanorama(panelCanvases, layout, {
+        bg: fig.bg,
+        transparent: F.clear,
+        scaleBar: F.bar,
+        legend: F.legend,
+        legendSpec: currentLegendSpec(),
+        triad: true,
+        unitPerPx,
+        unit: S.px ? S.px.unit : "Å",
+      });
+      const blob = await new Promise((res) => composed.canvas.toBlob(res, "image/png"));
       await writeFile(path, new Uint8Array(await blob.arrayBuffer()));
-      await writeProvenance(path, { kind: "panorama_xy_xz_yz", widthPx: out.width, heightPx: out.height, enforcedZScale: 1.0, layout });
-      status(`已保存三视图全景 ${out.width} × ${out.height} 像素（含 .figure.json）：${path}`);
+      let sidecarWarn = "";
+      try {
+        await writeProvenance(path, { supersample: minSS, output: { kind: "panorama", longSidePx: F.exportSize, crop: false, supersample: minSS }, provenance: { widthPx: composed.canvas.width, heightPx: composed.canvas.height, enforcedZScale: 1.0 } });
+      } catch (se) {
+        sidecarWarn = `（警告：.figure.json 写入失败：${se.message || se}）`;
+      }
+      status(`已保存三视图 ${composed.canvas.width} × ${composed.canvas.height} px${sidecarWarn}：${path}`);
       saved();
     } catch (e) {
       status(`三视图导出失败：${e.message || e}`);
@@ -709,7 +787,6 @@
     if (!path) return;
     const v = volume().view();
     const FPS = 30, N = 240;
-    // H.264 here takes at most 3840 x 2160.
     let [w, h] = sizeFor(1920);
     if (h > 2160) { w = Math.round((w * 2160) / h / 2) * 2; h = 2160; }
     F.busy = "mp4";
@@ -723,11 +800,11 @@
       for (let i = 0; i < N; i++) {
         if (F.stop) throw new Error("已取消");
         v.yaw = yaw0 + (2 * Math.PI * i) / N;
-        const c = picture(w, h);
-        if (!c) throw new Error("三维图还没有准备好");
-        const px = c.getContext("2d").getImageData(0, 0, w, h).data;
+        const raw = renderRawPicture(w, h);
+        if (!raw) throw new Error("三维图尚未就绪");
+        const px = raw.canvas.getContext("2d").getImageData(0, 0, w, h).data;
         await movieCall("frame", null, new Uint8Array(px.buffer, px.byteOffset, px.length));
-        status(`正在做转圈视频 ${Math.round((100 * (i + 1)) / N)}%`);
+        status(`正在制作转圈视频 ${Math.round((100 * (i + 1)) / N)}%`);
       }
       await movieCall("finish");
       begun = false;
@@ -735,7 +812,7 @@
       saved();
     } catch (e) {
       if (begun) await movieCall("cancel").catch(() => {});
-      status(F.stop ? "已取消" : `没有保存：${e.message || e}`);
+      status(F.stop ? "已取消" : `视频失败：${e.message || e}`);
     } finally {
       v.yaw = yaw0;
       F.busy = "";
@@ -744,24 +821,26 @@
     }
   }
 
-  // ---------- panel state ----------
+  // ---------- Panel state, events & keyboard shortcuts ----------
 
   function sync() {
     const has = usable();
+    $("fig-autoseg").disabled = !has || !!F.busy;
+    $("fig-import-spec").disabled = !has || !!F.busy;
+    $("fig-open-row").hidden = F.three;
     $("fig-make").disabled = !has || !!F.busy;
-    $("fig-make").textContent = F.busy === "open" ? "正在生成…" : F.three ? "重新生成" : "生成三维图";
-    $("fig-make").hidden = F.three;
+    $("fig-make").textContent = F.busy === "open" ? "正在打开…" : volume().isSuspended() ? "恢复三维场景" : "打开三维渲染";
     $("fig-back").hidden = !F.three;
-    $("fig-check").hidden = !F.three;
-    $("fig-fill-row").hidden = !(F.marking && labelsHere() && labels().count(F.marking) > 0);
-    $("fig-dust-row").hidden = !F.three;
+    $("fig-fill").hidden = !(F.marking && labelsHere() && labels().count(F.marking) > 0);
+    $("fig-thr-bar").hidden = !F.three;
+    $("fig-thr-bar").classList.toggle("locked", F.thrLock);
+    $("fig-thr-lock").textContent = F.thrLock ? "🔒" : "🔓";
+    $("fig-sigma").disabled = F.thrLock || !!F.busy;
+    $("fig-cam-lock").textContent = F.camLock ? "视角 🔒" : "视角 🔓";
     $("fig-show-all").hidden = !(F.three && volume().hiddenObjects() > 0);
-    for (const id of ["fig-s3", "fig-s4", "fig-s5"]) $(id).classList.toggle("off", !F.three);
     for (const id of ["fig-png", "fig-pano", "fig-mp4", "fig-obj-export"]) $(id).disabled = !F.three || !!F.busy;
     $("fig-slice").hidden = !$("fig-slice-on").checked;
-    $("fig-cancel").hidden = F.busy !== "mp4";
-    for (const b of $("fig-styles").children) b.classList.toggle("on", b.lastChild.textContent === styleOf(F.style).name);
-    for (const b of $("fig-views").children) b.classList.toggle("on", !!F.view && b.lastChild.textContent === (VIEWS.find((x) => x.key === F.view) || {}).name);
+    $("fig-cancel").hidden = !(F.busy === "mp4" || F.busy === "autoseg");
     syncBar();
   }
 
@@ -771,74 +850,131 @@
     panel.hidden = false;
     button.classList.add("on");
     renderList();
+    renderViewButtons();
+    if (!F.three) make3d();
+    else {
+      adoptControls();
+      renderStyleButtons();
+      renderLegendPreview();
+    }
     sync();
   }
 
   function close() {
     if (F.busy === "mp4") F.stop = true;
+    if (F.busy === "autoseg") invoke("autoseg_cancel").catch(() => {});
     F.open = false;
     F.marking = 0;
     panel.hidden = true;
     button.classList.remove("on");
-    if (F.three) leave3d();
+    volume().release();
+    if (F.three) {
+      // Leave figure styling cleanly while keeping 3D session intact if user returns!
+      volume().setFigure(null);
+      volume().suspend();
+      F.three = false;
+    }
     barBox.hidden = true;
   }
 
   button.addEventListener("click", () => (F.open ? close() : open()));
   $("fig-close").addEventListener("click", close);
+  $("fig-autoseg").addEventListener("click", runAutoSeg);
+  $("fig-import-spec").addEventListener("click", importSpec);
   $("fig-make").addEventListener("click", make3d);
   $("fig-back").addEventListener("click", () => {
     const ks = structures();
-    if (ks.length) startMarking(ks.includes(F.marking) ? F.marking : ks[0]);
+    startMarking(ks.length ? (ks.includes(F.marking) ? F.marking : ks[0]) : 1);
   });
   $("fig-fill").addEventListener("click", async () => {
     if (!F.marking || !labelsHere()) return;
     const n = await labels().interpolate(F.marking);
-    status(n ? `补齐了 ${n} 层` : "没有要补的层：标过的层之间没有空层");
+    status(n ? `补齐了 ${n} 层` : "没有需要补齐的空层");
   });
-  $("fig-show-all").addEventListener("click", () => { volume().showAll(); sync(); thumbsSoon(); });
-  $("fig-slice-on").addEventListener("change", () => { applyFigure(); sync(); thumbsSoon(); });
+  $("fig-show-all").addEventListener("click", () => { volume().showAll(); sync(); });
+  $("fig-sigma").addEventListener("input", (e) => {
+    if (F.thrLock) return;
+    const v = parseFloat(e.target.value);
+    $("fig-sigma-val").textContent = `${v.toFixed(2)}σ`;
+    volume().setSigma(v, true);
+  });
+  $("fig-sigma").addEventListener("change", (e) => {
+    if (F.thrLock) return;
+    volume().setSigma(parseFloat(e.target.value), false);
+  });
+  $("fig-thr-mode").addEventListener("change", (e) => { F.thrMode = e.target.value; });
+  $("fig-thr-lock").addEventListener("click", () => { F.thrLock = !F.thrLock; sync(); });
+  $("fig-cam-lock").addEventListener("click", () => { F.camLock = !F.camLock; sync(); });
+  $("fig-slice-on").addEventListener("change", () => { applyFigure(); sync(); });
   $("fig-slice").addEventListener("input", applyFigure);
-  $("fig-dust").addEventListener("input", applyDust);
-  $("fig-dust").addEventListener("change", thumbsSoon);
-  $("fig-slice").addEventListener("change", thumbsSoon);
   $("fig-bar").addEventListener("change", (e) => { F.bar = e.target.checked; syncBar(); });
+  $("fig-legend").addEventListener("change", (e) => { F.legend = e.target.checked; renderLegendPreview(); });
   $("fig-clear").addEventListener("change", (e) => { F.clear = e.target.checked; });
+  $("fig-size").addEventListener("change", (e) => { F.exportSize = +e.target.value || 3600; });
   $("fig-png").addEventListener("click", savePng);
   $("fig-pano").addEventListener("click", savePanorama);
   $("fig-mp4").addEventListener("click", saveMovie);
-  // The mesh goes to 5_figures too, like the picture and the movie.
   $("fig-obj-export").addEventListener("click", async () => {
     if (!F.three || F.busy) return;
     const own = await invoke("figure_dir", { path: S.info.path }).catch(() => null);
     const path = await volume().exportMesh(own);
-    if (path) {
-      status(`已导出 ${path}`);
-      saved();
+    if (path) { status(`已导出 ${path}`); saved(); }
+  });
+  $("fig-cancel").addEventListener("click", () => {
+    F.stop = true;
+    if (F.busy === "autoseg") invoke("autoseg_cancel").catch(() => {});
+  });
+
+  // React to mesh/color/PDB changes lazily (never on every slider drag!)
+  document.addEventListener("tmv-3d-scene-changed", () => {
+    if (!F.open || !F.three) return;
+    syncSigmaFromVolume();
+    renderStyleButtons();
+    renderLegendPreview();
+  });
+
+  // Keyboard shortcuts when focus is NOT in an input/select
+  window.addEventListener("keydown", (e) => {
+    if (!F.open || !F.three) return;
+    const tag = document.activeElement && document.activeElement.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (e.shiftKey) savePanorama();
+      else savePng();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "o") {
+      e.preventDefault();
+      importSpec();
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key >= "1" && e.key <= "5") { pickStyle(STYLES[+e.key - 1].key); return; }
+    const k = e.key.toLowerCase();
+    if (k === "f") pickView("front");
+    else if (k === "o") pickView("oblique");
+    else if (k === "s") pickView("side");
+    else if (k === "l") { F.legend = !F.legend; $("fig-legend").checked = F.legend; renderLegendPreview(); }
+    else if (k === "b") { F.bar = !F.bar; $("fig-bar").checked = F.bar; syncBar(); }
+    else if ((e.key === "[" || e.key === "]") && !F.thrLock) {
+      const cur = parseFloat($("fig-sigma").value) || 1.5;
+      const next = Math.max(0.2, Math.min(4.5, cur + (e.key === "]" ? 0.05 : -0.05)));
+      $("fig-sigma").value = String(next);
+      $("fig-sigma-val").textContent = `${next.toFixed(2)}σ`;
+      volume().setSigma(next, false);
+    } else if (e.key === "Escape" && F.busy) {
+      $("fig-cancel").click();
     }
   });
-  $("fig-cancel").addEventListener("click", () => { F.stop = true; });
 
-  // A view dragged by hand is no longer one of the three.
-  volume().canvas.addEventListener("pointerup", () => {
-    if (!F.three) return;
-    const v = volume().view();
-    const d = VIEWS.find((x) => x.key === F.view);
-    if (d && v && (Math.abs(v.yaw - d.at[0]) > 1e-3 || Math.abs(v.pitch - d.at[1]) > 1e-3)) F.view = "";
-    sync();
-    thumbsSoon();
-  });
-
-  // Follow the image, the labels and the 3D view.
+  // Follow document changes cleanly
   let seenToken = 0, seenKey = "", redirected = "";
   setInterval(() => {
     button.disabled = !usable();
-    // A label map picked in the side panel (分割标签): show the image it
-    // belongs to, with this panel, so marking can go on.
     const lm = S.info && /\.labels\.tif$/i.test(S.info.path) ? S.info.path : "";
     if (lm && lm !== redirected) {
       redirected = lm;
-      // The label map's own tab is not wanted once its image is shown.
       const D = P.documents;
       const lmTab = D && D.current();
       openPath(lm.replace(/(\.series\d+)?\.labels\.tif$/i, "")).then(() => {
@@ -854,42 +990,29 @@
       F.made.clear();
       F.marking = 0;
       F.three = false;
-      F.mesh = null;
+      F.lastThumbKey = "";
       if (!usable()) return close();
       renderList();
     }
-    // Leaving the label tool ends marking.
     if (F.marking && S.tool !== "label") F.marking = 0;
     const key = labelsHere()
-      ? structures().map((k) => `${k}:${labels().count(k) > 0}:${labels().hidden(k)}:${labels().nameOf(k)}:${labels().colorOf(k)}`).join("|") + `#${F.marking}#${F.three && volume().surfacesReady()}`
+      ? structures().map((k) => `${k}:${labels().count(k) > 0}:${labels().hidden(k)}:${labels().nameOf(k)}:${labels().colorOf(k)}`).join("|") + `#${F.marking}#${F.three}`
       : "";
     if (key !== seenKey) {
       seenKey = key;
       renderList();
-    }
-    // Labels changed under the 3D figure: volume.js rebuilt the surfaces.
-    if (F.three && volume().surfacesReady() && volume().mesh() !== F.mesh && !F.busy) {
-      applyDust();
-      renderList();
-      thumbs();
+      renderLegendPreview();
     }
     sync();
-  }, 400);
+  }, 450);
 
   window.TifMrcViewPro.figure = {
     open,
     close,
-    /** CSS pixels of the 3D view the panel covers on the right. */
     inset: () => (panel.hidden ? 0 : panel.offsetWidth + 20),
-    /** volume.js closed the 3D view. */
     closed3d: () => {
-      const box = $("vp-obj");
-      if (box && box.parentElement === $("fig-obj")) {
-        box.hidden = true;
-        $("vp-seg-rows").insertBefore(box, $("vp-seg-rows").children[2] || null);
-      }
+      volume().release();
       F.three = false;
-      F.mesh = null;
       barBox.hidden = true;
       if (F.open) sync();
     },

@@ -1,0 +1,84 @@
+{
+  "schema": "tmv.figure.v2",
+  "rev": 2,
+  "source": {
+    "path": "/data/Nav42_bin2_wiener.mrc",
+    "dims": [1536, 1536, 320],
+    "apixA": [7.626, 7.626, 7.626],
+    "originA": [0.0, 0.0, 0.0],
+    "stats": { "rawMean": 0.0, "rawStd": 1.0, "mean": 0.0, "std": 0.85 },
+    "fingerprint": "0123456789abcdef"
+  },
+  "surface": {
+    "enabled": true,
+    "threshold": {
+      "mode": "sigma",
+      "sigma": 1.6,
+      "level": -1.36,
+      "requestedLevel": -1.36,
+      "volumeFrac": 0.042,
+      "invert": true
+    },
+    "smoothSigma": 0.75,
+    "stride": 1,
+    "cap": false,
+    "roi": [384, 384, 40, 1152, 1152, 280],
+    "bin": null,
+    "dust": { "metric": "size", "limit": 80.0, "hidden": [] }
+  },
+  "color": {
+    "mode": "labels",
+    "labelsPath": "/tmp/nav42_autoseg.labels.tif",
+    "zoneRadiusA": 18.0,
+    "colormap": "viridis",
+    "scalarKind": null,
+    "scalarVolumePath": null,
+    "scalarRange": null,
+    "scalarLabel": null,
+    "scalarUnit": null,
+    "otherRgb": [214, 210, 202],
+    "zones": [
+      { "id": 1, "name": "膜", "rgb": [88, 174, 224], "verts": 12000, "areaA2": 54000.0 },
+      { "id": 0, "name": "Unassigned", "rgb": [214, 210, 202], "verts": 4200, "areaA2": 18000.0 }
+    ]
+  },
+  "molecule": null,
+  "camera": {
+    "projection": "ortho",
+    "yaw": 0.55,
+    "pitch": 0.42,
+    "right": null,
+    "up": null,
+    "back": null,
+    "targetA": [120.0, -45.0, 15.0],
+    "orthoHeightA": 5800.0,
+    "zScale": 1.0
+  },
+  "clip": { "zMin": 0.0, "zMax": 1.0 },
+  "slice": { "enabled": false, "position": 0.5 },
+  "style": {
+    "preset": "goodsell",
+    "fig": { "glassOpacity": 0.0, "edge": 0.65, "ao": 0.85 }
+  },
+  "annotations": {
+    "scaleBar": true,
+    "legend": true,
+    "triad": true,
+    "transparentBg": false
+  },
+  "output": {
+    "kind": "panorama",
+    "longSidePx": 2400,
+    "crop": false,
+    "supersample": 2
+  },
+  "locks": {
+    "camera": true,
+    "threshold": true,
+    "appearance": true
+  },
+  "provenance": {
+    "tmvVersion": "0.7.0",
+    "sceneHash": "abcdef0123456789"
+  }
+}

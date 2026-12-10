@@ -444,6 +444,13 @@
     const totalW = 2 * padPx + wXY + gapPx + wYZ;
     const totalH = 2 * padPx + hXZ + gapPx + hXY;
 
+    // Derive each panel's frustum from its allocated pixel size at ONE shared pxPerWorld
+    // so clamping a very thin Z slab to >=32 px pads whitespace instead of stretching aspect!
+    const halfW_XY = wXY / (2 * pxPerWorld);
+    const halfH_XY = hXY / (2 * pxPerWorld);
+    const halfH_XZ = hXZ / (2 * pxPerWorld);
+    const halfW_YZ = wYZ / (2 * pxPerWorld);
+
     // Under right-handed world frame R = (1, -1, -1), det([right, up, back]) === +1 for all 3 panels!
     // XY: right=+X, up=+Y, back=+Z -> right x up = +Z (det = +1)
     // XZ: right=+X, up=-Z (pixel +z up), back=+Y -> right x up = +Y (det = +1)
@@ -461,8 +468,8 @@
           y: padPx,
           w: wXY,
           h: hXZ,
-          halfW: ex,
-          halfH: ez,
+          halfW: halfW_XY,
+          halfH: halfH_XZ,
           right: [1, 0, 0],
           up: [0, 0, -1],
           back: [0, 1, 0],
@@ -474,8 +481,8 @@
           y: padPx + hXZ + gapPx,
           w: wXY,
           h: hXY,
-          halfW: ex,
-          halfH: ey,
+          halfW: halfW_XY,
+          halfH: halfH_XY,
           right: [1, 0, 0],
           up: [0, 1, 0],
           back: [0, 0, 1],
@@ -487,8 +494,8 @@
           y: padPx + hXZ + gapPx,
           w: wYZ,
           h: hXY,
-          halfW: ez,
-          halfH: ey,
+          halfW: halfW_YZ,
+          halfH: halfH_XY,
           right: [0, 0, -1],
           up: [0, 1, 0],
           back: [1, 0, 0],
@@ -618,6 +625,7 @@ out vec3 vNpx;
 out vec4 vColLin;
 flat out uint vZone;
 out float vScal;
+out float vScalValid;
 flat out int vCap;
 
 ${GLSL_SRGB_HELPERS}
@@ -639,6 +647,7 @@ void main() {
   vColLin = (useVertCol == 1) ? vec4(srgbToLin(col.rgb), col.a) : vec4(1.0);
   vZone = zone;
   vScal = scal;
+  vScalValid = (zone > 0u) ? 1.0 : 0.0;
   vCap = (abs(nrm.w) > 0.5) ? 1 : 0;
   gl_Position = viewProj * vec4(vWorld, 1.0);
 }`;
@@ -697,6 +706,7 @@ out vec3 vNpx;
 out vec4 vColLin;
 flat out uint vZone;
 out float vScal;
+out float vScalValid;
 flat out int vCap;
 
 ${GLSL_SRGB_HELPERS}
@@ -719,6 +729,7 @@ void main() {
   vColLin = vec4(srgbToLin(iCol.rgb), iCol.a);
   vZone = iZone;
   vScal = 0.0;
+  vScalValid = 1.0;
   vCap = 0;
   gl_Position = viewProj * vec4(vWorld, 1.0);
 }`;
@@ -761,6 +772,7 @@ in vec3 vNpx;
 in vec4 vColLin;
 flat in uint vZone;
 in float vScal;
+in float vScalValid;
 flat in int vCap;
 
 layout(std140) uniform ShadowBlock {
@@ -898,9 +910,13 @@ void main() {
     int zi = int(vZone);
     baseLin = texelFetch(zoneLut, ivec2(zi & 255, (zi >> 8) & 255), 0).rgb;
   } else if (colorMode == 3) {
-    float span = max(scalRange.y - scalRange.x, 1e-6);
-    float u = clamp((vScal - scalRange.x) / span, 0.0, 1.0);
-    baseLin = texture(scalLut, vec2(u, 0.5)).rgb;
+    if (vScalValid < 0.999) {
+      baseLin = texelFetch(zoneLut, ivec2(0, 0), 0).rgb;
+    } else {
+      float span = max(scalRange.y - scalRange.x, 1e-6);
+      float u = clamp((vScal - scalRange.x) / span, 0.0, 1.0);
+      baseLin = texture(scalLut, vec2(u, 0.5)).rgb;
+    }
   } else if (colorMode == 1) {
     baseLin = vColLin.rgb;
   } else {
@@ -949,6 +965,7 @@ in vec3 vTc;
 in vec4 vColLin;
 flat in uint vZone;
 in float vScal;
+in float vScalValid;
 
 uniform vec3 color;
 uniform int colorMode;
@@ -970,8 +987,12 @@ void main() {
     int zi = int(vZone);
     baseLin = texelFetch(zoneLut, ivec2(zi & 255, (zi >> 8) & 255), 0).rgb;
   } else if (colorMode == 3) {
-    float u = clamp((vScal - scalRange.x) / max(scalRange.y - scalRange.x, 1e-6), 0.0, 1.0);
-    baseLin = texture(scalLut, vec2(u, 0.5)).rgb;
+    if (vScalValid < 0.999) {
+      baseLin = texelFetch(zoneLut, ivec2(0, 0), 0).rgb;
+    } else {
+      float u = clamp((vScal - scalRange.x) / max(scalRange.y - scalRange.x, 1e-6), 0.0, 1.0);
+      baseLin = texture(scalLut, vec2(u, 0.5)).rgb;
+    }
   } else if (colorMode == 1) {
     baseLin = vColLin.rgb;
   } else {
@@ -1715,7 +1736,7 @@ void main() {
       pushBuf(m.tri, gl.ELEMENT_ARRAY_BUFFER);
       gl.bindVertexArray(null);
 
-      if (m.meta && m.meta.zones) this.uploadZonePalette(m.meta.zones);
+      if (m.meta) this.uploadZonePalette(m.meta.zones, m.meta.otherRgb || [214, 210, 202]);
     }
 
     /// Updates molecule rigid transform (`molToPixel` + `molNormalMat`) in-place after `fitmap` — ZERO re-meshing!

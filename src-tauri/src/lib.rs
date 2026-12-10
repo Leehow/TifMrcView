@@ -38,6 +38,8 @@ pub mod formats;
 pub mod imod;
 pub mod color_zone;
 pub mod density_grid;
+pub mod figure_render;
+pub mod figure_spec;
 pub mod fitmap;
 pub mod geom3;
 pub mod iso_pipeline;
@@ -61,6 +63,8 @@ pub mod conv_grad;
 pub mod wedge;
 #[cfg(feature = "pro")]
 pub mod wedge_d1;
+#[cfg(feature = "pro")]
+pub mod autoseg;
 #[cfg(feature = "pro")]
 pub mod membrane;
 #[cfg(feature = "pro")]

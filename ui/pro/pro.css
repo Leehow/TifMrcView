@@ -639,29 +639,59 @@ body[data-layer-focus="label"] .merge-layer-row.selected { background: none; bor
 #cryo-session .cs-bin { flex:1 1 100%; display:flex; align-items:center; gap:6px; font-size:13px; }
 #cryo-session .cs-bin select { width:auto; flex:0 1 auto; max-width:100%; }
 #live-dock.right, #stage:has(#tools:not([hidden])) #live-dock.right { left:auto; right:10px; }
-/* Figure flow (figure.js): one panel on the right, over the 2D and the 3D view. */
+/* Figure flow (figure.js): unified 3D Figure Studio docked on the right, progressive disclosure + sticky footer. */
 #quickbar #btn-figure { width: auto; padding: 0 8px; gap: 5px; }
 #fig-panel {
-  position: absolute; top: 10px; bottom: 10px; right: 10px; z-index: 8; width: 300px;
-  display: flex; flex-direction: column; gap: 10px; overflow: auto; padding: 12px; box-sizing: border-box;
+  position: absolute; top: 10px; bottom: 10px; right: 10px; z-index: 8; width: 320px; max-width: calc(100% - 20px);
+  display: flex; flex-direction: column; gap: 8px; overflow-y: auto; overflow-x: hidden; padding: 12px; box-sizing: border-box;
   background: var(--surface); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); font-size: 12px;
 }
 #fig-panel[hidden], #fig-panel [hidden] { display: none; }
-#fig-panel .fig-head { display: flex; align-items: center; justify-content: space-between; color: var(--accent); font-size: 13px; }
-#fig-panel .fig-step { display: flex; flex-direction: column; gap: 7px; padding-top: 10px; border-top: 1px solid var(--line); }
+#fig-panel .fig-head { position: sticky; top: -12px; z-index: 3; margin: -12px -12px 0; padding: 10px 12px 8px; background: var(--surface); border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 6px; color: var(--accent); font-size: 13px; }
+#fig-panel .fig-head b { flex: 1; }
+#fig-panel .fig-step { display: flex; flex-direction: column; gap: 7px; padding-top: 8px; border-top: 1px solid var(--line); flex-shrink: 0; }
+#fig-panel .fig-step:first-of-type { border-top: 0; padding-top: 2px; }
 #fig-panel .fig-step.off { opacity: 0.45; pointer-events: none; }
 #fig-panel .fig-title { display: flex; align-items: center; gap: 7px; font-weight: 600; }
 #fig-panel .fig-n { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 11px; font-weight: 700; flex: none; }
-#fig-panel p { margin: 0; line-height: 1.6; }
+#fig-panel details.fig-acc { border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px; background: var(--subtle); }
+#fig-panel details.fig-acc > summary { cursor: pointer; font-weight: 600; font-size: 12px; color: var(--fg, inherit); list-style: none; display: flex; align-items: center; justify-content: space-between; }
+#fig-panel details.fig-acc > summary::after { content: "▸"; color: var(--dim); font-size: 11px; transition: transform 0.12s; }
+#fig-panel details.fig-acc[open] > summary::after { transform: rotate(90deg); }
+#fig-panel details.fig-acc > .fig-acc-body { margin-top: 7px; display: flex; flex-direction: column; gap: 6px; }
+#fig-panel .fig-acc-body label { display: flex; flex-direction: column; gap: 3px; color: var(--dim); font-size: 11.5px; }
+#fig-panel .fig-acc-body label.vp-check { flex-direction: row; align-items: center; gap: 6px; }
+#fig-panel .fig-acc-body .vp-row { display: flex; gap: 6px; align-items: center; }
+#fig-panel .fig-acc-body .vp-row button { flex: 1; justify-content: center; border: 1px solid var(--line-strong); }
+#fig-panel .fig-acc-body .vp-iso { border-bottom: 0; padding-bottom: 0; margin-bottom: 0; display: flex; flex-direction: column; gap: 5px; }
+#fig-panel .fig-acc-body .vp-mol { border-top: 0; padding-top: 0; display: flex; flex-direction: column; gap: 5px; }
+#fig-panel .fig-acc-body select, #fig-panel .fig-acc-body input[type="range"] { width: 100%; }
+#fig-panel p { margin: 0; line-height: 1.5; }
 #fig-panel .fig-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 #fig-panel .fig-row > button { flex: 1; justify-content: center; border: 1px solid var(--line-strong); white-space: nowrap; }
 #fig-panel .fig-row > button.primary { border-color: var(--accent); }
 #fig-panel .fig-row input[type="text"] { flex: 1; min-width: 0; }
+#fig-panel .fig-badge { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--muted); color: var(--dim); white-space: nowrap; }
+#fig-panel .fig-lock-bar { display: flex; align-items: center; gap: 5px; padding: 5px 7px; border-radius: 7px; background: var(--subtle); border: 1px solid var(--line); }
+#fig-panel .fig-lock-bar.locked { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); }
+#fig-panel .fig-lock-bar input[type="range"] { flex: 1; min-width: 0; }
+#fig-panel .fig-lock-bar select { width: auto; font-size: 11px; }
+#fig-panel .fig-styles { display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; }
+#fig-panel .fig-views { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+#fig-panel .fig-thumb { display: flex; flex-direction: column; align-items: stretch; gap: 2px; padding: 2px; height: auto; border: 2px solid var(--line); border-radius: 6px; font-size: 10.5px; cursor: pointer; background: var(--surface); }
+#fig-panel .fig-thumb canvas { width: 100%; height: auto; border-radius: 3px; display: block; }
+#fig-panel .fig-thumb span { text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#fig-panel .fig-thumb.on { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+#fig-panel .fig-legend-preview { display: flex; flex-wrap: wrap; gap: 5px 8px; padding: 5px 7px; border-radius: 6px; border: 1px dashed var(--line-strong); font-size: 11px; color: var(--dim); }
+#fig-panel .fig-legend-preview:empty { display: none; }
+#fig-panel .fig-leg-item { display: inline-flex; align-items: center; gap: 4px; }
+#fig-panel .fig-leg-item i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; border: 1px solid rgba(0,0,0,0.2); }
+#fig-panel .fig-export-sticky { position: sticky; bottom: -12px; z-index: 3; margin: auto -12px -12px; padding: 9px 12px 10px; background: var(--surface); border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
 #fig-list { display: flex; flex-direction: column; gap: 3px; }
 #fig-list:empty { display: none; }
-#fig-panel .fig-struct { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 7px; }
+#fig-panel .fig-struct { display: flex; align-items: center; gap: 5px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 7px; }
 #fig-panel .fig-struct.on { border-color: var(--accent); background: var(--muted); }
-#fig-panel .fig-sw { width: 13px; height: 13px; border-radius: 3px; flex: none; }
+#fig-panel .fig-sw { width: 12px; height: 12px; border-radius: 3px; flex: none; }
 #fig-panel .fig-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 #fig-panel .fig-count { font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 #fig-panel .fig-eye.off { color: var(--faint); }
@@ -669,13 +699,7 @@ body[data-layer-focus="label"] .merge-layer-row.selected { background: none; bor
 #fig-panel .fig-chip { padding: 2px 7px 2px 5px; font-size: 11px; border: 1px solid var(--line-strong); border-radius: 5px; display: inline-flex; align-items: center; gap: 4px; }
 #fig-panel .fig-chip::before { content: ""; width: 9px; height: 9px; border-radius: 2px; background: var(--c); }
 #fig-panel .fig-chip-other::before { display: none; }
-#fig-panel .fig-thumbs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-#fig-panel .fig-thumbs:empty::before { content: "生成三维图以后，这里会画出实时缩略图给你挑"; grid-column: 1 / -1; color: var(--faint); }
-#fig-panel .fig-thumb { display: flex; flex-direction: column; align-items: stretch; gap: 3px; padding: 3px; height: auto; border: 2px solid var(--line); border-radius: 7px; font-size: 11px; }
-#fig-panel .fig-thumb canvas { width: 100%; height: auto; border-radius: 4px; display: block; }
-#fig-panel .fig-thumb span { text-align: center; }
-#fig-panel .fig-thumb.on { border-color: var(--accent); color: var(--accent); }
-#fig-panel .fig-check { display: flex; align-items: center; gap: 6px; color: var(--dim); }
+#fig-panel .fig-check { display: flex; align-items: center; gap: 5px; color: var(--dim); font-size: 11.5px; }
 #fig-panel .fig-slider { display: flex; align-items: center; gap: 6px; color: var(--dim); white-space: nowrap; }
 #fig-panel .fig-slider input { flex: 1; min-width: 0; }
 #fig-panel input[type="range"] { width: 100%; }
@@ -689,8 +713,8 @@ body[data-layer-focus="label"] .merge-layer-row.selected { background: none; bor
 #fig-obj .vp-swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; }
 #fig-obj .vp-row { display: flex; gap: 6px; }
 #fig-obj .vp-row button { flex: 1; justify-content: center; border: 1px solid var(--line-strong); }
-#fig-panel .fig-foot { display: flex; align-items: center; gap: 8px; margin-top: auto; padding-top: 8px; border-top: 1px solid var(--line); }
-#fig-status { flex: 1; min-height: 1.5em; word-break: break-all; }
+#fig-panel .fig-foot { display: flex; align-items: center; gap: 8px; padding-top: 2px; }
+#fig-status { flex: 1; min-height: 1.4em; word-break: break-all; font-size: 11px; }
 #fig-scalebar { position: absolute; bottom: 24px; z-index: 6; display: flex; flex-direction: column; align-items: center; gap: 3px; color: #000; font-size: 13px; font-weight: 600; pointer-events: none; }
 #fig-scalebar[hidden] { display: none; }
 #fig-scalebar i { display: block; height: 4px; background: currentColor; }

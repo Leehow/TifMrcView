@@ -44,14 +44,16 @@ pub enum IsoColorSpec {
         rgb: [u8; 3],
     },
     Labels {
+        #[serde(rename = "radiusA", alias = "radius_a")]
         radius_a: f32,
-        #[serde(default = "default_other_rgb")]
+        #[serde(rename = "otherRgb", alias = "other_rgb", default = "default_other_rgb")]
         other_rgb: [u8; 3],
     },
     Pdb {
         path: String,
+        #[serde(rename = "radiusA", alias = "radius_a")]
         radius_a: f32,
-        #[serde(default = "default_other_rgb")]
+        #[serde(rename = "otherRgb", alias = "other_rgb", default = "default_other_rgb")]
         other_rgb: [u8; 3],
         #[serde(default)]
         transform: Option<Mat4d>,
@@ -61,7 +63,7 @@ pub enum IsoColorSpec {
         colormap: Colormap,
         #[serde(default)]
         range: Option<[f32; 2]>,
-        #[serde(default = "default_other_rgb")]
+        #[serde(rename = "otherRgb", alias = "other_rgb", default = "default_other_rgb")]
         other_rgb: [u8; 3],
     },
     Volume {
@@ -69,7 +71,7 @@ pub enum IsoColorSpec {
         colormap: Colormap,
         #[serde(default)]
         range: Option<[f32; 2]>,
-        #[serde(default = "default_other_rgb")]
+        #[serde(rename = "otherRgb", alias = "other_rgb", default = "default_other_rgb")]
         other_rgb: [u8; 3],
     },
 }
@@ -94,6 +96,10 @@ pub struct DensityIsoReq {
     /// Threshold in raw-density σ units (default 1.5).
     #[serde(default)]
     pub sigma: Option<f32>,
+    /// Optional voxel-fraction threshold (0..1, foreground share on the smoothed grid).
+    /// When provided (and `level` is None), solves the CDF quantile matching this foreground share.
+    #[serde(default)]
+    pub volume_frac: Option<f32>,
     /// `true` = dark cryo-ET density (`v <= level`), `false` = bright density (`v >= level`).
     #[serde(default = "default_true")]
     pub invert: bool,
@@ -129,9 +135,11 @@ pub struct IsoTmvmMeta {
     pub bin: [usize; 2],
     pub stride: usize,
     pub smooth_sigma: f32,
+    pub requested_level: f32,
     pub level: f32,
     pub sigma: f32,
     pub sign: f32,
+    pub volume_frac: f32,
     pub raw_mean: f32,
     pub raw_std: f32,
     pub mean: f32,
@@ -142,6 +150,7 @@ pub struct IsoTmvmMeta {
     pub components: usize,
     pub dust_max_size: f32,
     pub color_mode: String,
+    pub other_rgb: [u8; 3],
     pub scalar_range: Option<[f32; 2]>,
     pub zones: Vec<ZoneStat>,
     pub elapsed_ms: u64,
@@ -158,9 +167,12 @@ pub struct CachedIsoMesh {
     pub ctab: Vec<ComponentEntry>,
     pub color: ColorResult,
     pub color_mode: String,
+    pub other_rgb: [u8; 3],
+    pub requested_level: f32,
     pub level: f32,
     pub sigma: f32,
     pub sign: f32,
+    pub volume_frac: f32,
     pub stride: usize,
     pub cap: bool,
     pub smooth_sigma: f32,
@@ -188,9 +200,11 @@ impl CachedIsoMesh {
             bin: self.grid.key.bin,
             stride: self.stride,
             smooth_sigma: self.smooth_sigma,
+            requested_level: self.requested_level,
             level: self.level,
             sigma: self.sigma,
             sign: self.sign,
+            volume_frac: self.volume_frac,
             raw_mean: self.grid.raw_mean,
             raw_std: self.grid.raw_std,
             mean: self.grid.mean,
@@ -201,6 +215,7 @@ impl CachedIsoMesh {
             components: self.ctab.len(),
             dust_max_size: self.dust_max_size,
             color_mode: self.color_mode.clone(),
+            other_rgb: self.other_rgb,
             scalar_range: self.color.scalar_range,
             zones: self.color.zones.clone(),
             elapsed_ms: self.elapsed_ms,
@@ -382,6 +397,48 @@ pub fn apply_color_spec(
     }
 }
 
+/// Solves the threshold level on `grid.data` such that roughly `target_frac` (in `0..1`)
+/// of finite non-zero voxels satisfy `sign * (v - level) >= 0`.
+pub fn solve_volume_frac_level(grid: &DensityGrid, sign: f32, target_frac: f32) -> f32 {
+    let frac = target_frac.clamp(1e-5, 0.9999);
+    let step = (grid.data.len() / 2_000_000).max(1);
+    let mut vals: Vec<f32> = grid
+        .data
+        .iter()
+        .step_by(step)
+        .copied()
+        .filter(|x| x.is_finite())
+        .collect();
+    if vals.is_empty() {
+        return grid.raw_mean;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let idx = if sign < 0.0 {
+        // Dark foreground: lowest `frac` of values
+        ((vals.len() - 1) as f64 * frac as f64).round() as usize
+    } else {
+        // Bright foreground: highest `frac` of values
+        ((vals.len() - 1) as f64 * (1.0 - frac as f64)).round() as usize
+    };
+    vals[idx.min(vals.len() - 1)]
+}
+
+/// Measures the achieved foreground voxel fraction on `grid.data` for `sign * (v - level) >= 0`.
+pub fn achieved_volume_frac(grid: &DensityGrid, sign: f32, level: f32) -> f32 {
+    let step = (grid.data.len() / 2_000_000).max(1);
+    let mut fg = 0usize;
+    let mut tot = 0usize;
+    for &v in grid.data.iter().step_by(step) {
+        if v.is_finite() {
+            tot += 1;
+            if sign * (v - level) >= 0.0 {
+                fg += 1;
+            }
+        }
+    }
+    if tot == 0 { 0.0 } else { (fg as f64 / tot as f64) as f32 }
+}
+
 /// Full raw-density isosurface extraction + connected-component analysis + coloring + TMVM encoding.
 #[allow(clippy::too_many_arguments)]
 pub fn build_density_iso(
@@ -396,23 +453,29 @@ pub fn build_density_iso(
     let t0 = Instant::now();
     let sign = if req.invert { -1.0f32 } else { 1.0f32 };
     let sigma = req.sigma.unwrap_or(1.5);
-    let level = req
-        .level
-        .unwrap_or_else(|| grid.raw_mean + sign * sigma * grid.raw_std.max(1e-6));
-    let eff_sigma = if grid.raw_std > 1e-6 {
-        sign * (level - grid.raw_mean) / grid.raw_std
+    let requested_level = if let Some(l) = req.level {
+        l
+    } else if let Some(vf) = req.volume_frac {
+        solve_volume_frac_level(&grid, sign, vf)
     } else {
-        sigma
+        grid.raw_mean + sign * sigma * grid.raw_std.max(1e-6)
     };
 
     let opts = IsoOpts {
-        level,
+        level: requested_level,
         sign,
         stride: req.stride.max(1),
         cap: req.cap,
         max_tris: req.max_tris.unwrap_or(MAX_ISO_TRIS_DEFAULT),
     };
     let mut iso = extract(&grid, &opts, cancel)?;
+    let applied_level = iso.applied_level;
+    let eff_sigma = if grid.raw_std > 1e-6 {
+        sign * (applied_level - grid.raw_mean) / grid.raw_std
+    } else {
+        sigma
+    };
+    let volume_frac = achieved_volume_frac(&grid, sign, applied_level);
     let base_apix = [
         grid.spacing_a[0] / grid.step[0].max(1e-6),
         grid.spacing_a[1] / grid.step[1].max(1e-6),
@@ -428,6 +491,13 @@ pub fn build_density_iso(
     );
 
     let spec = req.color.clone().unwrap_or_default();
+    let other_rgb = match &spec {
+        IsoColorSpec::Uniform { rgb } => *rgb,
+        IsoColorSpec::Labels { other_rgb, .. }
+        | IsoColorSpec::Pdb { other_rgb, .. }
+        | IsoColorSpec::Scalar { other_rgb, .. }
+        | IsoColorSpec::Volume { other_rgb, .. } => *other_rgb,
+    };
     let (color, color_mode) =
         apply_color_spec(&iso.pos, &iso.tri, &grid, &spec, labels, structure, aux_volume)?;
 
@@ -459,9 +529,12 @@ pub fn build_density_iso(
         ctab: ca.table,
         color,
         color_mode,
-        level: iso.applied_level,
+        other_rgb,
+        requested_level,
+        level: applied_level,
         sigma: eff_sigma,
         sign,
+        volume_frac,
         stride: iso.applied_stride,
         cap: req.cap,
         smooth_sigma: req.smooth_sigma.max(0.0),
@@ -536,4 +609,34 @@ pub fn mol_normal_mat3(apix_a: [f32; 3], t: &Mat4d) -> [f32; 9] {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gui_camelcase_color_spec_and_legacy_snakecase_both_deserialize() {
+        let gui_labels = r#"{"kind":"labels","radiusA":18.0,"otherRgb":[214,210,202]}"#;
+        let parsed: IsoColorSpec = serde_json::from_str(gui_labels).unwrap();
+        match parsed {
+            IsoColorSpec::Labels { radius_a, other_rgb } => {
+                assert!((radius_a - 18.0).abs() < 1e-6);
+                assert_eq!(other_rgb, [214, 210, 202]);
+            }
+            _ => panic!("expected Labels variant"),
+        }
+        let legacy_labels = r#"{"kind":"labels","radius_a":12.5,"other_rgb":[10,20,30]}"#;
+        let parsed2: IsoColorSpec = serde_json::from_str(legacy_labels).unwrap();
+        match parsed2 {
+            IsoColorSpec::Labels { radius_a, other_rgb } => {
+                assert!((radius_a - 12.5).abs() < 1e-6);
+                assert_eq!(other_rgb, [10, 20, 30]);
+            }
+            _ => panic!("expected Labels variant"),
+        }
+        let gui_scalar = r#"{"kind":"scalar","field":{"kind":"radial","centerPx":[10.0,20.0,30.0]},"colormap":"turbo","otherRgb":[1,2,3]}"#;
+        let parsed3: IsoColorSpec = serde_json::from_str(gui_scalar).unwrap();
+        assert!(matches!(parsed3, IsoColorSpec::Scalar { .. }));
+    }
 }

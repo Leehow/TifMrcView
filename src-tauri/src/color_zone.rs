@@ -32,9 +32,18 @@ pub enum Colormap {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ScalarField {
-    Axis { dir: [f32; 3] },
-    Radial { center_px: [f32; 3] },
-    AxisDistance { point_px: [f32; 3], dir: [f32; 3] },
+    Axis {
+        dir: [f32; 3],
+    },
+    Radial {
+        #[serde(rename = "centerPx", alias = "center_px")]
+        center_px: [f32; 3],
+    },
+    AxisDistance {
+        #[serde(rename = "pointPx", alias = "point_px")]
+        point_px: [f32; 3],
+        dir: [f32; 3],
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -586,30 +595,43 @@ pub fn color_by_scalar(
             .collect()
     } else if let Some(sf) = field {
         pos.par_iter()
-            .map(|&p| match *sf {
-                ScalarField::Axis { dir } => {
-                    let l = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-8);
-                    ((p[0] * apix_a[0]) * dir[0] + (p[1] * apix_a[1]) * dir[1] + (p[2] * apix_a[2]) * dir[2]) / l
-                }
-                ScalarField::Radial { center_px } => {
-                    let dx = (p[0] - center_px[0]) * apix_a[0];
-                    let dy = (p[1] - center_px[1]) * apix_a[1];
-                    let dz = (p[2] - center_px[2]) * apix_a[2];
-                    (dx * dx + dy * dy + dz * dz).sqrt()
-                }
-                ScalarField::AxisDistance { point_px, dir } => {
-                    let l = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-8);
-                    let u = [dir[0] / l, dir[1] / l, dir[2] / l];
-                    let r = [
-                        (p[0] - point_px[0]) * apix_a[0],
-                        (p[1] - point_px[1]) * apix_a[1],
-                        (p[2] - point_px[2]) * apix_a[2],
-                    ];
-                    let proj = r[0] * u[0] + r[1] * u[1] + r[2] * u[2];
-                    let px = r[0] - proj * u[0];
-                    let py = r[1] - proj * u[1];
-                    let pz = r[2] - proj * u[2];
-                    (px * px + py * py + pz * pz).sqrt()
+            .map(|&p| {
+                let pa = [
+                    (p[0] - 0.5) * apix_a[0] + mrc_origin_a[0],
+                    (p[1] - 0.5) * apix_a[1] + mrc_origin_a[1],
+                    (p[2] - 0.5) * apix_a[2] + mrc_origin_a[2],
+                ];
+                match *sf {
+                    ScalarField::Axis { dir } => {
+                        let l = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-8);
+                        (pa[0] * dir[0] + pa[1] * dir[1] + pa[2] * dir[2]) / l
+                    }
+                    ScalarField::Radial { center_px } => {
+                        let ca = [
+                            (center_px[0] - 0.5) * apix_a[0] + mrc_origin_a[0],
+                            (center_px[1] - 0.5) * apix_a[1] + mrc_origin_a[1],
+                            (center_px[2] - 0.5) * apix_a[2] + mrc_origin_a[2],
+                        ];
+                        let dx = pa[0] - ca[0];
+                        let dy = pa[1] - ca[1];
+                        let dz = pa[2] - ca[2];
+                        (dx * dx + dy * dy + dz * dz).sqrt()
+                    }
+                    ScalarField::AxisDistance { point_px, dir } => {
+                        let l = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt().max(1e-8);
+                        let u = [dir[0] / l, dir[1] / l, dir[2] / l];
+                        let qa = [
+                            (point_px[0] - 0.5) * apix_a[0] + mrc_origin_a[0],
+                            (point_px[1] - 0.5) * apix_a[1] + mrc_origin_a[1],
+                            (point_px[2] - 0.5) * apix_a[2] + mrc_origin_a[2],
+                        ];
+                        let r = [pa[0] - qa[0], pa[1] - qa[1], pa[2] - qa[2]];
+                        let proj = r[0] * u[0] + r[1] * u[1] + r[2] * u[2];
+                        let px = r[0] - proj * u[0];
+                        let py = r[1] - proj * u[1];
+                        let pz = r[2] - proj * u[2];
+                        (px * px + py * py + pz * pz).sqrt()
+                    }
                 }
             })
             .collect()
@@ -632,22 +654,33 @@ pub fn color_by_scalar(
         }
     });
     let span = (hi - lo).max(1e-8);
-    let col: Vec<[u8; 4]> = scal
-        .par_iter()
-        .map(|&v| {
-            if !v.is_finite() {
-                [other_rgb[0], other_rgb[1], other_rgb[2], 255]
-            } else {
+    // Encode per-vertex scalar validity in `zone` (1 = valid finite scalar, 0 = no-data/NaN)
+    // and sanitize `scal` to finite `lo` on invalid vertices so GPU triangle interpolation
+    // NEVER spreads NaN/-1e20 into neighboring valid fragments!
+    let mut zone = vec![0u16; nv];
+    let mut scal_safe = vec![lo; nv];
+    let mut col = vec![[other_rgb[0], other_rgb[1], other_rgb[2], 255u8]; nv];
+    zone.par_iter_mut()
+        .zip(scal_safe.par_iter_mut())
+        .zip(col.par_iter_mut())
+        .zip(scal.par_iter())
+        .for_each(|(((z, s_out), c_out), &v)| {
+            if v.is_finite() {
+                *z = 1;
+                *s_out = v;
                 let rgb = sample_colormap(colormap, ((v - lo) / span).clamp(0.0, 1.0));
-                [rgb[0], rgb[1], rgb[2], 255]
+                *c_out = [rgb[0], rgb[1], rgb[2], 255];
+            } else {
+                *z = 0;
+                *s_out = lo;
+                *c_out = [other_rgb[0], other_rgb[1], other_rgb[2], 255];
             }
-        })
-        .collect();
+        });
 
     ColorResult {
         col,
-        zone: vec![0u16; nv],
-        scal: Some(scal),
+        zone,
+        scal: Some(scal_safe),
         scalar_range: Some([lo, hi]),
         zones: Vec::new(),
     }

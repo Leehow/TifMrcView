@@ -739,7 +739,8 @@ void main() { outColor = vec4(1.0); }`;
         bg: [1, 1, 1, 1], ao: 0.72, keyLight: 0.35, fillLight: 0.15, ambient: 0.92,
         gloss: 0.25, outline: 0.35, idOutline: 0.15, width: 1.0, line: [0.06, 0.06, 0.08], cue: 0.12,
       };
-      const glassOp = Math.max(fig.glassOpacity || 0, s.glassOpacity || 0);
+      // Single effective glass opacity: explicit UI override wins over preset (allows explicit 0!)
+      const glassOp = s.glassOpacity !== null && s.glassOpacity !== undefined ? s.glassOpacity : (fig.glassOpacity || 0);
       const opts = { ...this.sceneOptions(), mrt: true, glassOpacity: glassOp };
       this.figure.begin(w, h);
       gl.viewport(...viewport);
@@ -860,7 +861,7 @@ void main() { outColor = vec4(1.0); }`;
         showMolecules: s.showMolecules !== false,
         isoColor: s.isoColor || [0.66, 0.78, 0.88],
         isoDustFilter: this.isoDustFilter || { metric: "size", limit: 0, hidden: [] },
-        glassOpacity: Math.max((f && f.glassOpacity) || 0, s.glassOpacity || 0),
+        glassOpacity: s.glassOpacity !== null && s.glassOpacity !== undefined ? s.glassOpacity : ((f && f.glassOpacity) || 0),
         clipMin: s.clipMin || [0, 0, 0],
         clipMax: s.clipMax || [1, 1, 1],
         segCacheKey: this.segCacheKey || "",
@@ -1006,10 +1007,15 @@ void main() { outColor = vec4(1.0); }`;
               <option value="pdb">按分子链 (PDB Zone)</option>
               <option value="height">按 Z 高度渐变</option>
               <option value="radial">按径向距离渐变</option>
+              <option value="volume">外部标量体 (NCC / 局部分辨率)</option>
             </select>
           </label>
+          <div class="vp-row" id="vp-iso-scalvol-row" hidden>
+            <button id="vp-iso-scalvol-pick" class="small" title="加载外部 3D 标量 .mrc（例如 Even/Odd 局部 NCC 或局部分辨率图）映射到大分子表面">选择标量体…</button>
+            <span id="vp-iso-scalvol-name" class="dim" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+          </div>
           <div class="vp-row" id="vp-iso-zone-row" hidden>
-            <label class="vp-inline">半径(Å)<input type="number" id="vp-iso-zrad" min="2" max="200" step="2" value="18" style="width:54px"></label>
+            <label class="vp-inline" id="vp-iso-zrad-wrap">半径(Å)<input type="number" id="vp-iso-zrad" min="2" max="200" step="2" value="18" style="width:54px"></label>
             <label class="vp-inline" id="vp-iso-cmap-wrap" hidden>色带
               <select id="vp-iso-cmap">
                 <option value="viridis">Viridis</option>
@@ -1020,8 +1026,8 @@ void main() { outColor = vec4(1.0); }`;
               </select>
             </label>
           </div>
-          <label title="单层菲涅耳玻璃半透明包膜，适合在等值面内部展示不透明卡通 PDB 分子">玻璃包膜透明度 (<span id="vp-iso-glass-val">0%</span>)<input type="range" id="vp-iso-glass" min="0" max="0.6" step="0.02" value="0"></label>
-          <div class="vp-row">
+          <label title="单层菲涅耳玻璃半透明包膜，适合在等值面内部展示不透明卡通 PDB 分子">玻璃包膜透明度 (<span id="vp-iso-glass-val">自动</span>)<input type="range" id="vp-iso-glass" min="0" max="0.6" step="0.02" value="0"></label>
+          <div class="vp-row" id="vp-sec-clip">
             <label>Z 裁前<input type="range" id="vp-clip-z0" min="0" max="0.95" step="0.01" value="0"></label>
             <label>Z 裁后<input type="range" id="vp-clip-z1" min="0.05" max="1" step="0.01" value="1"></label>
           </div>
@@ -1099,8 +1105,10 @@ void main() { outColor = vec4(1.0); }`;
     $("vp-seg-rows").hidden = mode !== 3;
     $("vp-iso-ctrl").hidden = !$("vp-iso-on").checked;
     const cMode = $("vp-iso-color").value;
-    $("vp-iso-zone-row").hidden = !(cMode === "labels" || cMode === "pdb" || cMode === "height" || cMode === "radial");
-    $("vp-iso-cmap-wrap").hidden = !(cMode === "height" || cMode === "radial");
+    $("vp-iso-zone-row").hidden = !(cMode === "labels" || cMode === "pdb" || cMode === "height" || cMode === "radial" || cMode === "volume");
+    $("vp-iso-zrad-wrap").hidden = !(cMode === "labels" || cMode === "pdb");
+    $("vp-iso-cmap-wrap").hidden = !(cMode === "height" || cMode === "radial" || cMode === "volume");
+    $("vp-iso-scalvol-row").hidden = cMode !== "volume";
     $("vp-pdb-rad-row").hidden = $("vp-pdb-repr").value !== "tube";
     $("vp-export-obj").hidden = !(hasLab || hasIso);
     $("vp-lab-rows").hidden = mode === 3 || !hasLab;
@@ -1285,8 +1293,15 @@ void main() { outColor = vec4(1.0); }`;
     const tomo = /mrc|rec|st\b/i.test(i.format) && i.sizeZ * 2 <= Math.max(i.width, i.height);
     view.settings.invert = tomo;
     view.settings.smooth = tomo ? 1 : 0;
+    view.settings.glassOpacity = null; // follow style preset until user drags slider
     $("vp-inv").checked = view.settings.invert;
     $("vp-smooth").value = String(view.settings.smooth);
+    // Cryo-ET tomograms default straight into publication 3D Isosurface (mode 3) on first open!
+    const savedMode = localStorage.getItem("tmv.pro.vol.mode");
+    if (tomo && view.settings.mode === 0) {
+      view.settings.mode = savedMode !== null ? (+savedMode) : 3;
+      $("vp-mode").value = String(view.settings.mode);
+    }
   }
 
   async function load() {
@@ -1362,6 +1377,15 @@ void main() { outColor = vec4(1.0); }`;
   let isoBusy = false;
   let isoPendingStride = 0;
   let isoDustFilter = { metric: "size", limit: 0, hidden: [] };
+  let isoLevelOverride = null;      // explicit physical density level lock (null = sigma/volumeFrac)
+  let isoVolumeFracOverride = null; // explicit voxel fraction lock (0..1)
+  let scalarVolPath = "";           // optional external scalar .mrc (e.g., Even/Odd NCC)
+  let scalarVolRange = null;
+  let sceneRev = 0;
+  const bumpSceneRev = () => {
+    sceneRev++;
+    document.dispatchEvent(new CustomEvent("tmv-3d-scene-changed", { detail: { rev: sceneRev } }));
+  };
 
   let molecules = null; // parsed TMVM v2 (or v1) PDB/mmCIF structure
   let molToken = 0;
@@ -1371,14 +1395,19 @@ void main() { outColor = vec4(1.0); }`;
   let molRadius = 2.5;
   let molTransform = null; // 4x4 row-major Mat4d from last fitmap
   let lastFitResult = null;
+  let suspended = false;
 
   function buildIsoColorSpec() {
     const mode = $("vp-iso-color").value;
-    const zrad = Math.max(1, parseFloat($("vp-iso-zrad").value) || 18);
+    const rawRad = parseFloat($("vp-iso-zrad").value);
+    const zrad = Math.max(1, Number.isFinite(rawRad) ? rawRad : 18);
     const cmap = $("vp-iso-cmap").value || "viridis";
     if (mode === "labels") return { kind: "labels", radiusA: zrad, otherRgb: [214, 210, 202] };
     if (mode === "pdb" && molPath) {
       return { kind: "pdb", path: molPath, radiusA: zrad, otherRgb: [214, 210, 202], transform: molTransform };
+    }
+    if (mode === "volume" && scalarVolPath) {
+      return { kind: "volume", path: scalarVolPath, colormap: cmap, range: scalarVolRange, otherRgb: [214, 210, 202] };
     }
     if (mode === "height") {
       return { kind: "scalar", field: { kind: "axis", dir: [0, 0, 1] }, colormap: cmap, otherRgb: [214, 210, 202] };
@@ -1404,8 +1433,10 @@ void main() { outColor = vec4(1.0); }`;
     isoBusy = true;
     const token = S.token;
     const mySeq = ++isoReqSeq;
-    const sigma = parseFloat($("vp-iso-sigma").value) || 1.5;
-    const smoothSigma = parseFloat($("vp-iso-smooth").value) || 0;
+    const rawSig = parseFloat($("vp-iso-sigma").value);
+    const sigma = Number.isFinite(rawSig) ? rawSig : 1.5;
+    const rawSm = parseFloat($("vp-iso-smooth").value);
+    const smoothSigma = Number.isFinite(rawSm) ? rawSm : 0;
     const cap = $("vp-iso-cap").checked;
     const invert = !!(view && view.settings.invert);
     status(stride > 1 ? "正在预览密度等值面…" : "正在提取高清密度等值面…");
@@ -1413,7 +1444,10 @@ void main() { outColor = vec4(1.0); }`;
       const buf = await invoke("density_iso", {
         req: {
           token, c: 0, t: S.t || 0,
-          sigma, invert, smoothSigma, stride, cap,
+          level: isoLevelOverride,
+          sigma,
+          volumeFrac: isoVolumeFracOverride,
+          invert, smoothSigma, stride, cap,
           apixOverride: currentPixelSizeA(),
           color: buildIsoColorSpec(),
         },
@@ -1427,9 +1461,10 @@ void main() { outColor = vec4(1.0); }`;
       if (view.scene) view.scene.setColormap($("vp-iso-cmap").value || "viridis");
       applyIsoDustSlider();
       syncRows();
+      if (stride <= 1) bumpSceneRev();
       const mm = m.meta || {};
       const dt = ((mm.elapsedMs || 0) / 1000).toFixed(2);
-      status(`等值面 ${m.nTri.toLocaleString()} 三角形 · ${m.nComp.toLocaleString()} 连通块 · ${mm.sigma ? mm.sigma.toFixed(2) : sigma.toFixed(2)} σ · ${dt} 秒`);
+      status(`等值面 ${m.nTri.toLocaleString()} 三角形 · ${m.nComp.toLocaleString()} 连通块 · ${(mm.sigma ?? sigma).toFixed(2)} σ · ${dt} 秒`);
     } catch (e) {
       status(String(e));
     } finally {
@@ -1454,6 +1489,7 @@ void main() { outColor = vec4(1.0); }`;
       isoMesh = m;
       view.setIsoMesh(m);
       if (view.scene) view.scene.setColormap($("vp-iso-cmap").value || "viridis");
+      bumpSceneRev();
       status(`着色完成（${(m.meta && m.meta.zones ? m.meta.zones.length : 1)} 分区）`);
     } catch (e) {
       status(String(e));
@@ -1969,9 +2005,23 @@ void main() { outColor = vec4(1.0); }`;
   };
   bind("vp-mode", "mode", (v) => +v);
   $("vp-mode").addEventListener("change", () => {
-    if (!view || view.settings.mode !== 3) return;
+    if (!view) return;
+    localStorage.setItem("tmv.pro.vol.mode", String(view.settings.mode));
+    if (view.settings.mode !== 3) return;
     if (surfStale || surfToken !== S.token) loadSurfaces();
     if ($("vp-iso-on").checked && (!isoMesh || isoToken !== S.token)) loadIsoMesh(1);
+  });
+  $("vp-iso-scalvol-pick").addEventListener("click", async () => {
+    if (!S.info) return;
+    const dir = dirname(S.info.path) || saveDir();
+    const path = await invoke("pick_scalar_volume", { dir }).catch(() => null);
+    if (!path) return;
+    scalarVolPath = path;
+    $("vp-iso-scalvol-name").textContent = path.split(/[\\/]/).pop();
+    $("vp-iso-scalvol-name").title = path;
+    $("vp-iso-color").value = "volume";
+    syncRows();
+    await recolorIsoMesh();
   });
   $("vp-iso-on").addEventListener("change", (e) => {
     if (!view) return;
@@ -1982,6 +2032,8 @@ void main() { outColor = vec4(1.0); }`;
   });
   $("vp-iso-cap").addEventListener("change", () => loadIsoMesh(1));
   $("vp-iso-sigma").addEventListener("input", (e) => {
+    isoLevelOverride = null;
+    isoVolumeFracOverride = null;
     $("vp-iso-sigma-val").textContent = parseFloat(e.target.value).toFixed(2);
     loadIsoMesh(2); // fast level-1 prefiltered preview while dragging
   });
@@ -2138,6 +2190,202 @@ void main() { outColor = vec4(1.0); }`;
     if (surfaces) showObject(view.selected);
   }
 
+  // Adoptable control sections for unified Figure Studio (`figure.js`) — zero duplicate DOM or listeners!
+  const adoptedHomes = new Map();
+  function adopt(hostMap) {
+    for (const [id, host] of Object.entries(hostMap || {})) {
+      const el = $(id);
+      if (!el || !host) continue;
+      if (!adoptedHomes.has(id)) adoptedHomes.set(id, { parent: el.parentElement, next: el.nextSibling });
+      host.append(el);
+    }
+    syncRows();
+  }
+  function release() {
+    for (const [id, home] of adoptedHomes.entries()) {
+      const el = $(id);
+      if (el && home.parent) home.parent.insertBefore(el, home.next || null);
+    }
+    adoptedHomes.clear();
+    syncRows();
+  }
+
+  /// Suspends the 3D viewport when switching back to 2D slice marking WITHOUT destroying
+  /// `view`, `isoMesh`, loaded PDB, `molTransform`, `lastFitResult`, or camera!
+  function suspend() {
+    if (canvas3d.hidden) return;
+    suspended = true;
+    canvas3d.hidden = true;
+    panel.hidden = true;
+    if (S.info) requestRender();
+  }
+
+  /// Resumes a suspended 3D scene immediately, refreshing only stale labels/recoloring.
+  async function resume() {
+    if (!suspended || !view || shownToken !== S.token) return false;
+    suspended = false;
+    canvas3d.hidden = false;
+    panel.hidden = panel.classList.contains("vp-figure");
+    view.draw();
+    if (surfStale) {
+      await loadLabels();
+      if (view.settings.mode === 3) {
+        await loadSurfaces();
+        if (isoMesh && $("vp-iso-color").value === "labels") await recolorIsoMesh();
+      }
+    }
+    return true;
+  }
+
+  /// Builds a canonical `tmv.figure.v2` (`rev: 2`) spec capturing physical camera, threshold, color, molecule & locks.
+  function captureSpec(extra = {}) {
+    const FS = window.TifMrcViewPro.figureSpec;
+    const apix = currentPixelSizeA() || [1, 1, 1];
+    const dims = S.info ? [S.info.width, S.info.height, S.info.sizeZ] : [1, 1, 1];
+    const ext = view ? view.extent() : [1, 1, 1];
+    const camPhys = view && FS
+      ? FS.cameraToPhysical({ yaw: view.yaw, pitch: view.pitch, dist: view.dist, target: view.target, zScale: view.settings.zScale }, dims, apix, ext)
+      : {};
+    const meta = isoMesh && isoToken === S.token ? isoMesh.meta : null;
+    const spec = {
+      source: {
+        path: S.info ? S.info.path : "",
+        dims,
+        apixA: apix,
+        originA: (meta && meta.mrcOriginA) || [0, 0, 0],
+        stats: meta ? { rawMean: meta.rawMean, rawStd: meta.rawStd, mean: meta.mean, std: meta.std } : {},
+      },
+      surface: {
+        enabled: $("vp-iso-on").checked,
+        threshold: {
+          mode: extra.thresholdMode || (isoLevelOverride !== null ? "level" : isoVolumeFracOverride !== null ? "volume" : "sigma"),
+          sigma: meta ? meta.sigma : (parseFloat($("vp-iso-sigma").value) || 1.5),
+          level: meta ? meta.level : isoLevelOverride,
+          requestedLevel: meta ? meta.requestedLevel : isoLevelOverride,
+          volumeFrac: meta ? meta.volumeFrac : isoVolumeFracOverride,
+          invert: !!(view && view.settings.invert),
+        },
+        smoothSigma: parseFloat($("vp-iso-smooth").value) || 0,
+        stride: meta ? meta.stride : 1,
+        cap: $("vp-iso-cap").checked,
+        dust: isoDustFilter,
+      },
+      color: {
+        mode: $("vp-iso-color").value,
+        zoneRadiusA: parseFloat($("vp-iso-zrad").value) || 18,
+        colormap: $("vp-iso-cmap").value || "viridis",
+        scalarVolumePath: scalarVolPath || null,
+        scalarRange: (meta && meta.scalarRange) || scalarVolRange,
+        otherRgb: (meta && meta.otherRgb) || [214, 210, 202],
+        zones: meta ? meta.zones : [],
+      },
+      molecule: molecules && molToken === S.token ? {
+        path: molPath,
+        repr: molRepr,
+        colorMode: molColorMode,
+        radiusA: molRadius,
+        transformA: molTransform,
+        fit: lastFitResult,
+      } : null,
+      camera: camPhys,
+      clip: { zMin: parseFloat($("vp-clip-z0").value) || 0, zMax: parseFloat($("vp-clip-z1").value) || 1 },
+      slice: { enabled: !!(view && view.settings.showSlice), position: view ? view.settings.slice : 0.5 },
+      style: extra.style || { preset: "soft", fig: (view && view.settings.fig) || {} },
+      annotations: extra.annotations || { scaleBar: true, legend: true, triad: true, transparentBg: false },
+      output: extra.output || { kind: "single", longSidePx: 3600, crop: true, supersample: 2 },
+      locks: extra.locks || { camera: false, threshold: false, appearance: false },
+      provenance: {
+        savedAt: new Date().toISOString(),
+        ...(extra.provenance || {}),
+      },
+    };
+    return FS ? FS.buildFigureSpec(spec) : spec;
+  }
+
+  /// Applies a normalized `tmv.figure.v2` spec transactionally (camera, threshold mode, style, clip, color, molecule).
+  async function applySpec(rawSpec, opts = {}) {
+    const FS = window.TifMrcViewPro.figureSpec;
+    const { spec, warnings } = FS ? FS.normalizeSpec(rawSpec) : { spec: rawSpec, warnings: [] };
+    if (!view || !view.vol) return { warnings };
+    const applyCam = opts.camera !== false;
+    const applyThr = opts.threshold !== false;
+    const applyStyle = opts.appearance !== false;
+
+    if (applyStyle && spec.clip) {
+      $("vp-clip-z0").value = String(spec.clip.zMin ?? 0);
+      $("vp-clip-z1").value = String(spec.clip.zMax ?? 1);
+      syncClip();
+    }
+    if (applyStyle && spec.surface && spec.surface.cap !== undefined) {
+      $("vp-iso-cap").checked = !!spec.surface.cap;
+    }
+    if (applyStyle && spec.surface && Number.isFinite(spec.surface.smoothSigma)) {
+      $("vp-iso-smooth").value = String(spec.surface.smoothSigma);
+      $("vp-iso-smooth-val").textContent = spec.surface.smoothSigma.toFixed(2);
+    }
+    if (applyStyle && spec.color && spec.color.mode) {
+      if (["uniform", "labels", "pdb", "height", "radial", "volume"].includes(spec.color.mode)) {
+        $("vp-iso-color").value = spec.color.mode;
+      }
+      if (Number.isFinite(spec.color.zoneRadiusA)) $("vp-iso-zrad").value = String(spec.color.zoneRadiusA);
+      if (spec.color.colormap) {
+        $("vp-iso-cmap").value = spec.color.colormap;
+        if (view.scene) view.scene.setColormap(spec.color.colormap);
+      }
+    }
+    if (applyThr && spec.surface && spec.surface.threshold) {
+      const th = spec.surface.threshold;
+      const mode = opts.thresholdMode || th.mode || "sigma";
+      if (th.invert !== undefined) {
+        view.settings.invert = !!th.invert;
+        $("vp-inv").checked = !!th.invert;
+      }
+      isoLevelOverride = null;
+      isoVolumeFracOverride = null;
+      if (mode === "level" && Number.isFinite(th.level)) {
+        isoLevelOverride = th.level;
+      } else if (mode === "volume" && Number.isFinite(th.volumeFrac) && th.volumeFrac > 0) {
+        isoVolumeFracOverride = th.volumeFrac;
+      } else if (Number.isFinite(th.sigma)) {
+        $("vp-iso-sigma").value = String(Math.max(0.2, Math.min(4.5, th.sigma)));
+        $("vp-iso-sigma-val").textContent = th.sigma.toFixed(2);
+      }
+      await loadIsoMesh(1);
+    }
+    if (applyCam && spec.camera && FS) {
+      const apix = currentPixelSizeA() || [1, 1, 1];
+      const dims = S.info ? [S.info.width, S.info.height, S.info.sizeZ] : [1, 1, 1];
+      const ext = view.extent();
+      if (Number.isFinite(spec.camera.zScale)) {
+        view.settings.zScale = spec.camera.zScale;
+        $("vp-z").value = String(spec.camera.zScale);
+      }
+      if (spec.camera.legacyDist !== undefined && spec.camera.legacyDist !== null) {
+        view.yaw = spec.camera.yaw ?? view.yaw;
+        view.pitch = spec.camera.pitch ?? view.pitch;
+        view.dist = spec.camera.legacyDist;
+        if (Array.isArray(spec.camera.legacyTarget)) view.target = spec.camera.legacyTarget.slice();
+      } else {
+        const c = FS.physicalToCamera(spec.camera, dims, apix, ext);
+        view.yaw = c.yaw;
+        view.pitch = c.pitch;
+        view.dist = c.dist;
+        view.target = c.target;
+      }
+      view.draw();
+    }
+    if (opts.molecule !== false && spec.molecule && spec.molecule.path && !molPath) {
+      molRepr = spec.molecule.repr || "cartoon";
+      molColorMode = spec.molecule.colorMode || "chain";
+      molTransform = spec.molecule.transformA || null;
+      $("vp-pdb-repr").value = molRepr;
+      $("vp-pdb-color").value = molColorMode;
+      await loadMoleculePath(spec.molecule.path, true).catch(() => {});
+    }
+    bumpSceneRev();
+    return { spec, warnings };
+  }
+
   /// Figure mode (figure.js): the surfaces drawn with `fig` settings and the
   /// parallel projection, the expert 3D panel put away; null leaves it.
   function setFigure(fig) {
@@ -2145,16 +2393,33 @@ void main() { outColor = vec4(1.0); }`;
     view.settings.fig = fig;
     view.settings.ortho = !!fig;
     panel.classList.toggle("vp-figure", !!fig);
+    if (fig) panel.hidden = true;
+    else if (!canvas3d.hidden) panel.hidden = false;
     view.draw();
   }
 
   window.TifMrcViewPro.volume = {
-    open, close, openSurfaces, parseVolume, labelsChanged, materialsChanged,
+    open, close, suspend, resume, adopt, release,
+    openSurfaces, parseVolume, labelsChanged, materialsChanged,
     setFigure, exportMesh, loadIsoMesh, recolorIsoMesh,
+    captureSpec, applySpec,
+    sceneRev: () => sceneRev,
+    isBusy: () => isoBusy,
+    isSuspended: () => suspended,
+    clearGlassOverride: () => {
+      if (view) view.settings.glassOpacity = null;
+      $("vp-iso-glass").value = "0";
+      $("vp-iso-glass-val").textContent = "自动";
+    },
+    setColorMode: async (m) => {
+      $("vp-iso-color").value = m;
+      syncRows();
+      await recolorIsoMesh();
+    },
     view: () => view,
     isOpen: () => !canvas3d.hidden,
     canvas: canvas3d,
-    /** Publication 3D scene is ready (either segmentation surfaces OR raw-density isosurface OR molecules). */
+    /** Publication 3D scene is ready (requested layers ready and not mid-stride-1 extraction). */
     surfacesReady: () => {
       if (!view || view.settings.mode !== 3) return false;
       const segOk = !!(surfaces && surfToken === S.token && !surfStale);
@@ -2167,6 +2432,7 @@ void main() { outColor = vec4(1.0); }`;
     showAll: () => { hiddenObjects.clear(); showObject(-1); },
     mesh: () => surfaces,
     isoMesh: () => (isoToken === S.token ? isoMesh : null),
+    isoDustFilter: () => isoDustFilter,
     molecules: () => (molToken === S.token ? molecules : null),
     /** Hides segmentation objects of fewer than `n` pixels (0 = none), and syncs iso dust slider if raw-density iso is active. */
     setDust: (n) => {
@@ -2181,16 +2447,14 @@ void main() { outColor = vec4(1.0); }`;
       $("vp-iso-dust").value = String(frac);
       applyIsoDustSlider();
     },
-    provenance: () => ({
-      image: S.info ? S.info.path : null,
-      dims: S.info ? [S.info.width, S.info.height, S.info.sizeZ] : null,
-      pixelSizeA: currentPixelSizeA(),
-      iso: isoMesh && isoToken === S.token ? isoMesh.meta : null,
-      isoDustFilter,
-      molecule: molecules && molToken === S.token ? { path: molPath, repr: molRepr, colorMode: molColorMode, meta: molecules.meta } : null,
-      fitmap: lastFitResult,
-      camera: view ? { yaw: view.yaw, pitch: view.pitch, dist: view.dist, target: view.target, ortho: view.settings.ortho, zScale: view.settings.zScale } : null,
-    }),
+    setSigma: (s, preview = false) => {
+      isoLevelOverride = null;
+      isoVolumeFracOverride = null;
+      $("vp-iso-sigma").value = String(s);
+      $("vp-iso-sigma-val").textContent = Number(s).toFixed(2);
+      loadIsoMesh(preview ? 2 : 1);
+    },
+    provenance: () => captureSpec(),
     status: (t) => status(t),
   };
 })();

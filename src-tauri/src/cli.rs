@@ -56,19 +56,39 @@ USAGE
         [--steps N] [--rh-guard] [--infer cross|full|avg] [--no-recal] [--no-halves]
         [--strength F] [--iterations N] [--out file.mrc]
   tmv inspect <image|stack>      Print dimensions, pixel size, noise stats & half-map hints
+  tmv autoseg <vol.mrc>          Zero-click 3D Cryo-ET morphological segmentation → .labels.tif
+        --out <labels.tif> [--profile auto|cell|complex|resin] [--quality fast|standard|full]
+        [--sam auto|2.1|3.1|hybrid|off] [--classes membrane,vesicle,microtubule,bundle,filament,particle,object]
+        [--membrane-model ckpt | --no-membrain] [--require list] [--rename "old=new,..."]
+        [--pixel Å] [--bright] [--budget-s N] [--merge-into-labels]
+  tmv ncc <even.mrc> <odd.mrc>   Streaming 3D Gaussian-weighted local half-map NCC → float MRC
+        --out <ncc.mrc> [--window-a FWHM] [--pixel Å]
   tmv iso <vol.mrc>              Extract raw-density Flying-Edges isosurface (TMVM / GLB / OBJ)
-        [--sigma S | --level L] [--bright] [--smooth S] [--stride N] [--cap]
+        [--sigma S | --level L | --volume-frac F] [--bright] [--smooth S] [--stride N] [--cap]
         [--roi x0,y0,z0,x1,y1,z1] [--bin N] [--pixel Å] [--dust-size Å]
-        [--labels seg.tif] [--pdb model.pdb] [--zone-radius Å]
-        [--scalar height|radial] [--colormap viridis|magma|turbo|bwr|locres]
+        [--labels seg.tif | --pdb model.pdb [--transform fit.json | --fitmap]
+         | --scalar height|radial | --scalar-volume map.mrc] [--zone-radius Å]
+        [--colormap viridis|magma|turbo|bwr|locres] [--range lo,hi] [--from ref.figure.json]
         [--out mesh.tmvm] [--glb out.glb] [--obj out.obj]
-  tmv mol <model.pdb|cif>        Mesh atomic model (Cartoon / Tube / Goodsell Spheres → TMVM)
-        [--ref vol.mrc] [--repr cartoon|tube|spheres] [--color chain|ss|bfactor|goodsell|element]
+  tmv mol <model.pdb|cif>        Mesh atomic model (Cartoon / Surface / Tube / Goodsell Spheres → TMVM)
+        [--ref vol.mrc] [--repr cartoon|surface|tube|spheres|goodsell] [--res Å]
+        [--color chain|ss|bfactor|goodsell|element] [--transform fit.json]
         [--scale F] [--radius Å] [--pixel Å] [--out mol.tmvm]
   tmv fitmap <vol.mrc> <model.pdb|cif>
                                  Bounded local rigid-body correlation fit into density map
-        [--res Å] [--bright] [--atoms] [--max-shift Å] [--max-angle DEG] [--pixel Å]
-  tmv info                       Version, GPU, denoising methods and models found
+        [--start transform.json] [--res Å] [--smooth S] [--bright] [--atoms]
+        [--max-shift Å] [--max-angle DEG] [--pixel Å] [--out fit.json] [--out-pdb fitted.pdb]
+  tmv figure [vol.mrc]           End-to-end publication 3D figure PNG / 3-panel panorama renderer
+        --out <fig.png> [--from ref.figure.json [--threshold sigma|volume|level] [--force-level]]
+        [--autoseg [--profile auto|cell|complex|resin] [--sam auto|2.1|3.1|hybrid|off]]
+        [--labels seg.tif | --scalar height|radial | --scalar-volume map.mrc [--scalar-label TEXT]]
+        [--pdb model.pdb [--fitmap | --transform fit.json] [--repr cartoon|surface|tube|spheres] [--mol-color ...]]
+        [--preset soft|goodsell|studio|glass|classic] [--view front|oblique|side|panorama] [--panorama]
+        [--yaw R --pitch R] [--sigma S | --level L | --volume-frac F] [--smooth S] [--cap]
+        [--dust-size Å] [--glass A] [--slice Z] [--colormap NAME] [--range lo,hi] [--roi ...]
+        [--pixel Å] [--size PX] [--no-legend] [--no-bar] [--transparent]
+        [--bundle DIR | --render-bundle DIR] [--dry-run] [--glb out.glb]
+  tmv info [--capabilities]      Version, GPU, models & headless WebGL2 renderer capabilities
   tmv setup [--membrane membrain.ckpt] [--sam]
                                  Remember the MemBrain-seg model; download SAM 2.1
   tmv mcp                        Run Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
@@ -197,22 +217,28 @@ pub fn main(args: Vec<String>) -> i32 {
         print!("{HELP}");
         return 0;
     }
-    let opts = match Opts::parse(&args[1..]) {
+    let opts = match Opts::parse_for(cmd, &args[1..]) {
         Ok(o) => o,
         Err(e) => return fail(cmd, &e, None),
     };
-    if !matches!(cmd, "sta" | "denoise" | "fitmap") {
+    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc") {
         if let Some(extra) = opts.more.first() {
             return fail(cmd, &anyhow!("unexpected argument `{extra}` (one input at a time)"), result_file(cmd, &opts));
         }
     }
     let started = Instant::now();
-    // Held until this job ends.
-    let _turn = if matches!(cmd, "run" | "tomo" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise") { gpu_turn() } else { None };
+    // Held until this job ends (note: `figure` acquires GPU lock internally only during `--autoseg`, never while waiting on Chrome).
+    let _turn = if needs_gpu(cmd) { gpu_turn() } else { None };
     let result = dispatch(cmd, &opts);
     match result {
         Ok(mut v) => {
-            let status = if v.get("needsChoice").and_then(Value::as_bool) == Some(true) { NEEDS_CHOICE } else { 0 };
+            let status = if v.get("needsChoice").and_then(Value::as_bool) == Some(true) {
+                NEEDS_CHOICE
+            } else if v.get("code").and_then(Value::as_str) == Some("RENDERER_UNAVAILABLE") {
+                3
+            } else {
+                0
+            };
             if let Value::Object(o) = &mut v {
                 let mut head = serde_json::Map::new();
                 head.insert("ok".into(), json!(status == 0));
@@ -229,20 +255,27 @@ pub fn main(args: Vec<String>) -> i32 {
     }
 }
 
+fn needs_gpu(cmd: &str) -> bool {
+    matches!(cmd, "run" | "tomo" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise" | "autoseg")
+}
+
 fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
     match cmd {
         "run" => run(opts),
         "tomo" => tomo(opts),
         "sta" => sta(opts),
         "membranes" | "membrane" => membranes(opts),
+        "autoseg" => autoseg_cmd(opts),
+        "ncc" => ncc_cmd(opts),
         "spa" => spa(opts),
         "ctf" => ctf(opts),
         "denoise" => denoise(opts),
         "iso" => iso_cmd(opts),
         "mol" => mol_cmd(opts),
         "fitmap" => fitmap_cmd(opts),
+        "figure" => figure_cmd(opts),
         "inspect" => inspect(opts),
-        "info" => info(),
+        "info" => info(opts),
         "setup" => setup(opts),
         other => Err(anyhow!("unknown command `{other}` (see tmv --help)")),
     }
@@ -251,16 +284,17 @@ fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
 /// Runs a `tmv` command in-process for `tmv mcp` without writing anything to stdout.
 pub(crate) fn exec_for_mcp(cmd: &str, args: &[String]) -> Result<Value> {
     init_runtime();
-    let opts = Opts::parse(args)?;
-    if !matches!(cmd, "sta" | "denoise" | "fitmap") {
+    let opts = Opts::parse_for(cmd, args)?;
+    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc") {
         if let Some(extra) = opts.more.first() {
             bail!("unexpected argument `{extra}` (one input at a time)");
         }
     }
     let started = Instant::now();
-    let _turn = if matches!(cmd, "run" | "tomo" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise") { gpu_turn() } else { None };
+    let _turn = if needs_gpu(cmd) { gpu_turn() } else { None };
     let mut v = dispatch(cmd, &opts)?;
-    let status_ok = v.get("needsChoice").and_then(Value::as_bool) != Some(true);
+    let status_ok = v.get("needsChoice").and_then(Value::as_bool) != Some(true)
+        && v.get("code").and_then(Value::as_str) != Some("RENDERER_UNAVAILABLE");
     if let Value::Object(o) = &mut v {
         let mut head = serde_json::Map::new();
         head.insert("ok".into(), json!(status_ok));
@@ -308,7 +342,7 @@ fn hint(msg: &str) -> Option<&'static str> {
 /// `INPUT.survey.tmv.json`), so the results for one stack do not overwrite
 /// each other.
 fn result_file(cmd: &str, o: &Opts) -> Option<PathBuf> {
-    if matches!(cmd, "iso" | "mol" | "fitmap") {
+    if matches!(cmd, "iso" | "mol" | "fitmap" | "autoseg" | "ncc" | "figure" | "info" | "inspect" | "setup") {
         return None;
     }
     let input = o.input.as_deref()?;
@@ -349,18 +383,52 @@ struct Opts {
 }
 
 impl Opts {
+    fn is_bool_flag(cmd: &str, flag: &str) -> bool {
+        if flag == "--sam" {
+            return cmd == "setup";
+        }
+        matches!(
+            flag,
+            "--fresh"
+                | "--auto"
+                | "--kinds"
+                | "--membranes"
+                | "--only"
+                | "--rh-guard"
+                | "--no-recal"
+                | "--no-halves"
+                | "--bright"
+                | "--cap"
+                | "--atoms"
+                | "--autoseg"
+                | "--fitmap"
+                | "--panorama"
+                | "--legend"
+                | "--no-legend"
+                | "--no-bar"
+                | "--transparent"
+                | "--force-level"
+                | "--dry-run"
+                | "--no-membrain"
+                | "--merge-into-labels"
+                | "--capabilities"
+                | "--strict"
+        )
+    }
+
+    #[cfg(test)]
     fn parse(args: &[String]) -> Result<Opts> {
-        const FLAGS: [&str; 12] = [
-            "--sam", "--fresh", "--auto", "--kinds", "--membranes", "--only",
-            "--rh-guard", "--no-recal", "--no-halves", "--bright", "--cap", "--atoms",
-        ];
+        Self::parse_for("", args)
+    }
+
+    fn parse_for(cmd: &str, args: &[String]) -> Result<Opts> {
         let mut o = Opts::default();
         let mut it = args.iter().peekable();
         while let Some(a) = it.next() {
             if let Some(k) = a.strip_prefix("--") {
                 let (k, v) = match k.split_once('=') {
                     Some((k, v)) => (k.to_string(), Some(v.to_string())),
-                    None if FLAGS.contains(&a.as_str()) => (k.to_string(), None),
+                    None if Self::is_bool_flag(cmd, a.as_str()) => (k.to_string(), None),
                     None => (k.to_string(), Some(it.next().cloned().with_context(|| format!("{a} needs a value"))?)),
                 };
                 o.named.push((k, v));
@@ -376,6 +444,12 @@ impl Opts {
             }
         }
         Ok(o)
+    }
+
+    fn signed_f32(&self, key: &str) -> Result<Option<f32>> {
+        self.get(key)
+            .map(|s| s.parse::<f32>().ok().filter(|v| v.is_finite()).with_context(|| format!("--{key}: `{s}` is not a finite number")))
+            .transpose()
     }
 
     fn input(&self) -> Result<&str> {
@@ -1850,10 +1924,21 @@ fn denoise_icosym_cli(o: &Opts, inputs: &[String]) -> Result<Value> {
 }
 
 /// `tmv info`: what this server offers.
-fn info() -> Result<Value> {
+fn info(o: &Opts) -> Result<Value> {
     let (gpu, card) = match gpu() {
         Some((dev, name)) => (*name, crate::ctf_gpu::guarded(|| dev.identity().map(|i| i.name)).ok().flatten()),
         None => ("CPU", None),
+    };
+    let renderer = if o.flag("capabilities") {
+        serde_json::to_value(crate::figure_render::probe_renderer())?
+    } else {
+        let ch = crate::figure_render::find_chromium();
+        json!({
+            "available": ch.is_some(),
+            "runner": ch.as_ref().map(|_| "chrome"),
+            "path": ch.map(|p| p.to_string_lossy().into_owned()),
+            "hint": "pass --capabilities to run a live WebGL2 context probe"
+        })
     };
     Ok(json!({
         "gpu": gpu,
@@ -1862,7 +1947,9 @@ fn info() -> Result<Value> {
         "denoiseMethods": ["icosym", "n2v", "nad3d", "nlm", "diffusion", "gaussian", "median"],
         "mcp": true,
         "membraneModel": crate::membrane::model_path(),
-        "samModel": crate::sam::model_path().filter(|p| p.is_file()),
+        "samModel": crate::sam::sam21_path(),
+        "sam31Model": crate::sam::sam31_path(),
+        "figureRenderer": renderer,
         "threads": rayon::current_num_threads(),
         "hint": if gpu == "CPU" { Some("no GPU: install the NVIDIA driver (CUDA) or a Vulkan driver; the CPU works but is very slow") } else { None },
     }))
@@ -1925,6 +2012,23 @@ fn parse_roi_arg(s: &str) -> Result<[usize; 6]> {
     Ok([nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]])
 }
 
+fn parse_range_arg(s: &str) -> Result<[f32; 2]> {
+    let nums: Vec<f32> = s
+        .split(',')
+        .map(|p| {
+            p.trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .with_context(|| format!("--range: invalid number `{p}`"))
+        })
+        .collect::<Result<_>>()?;
+    if nums.len() != 2 || !(nums[1] > nums[0]) {
+        bail!("--range expects two finite numbers `lo,hi` with hi > lo");
+    }
+    Ok([nums[0], nums[1]])
+}
+
 fn parse_colormap_arg(s: &str) -> crate::color_zone::Colormap {
     match s.to_ascii_lowercase().as_str() {
         "magma" => crate::color_zone::Colormap::Magma,
@@ -1935,32 +2039,261 @@ fn parse_colormap_arg(s: &str) -> crate::color_zone::Colormap {
     }
 }
 
+fn parse_transform_file(path: &str) -> Result<crate::geom3::Mat4d> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("failed to read transform `{path}`"))?;
+    let val: Value = serde_json::from_str(&text).with_context(|| format!("invalid JSON in `{path}`"))?;
+    let mat_val = val
+        .get("fit")
+        .and_then(|f| f.get("transform"))
+        .or_else(|| val.get("transform"))
+        .or_else(|| val.get("transformA"))
+        .or_else(|| val.get("molecule").and_then(|m| m.get("transformA")))
+        .unwrap_or(&val);
+    let m: crate::geom3::Mat4d =
+        serde_json::from_value(mat_val.clone()).with_context(|| format!("no valid 4x4 transform matrix found in `{path}`"))?;
+    Ok(m)
+}
+
+fn parse_autoseg_opts(o: &Opts) -> Result<crate::autoseg::AutoSegOpts> {
+    use crate::autoseg::{sam_auto::SamPolicy, AutoSegOpts, AutoSegProfile, AutoSegQuality};
+    let mut opts = AutoSegOpts::default();
+    if let Some(p) = o.get("profile") {
+        opts.profile = match p.to_ascii_lowercase().as_str() {
+            "auto" => AutoSegProfile::Auto,
+            "cell" | "lamella" => AutoSegProfile::Cell,
+            "complex" | "particle" => AutoSegProfile::Complex,
+            "resin" | "plastic" | "section" => AutoSegProfile::Resin,
+            other => bail!("--profile: unknown `{other}` (use auto|cell|complex|resin)"),
+        };
+    }
+    if let Some(q) = o.get("quality") {
+        opts.quality = match q.to_ascii_lowercase().as_str() {
+            "fast" => AutoSegQuality::Fast,
+            "standard" => AutoSegQuality::Standard,
+            "full" => AutoSegQuality::Full,
+            other => bail!("--quality: unknown `{other}` (use fast|standard|full)"),
+        };
+    }
+    if let Some(s) = o.get("sam") {
+        opts.sam = match s.to_ascii_lowercase().as_str() {
+            "auto" => SamPolicy::Auto,
+            "2.1" | "sam21" | "sam2.1" => SamPolicy::Sam21,
+            "3.1" | "sam31" | "sam3.1" => SamPolicy::Sam31,
+            "hybrid" => SamPolicy::Hybrid,
+            "off" | "none" | "false" => SamPolicy::Off,
+            other => bail!("--sam: unknown `{other}` (use auto|2.1|3.1|hybrid|off)"),
+        };
+    }
+    if let Some(c) = o.get("classes") {
+        let list: Vec<String> = c
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            opts.classes = Some(list);
+        }
+    }
+    if let Some(m) = o.get("membrane-model") {
+        opts.membrane_model = Some(PathBuf::from(m));
+    }
+    opts.disable_membrain = o.flag("no-membrain");
+    opts.pixel_a_override = o.number("pixel")?.map(|v| v as f32);
+    opts.bright_density = o.flag("bright");
+    if let Some(b) = o.number("budget-s")? {
+        opts.budget_s = b;
+    }
+    if let Some(req) = o.get("require") {
+        opts.require = req
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(ren) = o.get("rename") {
+        for pair in ren.split(',') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let (k, v) = (k.trim(), v.trim());
+                if !k.is_empty() && !v.is_empty() {
+                    opts.rename.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+    }
+    Ok(opts)
+}
+
+fn autoseg_cmd(o: &Opts) -> Result<Value> {
+    use std::sync::atomic::AtomicBool;
+    let input = o.input()?;
+    let merge = o.flag("merge-into-labels");
+    let out_path = match o.get("out") {
+        Some(p) => PathBuf::from(p),
+        None if merge => PathBuf::from(crate::labels::labels_path(input, 0)),
+        None => bail!("tmv autoseg requires --out <labels.tif> (or pass --merge-into-labels to overwrite beside input)"),
+    };
+    let opts = parse_autoseg_opts(o)?;
+    let cancel = AtomicBool::new(false);
+    let prog = Progress::new();
+    let rep = crate::autoseg::segment_file(input, &out_path, &opts, merge, &cancel, &|stage, done, total| {
+        prog.report(stage, done, total);
+    })?;
+    prog.done();
+    Ok(serde_json::to_value(rep)?)
+}
+
+fn ncc_cmd(o: &Opts) -> Result<Value> {
+    let even = o.input()?;
+    let odd = o
+        .more
+        .first()
+        .map(String::as_str)
+        .or_else(|| o.get("odd"))
+        .ok_or_else(|| anyhow!("tmv ncc requires <even.mrc> <odd.mrc> --out <ncc.mrc>"))?;
+    let out = o
+        .get("out")
+        .ok_or_else(|| anyhow!("tmv ncc requires --out <ncc.mrc>"))?;
+    let window_a = o.number("window-a")?.map(|v| v as f32);
+    let pixel = o.number("pixel")?.map(|v| v as f32);
+    let rep = crate::autoseg::ncc::run_ncc_files(even, odd, out, window_a, pixel)?;
+    Ok(serde_json::to_value(rep)?)
+}
+
+fn run_fit_rigid_helper(
+    grid: &crate::density_grid::DensityGrid,
+    st: &crate::pdb_mesh::Structure,
+    o: &Opts,
+    start: crate::geom3::Mat4d,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<crate::fitmap::FitResult> {
+    let atom_xyz: Vec<[f32; 3]> = st.atoms.iter().map(|a| a.xyz).collect();
+    let atom_z: Vec<u8> = st.atoms.iter().map(|a| a.atomic_num).collect();
+    let res_a = o.number("res")?.unwrap_or(10.0);
+    let (mode, pts) = if o.flag("atoms") {
+        (crate::fitmap::FitMode::Atoms, crate::fitmap::build_atom_points(&atom_xyz, res_a))
+    } else {
+        (
+            crate::fitmap::FitMode::SimMap { resolution_a: res_a, mask_frac: 0.2, about_mean: true },
+            crate::fitmap::build_sim_map_points(&atom_xyz, &atom_z, res_a, 0.2),
+        )
+    };
+    let opts = crate::fitmap::FitOpts {
+        mode,
+        sign: if o.flag("bright") { 1.0 } else { -1.0 },
+        translate: true,
+        rotate: true,
+        max_steps: 2000,
+        step_max: 0.5,
+        step_min: 0.01,
+        max_shift_a: o.number("max-shift")?.unwrap_or(20.0),
+        max_angle_deg: o.number("max-angle")?.unwrap_or(30.0),
+        start,
+    };
+    Ok(crate::fitmap::fit_rigid(&pts, grid, &opts, cancel))
+}
+
+fn extract_xy_slice_u8(img: &std::sync::Arc<OpenImage>, z_frac: f32) -> Result<crate::figure_render::SlicePayload> {
+    use crate::image::Px;
+    let info = img.info();
+    let z = ((z_frac.clamp(0.0, 1.0) * (info.size_z.saturating_sub(1)) as f32).round() as usize)
+        .min(info.size_z.saturating_sub(1));
+    let (page, sample) = info.locate(0, z, 0);
+    let planes = img.page(page)?;
+    let plane = &planes[sample.min(planes.len() - 1)];
+    let step = (plane.w.max(plane.h) / 1024).max(1);
+    let ow = plane.w.div_ceil(step);
+    let oh = plane.h.div_ceil(step);
+    let mut vals = Vec::with_capacity(ow * oh);
+    crate::with_plane!(&plane.data, v => {
+        for oy in 0..oh {
+            let sy = (oy * step).min(plane.h - 1);
+            let row = &v[sy * plane.w..(sy + 1) * plane.w];
+            for ox in 0..ow {
+                let sx = (ox * step).min(plane.w - 1);
+                vals.push(row[sx].to_f32());
+            }
+        }
+    });
+    let mut finite: Vec<f32> = vals.iter().copied().filter(|x| x.is_finite()).collect();
+    if finite.is_empty() {
+        return Ok(crate::figure_render::SlicePayload { w: ow as u32, h: oh as u32, u8_bytes: vec![128u8; ow * oh] });
+    }
+    finite.sort_by(f32::total_cmp);
+    let lo = finite[((finite.len() - 1) as f64 * 0.01).round() as usize];
+    let hi = finite[((finite.len() - 1) as f64 * 0.99).round() as usize];
+    let inv = 1.0 / (hi - lo).max(1e-6);
+    let u8_bytes: Vec<u8> = vals
+        .into_iter()
+        .map(|x| if x.is_finite() { (((x - lo) * inv).clamp(0.0, 1.0) * 255.0).round() as u8 } else { 128 })
+        .collect();
+    Ok(crate::figure_render::SlicePayload { w: ow as u32, h: oh as u32, u8_bytes })
+}
+
 fn iso_cmd(o: &Opts) -> Result<Value> {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    let from_spec = match o.get("from") {
+        Some(p) => Some(crate::figure_spec::load_figure_spec(Path::new(p))?.0),
+        None => None,
+    };
     let input = o.input()?;
     let img = open_image(input)?;
-    let roi = o.get("roi").map(parse_roi_arg).transpose()?;
-    let bin_override = o
-        .get("bin")
-        .map(|s| s.parse::<usize>().with_context(|| format!("--bin: `{s}`")))
-        .transpose()?
-        .map(|b| [b.max(1), b.max(1)]);
+    let roi = match o.get("roi") {
+        Some(s) => Some(parse_roi_arg(s)?),
+        None => from_spec.as_ref().and_then(|s| s.surface.roi),
+    };
+    let bin_override = match o.get("bin") {
+        Some(s) => {
+            let b = s.parse::<usize>().with_context(|| format!("--bin: `{s}`"))?.max(1);
+            Some([b, b])
+        }
+        None => from_spec.as_ref().and_then(|s| s.surface.bin).map(|b| [b.max(1), b.max(1)]),
+    };
     let apix_override = o.number("pixel")?.map(|p| [p as f32; 3]);
-    let smooth_sigma = o.get("smooth").map(|s| s.parse::<f32>()).transpose()?.unwrap_or(0.0);
-    let stride = o.get("stride").map(|s| s.parse::<usize>()).transpose()?.unwrap_or(1);
-    let level = o.get("level").map(|s| s.parse::<f32>()).transpose()?;
-    let sigma = o.get("sigma").map(|s| s.parse::<f32>()).transpose()?;
-    let invert = !o.flag("bright");
-    let cap = o.flag("cap");
+    let smooth_sigma = match o.signed_f32("smooth")? {
+        Some(s) => s.max(0.0),
+        None => from_spec.as_ref().map(|s| s.surface.smooth_sigma).unwrap_or(0.0),
+    };
+    let stride = o
+        .get("stride")
+        .map(|s| s.parse::<usize>().with_context(|| format!("--stride: `{s}`")))
+        .transpose()?
+        .unwrap_or_else(|| from_spec.as_ref().map(|s| s.surface.stride).unwrap_or(1));
+    let mut level = o.signed_f32("level")?;
+    let mut sigma = o.signed_f32("sigma")?;
+    let mut volume_frac = o.number("volume-frac")?.map(|v| v as f32);
+    if level.is_none() && sigma.is_none() && volume_frac.is_none() {
+        if let Some(ref fs) = from_spec {
+            match fs.surface.threshold.mode.as_str() {
+                "volume" => volume_frac = fs.surface.threshold.volume_frac,
+                "level" => level = fs.surface.threshold.level,
+                _ => sigma = fs.surface.threshold.sigma,
+            }
+        }
+    }
+    let invert = if o.flag("bright") {
+        false
+    } else {
+        from_spec.as_ref().map(|s| s.surface.threshold.invert).unwrap_or(true)
+    };
+    let cap = o.flag("cap") || from_spec.as_ref().is_some_and(|s| s.surface.cap);
     let cancel = AtomicBool::new(false);
 
     let grid = Arc::new(crate::density_grid::DensityGrid::load(
         &img, 1, 0, 0, roi, bin_override, smooth_sigma, apix_override, &cancel,
     )?);
 
-    let zone_radius = o.get("zone-radius").map(|s| s.parse::<f32>()).transpose()?.unwrap_or(15.0);
-    let labels_opt = if let Some(lpath) = o.get("labels") {
+    let zone_radius = o
+        .number("zone-radius")?
+        .map(|v| v as f32)
+        .unwrap_or_else(|| from_spec.as_ref().map(|s| s.color.zone_radius_a).unwrap_or(18.0));
+    let labels_path = o.get("labels").map(str::to_string).or_else(|| {
+        from_spec
+            .as_ref()
+            .filter(|s| s.color.mode == "labels")
+            .and_then(|s| s.color.labels_path.clone())
+    });
+    let labels_opt = if let Some(ref lpath) = labels_path {
         let info = img.info();
         Some(crate::labels::Labels::load(Path::new(lpath), info.width, info.height, info.size_z)?)
     } else {
@@ -1971,10 +2304,47 @@ fn iso_cmd(o: &Opts) -> Result<Value> {
     } else {
         None
     };
+    let mut pdb_transform = match o.get("transform") {
+        Some(tp) => Some(parse_transform_file(tp)?),
+        None => None,
+    };
+    if o.flag("fitmap") {
+        if let Some(ref st) = pdb_opt {
+            let start = pdb_transform.unwrap_or(crate::geom3::MAT4_IDENTITY);
+            let fit = run_fit_rigid_helper(&grid, st, o, start, &cancel)?;
+            pdb_transform = Some(fit.transform);
+        }
+    }
+    let scalar_vol_path = o.get("scalar-volume").map(str::to_string);
+    let scalar_grid_opt = if let Some(ref spath) = scalar_vol_path {
+        let simg = open_image(spath)?;
+        Some(Arc::new(crate::density_grid::DensityGrid::load(
+            &simg, 2, 0, 0, None, None, 0.0, apix_override, &cancel,
+        )?))
+    } else {
+        None
+    };
+    let scalar_range = o.get("range").map(parse_range_arg).transpose()?;
+    let cmap = o
+        .get("colormap")
+        .map(parse_colormap_arg)
+        .unwrap_or_else(|| {
+            from_spec
+                .as_ref()
+                .map(|s| parse_colormap_arg(&s.color.colormap))
+                .unwrap_or(crate::color_zone::Colormap::Viridis)
+        });
 
     let color = if labels_opt.is_some() {
         Some(crate::iso_pipeline::IsoColorSpec::Labels {
             radius_a: zone_radius,
+            other_rgb: [214, 210, 202],
+        })
+    } else if let Some(ref spath) = scalar_vol_path {
+        Some(crate::iso_pipeline::IsoColorSpec::Volume {
+            path: spath.clone(),
+            colormap: cmap,
+            range: scalar_range,
             other_rgb: [214, 210, 202],
         })
     } else if let Some(ppath) = o.get("pdb") {
@@ -1982,10 +2352,9 @@ fn iso_cmd(o: &Opts) -> Result<Value> {
             path: ppath.to_string(),
             radius_a: zone_radius,
             other_rgb: [214, 210, 202],
-            transform: None,
+            transform: pdb_transform,
         })
     } else if let Some(sc) = o.get("scalar") {
-        let cmap = o.get("colormap").map(parse_colormap_arg).unwrap_or(crate::color_zone::Colormap::Viridis);
         let field = match sc.to_ascii_lowercase().as_str() {
             "radial" => {
                 let info = img.info();
@@ -1998,7 +2367,7 @@ fn iso_cmd(o: &Opts) -> Result<Value> {
         Some(crate::iso_pipeline::IsoColorSpec::Scalar {
             field,
             colormap: cmap,
-            range: None,
+            range: scalar_range,
             other_rgb: [214, 210, 202],
         })
     } else {
@@ -2011,6 +2380,7 @@ fn iso_cmd(o: &Opts) -> Result<Value> {
         t: 0,
         level,
         sigma,
+        volume_frac,
         invert,
         smooth_sigma,
         stride,
@@ -2027,19 +2397,21 @@ fn iso_cmd(o: &Opts) -> Result<Value> {
         &req,
         labels_opt.as_ref(),
         pdb_opt.as_ref(),
-        None,
+        scalar_grid_opt.as_deref(),
         &cancel,
     )?;
 
     let out_tmvm = o.get("out").map(PathBuf::from);
     if let Some(ref p) = out_tmvm {
         if let Some(dir) = p.parent() {
-            std::fs::create_dir_all(dir)?;
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)?;
+            }
         }
         std::fs::write(p, &tmvm_bytes)?;
     }
 
-    let dust_size = o.get("dust-size").map(|s| s.parse::<f32>()).transpose()?.unwrap_or(0.0);
+    let dust_size = o.signed_f32("dust-size")?.unwrap_or(0.0).max(0.0);
     let filter = crate::mesh_components::DustFilter {
         metric: crate::mesh_components::DustMetric::Size,
         limit: dust_size,
@@ -2075,6 +2447,10 @@ fn iso_cmd(o: &Opts) -> Result<Value> {
 fn mol_cmd(o: &Opts) -> Result<Value> {
     let input = o.input()?;
     let st = crate::pdb_mesh::parse_structure(Path::new(input))?;
+    let transform = match o.get("transform") {
+        Some(tp) => parse_transform_file(tp)?,
+        None => crate::geom3::MAT4_IDENTITY,
+    };
     let (dims, apix_a, origin_a) = if let Some(rpath) = o.get("ref") {
         let img = open_image(rpath)?;
         let info = img.info();
@@ -2086,9 +2462,10 @@ fn mol_cmd(o: &Opts) -> Result<Value> {
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
         for a in &st.atoms {
+            let pt = crate::geom3::mat4_transform_point(&transform, [a.xyz[0] as f64, a.xyz[1] as f64, a.xyz[2] as f64]);
             for k in 0..3 {
-                lo[k] = lo[k].min(a.xyz[k]);
-                hi[k] = hi[k].max(a.xyz[k]);
+                lo[k] = lo[k].min(pt[k] as f32);
+                hi[k] = hi[k].max(pt[k] as f32);
             }
         }
         if lo[0].is_finite() {
@@ -2132,7 +2509,7 @@ fn mol_cmd(o: &Opts) -> Result<Value> {
         dims,
         apix_a,
         origin_a,
-        &crate::geom3::MAT4_IDENTITY,
+        &transform,
         2,
         &repr,
         color_mode,
@@ -2140,7 +2517,9 @@ fn mol_cmd(o: &Opts) -> Result<Value> {
     let out_tmvm = o.get("out").map(PathBuf::from);
     if let Some(ref p) = out_tmvm {
         if let Some(dir) = p.parent() {
-            std::fs::create_dir_all(dir)?;
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)?;
+            }
         }
         std::fs::write(p, &bytes)?;
     }
@@ -2167,45 +2546,648 @@ fn fitmap_cmd(o: &Opts) -> Result<Value> {
         .ok_or_else(|| anyhow!("tmv fitmap requires <vol.mrc> <model.pdb|cif>"))?;
     let img = open_image(vol_path)?;
     let apix_override = o.number("pixel")?.map(|p| [p as f32; 3]);
+    let smooth_sigma = o.signed_f32("smooth")?.unwrap_or(0.0).max(0.0);
+    let start = match o.get("start") {
+        Some(sp) => parse_transform_file(sp)?,
+        None => crate::geom3::MAT4_IDENTITY,
+    };
     let cancel = AtomicBool::new(false);
     let grid = crate::density_grid::DensityGrid::load(
-        &img, 1, 0, 0, None, None, 0.0, apix_override, &cancel,
+        &img, 1, 0, 0, None, None, smooth_sigma, apix_override, &cancel,
     )?;
     let st = crate::pdb_mesh::parse_structure(Path::new(pdb_path))?;
-    let atom_xyz: Vec<[f32; 3]> = st.atoms.iter().map(|a| a.xyz).collect();
-    let atom_z: Vec<u8> = st.atoms.iter().map(|a| a.atomic_num).collect();
-    let res_a = o.number("res")?.unwrap_or(10.0);
-    let (mode, pts) = if o.flag("atoms") {
-        (crate::fitmap::FitMode::Atoms, crate::fitmap::build_atom_points(&atom_xyz, res_a))
-    } else {
-        (
-            crate::fitmap::FitMode::SimMap { resolution_a: res_a, mask_frac: 0.2, about_mean: true },
-            crate::fitmap::build_sim_map_points(&atom_xyz, &atom_z, res_a, 0.2),
-        )
-    };
-    let opts = crate::fitmap::FitOpts {
-        mode,
-        sign: if o.flag("bright") { 1.0 } else { -1.0 },
-        translate: true,
-        rotate: true,
-        max_steps: 2000,
-        step_max: 0.5,
-        step_min: 0.01,
-        max_shift_a: o.number("max-shift")?.unwrap_or(20.0),
-        max_angle_deg: o.number("max-angle")?.unwrap_or(30.0),
-        start: crate::geom3::MAT4_IDENTITY,
-    };
-    let fit = crate::fitmap::fit_rigid(&pts, &grid, &opts, &cancel);
+    let fit = run_fit_rigid_helper(&grid, &st, o, start, &cancel)?;
     let (apix_a, origin_a) = crate::iso_pipeline::image_physical_frame(&img, apix_override);
     let mol_to_pixel = crate::iso_pipeline::mol_to_pixel_mat4(apix_a, origin_a, &fit.transform);
     let mol_normal_mat = crate::iso_pipeline::mol_normal_mat3(apix_a, &fit.transform);
-    Ok(json!({
+
+    let out_pdb_sha = if let Some(out_pdb) = o.get("out-pdb") {
+        let note = format!("VOLUME={} CORR={:.4} SHIFT={:.2}A ROT={:.2}DEG", vol_path, fit.cc_after, fit.shift_a, fit.angle_deg);
+        Some(crate::pdb_mesh::write_transformed_pdb(Path::new(pdb_path), Path::new(out_pdb), &fit.transform, Some(&note))?)
+    } else {
+        None
+    };
+
+    let res = json!({
         "command": "fitmap",
         "volume": vol_path,
         "model": pdb_path,
         "fit": fit,
         "molToPixel": mol_to_pixel,
         "molNormalMat": mol_normal_mat,
+        "outPdb": o.get("out-pdb"),
+        "outPdbSha256": out_pdb_sha,
+    });
+    if let Some(out_json) = o.get("out") {
+        let p = Path::new(out_json);
+        if let Some(dir) = p.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)?;
+            }
+        }
+        std::fs::write(p, serde_json::to_vec_pretty(&res)?)?;
+    }
+    Ok(res)
+}
+
+fn figure_cmd(o: &Opts) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use crate::figure_render::{load_bundle, render_headless, write_bundle, RenderAssets};
+    use crate::figure_spec::{fast_file_fingerprint, load_figure_spec, semantic_scene_hash, FigureSpecV2, MoleculeSpec};
+
+    // Fast path: render an existing portable bundle exported on a headless compute node
+    if let Some(bdir) = o.get("render-bundle") {
+        let out_png = o.get("out").ok_or_else(|| anyhow!("--render-bundle requires --out <fig.png>"))?;
+        let mut assets = load_bundle(Path::new(bdir))?;
+        let outcome = match render_headless(&assets, Duration::from_secs(120)) {
+            Ok(r) => r,
+            Err(e) if e.to_string().contains("RENDERER_UNAVAILABLE") => {
+                return Ok(json!({
+                    "command": "figure",
+                    "code": "RENDERER_UNAVAILABLE",
+                    "error": format!("{e:#}"),
+                    "hint": "Install Chrome/Chromium or set TMV_CHROME to render this bundle"
+                }));
+            }
+            Err(e) => return Err(e),
+        };
+        let out_p = Path::new(out_png);
+        if let Some(dir) = out_p.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir)?;
+            }
+        }
+        std::fs::write(out_p, &outcome.png_bytes)?;
+        let png_sha = format!("{:x}", Sha256::digest(&outcome.png_bytes));
+        assets.spec.provenance["pngSha256"] = json!(png_sha);
+        assets.spec.provenance["glRenderer"] = json!(outcome.gl_renderer);
+        assets.spec.provenance["actualSS"] = json!(outcome.actual_ss);
+        let sidecar = format!("{out_png}.figure.json");
+        std::fs::write(&sidecar, serde_json::to_vec_pretty(&assets.spec)?)?;
+        return Ok(json!({
+            "command": "figure",
+            "fromBundle": bdir,
+            "png": out_png,
+            "figureJson": sidecar,
+            "pngSha256": png_sha,
+            "widthPx": outcome.width_px,
+            "heightPx": outcome.height_px,
+            "actualSS": outcome.actual_ss,
+            "glRenderer": outcome.gl_renderer,
+            "legendSpec": outcome.legend_spec,
+            "scaleBar": outcome.scale_bar,
+        }));
+    }
+
+    let mut warnings: Vec<String> = Vec::new();
+    let (mut spec, from_loaded) = match o.get("from") {
+        Some(fp) => {
+            let (s, w) = load_figure_spec(Path::new(fp))?;
+            warnings.extend(w);
+            (s, true)
+        }
+        None => (FigureSpecV2::default(), false),
+    };
+
+    let vol_path: Option<String> = o
+        .input
+        .clone()
+        .or_else(|| (!spec.source.path.is_empty()).then(|| spec.source.path.clone()));
+    let pdb_path: Option<String> = o
+        .get("pdb")
+        .map(str::to_string)
+        .or_else(|| spec.molecule.as_ref().map(|m| m.path.clone()).filter(|p| !p.is_empty()));
+
+    if vol_path.is_none() && pdb_path.is_none() {
+        bail!("tmv figure requires an input <vol.mrc>, --from <ref.figure.json>, or --pdb <model.pdb>");
+    }
+
+    let out_png = o.get("out").map(str::to_string);
+    let bundle_dir = o.get("bundle").map(str::to_string);
+    let dry_run = o.flag("dry-run");
+    if !dry_run && out_png.is_none() && bundle_dir.is_none() {
+        bail!("tmv figure requires --out <fig.png>, --bundle <DIR>, or --dry-run");
+    }
+
+    // Apply style, view, layout & annotation overrides onto canonical FigureSpecV2
+    if let Some(p) = o.get("preset") {
+        spec.style.preset = p.to_ascii_lowercase();
+    }
+    if let Some(g) = o.signed_f32("glass")? {
+        let mut fig_obj = spec.style.fig.as_object().cloned().unwrap_or_default();
+        fig_obj.insert("glassOpacity".into(), json!(g.clamp(0.0, 0.95)));
+        spec.style.fig = Value::Object(fig_obj);
+    }
+    if o.flag("panorama") || o.get("view").is_some_and(|v| v.eq_ignore_ascii_case("panorama")) {
+        spec.output.kind = "panorama".into();
+        spec.output.crop = false;
+    } else if let Some(v) = o.get("view") {
+        spec.output.kind = "single".into();
+        spec.camera.right = None;
+        spec.camera.up = None;
+        spec.camera.back = None;
+        match v.to_ascii_lowercase().as_str() {
+            "front" | "xy" => { spec.camera.yaw = 0.0; spec.camera.pitch = 0.0; }
+            "side" | "xz" => { spec.camera.yaw = 0.0; spec.camera.pitch = std::f64::consts::FRAC_PI_2; }
+            "yz" => { spec.camera.yaw = std::f64::consts::FRAC_PI_2; spec.camera.pitch = 0.0; }
+            "oblique" | "iso" => { spec.camera.yaw = 0.55; spec.camera.pitch = 0.42; }
+            other => bail!("--view: unknown `{other}` (use front|oblique|side|yz|panorama)"),
+        }
+    }
+    if let Some(y) = o.signed_f32("yaw")? {
+        spec.camera.yaw = y as f64;
+        spec.camera.right = None;
+        spec.camera.up = None;
+        spec.camera.back = None;
+    }
+    if let Some(p) = o.signed_f32("pitch")? {
+        spec.camera.pitch = p as f64;
+        spec.camera.right = None;
+        spec.camera.up = None;
+        spec.camera.back = None;
+    }
+    if let Some(sz) = o.get("size") {
+        spec.output.long_side_px = sz.parse::<u32>().with_context(|| format!("--size: `{sz}`"))?.clamp(256, 8192);
+    }
+    if o.flag("no-legend") {
+        spec.annotations.legend = false;
+    } else if o.flag("legend") {
+        spec.annotations.legend = true;
+    }
+    if o.flag("no-bar") {
+        spec.annotations.scale_bar = false;
+    }
+    if o.flag("transparent") {
+        spec.annotations.transparent_bg = true;
+    }
+    if let Some(s) = o.signed_f32("smooth")? {
+        spec.surface.smooth_sigma = s.max(0.0);
+    }
+    if let Some(st) = o.get("stride") {
+        spec.surface.stride = st.parse::<usize>().with_context(|| format!("--stride: `{st}`"))?.max(1);
+    }
+    if o.flag("cap") {
+        spec.surface.cap = true;
+    }
+    if o.flag("bright") {
+        spec.surface.threshold.invert = false;
+    }
+    if let Some(roi_s) = o.get("roi") {
+        spec.surface.roi = Some(parse_roi_arg(roi_s)?);
+    }
+    if let Some(b_s) = o.get("bin") {
+        spec.surface.bin = Some(b_s.parse::<usize>().with_context(|| format!("--bin: `{b_s}`"))?.max(1));
+    }
+    if let Some(ds) = o.signed_f32("dust-size")? {
+        spec.surface.dust = json!({ "metric": "size", "limit": ds.max(0.0), "hidden": [] });
+    }
+    if let Some(sl) = o.signed_f32("slice")? {
+        spec.slice.enabled = true;
+        spec.slice.position = sl.clamp(0.0, 1.0);
+    }
+    if let Some(zr) = o.number("zone-radius")? {
+        spec.color.zone_radius_a = zr as f32;
+    }
+    if let Some(cm) = o.get("colormap") {
+        spec.color.colormap = cm.to_ascii_lowercase();
+    }
+    if let Some(r_s) = o.get("range") {
+        spec.color.scalar_range = Some(parse_range_arg(r_s)?);
+    }
+    if let Some(sl) = o.get("scalar-label") {
+        spec.color.scalar_label = Some(sl.to_string());
+    }
+    if let Some(su) = o.get("scalar-unit") {
+        spec.color.scalar_unit = Some(su.to_string());
+    }
+
+    // Threshold policy resolution (handles `--from` cross-volume safety cleanly)
+    let cross_vol = from_loaded && o.input.is_some() && o.input.as_deref() != Some(spec.source.path.as_str());
+    if let Some(lvl) = o.signed_f32("level")? {
+        spec.surface.threshold.mode = "level".into();
+        spec.surface.threshold.level = Some(lvl);
+        spec.surface.threshold.sigma = None;
+        spec.surface.threshold.volume_frac = None;
+    } else if let Some(vf) = o.number("volume-frac")? {
+        spec.surface.threshold.mode = "volume".into();
+        spec.surface.threshold.volume_frac = Some(vf as f32);
+        spec.surface.threshold.level = None;
+        spec.surface.threshold.sigma = None;
+    } else if let Some(sig) = o.signed_f32("sigma")? {
+        spec.surface.threshold.mode = "sigma".into();
+        spec.surface.threshold.sigma = Some(sig);
+        spec.surface.threshold.level = None;
+        spec.surface.threshold.volume_frac = None;
+    } else if let Some(tmode) = o.get("threshold") {
+        let m = tmode.to_ascii_lowercase();
+        if m == "level" && cross_vol && !o.flag("force-level") {
+            bail!("--threshold level across different volumes requires --force-level (scales may differ); prefer --threshold sigma or --threshold volume");
+        }
+        spec.surface.threshold.mode = m;
+    } else if cross_vol && spec.surface.threshold.mode == "level" && !o.flag("force-level") {
+        warnings.push("rebound --from onto a different volume: switched threshold mode from `level` to `sigma` (pass --threshold level --force-level to keep raw level)".into());
+        spec.surface.threshold.mode = "sigma".into();
+    }
+
+    // Resolve color mode overrides
+    if let Some(lpath) = o.get("labels") {
+        spec.color.mode = "labels".into();
+        spec.color.labels_path = Some(lpath.to_string());
+    } else if let Some(sv) = o.get("scalar-volume") {
+        spec.color.mode = "volume".into();
+        spec.color.scalar_volume_path = Some(sv.to_string());
+    } else if let Some(sc) = o.get("scalar") {
+        spec.color.mode = "scalar".into();
+        spec.color.scalar_kind = Some(sc.to_ascii_lowercase());
+    }
+
+    if dry_run {
+        if let Some(ref vp) = vol_path {
+            spec.source.path = vp.clone();
+        }
+        return Ok(json!({
+            "command": "figure",
+            "dryRun": true,
+            "spec": spec,
+            "sceneHash": semantic_scene_hash(&spec),
+            "warnings": warnings,
+        }));
+    }
+
+    let cancel = AtomicBool::new(false);
+    let apix_override = o.number("pixel")?.map(|p| [p as f32; 3]);
+    let mut autoseg_report: Option<Value> = None;
+    let mut fit_report: Option<Value> = None;
+    let mut iso_tmvm: Option<Vec<u8>> = None;
+    let mut iso_meta_val: Value = Value::Null;
+    let mut mol_tmvm: Option<Vec<u8>> = None;
+    let mut slice_payload: Option<crate::figure_render::SlicePayload> = None;
+    let mut exported_glb = None;
+    let mut exported_obj = None;
+
+    // Step 1: Optional zero-click `--autoseg` (acquires GPU lock strictly for autoseg and drops BEFORE Chrome!)
+    if o.flag("autoseg") && o.get("labels").is_none() {
+        let vp = vol_path
+            .as_deref()
+            .ok_or_else(|| anyhow!("--autoseg requires an input volume"))?;
+        let auto_labels_path = if let Some(ref png) = out_png {
+            PathBuf::from(format!("{png}.autoseg.labels.tif"))
+        } else if let Some(ref bd) = bundle_dir {
+            Path::new(bd).join("autoseg.labels.tif")
+        } else {
+            bail!("no output destination for --autoseg labels");
+        };
+        let aopts = parse_autoseg_opts(o)?;
+        let prog = Progress::new();
+        let rep = {
+            let _turn = gpu_turn();
+            crate::autoseg::segment_file(vp, &auto_labels_path, &aopts, false, &cancel, &|st, d, t| {
+                prog.report(st, d, t);
+            })?
+        };
+        prog.done();
+        spec.color.mode = "labels".into();
+        spec.color.labels_path = Some(rep.labels.clone());
+        autoseg_report = Some(serde_json::to_value(&rep)?);
+    }
+
+    // Step 2: Load density volume (if present), optionally fit PDB, extract raw-density isosurface
+    let mut vol_dims: Option<[u32; 3]> = None;
+    let mut vol_apix: Option<[f32; 3]> = None;
+    let mut vol_origin: Option<[f32; 3]> = None;
+    let mut pdb_struct = match pdb_path {
+        Some(ref pp) => Some(crate::pdb_mesh::parse_structure(Path::new(pp))?),
+        None => None,
+    };
+    let mut pdb_transform = match o.get("transform") {
+        Some(tp) => Some(parse_transform_file(tp)?),
+        None => spec.molecule.as_ref().and_then(|m| m.transform_a),
+    };
+
+    if let Some(ref vp) = vol_path {
+        let img = open_image(vp)?;
+        let info = img.info();
+        let (apix_a, origin_a) = crate::iso_pipeline::image_physical_frame(&img, apix_override);
+        vol_dims = Some([info.width as u32, info.height as u32, info.size_z as u32]);
+        vol_apix = Some(apix_a);
+        vol_origin = Some(origin_a);
+
+        spec.source.path = vp.clone();
+        spec.source.dims = [info.width as u32, info.height as u32, info.size_z as u32];
+        spec.source.apix_a = apix_a;
+        spec.source.origin_a = origin_a;
+        spec.source.fingerprint = fast_file_fingerprint(Path::new(vp));
+
+        let grid = Arc::new(crate::density_grid::DensityGrid::load(
+            &img,
+            1,
+            0,
+            0,
+            spec.surface.roi,
+            spec.surface.bin.map(|b| [b.max(1), b.max(1)]),
+            spec.surface.smooth_sigma,
+            apix_override,
+            &cancel,
+        )?);
+        spec.source.stats = json!({
+            "rawMean": grid.raw_mean,
+            "rawStd": grid.raw_std,
+            "mean": grid.mean,
+            "std": grid.std,
+        });
+
+        if o.flag("fitmap") {
+            if let Some(ref st) = pdb_struct {
+                let start = pdb_transform.unwrap_or(crate::geom3::MAT4_IDENTITY);
+                let fit = run_fit_rigid_helper(&grid, st, o, start, &cancel)?;
+                pdb_transform = Some(fit.transform);
+                fit_report = Some(serde_json::to_value(&fit)?);
+            }
+        }
+
+        if spec.surface.enabled {
+            let labels_opt = if spec.color.mode == "labels" {
+                if let Some(ref lp) = spec.color.labels_path {
+                    Some(crate::labels::Labels::load(Path::new(lp), info.width, info.height, info.size_z)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let scalar_grid_opt = if spec.color.mode == "volume" {
+                if let Some(ref sp) = spec.color.scalar_volume_path {
+                    let simg = open_image(sp)?;
+                    Some(Arc::new(crate::density_grid::DensityGrid::load(
+                        &simg, 2, 0, 0, None, None, 0.0, apix_override, &cancel,
+                    )?))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let cmap = parse_colormap_arg(&spec.color.colormap);
+            let color_spec = match spec.color.mode.as_str() {
+                "labels" if labels_opt.is_some() => Some(crate::iso_pipeline::IsoColorSpec::Labels {
+                    radius_a: spec.color.zone_radius_a,
+                    other_rgb: spec.color.other_rgb,
+                }),
+                "volume" if scalar_grid_opt.is_some() => Some(crate::iso_pipeline::IsoColorSpec::Volume {
+                    path: spec.color.scalar_volume_path.clone().unwrap_or_default(),
+                    colormap: cmap,
+                    range: spec.color.scalar_range,
+                    other_rgb: spec.color.other_rgb,
+                }),
+                "pdb" if pdb_struct.is_some() => Some(crate::iso_pipeline::IsoColorSpec::Pdb {
+                    path: pdb_path.clone().unwrap_or_default(),
+                    radius_a: spec.color.zone_radius_a,
+                    other_rgb: spec.color.other_rgb,
+                    transform: pdb_transform,
+                }),
+                "scalar" => {
+                    let field = match spec.color.scalar_kind.as_deref().unwrap_or("height") {
+                        "radial" => crate::color_zone::ScalarField::Radial {
+                            center_px: [info.width as f32 * 0.5, info.height as f32 * 0.5, info.size_z as f32 * 0.5],
+                        },
+                        _ => crate::color_zone::ScalarField::Axis { dir: [0.0, 0.0, 1.0] },
+                    };
+                    Some(crate::iso_pipeline::IsoColorSpec::Scalar {
+                        field,
+                        colormap: cmap,
+                        range: spec.color.scalar_range,
+                        other_rgb: spec.color.other_rgb,
+                    })
+                }
+                _ => None,
+            };
+
+            let (req_level, req_sigma, req_vf) = match spec.surface.threshold.mode.as_str() {
+                "level" => (spec.surface.threshold.level, None, None),
+                "volume" => (None, None, spec.surface.threshold.volume_frac),
+                _ => (None, spec.surface.threshold.sigma.or(Some(1.5)), None),
+            };
+            let req = crate::iso_pipeline::DensityIsoReq {
+                token: 1,
+                c: 0,
+                t: 0,
+                level: req_level,
+                sigma: req_sigma,
+                volume_frac: req_vf,
+                invert: spec.surface.threshold.invert,
+                smooth_sigma: spec.surface.smooth_sigma,
+                stride: spec.surface.stride,
+                cap: spec.surface.cap,
+                roi: spec.surface.roi,
+                bin_override: spec.surface.bin.map(|b| [b.max(1), b.max(1)]),
+                max_tris: None,
+                apix_override,
+                color: color_spec,
+            };
+            let (cached, tmvm_bytes) = crate::iso_pipeline::build_density_iso(
+                grid.clone(),
+                1,
+                &req,
+                labels_opt.as_ref(),
+                pdb_struct.as_ref(),
+                scalar_grid_opt.as_deref(),
+                &cancel,
+            )?;
+            let meta = cached.meta();
+            spec.surface.threshold.level = Some(meta.level);
+            spec.surface.threshold.requested_level = Some(meta.requested_level);
+            spec.surface.threshold.sigma = Some(meta.sigma);
+            spec.surface.threshold.volume_frac = Some(meta.volume_frac);
+            spec.color.scalar_range = meta.scalar_range;
+            spec.color.zones = serde_json::to_value(&meta.zones)?;
+
+            let dust_lim = spec.surface.dust.get("limit").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            let filter = crate::mesh_components::DustFilter {
+                metric: crate::mesh_components::DustMetric::Size,
+                limit: dust_lim,
+                hidden: vec![],
+            };
+            let base_apix = [
+                grid.spacing_a[0] / grid.step[0].max(1e-6),
+                grid.spacing_a[1] / grid.step[1].max(1e-6),
+                grid.spacing_a[2] / grid.step[2].max(1e-6),
+            ];
+            if let Some(gpath) = o.get("glb") {
+                let stats = cached.export_mesh_file(Path::new(gpath), &filter, base_apix, "Å")?;
+                exported_glb = Some(json!({ "path": gpath, "stats": stats }));
+            }
+            if let Some(opath) = o.get("obj") {
+                let stats = cached.export_mesh_file(Path::new(opath), &filter, base_apix, "Å")?;
+                exported_obj = Some(json!({ "path": opath, "stats": stats }));
+            }
+            iso_meta_val = serde_json::to_value(&meta)?;
+            iso_tmvm = Some(tmvm_bytes);
+        }
+
+        if spec.slice.enabled && spec.output.kind != "panorama" {
+            slice_payload = Some(extract_xy_slice_u8(&img, spec.slice.position)?);
+        }
+    }
+
+    // Step 3: Optional atomic molecule overlay (with volume's exact physical frame, or standalone bounds)
+    if let Some(st) = pdb_struct.take() {
+        let pp = pdb_path.clone().unwrap_or_default();
+        let tf = pdb_transform.unwrap_or(crate::geom3::MAT4_IDENTITY);
+        let (dims, apix_a, origin_a) = if let (Some(d), Some(a), Some(org)) = (vol_dims, vol_apix, vol_origin) {
+            (d, a, org)
+        } else {
+            let p = o.number("pixel")?.unwrap_or(1.0) as f32;
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            for a in &st.atoms {
+                let pt = crate::geom3::mat4_transform_point(&tf, [a.xyz[0] as f64, a.xyz[1] as f64, a.xyz[2] as f64]);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(pt[k] as f32);
+                    hi[k] = hi[k].max(pt[k] as f32);
+                }
+            }
+            let pad = 10.0f32;
+            let org = [lo[0] - pad, lo[1] - pad, lo[2] - pad];
+            let d = [
+                (((hi[0] - lo[0] + 2.0 * pad) / p).ceil() as u32).max(16),
+                (((hi[1] - lo[1] + 2.0 * pad) / p).ceil() as u32).max(16),
+                (((hi[2] - lo[2] + 2.0 * pad) / p).ceil() as u32).max(16),
+            ];
+            spec.source.dims = d;
+            spec.source.apix_a = [p, p, p];
+            spec.source.origin_a = org;
+            (d, [p, p, p], org)
+        };
+        let repr_str = o
+            .get("repr")
+            .map(|s| s.to_ascii_lowercase())
+            .or_else(|| spec.molecule.as_ref().map(|m| m.repr.clone()))
+            .unwrap_or_else(|| "cartoon".into());
+        let res_a = o
+            .number("res")?
+            .map(|v| v as f32)
+            .or_else(|| spec.molecule.as_ref().map(|m| m.surface_res_a))
+            .unwrap_or(6.0);
+        let mol_color_str = o
+            .get("mol-color")
+            .map(|s| s.to_ascii_lowercase())
+            .or_else(|| spec.molecule.as_ref().map(|m| m.color_mode.clone()))
+            .unwrap_or_else(|| "chain".into());
+        let repr = match repr_str.as_str() {
+            "tube" => crate::pdb_mesh::MolRepresentation::Tube { radius_a: 1.8 },
+            "spheres" | "goodsell" => crate::pdb_mesh::MolRepresentation::Spheres {
+                goodsell_radii: repr_str == "goodsell",
+                residue_lod: false,
+            },
+            "surface" | "molmap" => crate::pdb_mesh::MolRepresentation::Surface { resolution_a: res_a },
+            _ => crate::pdb_mesh::MolRepresentation::Cartoon { scale: 1.0, nucleic_rungs: true },
+        };
+        let cm = match mol_color_str.as_str() {
+            "ss" | "secondary" => crate::pdb_mesh::MolColorMode::SecondaryStructure,
+            "bfactor" | "plddt" => crate::pdb_mesh::MolColorMode::BFactor,
+            "goodsell" => crate::pdb_mesh::MolColorMode::Goodsell,
+            "element" => crate::pdb_mesh::MolColorMode::Element,
+            _ => crate::pdb_mesh::MolColorMode::Chain,
+        };
+        let bytes = crate::pdb_mesh::encode_structure_tmvm_in_frame(&st, dims, apix_a, origin_a, &tf, 2, &repr, cm)?;
+        mol_tmvm = Some(bytes);
+        spec.molecule = Some(MoleculeSpec {
+            path: pp,
+            repr: repr_str,
+            surface_res_a: res_a,
+            color_mode: mol_color_str,
+            radius_a: 1.8,
+            transform_a: pdb_transform,
+            fit: fit_report.clone().unwrap_or(Value::Null),
+        });
+    }
+
+    let scene_hash = semantic_scene_hash(&spec);
+    spec.provenance = json!({
+        "tmvVersion": VERSION,
+        "sceneHash": scene_hash,
+        "autoseg": autoseg_report,
+        "warnings": warnings,
+    });
+
+    let assets = RenderAssets {
+        spec,
+        iso_tmvm,
+        mol_tmvm,
+        slice: slice_payload,
+    };
+
+    if let Some(ref bdir) = bundle_dir {
+        let manifest = write_bundle(Path::new(bdir), &assets)?;
+        if out_png.is_none() {
+            return Ok(json!({
+                "command": "figure",
+                "bundleDir": bdir,
+                "bundle": manifest,
+                "sceneHash": scene_hash,
+                "meta": iso_meta_val,
+                "autoseg": autoseg_report,
+                "fit": fit_report,
+                "glb": exported_glb,
+                "obj": exported_obj,
+                "warnings": warnings,
+            }));
+        }
+    }
+
+    let outcome = match render_headless(&assets, Duration::from_secs(120)) {
+        Ok(r) => r,
+        Err(e) if e.to_string().contains("RENDERER_UNAVAILABLE") => {
+            return Ok(json!({
+                "command": "figure",
+                "code": "RENDERER_UNAVAILABLE",
+                "error": format!("{e:#}"),
+                "bundleDir": bundle_dir,
+                "hint": "Install Chrome/Chromium, set TMV_CHROME, or pass --bundle <DIR> to export a portable render bundle"
+            }));
+        }
+        Err(e) => return Err(e),
+    };
+
+    let out_png = out_png.unwrap();
+    let out_p = Path::new(&out_png);
+    if let Some(dir) = out_p.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    std::fs::write(out_p, &outcome.png_bytes)?;
+    let png_sha = format!("{:x}", Sha256::digest(&outcome.png_bytes));
+    let mut final_spec = assets.spec;
+    final_spec.provenance["pngSha256"] = json!(png_sha);
+    final_spec.provenance["glRenderer"] = json!(outcome.gl_renderer);
+    final_spec.provenance["glVendor"] = json!(outcome.gl_vendor);
+    final_spec.provenance["actualSS"] = json!(outcome.actual_ss);
+    final_spec.provenance["widthPx"] = json!(outcome.width_px);
+    final_spec.provenance["heightPx"] = json!(outcome.height_px);
+    let sidecar = format!("{out_png}.figure.json");
+    std::fs::write(&sidecar, serde_json::to_vec_pretty(&final_spec)?)?;
+
+    Ok(json!({
+        "command": "figure",
+        "png": out_png,
+        "figureJson": sidecar,
+        "pngSha256": png_sha,
+        "sceneHash": scene_hash,
+        "widthPx": outcome.width_px,
+        "heightPx": outcome.height_px,
+        "actualSS": outcome.actual_ss,
+        "glRenderer": outcome.gl_renderer,
+        "legendSpec": outcome.legend_spec,
+        "scaleBar": outcome.scale_bar,
+        "meta": iso_meta_val,
+        "autoseg": autoseg_report,
+        "fit": fit_report,
+        "glb": exported_glb,
+        "obj": exported_obj,
+        "warnings": warnings,
     }))
 }
 
@@ -2566,5 +3548,31 @@ mod tests {
         assert!(hint("no MemBrain-seg membrane model set up").is_some());
         assert_eq!(main(vec!["nonsense".into()]), 1);
         assert_eq!(main(vec!["--version".into()]), 0);
+    }
+
+    #[test]
+    fn autoseg_and_figure_cli_flags_parse_without_sam_collision() {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        // `setup --sam` is a boolean flag without value
+        let o_setup = Opts::parse_for("setup", &["--sam".into()]).unwrap();
+        assert!(o_setup.flag("sam"));
+        assert_eq!(o_setup.get("sam"), None);
+        // `autoseg --sam hybrid` takes a value!
+        let o_auto = Opts::parse_for(
+            "autoseg",
+            &[dir.clone(), "--sam".into(), "hybrid".into(), "--no-membrain".into(), "--out".into(), "out.labels.tif".into()],
+        )
+        .unwrap();
+        assert_eq!(o_auto.get("sam"), Some("hybrid"));
+        assert!(o_auto.flag("no-membrain"));
+        assert_eq!(o_auto.get("out"), Some("out.labels.tif"));
+        // Signed negative/zero level parses cleanly
+        let o_iso = Opts::parse_for("iso", &[dir.clone(), "--level=-0.25".into(), "--range".into(), "0,0.85".into()]).unwrap();
+        assert_eq!(o_iso.signed_f32("level").unwrap(), Some(-0.25));
+        assert_eq!(parse_range_arg(o_iso.get("range").unwrap()).unwrap(), [0.0, 0.85]);
+        // `ncc` takes two positional inputs
+        let o_ncc = Opts::parse_for("ncc", &[dir.clone(), dir, "--out".into(), "ncc.mrc".into()]).unwrap();
+        assert!(o_ncc.input.is_some());
+        assert_eq!(o_ncc.more.len(), 1);
     }
 }

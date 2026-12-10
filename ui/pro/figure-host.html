@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>TifMrcView Pro Headless Figure Renderer</title>
+<style>html,body{margin:0;padding:0;background:#000;overflow:hidden;}</style>
+</head>
+<body>
+<script src="surfaces.js"></script>
+<script src="figure-spec.js"></script>
+<script src="figure-compose.js"></script>
+<script src="figure-scene.js"></script>
+<script>
+"use strict";
+(async () => {
+  const base = window.location.pathname.replace(/\/[^/]*$/, "");
+  const postErr = async (msg) => {
+    try {
+      await fetch(`${base}/error`, { method: "POST", body: String(msg) });
+    } catch (_) {}
+  };
+  window.addEventListener("error", (e) => postErr(e.message || String(e)));
+  window.addEventListener("unhandledrejection", (e) => postErr(e.reason?.stack || String(e.reason)));
+
+  try {
+    const renderer = window.TifMrcViewPro.figureScene.createHeadlessRenderer();
+    const specResp = await fetch(`${base}/scene.json`);
+    if (!specResp.ok) throw new Error(`scene.json HTTP ${specResp.status}`);
+    const payload = await specResp.json();
+
+    if (payload.probeOnly) {
+      await fetch(`${base}/done`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ok: true,
+          probe: true,
+          glRenderer: renderer.glRenderer,
+          glVendor: renderer.glVendor,
+          maxTex: renderer.maxTex,
+        }),
+      });
+      return;
+    }
+
+    let isoBuf = null;
+    if (payload.hasIso) {
+      const r = await fetch(`${base}/iso.tmvm`);
+      if (!r.ok) throw new Error(`iso.tmvm HTTP ${r.status}`);
+      isoBuf = await r.arrayBuffer();
+    }
+    let molBuf = null;
+    if (payload.hasMol) {
+      const r = await fetch(`${base}/mol.tmvm`);
+      if (!r.ok) throw new Error(`mol.tmvm HTTP ${r.status}`);
+      molBuf = await r.arrayBuffer();
+    }
+    let sliceData = null;
+    if (payload.sliceMeta && payload.sliceMeta.w > 0 && payload.sliceMeta.h > 0) {
+      const r = await fetch(`${base}/slice.bin`);
+      if (!r.ok) throw new Error(`slice.bin HTTP ${r.status}`);
+      sliceData = {
+        w: payload.sliceMeta.w,
+        h: payload.sliceMeta.h,
+        u8: new Uint8Array(await r.arrayBuffer()),
+      };
+    }
+
+    const res = renderer.renderScene({
+      spec: payload.spec,
+      isoBuf,
+      molBuf,
+      sliceData,
+    });
+
+    const blob = await new Promise((resolve, reject) => {
+      res.canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("canvas.toBlob returned null"))), "image/png");
+    });
+    const pngResp = await fetch(`${base}/result.png`, {
+      method: "POST",
+      headers: { "content-type": "image/png" },
+      body: blob,
+    });
+    if (!pngResp.ok) throw new Error(`result.png POST HTTP ${pngResp.status}`);
+
+    await fetch(`${base}/done`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ok: true,
+        widthPx: res.widthPx,
+        heightPx: res.heightPx,
+        actualSS: res.actualSS,
+        glRenderer: res.glRenderer,
+        glVendor: res.glVendor,
+        maxTex: renderer.maxTex,
+        legendSpec: res.legendSpec,
+        scaleBar: res.scaleBar,
+      }),
+    });
+  } catch (err) {
+    await postErr(err?.stack || String(err));
+  }
+})();
+</script>
+</body>
+</html>

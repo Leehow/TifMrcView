@@ -30,9 +30,38 @@ pub fn model_path() -> Option<PathBuf> {
 /// Installing the official SAM 3.1 checkpoint beside SAM 2.1 opts into the
 /// native interactive image backend. The existing downloader still installs
 /// SAM 2.1; the gated SAM 3.1 model is supplied separately by its owner.
-fn sam31_path() -> Option<PathBuf> {
+pub fn sam31_path() -> Option<PathBuf> {
     let path = model_path()?.with_file_name("sam3.1_multiplex.pt");
     path.metadata().is_ok_and(|m| m.is_file() && m.len() == 3_502_755_717).then_some(path)
+}
+
+/// Returns the installed SAM 2.1 Tiny checkpoint path when present on disk.
+pub fn sam21_path() -> Option<PathBuf> {
+    model_path().filter(|p| p.is_file())
+}
+
+/// Directly loads SAM 2.1 Tiny (`tmv_sam::Predictor`, with native video memory tracking)
+/// independently of whether SAM 3.1 is also installed.
+#[cfg(feature = "pro")]
+pub fn load_sam21_direct() -> Result<(tmv_sam::Predictor, &'static str, PathBuf)> {
+    let Some(path) = sam21_path() else { bail!("未找到 SAM 2.1 Tiny 模型文件 ({MODEL_FILE})") };
+    let path = path.canonicalize()?;
+    #[cfg(target_os = "linux")]
+    use_bundled_libdevice();
+    let (p, name) = tmv_sam::load_best(&path, &tmv_sam::Sam2Config::tiny(), std::time::Duration::from_secs(90))?;
+    Ok((p, name, path))
+}
+
+/// Directly loads SAM 3.1 Multiplex (`tmv_sam::sam31::Predictor`) for bounded high-precision keyframes.
+#[cfg(feature = "pro")]
+pub fn load_sam31_direct() -> Result<(tmv_sam::sam31::Predictor, &'static str, PathBuf)> {
+    let Some(path) = sam31_path() else { bail!("未找到 SAM 3.1 模型文件 (sam3.1_multiplex.pt)") };
+    let path = path.canonicalize()?;
+    #[cfg(target_os = "linux")]
+    use_bundled_libdevice();
+    let (device, name) = tmv_sam::pick_device();
+    let p = tmv_sam::sam31::Predictor::load(&path, &device)?;
+    Ok((p, name, path))
 }
 
 #[cfg(feature = "pro")]
