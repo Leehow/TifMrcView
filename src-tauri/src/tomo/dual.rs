@@ -2859,18 +2859,63 @@ pub fn run_dual_auto(
             done.push("去缺失锥".into());
         }
     } else if steps.denoise {
-        // Fast Self-Wiener / Wiener denoising directly from the independent dual-axis halves
-        let deconv_path = clean_dir.join(format!("{base_stem}_dual_b{bin}_deconv.mrc")).to_string_lossy().into_owned();
-        let avg = Buf::from_fn(dims_a[0] * dims_a[1] * dims_a[2], |i| 0.5 * (dual_ev[i] + dual_od[i]));
-        let fsc = crate::wedge::measure_cross_half_fsc(&dual_ev, &dual_od, dims_a);
-        let cleaned = if !fsc.is_empty() {
-            crate::wedge::apply_self_wiener_bfactor_buf(&avg, dims_a, &fsc, 0.0, px_out as f32)
+        // When `IcoSym-3D` is selected and a GPU is available, run zero-phase directional
+        // 3D CrossFold denoising on the independent dual-axis halves; otherwise fall back to
+        // our truth-anchored optimal display Wiener + linear gold-bead split.
+        let use_icosym = steps.denoise_method == super::auto::DenoiseMethod::IcoSym
+            && (*dev != burn::tensor::Device::flex() || cfg!(test));
+        if use_icosym {
+            use crate::denoise_icosym::{self as ico, IcoSymConfig, IcoSymInferMode};
+            ico::clear_cancel();
+            let deconv_path = clean_dir.join(format!("{base_stem}_dual_b{bin}_icosym.mrc")).to_string_lossy().into_owned();
+            let tilt_range = [range_a[0].min(range_b[0]), range_a[1].max(range_b[1])];
+            let folds: [&[f32]; 2] = [&dual_ev[..], &dual_od[..]];
+            let out_vec = if let Some(model_path) = req.denoise_model.as_deref().filter(|s| !s.trim().is_empty()) {
+                progress("双轴 · 第 4/4 步：IcoSym-3D 加载零样本模型", 0, 1);
+                let active = ico::load_icosym_bundle(dev, Path::new(model_path))?;
+                ico::apply_icosym_zeroshot_with_progress(
+                    dev,
+                    &active.model,
+                    &folds,
+                    dims_a,
+                    IcoSymInferMode::SinglePassFull,
+                    true,
+                    &mut |done, tot| progress("双轴 · 第 4/4 步：IcoSym-3D 零样本推理", done, tot),
+                )?
+            } else {
+                let cfg = IcoSymConfig::for_dims(dims_a, 150, tilt_range);
+                let trained = ico::train_icosym_with_progress(
+                    dev,
+                    &folds,
+                    dims_a,
+                    &cfg,
+                    &mut |s, n, _| progress("双轴 · 第 4/4 步：IcoSym-3D 训练", s, n),
+                )?;
+                ico::apply_icosym_full_dose_with_progress(
+                    dev,
+                    &trained,
+                    &folds,
+                    dims_a,
+                    IcoSymInferMode::CrossFold,
+                    &mut |done, tot| progress("双轴 · 第 4/4 步：IcoSym-3D 推理", done, tot),
+                )?
+            };
+            super::output::write_mrc(&deconv_path, &out_vec, dims_a, px_out, false)?;
+            final_path = deconv_path;
+            done.push("IcoSym-3D 降噪".into());
         } else {
-            avg
-        };
-        super::output::write_mrc(&deconv_path, &cleaned, dims_a, px_out, false)?;
-        final_path = deconv_path;
-        done.push("双半降噪".into());
+            let deconv_path = clean_dir.join(format!("{base_stem}_dual_b{bin}_deconv.mrc")).to_string_lossy().into_owned();
+            let avg = Buf::from_fn(dims_a[0] * dims_a[1] * dims_a[2], |i| 0.5 * (dual_ev[i] + dual_od[i]));
+            let fsc = crate::wedge::measure_cross_half_fsc(&dual_ev, &dual_od, dims_a);
+            let cleaned = if !fsc.is_empty() {
+                crate::wedge::apply_self_wiener_bfactor_buf(&avg, dims_a, &fsc, 0.0, px_out as f32)
+            } else {
+                avg
+            };
+            super::output::write_mrc(&deconv_path, &cleaned, dims_a, px_out, false)?;
+            final_path = deconv_path;
+            done.push("双半降噪".into());
+        }
     }
 
     ds_a.dual_partner = Some(ds_b.stack.clone());
