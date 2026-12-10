@@ -358,10 +358,10 @@ fn recalibrate_bn(net: &TmvSegNetM, train_groups: &[Vec<Patch>], p: usize, batch
             bx.extend(xi);
         }
         let x = Tensor::<5>::from_data(TensorData::new(bx, [batch, 1, p, p, p]), ad);
-        // Drain output + sync every pass so Autodiff/CubeCL frees activation buffers immediately
-        // instead of queuing O(n_steps) forward graphs and OOM'ing!
+        // Consume & free Burn's Autodiff tape via backward() without stepping the optimizer;
+        // forward()-only leaks activations on the tape and OOMs over repeated passes!
         let y = net.forward(x);
-        let _ = y.into_data();
+        let _ = y.mean().backward();
         let _ = ad.sync();
     }
 }
