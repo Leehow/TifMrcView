@@ -17,6 +17,7 @@ pub const DENOISE: &str = "tmv-denoise-unet2d-base32-levels2-v1";
 pub const ICOSYM: &str = crate::denoise_icosym::ICOSYM_ARCH;
 pub const UNET: &str = "tmv-label-unet2d-base16-levels3-v1";
 pub const CLASSIFIER: &str = "tmv-pixel-forest-features-v1";
+pub const CLASSIFIER_3D: &str = crate::autoseg::features3d::SCHEMA_3D_V1;
 
 pub fn architecture(kind: &str) -> Result<&'static str> {
     match kind {
@@ -25,6 +26,7 @@ pub fn architecture(kind: &str) -> Result<&'static str> {
         "icosym" => Ok(ICOSYM),
         "unet" => Ok(UNET),
         "classifier" => Ok(CLASSIFIER),
+        "classifier3d" => Ok(CLASSIFIER_3D),
         _ => bail!("未知的训练模型类型"),
     }
 }

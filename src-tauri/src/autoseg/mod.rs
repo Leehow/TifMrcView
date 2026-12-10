@@ -5,17 +5,21 @@
 //! discovery & 3D lifting to produce isolated, provenance-tagged `.labels.tif` stacks that
 //! drive Uniform-Threshold Raw-Density Color Zone publication figures with ZERO manual painting.
 
+pub mod eval;
+pub mod features3d;
+pub mod grid;
 pub mod ncc;
 pub mod particles;
 pub mod rods;
 pub mod sam_auto;
 pub mod scale_space;
+pub mod segnet;
 pub mod sheets;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -70,7 +74,7 @@ impl Default for AutoSegOpts {
         Self {
             profile: AutoSegProfile::Auto,
             quality: AutoSegQuality::Standard,
-            sam: SamPolicy::Auto,
+            sam: SamPolicy::Off,
             classes: None,
             membrane_model: None,
             disable_membrain: false,
@@ -114,6 +118,8 @@ pub struct AutoSegReport {
     pub quality: AutoSegQuality,
     pub dims: [usize; 3],
     pub apix_a: [f32; 3],
+    pub mrc_origin_a: [f32; 3],
+    pub job_id: u64,
     pub quality_state: String,
     pub classes: Vec<ClassReport>,
     pub unassigned_fraction: f32,
@@ -124,6 +130,8 @@ pub struct AutoSegReport {
     pub sam31_encodes: usize,
     pub skipped: Vec<SkippedStage>,
     pub warnings: Vec<String>,
+    pub stage_timings_ms: BTreeMap<String, f64>,
+    pub peak_rss_mib: Option<f64>,
     pub seconds: f64,
 }
 
@@ -136,14 +144,6 @@ const COL_THIN_FIL: [u8; 3] = [224, 98, 126];     // rose coral
 const COL_MEM_PARTICLE: [u8; 3] = [174, 134, 228];// lavender
 const COL_PARTICLE_LG: [u8; 3] = [242, 192, 72];  // warm gold
 const COL_PARTICLE_SM: [u8; 3] = [86, 202, 186];  // seafoam teal
-const SAM_PALETTE: &[[u8; 3]] = &[
-    [166, 132, 224],
-    [232, 124, 152],
-    [96, 198, 182],
-    [236, 174, 88],
-    [126, 178, 232],
-    [156, 202, 114],
-];
 
 fn class_enabled(opts: &AutoSegOpts, key: &str) -> bool {
     match &opts.classes {
@@ -171,6 +171,8 @@ pub fn segment_volume(
     progress: &(dyn Fn(&str, usize, usize) + Sync),
 ) -> Result<(Labels, Vec<vesicles::Vesicle>, AutoSegReport)> {
     let t0 = Instant::now();
+    let job_id = grid::SegJobToken::new(None).job_id;
+    let mut stage_timings_ms: BTreeMap<String, f64> = BTreeMap::new();
     let total = dims[0] * dims[1] * dims[2];
     if raw_vol.len() != total {
         bail!("autoseg: volume length {} != dims {:?}", raw_vol.len(), dims);
@@ -178,8 +180,14 @@ pub fn segment_volume(
     if dims[2] < 4 {
         bail!("自动三维分割需要至少 4 层 Z 切片");
     }
+    if apix_a.iter().any(|&p| !p.is_finite() || p <= 0.0) {
+        bail!("体数据物理像素尺寸无效: {:?}", apix_a);
+    }
     let mean_px = (apix_a[0] + apix_a[1] + apix_a[2]) / 3.0;
-    if mean_px <= 0.0 || (mean_px - 1.0).abs() < 1e-6 && opts.pixel_a_override.is_none() {
+    let uncalibrated_one = (apix_a[0] - 1.0).abs() < 1e-6
+        && (apix_a[1] - 1.0).abs() < 1e-6
+        && (apix_a[2] - 1.0).abs() < 1e-6;
+    if uncalibrated_one && opts.pixel_a_override.is_none() {
         bail!("体数据缺少物理像素尺寸 (Å/px)，请通过 --pixel <Å> 指定");
     }
 
@@ -194,23 +202,22 @@ pub fn segment_volume(
             "membrain" if !mb_model.as_ref().is_some_and(|p| p.is_file()) => {
                 bail!("--require membrain: MemBrain-seg checkpoint not found")
             }
-            "sam21" | "sam2.1" if crate::sam::sam21_path().is_none() => {
-                bail!("--require sam21: SAM 2.1 Tiny checkpoint not found")
-            }
-            "sam31" | "sam3.1" if crate::sam::sam31_path().is_none() => {
-                bail!("--require sam31: SAM 3.1 checkpoint not found")
+            "sam21" | "sam2.1" | "sam31" | "sam3.1" => {
+                bail!("--require {req}: SAM 2.1/3.1 has been removed from TmvSeg v2 3D autoseg")
             }
             _ => {}
         }
     }
 
     progress("自动分割：标准化体数据", 0, 6);
+    let t_norm = Instant::now();
     let (med, sd) = robust_median_mad(raw_vol);
     let sign = if opts.bright_density { 1.0f32 } else { -1.0f32 };
     let pos_std: Vec<f32> = raw_vol
         .par_iter()
         .map(|&x| if x.is_finite() { sign * (x - med) / sd } else { 0.0 })
         .collect();
+    stage_timings_ms.insert("normalize".into(), t_norm.elapsed().as_secs_f64() * 1e3);
     check_cancel(cancel)?;
 
     let mut warnings = Vec::new();
@@ -223,6 +230,7 @@ pub fn segment_volume(
     };
 
     // Stage 1: Membranes / Sheets + Spherical Vesicles
+    let t_mem = Instant::now();
     let want_mem = class_enabled(opts, "membrane") || class_enabled(opts, "vesicle");
     let sheet_res = if want_mem {
         sheets::detect_membranes(
@@ -233,6 +241,7 @@ pub fn segment_volume(
             mb_model.as_deref(),
             resin_mode,
             mb_pass,
+            cancel,
             progress,
         )?
     } else {
@@ -246,18 +255,22 @@ pub fn segment_volume(
             warnings: vec![],
         }
     };
+    stage_timings_ms.insert("membranes".into(), t_mem.elapsed().as_secs_f64() * 1e3);
     warnings.extend(sheet_res.warnings.iter().cloned());
     check_cancel(cancel)?;
 
+    let t_ves = Instant::now();
     let (ves_list, is_ves) = if class_enabled(opts, "vesicle") && sheet_res.fraction > 0.0 {
         progress("自动分割：球面囊泡 RANSAC 分离", 2, 6);
         vesicles::find(&sheet_res.mask, dims, mean_px)
     } else {
         (vec![], vec![false; total])
     };
+    stage_timings_ms.insert("vesicles".into(), t_ves.elapsed().as_secs_f64() * 1e3);
     check_cancel(cancel)?;
 
     // Stage 2: Microtubules (hollow), Tube Bundles, and Thin Filaments / Bundles
+    let t_rods = Instant::now();
     let want_mt = class_enabled(opts, "microtubule") || class_enabled(opts, "bundle");
     let want_thin = class_enabled(opts, "filament") && opts.profile != AutoSegProfile::Resin;
     let rod_res = if want_mt || want_thin {
@@ -284,18 +297,49 @@ pub fn segment_volume(
             thin_is_bundle: true,
         }
     };
+    stage_timings_ms.insert("filaments".into(), t_rods.elapsed().as_secs_f64() * 1e3);
     check_cancel(cancel)?;
 
-    // Build combined canonical exclusion mask before particle & SAM stages
-    let mut canon_excl = vec![false; total];
+    // Memory-compact P0 fusion buffer: collapse canonical boolean masks into one compact u8
+    // volume immediately (1=MT, 2=Vesicle, 3=Membrane, 4=TubeBundle, 5=ThinFilament) and drop
+    // redundant boolean arrays before running particle & optional SAM stages.
+    const TAG_MT: u8 = 1;
+    const TAG_VES: u8 = 2;
+    const TAG_MEM: u8 = 3;
+    const TAG_TB: u8 = 4;
+    const TAG_THIN: u8 = 5;
+    let mut class_tag = vec![0u8; total];
     for i in 0..total {
-        canon_excl[i] = sheet_res.mask[i]
-            || rod_res.microtubules_mask[i]
-            || rod_res.tube_bundles_mask[i]
-            || rod_res.thin_filaments_mask[i];
+        class_tag[i] = if rod_res.microtubules_mask[i] {
+            TAG_MT
+        } else if is_ves[i] {
+            TAG_VES
+        } else if sheet_res.mask[i] {
+            TAG_MEM
+        } else if rod_res.tube_bundles_mask[i] {
+            TAG_TB
+        } else if rod_res.thin_filaments_mask[i] {
+            TAG_THIN
+        } else {
+            0
+        };
     }
+    let sheet_detector = sheet_res.detector;
+    let sheet_components = sheet_res.components;
+    let sheet_fraction = sheet_res.fraction;
+    let mt_count = rod_res.microtubules_count;
+    let tb_count = rod_res.tube_bundles_count;
+    let thin_components = rod_res.thin_filaments_components;
+    let thin_is_bundle = rod_res.thin_is_bundle;
+    let lumen_checked = rod_res.lumen_checked;
+    drop(is_ves);
+    drop(rod_res.microtubules_mask);
+    drop(rod_res.tube_bundles_mask);
+    drop(rod_res.thin_filaments_mask);
 
     // Stage 3: Compact Macromolecular Particles (DoG + Hessian isotropy)
+    let t_part = Instant::now();
+    let canon_excl: Vec<bool> = class_tag.iter().map(|&t| t != 0).collect();
     let want_particles = class_enabled(opts, "particle") && opts.profile != AutoSegProfile::Resin;
     let part_res = if want_particles {
         particles::detect_particles(&pos_std, dims, apix_a, &sheet_res.mask, &canon_excl, progress)
@@ -306,54 +350,18 @@ pub fn segment_volume(
             particles: vec![],
         }
     };
+    drop(sheet_res.mask);
+    drop(canon_excl);
+    drop(pos_std);
+    stage_timings_ms.insert("particles".into(), t_part.elapsed().as_secs_f64() * 1e3);
     check_cancel(cancel)?;
 
-    // Stage 4: Residual Zero-Click SAM 2.1 / 3.1 Discovery & Bidirectional 3D Lifting
-    let mut explained = canon_excl.clone();
-    for i in 0..total {
-        if part_res.class_map[i] != 0 {
-            explained[i] = true;
-        }
+    if !matches!(opts.sam, SamPolicy::Off | SamPolicy::Auto) {
+        warnings.push("SAM 2.1/3.1 has been removed from TmvSeg v2 3D autoseg; ignoring --sam request".into());
     }
-    let want_sam = class_enabled(opts, "object") && opts.sam != SamPolicy::Off;
-    let sam_res = if want_sam {
-        let elapsed = t0.elapsed().as_secs_f64();
-        let rem = (opts.budget_s - elapsed).max(5.0);
-        let (max_kf, max_obj) = match opts.quality {
-            AutoSegQuality::Fast => (3, 3),
-            AutoSegQuality::Standard => (5, 5),
-            AutoSegQuality::Full => (8, 8),
-        };
-        sam_auto::discover_residual_objects(
-            &pos_std,
-            dims,
-            apix_a,
-            &explained,
-            opts.sam,
-            max_kf,
-            max_obj,
-            Duration::from_secs_f64(rem),
-            cancel,
-            progress,
-        )
-    } else {
-        sam_auto::SamAutoResult {
-            object_map: vec![0u16; total],
-            objects: vec![],
-            sam21_encodes: 0,
-            sam31_encodes: 0,
-            rejected_counts: HashMap::new(),
-            skipped_reason: Some("disabled".into()),
-            warnings: vec![],
-        }
-    };
-    if let Some(ref r) = sam_res.skipped_reason {
-        skipped.push(SkippedStage { stage: "sam".into(), reason: r.clone() });
-    }
-    warnings.extend(sam_res.warnings.iter().cloned());
 
-    // Stage 5: Instance-Aware Priority Fusion -> Labels Stack
-    // Priority: 微管 > 囊泡 > 膜 > 管状束 > 细丝/丝束 > 膜旁颗粒 / 颗粒 ~N nm > 结构 N (SAM compartment)
+    // Stage 4: Instance-Aware Priority Fusion -> Labels Stack
+    let t_fuse = Instant::now();
     progress("自动分割：融合生成语义标签", 5, 6);
     let mut labels = Labels::new(dims[0], dims[1], dims[2]);
     let mut class_reports: Vec<ClassReport> = Vec::new();
@@ -371,17 +379,17 @@ pub fn segment_volume(
         id
     };
 
-    let has_mt = rod_res.microtubules_count > 0 && class_enabled(opts, "microtubule");
+    let has_mt = mt_count > 0 && class_enabled(opts, "microtubule");
     let has_ves = !ves_list.is_empty() && class_enabled(opts, "vesicle");
-    let has_mem = sheet_res.fraction > 0.0 && class_enabled(opts, "membrane");
-    let has_tb = rod_res.tube_bundles_count > 0 && class_enabled(opts, "bundle");
-    let has_thin = rod_res.thin_filaments_components > 0 && want_thin;
+    let has_mem = sheet_fraction > 0.0 && class_enabled(opts, "membrane");
+    let has_tb = tb_count > 0 && class_enabled(opts, "bundle");
+    let has_thin = thin_components > 0 && want_thin;
 
     let id_mt = if has_mt { register(&mut labels, "微管", "microtubule", COL_MICROTUBULE, "filaments") } else { 0 };
     let id_ves = if has_ves { register(&mut labels, "囊泡", "vesicle", COL_VESICLE, "ransac-vesicle") } else { 0 };
-    let id_mem = if has_mem { register(&mut labels, "膜", "membrane", COL_MEMBRANE, &sheet_res.detector) } else { 0 };
+    let id_mem = if has_mem { register(&mut labels, "膜", "membrane", COL_MEMBRANE, &sheet_detector) } else { 0 };
     let id_tb = if has_tb { register(&mut labels, "管状束", "bundle", COL_TUBE_BUNDLE, "filaments-bundle") } else { 0 };
-    let thin_name = if rod_res.thin_is_bundle { "丝束" } else { "细丝" };
+    let thin_name = if thin_is_bundle { "丝束" } else { "细丝" };
     let id_thin = if has_thin { register(&mut labels, thin_name, "filament", COL_THIN_FIL, "hessian-rod") } else { 0 };
 
     let mut part_id_map: HashMap<u16, (u16, String, [u8; 3], usize)> = HashMap::new();
@@ -395,14 +403,6 @@ pub fn segment_volume(
         part_id_map.insert(*sub_id, (lid, name.clone(), rgb, *cnt));
     }
 
-    let mut sam_id_map: HashMap<u16, (u16, String, [u8; 3], String)> = HashMap::new();
-    for (idx, obj) in sam_res.objects.iter().enumerate() {
-        let rgb = SAM_PALETTE[idx % SAM_PALETTE.len()];
-        let name = format!("结构 {}", idx + 1);
-        let lid = register(&mut labels, &name, "object", rgb, &obj.detector);
-        sam_id_map.insert(obj.id, (lid, name, rgb, obj.detector.clone()));
-    }
-
     let plane = dims[0] * dims[1];
     let mut vox_counts: HashMap<u16, usize> = HashMap::new();
     let mut classes_by_z: Vec<(usize, Vec<u16>)> = Vec::new();
@@ -412,22 +412,16 @@ pub fn segment_volume(
         let mut any = false;
         for i in 0..plane {
             let g = base + i;
-            let lid = if id_mt != 0 && rod_res.microtubules_mask[g] {
-                id_mt
-            } else if id_ves != 0 && is_ves[g] {
-                id_ves
-            } else if id_mem != 0 && sheet_res.mask[g] {
-                id_mem
-            } else if id_tb != 0 && rod_res.tube_bundles_mask[g] {
-                id_tb
-            } else if id_thin != 0 && rod_res.thin_filaments_mask[g] {
-                id_thin
-            } else if part_res.class_map[g] != 0 {
-                part_id_map.get(&part_res.class_map[g]).map(|x| x.0).unwrap_or(0)
-            } else if sam_res.object_map[g] != 0 {
-                sam_id_map.get(&sam_res.object_map[g]).map(|x| x.0).unwrap_or(0)
-            } else {
-                0
+            let lid = match class_tag[g] {
+                TAG_MT if id_mt != 0 => id_mt,
+                TAG_VES if id_ves != 0 => id_ves,
+                TAG_MEM if id_mem != 0 => id_mem,
+                TAG_TB if id_tb != 0 => id_tb,
+                TAG_THIN if id_thin != 0 => id_thin,
+                _ if part_res.class_map[g] != 0 => {
+                    part_id_map.get(&part_res.class_map[g]).map(|x| x.0).unwrap_or(0)
+                }
+                _ => 0,
             };
             if lid != 0 {
                 slice_u16[i] = lid;
@@ -440,6 +434,7 @@ pub fn segment_volume(
         }
     }
     labels.apply_classes(&classes_by_z, 0);
+    stage_timings_ms.insert("fusion".into(), t_fuse.elapsed().as_secs_f64() * 1e3);
 
     let mut add_rep = |lid: u16, kind: &str, det: &str, rgb: [u8; 3], objs: usize| {
         if lid == 0 {
@@ -465,16 +460,13 @@ pub fn segment_volume(
             objects: objs,
         });
     };
-    add_rep(id_mt, "microtubule", "filaments", COL_MICROTUBULE, rod_res.microtubules_count);
+    add_rep(id_mt, "microtubule", "filaments", COL_MICROTUBULE, mt_count);
     add_rep(id_ves, "vesicle", "ransac-vesicle", COL_VESICLE, ves_list.len());
-    add_rep(id_mem, "membrane", &sheet_res.detector, COL_MEMBRANE, sheet_res.components);
-    add_rep(id_tb, "bundle", "filaments-bundle", COL_TUBE_BUNDLE, rod_res.tube_bundles_count);
-    add_rep(id_thin, "filament", "hessian-rod", COL_THIN_FIL, rod_res.thin_filaments_components);
+    add_rep(id_mem, "membrane", &sheet_detector, COL_MEMBRANE, sheet_components);
+    add_rep(id_tb, "bundle", "filaments-bundle", COL_TUBE_BUNDLE, tb_count);
+    add_rep(id_thin, "filament", "hessian-rod", COL_THIN_FIL, thin_components);
     for (_, (lid, _, rgb, cnt)) in &part_id_map {
         add_rep(*lid, "particle", "dog-blob", *rgb, *cnt);
-    }
-    for (_, (lid, _, rgb, det)) in &sam_id_map {
-        add_rep(*lid, "object", det, *rgb, 1);
     }
     class_reports.sort_by_key(|c| c.label);
 
@@ -498,16 +490,20 @@ pub fn segment_volume(
         quality: opts.quality,
         dims,
         apix_a,
+        mrc_origin_a: [0.0, 0.0, 0.0],
+        job_id,
         quality_state: quality_state.into(),
         classes: class_reports,
         unassigned_fraction,
         vesicles_count: ves_list.len(),
-        microtubules_count: rod_res.microtubules_count,
-        lumen_checked: rod_res.lumen_checked,
-        sam21_encodes: sam_res.sam21_encodes,
-        sam31_encodes: sam_res.sam31_encodes,
+        microtubules_count: mt_count,
+        lumen_checked,
+        sam21_encodes: 0,
+        sam31_encodes: 0,
         skipped,
         warnings,
+        stage_timings_ms,
+        peak_rss_mib: grid::peak_rss_mib(),
         seconds: t0.elapsed().as_secs_f64(),
     };
     Ok((labels, ves_list, report))
@@ -530,12 +526,22 @@ pub fn segment_file(
             out_labels_path.display()
         );
     }
-    let (v, dims, px_file) = crate::tomo::pipeline::load(input_path)
+    let t_load = Instant::now();
+    let img = crate::tomo::pipeline::open(input_path)
+        .with_context(|| format!("failed to open tomogram header `{input_path}`"))?;
+    let affine = grid::VolumeAffine::from_image(&img, opts.pixel_a_override)?;
+    if !affine.spacing_calibrated {
+        bail!("体数据缺少物理像素尺寸 (Å/px)，请通过 --pixel <Å> 指定");
+    }
+    let (v, dims, _px_file) = crate::tomo::pipeline::load(input_path)
         .with_context(|| format!("failed to load tomogram `{input_path}`"))?;
-    let px = opts.pixel_a_override.unwrap_or(px_file as f32);
+    let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
     let (mut labels, ves_list, mut report) =
-        segment_volume(&v, dims, [px; 3], input_path, opts, cancel, progress)?;
+        segment_volume(&v, dims, affine.spacing_a, input_path, opts, cancel, progress)?;
+    report.mrc_origin_a = affine.origin_a;
+    report.stage_timings_ms.insert("load".into(), load_ms);
 
+    let t_write = Instant::now();
     if let Some(parent) = out_labels_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -560,6 +566,8 @@ pub fn segment_file(
         std::fs::write(&csv_path, csv)?;
         report.vesicles_csv = Some(csv_path);
     }
+    report.stage_timings_ms.insert("write".into(), t_write.elapsed().as_secs_f64() * 1e3);
+    report.peak_rss_mib = grid::peak_rss_mib();
 
     std::fs::write(&manifest_path, serde_json::to_vec_pretty(&report)?)?;
     Ok(report)

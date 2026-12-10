@@ -239,6 +239,7 @@ pub fn detect_membranes(
     model_path: Option<&Path>,
     resin_mode: bool,
     pass: crate::membrane::Pass,
+    cancel: &std::sync::atomic::AtomicBool,
     progress: &(dyn Fn(&str, usize, usize) + Sync),
 ) -> Result<SheetResult> {
     let mut warnings = Vec::new();
@@ -246,11 +247,16 @@ pub fn detect_membranes(
 
     if resin_mode {
         warnings.push("Resin/plastic-section profile: bypassing cryo-trained MemBrain-seg and using multi-scale 3D Hessian sheetness".into());
+    } else if mean_px > 16.0 {
+        warnings.push(format!(
+            "Coarse voxel spacing ({:.2} Å/px > 16 Å/px): enforcing never-upsample policy (skipping 10 Å MemBrain-seg; using 3D Hessian sheetness)",
+            mean_px
+        ));
     } else if let Some(mp) = model_path {
-        if mp.is_file() && mean_px >= 1.5 && mean_px <= 40.0 {
+        if mp.is_file() && mean_px >= 1.5 {
             let run_mb = crate::classify::on_device(|dev| {
                 let net = crate::membrane::load(mp, dev)?;
-                crate::membrane::segment(dev, &net, raw_vol, n, mean_px, pass, &mut |p| {
+                crate::membrane::segment_with_cancel(dev, &net, raw_vol, n, mean_px, pass, Some(cancel), &mut |p| {
                     progress("自动分割：MemBrain 膜检测", p.done, p.total);
                 })
             });

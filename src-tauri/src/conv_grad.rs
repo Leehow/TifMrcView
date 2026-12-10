@@ -69,7 +69,7 @@ use burn::tensor::{DType, Device, Distribution, FloatDType, Shape, Slice, Tensor
 /// 0: not read yet, 1: the gradients of this module, 2: Burn's.
 static MODE: AtomicU8 = AtomicU8::new(0);
 
-fn stock() -> bool {
+pub(crate) fn stock() -> bool {
     match MODE.load(Ordering::Relaxed) {
         0 => {
             let burn = std::env::var("TMV_CONV_GRAD").is_ok_and(|v| v.trim().eq_ignore_ascii_case("burn"));

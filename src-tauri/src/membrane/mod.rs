@@ -57,8 +57,8 @@ pub const COLOR: [u8; 3] = [255, 196, 0];
 /// Set to stop a running segmentation.
 pub static CANCEL: AtomicBool = AtomicBool::new(false);
 
-fn check_cancel() -> Result<()> {
-    if CANCEL.load(Ordering::SeqCst) {
+fn check_cancel_with(extra: Option<&AtomicBool>) -> Result<()> {
+    if CANCEL.load(Ordering::SeqCst) || extra.is_some_and(|c| c.load(Ordering::SeqCst)) {
         bail!("已取消");
     }
     Ok(())
@@ -308,10 +308,19 @@ fn starts_official(n: usize, side: usize) -> Vec<isize> {
 /// where the volume is thinner (as MemBrain-seg; tomograms on the 10 Å
 /// grid are often thinner than a window).
 pub fn score(dev: &Device, net: &Model, v: &[f32], n: [usize; 3], pass: Pass, progress: &mut dyn FnMut(Progress)) -> Result<(Vec<f32>, Stats)> {
-    score_patches(dev, net, v, n, pass, WINDOW, progress)
+    score_patches_with_cancel(dev, net, v, n, pass, WINDOW, None, progress)
 }
 
-fn score_patches(dev: &Device, net: &Model, v: &[f32], n: [usize; 3], pass: Pass, patch: usize, progress: &mut dyn FnMut(Progress)) -> Result<(Vec<f32>, Stats)> {
+fn score_patches_with_cancel(
+    dev: &Device,
+    net: &Model,
+    v: &[f32],
+    n: [usize; 3],
+    pass: Pass,
+    patch: usize,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(Vec<f32>, Stats)> {
     // Clear the busy marker on success, cancellation and a failed GPU read.
     struct ClearBusy;
     impl Drop for ClearBusy {
@@ -420,7 +429,13 @@ fn score_patches(dev: &Device, net: &Model, v: &[f32], n: [usize; 3], pass: Pass
         for &z0 in &sc[2] {
             for &y0 in &sc[1] {
                 for &x0 in &sc[0] {
-                    check_cancel()?;
+                    check_cancel_with(cancel)?;
+                    if let Pass::Budget(budget_s) = pass {
+                        let elapsed = t0.elapsed().as_secs_f64();
+                        if c == 0 && done >= 1 && elapsed > (budget_s * 2.5).max(30.0) {
+                            bail!("膜分割首轮耗时 {:.1}s 超过预算上限 ({:.0}s)，已中断以便回退几何检测", elapsed, budget_s);
+                        }
+                    }
                     let clip = |a: usize, o: isize| -> (usize, usize) { (o.max(0) as usize, ((o + side[a] as isize).max(0) as usize).min(n[a])) };
                     let ((bx0, bx1), (by0, by1), (bz0, bz1)) = (clip(0, x0), clip(1, y0), clip(2, z0));
                     crate::live::with(|lv| {
@@ -624,8 +639,21 @@ fn physical_patch(pixel_a: f32) -> usize {
 }
 
 /// Segments the membranes of `values` (dims `n`, X fastest, `pixel_a` Å per
-/// voxel).
+/// voxel), checking an optional request-scoped `cancel` flag at every tile.
 pub fn segment(dev: &Device, net: &Model, values: &[f32], n: [usize; 3], pixel_a: f32, pass: Pass, progress: &mut dyn FnMut(Progress)) -> Result<Segmentation> {
+    segment_with_cancel(dev, net, values, n, pixel_a, pass, None, progress)
+}
+
+pub fn segment_with_cancel(
+    dev: &Device,
+    net: &Model,
+    values: &[f32],
+    n: [usize; 3],
+    pixel_a: f32,
+    pass: Pass,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Segmentation> {
     if values.len() != n[0] * n[1] * n[2] {
         bail!("体数据大小和尺寸不符");
     }
@@ -653,7 +681,7 @@ pub fn segment(dev: &Device, net: &Model, values: &[f32], n: [usize; 3], pixel_a
                 map.busy = None;
             }
         });
-        let (score, stats) = score_patches(dev, net, &norm, n, pass, patch, progress)?;
+        let (score, stats) = score_patches_with_cancel(dev, net, &norm, n, pass, patch, cancel, progress)?;
         let min = (MIN_NM3 / (pixel_a/10.0).powi(3)).round().max(1.0) as usize;
         let (mask, components) = clean(&score.iter().map(|&s| s>0.0).collect::<Vec<_>>(), n, min);
         return Ok(Segmentation { score, mask, components, stats });
@@ -667,8 +695,8 @@ pub fn segment(dev: &Device, net: &Model, values: &[f32], n: [usize; 3], pixel_a
     // scores enough to cost 0.01 Dice against MemBrain-seg.
     let (m2, s2) = exact_stats(&small);
     let small: Vec<f32> = small.into_par_iter().map(|x| (x - m2) / s2).collect();
-    check_cancel()?;
-    let (logits, stats) = score(dev, net, &small, m, pass, progress)?;
+    check_cancel_with(cancel)?;
+    let (logits, stats) = score_patches_with_cancel(dev, net, &small, m, pass, WINDOW, cancel, progress)?;
     let min = (MIN_NM3 / (PIXEL_A / 10.0).powi(3)).round() as usize;
     let (kept, components) = clean(&logits.iter().map(|&s| s > 0.0).collect::<Vec<_>>(), m, min);
     let score = resample(&logits, m, n);

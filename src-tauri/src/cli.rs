@@ -217,7 +217,16 @@ pub fn main(args: Vec<String>) -> i32 {
         print!("{HELP}");
         return 0;
     }
-    let opts = match Opts::parse_for(cmd, &args[1..]) {
+    let (cmd, rest_args): (String, &[String]) = if cmd == "seg" {
+        let Some(sub) = args.get(1).map(String::as_str) else {
+            return fail("seg", &anyhow!("tmv seg requires a subcommand: learn | apply | eval"), None);
+        };
+        (format!("seg-{sub}"), &args[2..])
+    } else {
+        (cmd.to_string(), &args[1..])
+    };
+    let cmd = cmd.as_str();
+    let opts = match Opts::parse_for(cmd, rest_args) {
         Ok(o) => o,
         Err(e) => return fail(cmd, &e, None),
     };
@@ -266,6 +275,9 @@ fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
         "sta" => sta(opts),
         "membranes" | "membrane" => membranes(opts),
         "autoseg" => autoseg_cmd(opts),
+        "seg-learn" => seg_learn_cmd(opts),
+        "seg-apply" => seg_apply_cmd(opts),
+        "seg-eval" => seg_eval_cmd(opts),
         "ncc" => ncc_cmd(opts),
         "spa" => spa(opts),
         "ctf" => ctf(opts),
@@ -342,7 +354,7 @@ fn hint(msg: &str) -> Option<&'static str> {
 /// `INPUT.survey.tmv.json`), so the results for one stack do not overwrite
 /// each other.
 fn result_file(cmd: &str, o: &Opts) -> Option<PathBuf> {
-    if matches!(cmd, "iso" | "mol" | "fitmap" | "autoseg" | "ncc" | "figure" | "info" | "inspect" | "setup") {
+    if matches!(cmd, "iso" | "mol" | "fitmap" | "autoseg" | "seg-learn" | "seg-apply" | "seg-eval" | "ncc" | "figure" | "info" | "inspect" | "setup") {
         return None;
     }
     let input = o.input.as_deref()?;
@@ -2140,6 +2152,128 @@ fn autoseg_cmd(o: &Opts) -> Result<Value> {
     })?;
     prog.done();
     Ok(serde_json::to_value(rep)?)
+}
+
+/// `tmv seg learn <vol.mrc> --scribbles <scribbles.labels.tif> --out <model.tmvseg.json> [--pixel <A>] [--trees N]`
+fn seg_learn_cmd(o: &Opts) -> Result<Value> {
+    let input = o.input()?;
+    let scrib_path = o.get("scribbles").or_else(|| o.get("labels")).context("tmv seg learn requires --scribbles <labels.tif>")?;
+    let out_path = o.get("out").context("tmv seg learn requires --out <model.tmvseg.json>")?;
+    let pixel_ov = o.number("pixel")?.map(|v| v as f32);
+    let trees = o.number("trees")?.map(|v| (v.round() as usize).clamp(8, 256)).unwrap_or(32);
+
+    let t0 = Instant::now();
+    let img = crate::tomo::pipeline::open(input)?;
+    let affine = crate::autoseg::grid::VolumeAffine::from_image(&img, pixel_ov)?;
+    if !affine.spacing_calibrated {
+        bail!("体数据缺少物理像素尺寸 (Å/px)，请通过 --pixel <Å> 指定");
+    }
+    let (raw, dims, _) = crate::tomo::pipeline::load(input)?;
+    let (scrib_vol, s_dims) = crate::autoseg::eval::load_labels_u16(Path::new(scrib_path))?;
+    if s_dims != dims {
+        bail!("scribbles dims {:?} != volume dims {:?}", s_dims, dims);
+    }
+    let plane = dims[0] * dims[1];
+    let mut slices: Vec<(usize, &[u16])> = Vec::new();
+    for z in 0..dims[2] {
+        let sl = &scrib_vol[z * plane..(z + 1) * plane];
+        if sl.iter().any(|&v| v != 0) {
+            slices.push((z, sl));
+        }
+    }
+    let mut cfg = crate::classify::Classifier3d::default_config();
+    cfg.trees = trees;
+    let c3 = crate::classify::Classifier3d::train_from_volume(&raw, dims, affine.spacing_a, &slices, &cfg)?;
+    c3.validate_checkpoint()?;
+    if let Some(parent) = Path::new(out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(out_path, serde_json::to_vec(&c3)?)?;
+    Ok(json!({
+        "command": "seg-learn",
+        "schema": c3.schema,
+        "input": input,
+        "scribbles": scrib_path,
+        "model": out_path,
+        "dims": dims,
+        "apixA": affine.spacing_a,
+        "labels": c3.labels,
+        "samples": c3.samples,
+        "scribbledSlices": slices.len(),
+        "trees": c3.num_trees(),
+        "oobAccuracy": c3.forest.oob_accuracy,
+        "peakRssMib": crate::autoseg::grid::peak_rss_mib(),
+        "seconds": t0.elapsed().as_secs_f64(),
+    }))
+}
+
+/// `tmv seg apply <vol.mrc> --model <model.tmvseg.json> --out <pred.labels.tif> [--pixel <A>] [--min-conf 0.5] [--tile-xy 256] [--tile-z 64]`
+fn seg_apply_cmd(o: &Opts) -> Result<Value> {
+    use std::sync::atomic::AtomicBool;
+    let input = o.input()?;
+    let model_path = o.get("model").context("tmv seg apply requires --model <model.tmvseg.json>")?;
+    let out_path = o.get("out").context("tmv seg apply requires --out <pred.labels.tif>")?;
+    let pixel_ov = o.number("pixel")?.map(|v| v as f32);
+    let min_conf = o.signed_f32("min-conf")?.unwrap_or(0.0).clamp(0.0, 1.0);
+    let tile_xy = o.number("tile-xy")?.map(|v| v.round() as usize).unwrap_or(256);
+    let tile_z = o.number("tile-z")?.map(|v| v.round() as usize).unwrap_or(64);
+
+    let t0 = Instant::now();
+    let bytes = std::fs::read(model_path).with_context(|| format!("failed to read `{model_path}`"))?;
+    let c3: crate::classify::Classifier3d = serde_json::from_slice(&bytes)?;
+    c3.validate_checkpoint()?;
+
+    let img = crate::tomo::pipeline::open(input)?;
+    let affine = crate::autoseg::grid::VolumeAffine::from_image(&img, pixel_ov)?;
+    if !affine.spacing_calibrated {
+        bail!("体数据缺少物理像素尺寸 (Å/px)，请通过 --pixel <Å> 指定");
+    }
+    let (raw, dims, _) = crate::tomo::pipeline::load(input)?;
+    let prog = Progress::new();
+    let cancel = AtomicBool::new(false);
+    let mut labels = c3.predict_volume_tiled(&raw, dims, affine.spacing_a, tile_xy, tile_z, min_conf, &cancel, &|done, total| {
+        prog.report("3D 物理森林分块预测", done, total);
+    })?;
+    prog.done();
+    if let Some(parent) = Path::new(out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    labels.write_stack(Path::new(out_path))?;
+    Ok(json!({
+        "command": "seg-apply",
+        "schema": c3.schema,
+        "input": input,
+        "model": model_path,
+        "labelsOut": out_path,
+        "dims": dims,
+        "apixA": affine.spacing_a,
+        "classes": c3.labels,
+        "tileXy": tile_xy,
+        "tileZ": tile_z,
+        "peakRssMib": crate::autoseg::grid::peak_rss_mib(),
+        "seconds": t0.elapsed().as_secs_f64(),
+    }))
+}
+
+/// `tmv seg eval <pred.labels.tif> --gt <gt.labels.tif> --pixel <A> [--json <metrics.json>]`
+fn seg_eval_cmd(o: &Opts) -> Result<Value> {
+    let pred_path = o.input()?;
+    let gt_path = o.get("gt").context("tmv seg eval requires --gt <gt.labels.tif>")?;
+    let px = o.number("pixel")?.map(|v| v as f32).unwrap_or(10.0);
+    let (pred, p_dims) = crate::autoseg::eval::load_labels_u16(Path::new(pred_path))?;
+    let (gt, g_dims) = crate::autoseg::eval::load_labels_u16(Path::new(gt_path))?;
+    if p_dims != g_dims {
+        bail!("pred dims {:?} != gt dims {:?}", p_dims, g_dims);
+    }
+    let report = crate::autoseg::eval::evaluate_volumes(&pred, &gt, p_dims, [px, px, px], pred_path, gt_path)?;
+    if let Some(jp) = o.get("json").or_else(|| o.get("out")) {
+        std::fs::write(jp, serde_json::to_vec_pretty(&report)?)?;
+    }
+    Ok(serde_json::to_value(report)?)
 }
 
 fn ncc_cmd(o: &Opts) -> Result<Value> {
