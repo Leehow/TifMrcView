@@ -56,6 +56,18 @@ USAGE
         [--steps N] [--rh-guard] [--infer cross|full|avg] [--no-recal] [--no-halves]
         [--strength F] [--iterations N] [--out file.mrc]
   tmv inspect <image|stack>      Print dimensions, pixel size, noise stats & half-map hints
+  tmv iso <vol.mrc>              Extract raw-density Flying-Edges isosurface (TMVM / GLB / OBJ)
+        [--sigma S | --level L] [--bright] [--smooth S] [--stride N] [--cap]
+        [--roi x0,y0,z0,x1,y1,z1] [--bin N] [--pixel Å] [--dust-size Å]
+        [--labels seg.tif] [--pdb model.pdb] [--zone-radius Å]
+        [--scalar height|radial] [--colormap viridis|magma|turbo|bwr|locres]
+        [--out mesh.tmvm] [--glb out.glb] [--obj out.obj]
+  tmv mol <model.pdb|cif>        Mesh atomic model (Cartoon / Tube / Goodsell Spheres → TMVM)
+        [--ref vol.mrc] [--repr cartoon|tube|spheres] [--color chain|ss|bfactor|goodsell|element]
+        [--scale F] [--radius Å] [--pixel Å] [--out mol.tmvm]
+  tmv fitmap <vol.mrc> <model.pdb|cif>
+                                 Bounded local rigid-body correlation fit into density map
+        [--res Å] [--bright] [--atoms] [--max-shift Å] [--max-angle DEG] [--pixel Å]
   tmv info                       Version, GPU, denoising methods and models found
   tmv setup [--membrane membrain.ckpt] [--sam]
                                  Remember the MemBrain-seg model; download SAM 2.1
@@ -189,7 +201,7 @@ pub fn main(args: Vec<String>) -> i32 {
         Ok(o) => o,
         Err(e) => return fail(cmd, &e, None),
     };
-    if !matches!(cmd, "sta" | "denoise") {
+    if !matches!(cmd, "sta" | "denoise" | "fitmap") {
         if let Some(extra) = opts.more.first() {
             return fail(cmd, &anyhow!("unexpected argument `{extra}` (one input at a time)"), result_file(cmd, &opts));
         }
@@ -226,6 +238,9 @@ fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
         "spa" => spa(opts),
         "ctf" => ctf(opts),
         "denoise" => denoise(opts),
+        "iso" => iso_cmd(opts),
+        "mol" => mol_cmd(opts),
+        "fitmap" => fitmap_cmd(opts),
         "inspect" => inspect(opts),
         "info" => info(),
         "setup" => setup(opts),
@@ -237,7 +252,7 @@ fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
 pub(crate) fn exec_for_mcp(cmd: &str, args: &[String]) -> Result<Value> {
     init_runtime();
     let opts = Opts::parse(args)?;
-    if !matches!(cmd, "sta" | "denoise") {
+    if !matches!(cmd, "sta" | "denoise" | "fitmap") {
         if let Some(extra) = opts.more.first() {
             bail!("unexpected argument `{extra}` (one input at a time)");
         }
@@ -293,6 +308,9 @@ fn hint(msg: &str) -> Option<&'static str> {
 /// `INPUT.survey.tmv.json`), so the results for one stack do not overwrite
 /// each other.
 fn result_file(cmd: &str, o: &Opts) -> Option<PathBuf> {
+    if matches!(cmd, "iso" | "mol" | "fitmap") {
+        return None;
+    }
     let input = o.input.as_deref()?;
     if cmd == "sta" {
         if let Ok(out) = sta_out(o, input) {
@@ -332,7 +350,10 @@ struct Opts {
 
 impl Opts {
     fn parse(args: &[String]) -> Result<Opts> {
-        const FLAGS: [&str; 9] = ["--sam", "--fresh", "--auto", "--kinds", "--membranes", "--only", "--rh-guard", "--no-recal", "--no-halves"];
+        const FLAGS: [&str; 12] = [
+            "--sam", "--fresh", "--auto", "--kinds", "--membranes", "--only",
+            "--rh-guard", "--no-recal", "--no-halves", "--bright", "--cap", "--atoms",
+        ];
         let mut o = Opts::default();
         let mut it = args.iter().peekable();
         while let Some(a) = it.next() {
@@ -1891,6 +1912,279 @@ fn download_sam() -> Result<PathBuf> {
     }
     let _ = std::fs::remove_file(&part);
     bail!("could not download SAM 2.1 (needs curl or wget and access to huggingface.co or hf-mirror.com); without it the SPA steps still run")
+}
+
+fn parse_roi_arg(s: &str) -> Result<[usize; 6]> {
+    let nums: Vec<usize> = s
+        .split(',')
+        .map(|p| p.trim().parse::<usize>().with_context(|| format!("--roi: invalid integer `{p}`")))
+        .collect::<Result<_>>()?;
+    if nums.len() != 6 {
+        bail!("--roi expects 6 comma-separated integers: x0,y0,z0,x1,y1,z1");
+    }
+    Ok([nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]])
+}
+
+fn parse_colormap_arg(s: &str) -> crate::color_zone::Colormap {
+    match s.to_ascii_lowercase().as_str() {
+        "magma" => crate::color_zone::Colormap::Magma,
+        "turbo" => crate::color_zone::Colormap::Turbo,
+        "bwr" => crate::color_zone::Colormap::Bwr,
+        "locres" => crate::color_zone::Colormap::LocRes,
+        _ => crate::color_zone::Colormap::Viridis,
+    }
+}
+
+fn iso_cmd(o: &Opts) -> Result<Value> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    let input = o.input()?;
+    let img = open_image(input)?;
+    let roi = o.get("roi").map(parse_roi_arg).transpose()?;
+    let bin_override = o
+        .get("bin")
+        .map(|s| s.parse::<usize>().with_context(|| format!("--bin: `{s}`")))
+        .transpose()?
+        .map(|b| [b.max(1), b.max(1)]);
+    let apix_override = o.number("pixel")?.map(|p| [p as f32; 3]);
+    let smooth_sigma = o.get("smooth").map(|s| s.parse::<f32>()).transpose()?.unwrap_or(0.0);
+    let stride = o.get("stride").map(|s| s.parse::<usize>()).transpose()?.unwrap_or(1);
+    let level = o.get("level").map(|s| s.parse::<f32>()).transpose()?;
+    let sigma = o.get("sigma").map(|s| s.parse::<f32>()).transpose()?;
+    let invert = !o.flag("bright");
+    let cap = o.flag("cap");
+    let cancel = AtomicBool::new(false);
+
+    let grid = Arc::new(crate::density_grid::DensityGrid::load(
+        &img, 1, 0, 0, roi, bin_override, smooth_sigma, apix_override, &cancel,
+    )?);
+
+    let zone_radius = o.get("zone-radius").map(|s| s.parse::<f32>()).transpose()?.unwrap_or(15.0);
+    let labels_opt = if let Some(lpath) = o.get("labels") {
+        let info = img.info();
+        Some(crate::labels::Labels::load(Path::new(lpath), info.width, info.height, info.size_z)?)
+    } else {
+        None
+    };
+    let pdb_opt = if let Some(ppath) = o.get("pdb") {
+        Some(crate::pdb_mesh::parse_structure(Path::new(ppath))?)
+    } else {
+        None
+    };
+
+    let color = if labels_opt.is_some() {
+        Some(crate::iso_pipeline::IsoColorSpec::Labels {
+            radius_a: zone_radius,
+            other_rgb: [214, 210, 202],
+        })
+    } else if let Some(ppath) = o.get("pdb") {
+        Some(crate::iso_pipeline::IsoColorSpec::Pdb {
+            path: ppath.to_string(),
+            radius_a: zone_radius,
+            other_rgb: [214, 210, 202],
+            transform: None,
+        })
+    } else if let Some(sc) = o.get("scalar") {
+        let cmap = o.get("colormap").map(parse_colormap_arg).unwrap_or(crate::color_zone::Colormap::Viridis);
+        let field = match sc.to_ascii_lowercase().as_str() {
+            "radial" => {
+                let info = img.info();
+                crate::color_zone::ScalarField::Radial {
+                    center_px: [info.width as f32 * 0.5, info.height as f32 * 0.5, info.size_z as f32 * 0.5],
+                }
+            }
+            _ => crate::color_zone::ScalarField::Axis { dir: [0.0, 0.0, 1.0] },
+        };
+        Some(crate::iso_pipeline::IsoColorSpec::Scalar {
+            field,
+            colormap: cmap,
+            range: None,
+            other_rgb: [214, 210, 202],
+        })
+    } else {
+        None
+    };
+
+    let req = crate::iso_pipeline::DensityIsoReq {
+        token: 1,
+        c: 0,
+        t: 0,
+        level,
+        sigma,
+        invert,
+        smooth_sigma,
+        stride,
+        cap,
+        roi,
+        bin_override,
+        max_tris: None,
+        apix_override,
+        color,
+    };
+    let (cached, tmvm_bytes) = crate::iso_pipeline::build_density_iso(
+        grid.clone(),
+        1,
+        &req,
+        labels_opt.as_ref(),
+        pdb_opt.as_ref(),
+        None,
+        &cancel,
+    )?;
+
+    let out_tmvm = o.get("out").map(PathBuf::from);
+    if let Some(ref p) = out_tmvm {
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(p, &tmvm_bytes)?;
+    }
+
+    let dust_size = o.get("dust-size").map(|s| s.parse::<f32>()).transpose()?.unwrap_or(0.0);
+    let filter = crate::mesh_components::DustFilter {
+        metric: crate::mesh_components::DustMetric::Size,
+        limit: dust_size,
+        hidden: vec![],
+    };
+    let base_apix = [
+        grid.spacing_a[0] / grid.step[0].max(1e-6),
+        grid.spacing_a[1] / grid.step[1].max(1e-6),
+        grid.spacing_a[2] / grid.step[2].max(1e-6),
+    ];
+    let mut exported_glb = None;
+    if let Some(gpath) = o.get("glb") {
+        let stats = cached.export_mesh_file(Path::new(gpath), &filter, base_apix, "Å")?;
+        exported_glb = Some(json!({ "path": gpath, "stats": stats }));
+    }
+    let mut exported_obj = None;
+    if let Some(opath) = o.get("obj") {
+        let stats = cached.export_mesh_file(Path::new(opath), &filter, base_apix, "Å")?;
+        exported_obj = Some(json!({ "path": opath, "stats": stats }));
+    }
+
+    Ok(json!({
+        "command": "iso",
+        "input": input,
+        "meta": cached.meta(),
+        "tmvmPath": out_tmvm.map(|p| p.to_string_lossy().into_owned()),
+        "tmvmBytes": tmvm_bytes.len(),
+        "glb": exported_glb,
+        "obj": exported_obj,
+    }))
+}
+
+fn mol_cmd(o: &Opts) -> Result<Value> {
+    let input = o.input()?;
+    let st = crate::pdb_mesh::parse_structure(Path::new(input))?;
+    let (dims, apix_a, origin_a) = if let Some(rpath) = o.get("ref") {
+        let img = open_image(rpath)?;
+        let info = img.info();
+        let apix_ov = o.number("pixel")?.map(|p| [p as f32; 3]);
+        let (a, org) = crate::iso_pipeline::image_physical_frame(&img, apix_ov);
+        ([info.width as u32, info.height as u32, info.size_z as u32], a, org)
+    } else {
+        let p = o.number("pixel")?.unwrap_or(1.0) as f32;
+        ([256, 256, 256], [p, p, p], [0.0, 0.0, 0.0])
+    };
+    let repr = match o.get("repr").unwrap_or("cartoon").to_ascii_lowercase().as_str() {
+        "tube" => crate::pdb_mesh::MolRepresentation::Tube {
+            radius_a: o.get("radius").map(|s| s.parse::<f32>()).transpose()?.unwrap_or(1.8),
+        },
+        "spheres" | "goodsell" => crate::pdb_mesh::MolRepresentation::Spheres {
+            goodsell_radii: o.get("repr").unwrap_or("spheres").eq_ignore_ascii_case("goodsell"),
+            residue_lod: false,
+        },
+        _ => crate::pdb_mesh::MolRepresentation::Cartoon {
+            scale: o.get("scale").map(|s| s.parse::<f32>()).transpose()?.unwrap_or(1.0),
+            nucleic_rungs: true,
+        },
+    };
+    let color_mode = match o.get("color").unwrap_or("chain").to_ascii_lowercase().as_str() {
+        "ss" | "secondary" => crate::pdb_mesh::MolColorMode::SecondaryStructure,
+        "bfactor" | "plddt" => crate::pdb_mesh::MolColorMode::BFactor,
+        "goodsell" => crate::pdb_mesh::MolColorMode::Goodsell,
+        "element" => crate::pdb_mesh::MolColorMode::Element,
+        _ => crate::pdb_mesh::MolColorMode::Chain,
+    };
+    let bytes = crate::pdb_mesh::encode_structure_tmvm_in_frame(
+        &st,
+        dims,
+        apix_a,
+        origin_a,
+        &crate::geom3::MAT4_IDENTITY,
+        2,
+        &repr,
+        color_mode,
+    )?;
+    let out_tmvm = o.get("out").map(PathBuf::from);
+    if let Some(ref p) = out_tmvm {
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(p, &bytes)?;
+    }
+    Ok(json!({
+        "command": "mol",
+        "input": input,
+        "atoms": st.atoms.len(),
+        "residues": st.residues.len(),
+        "chains": st.chains.len(),
+        "ssSource": st.ss_source,
+        "tmvmPath": out_tmvm.map(|p| p.to_string_lossy().into_owned()),
+        "tmvmBytes": bytes.len(),
+    }))
+}
+
+fn fitmap_cmd(o: &Opts) -> Result<Value> {
+    use std::sync::atomic::AtomicBool;
+    let vol_path = o.input()?;
+    let pdb_path = o
+        .more
+        .first()
+        .map(String::as_str)
+        .or_else(|| o.get("pdb"))
+        .ok_or_else(|| anyhow!("tmv fitmap requires <vol.mrc> <model.pdb|cif>"))?;
+    let img = open_image(vol_path)?;
+    let apix_override = o.number("pixel")?.map(|p| [p as f32; 3]);
+    let cancel = AtomicBool::new(false);
+    let grid = crate::density_grid::DensityGrid::load(
+        &img, 1, 0, 0, None, None, 0.0, apix_override, &cancel,
+    )?;
+    let st = crate::pdb_mesh::parse_structure(Path::new(pdb_path))?;
+    let atom_xyz: Vec<[f32; 3]> = st.atoms.iter().map(|a| a.xyz).collect();
+    let atom_z: Vec<u8> = st.atoms.iter().map(|a| a.atomic_num).collect();
+    let res_a = o.number("res")?.unwrap_or(10.0);
+    let (mode, pts) = if o.flag("atoms") {
+        (crate::fitmap::FitMode::Atoms, crate::fitmap::build_atom_points(&atom_xyz, res_a))
+    } else {
+        (
+            crate::fitmap::FitMode::SimMap { resolution_a: res_a, mask_frac: 0.2, about_mean: true },
+            crate::fitmap::build_sim_map_points(&atom_xyz, &atom_z, res_a, 0.2),
+        )
+    };
+    let opts = crate::fitmap::FitOpts {
+        mode,
+        sign: if o.flag("bright") { 1.0 } else { -1.0 },
+        translate: true,
+        rotate: true,
+        max_steps: 2000,
+        step_max: 0.5,
+        step_min: 0.01,
+        max_shift_a: o.number("max-shift")?.unwrap_or(20.0),
+        max_angle_deg: o.number("max-angle")?.unwrap_or(30.0),
+        start: crate::geom3::MAT4_IDENTITY,
+    };
+    let fit = crate::fitmap::fit_rigid(&pts, &grid, &opts, &cancel);
+    let (apix_a, origin_a) = crate::iso_pipeline::image_physical_frame(&img, apix_override);
+    let mol_to_pixel = crate::iso_pipeline::mol_to_pixel_mat4(apix_a, origin_a, &fit.transform);
+    let mol_normal_mat = crate::iso_pipeline::mol_normal_mat3(apix_a, &fit.transform);
+    Ok(json!({
+        "command": "fitmap",
+        "volume": vol_path,
+        "model": pdb_path,
+        "fit": fit,
+        "molToPixel": mol_to_pixel,
+        "molNormalMat": mol_normal_mat,
+    }))
 }
 
 #[cfg(test)]

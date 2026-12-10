@@ -34,6 +34,7 @@
 #vol-panel .vp-class.on { border-color: var(--accent); color: var(--accent); }
 #vol-panel .vp-swatch { width: 12px; height: 12px; border-radius: 3px; flex: none; }
 #vol-panel .vp-mol { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--line); }
+#vol-panel .vp-iso { display: flex; flex-direction: column; gap: 5px; padding-bottom: 6px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
 #vol-panel .vp-mol-name { font-size: 11px; color: var(--fg); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Segmentation labels (labels.js). */
@@ -669,7 +670,7 @@ body[data-layer-focus="label"] .merge-layer-row.selected { background: none; bor
 #fig-panel .fig-chip::before { content: ""; width: 9px; height: 9px; border-radius: 2px; background: var(--c); }
 #fig-panel .fig-chip-other::before { display: none; }
 #fig-panel .fig-thumbs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-#fig-panel .fig-thumbs:empty::before { content: "生成三维图以后，这里会画出三张小图给你挑"; grid-column: 1 / -1; color: var(--faint); }
+#fig-panel .fig-thumbs:empty::before { content: "生成三维图以后，这里会画出实时缩略图给你挑"; grid-column: 1 / -1; color: var(--faint); }
 #fig-panel .fig-thumb { display: flex; flex-direction: column; align-items: stretch; gap: 3px; padding: 3px; height: auto; border: 2px solid var(--line); border-radius: 7px; font-size: 11px; }
 #fig-panel .fig-thumb canvas { width: 100%; height: auto; border-radius: 4px; display: block; }
 #fig-panel .fig-thumb span { text-align: center; }

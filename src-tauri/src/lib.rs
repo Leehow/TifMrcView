@@ -36,8 +36,17 @@ mod merge_project;
 pub mod fft;
 pub mod formats;
 pub mod imod;
+pub mod color_zone;
+pub mod density_grid;
+pub mod fitmap;
+pub mod geom3;
+pub mod iso_pipeline;
+pub mod isosurface;
 pub mod labels;
 pub mod label_import;
+pub mod mesh_components;
+pub mod mesh_export;
+pub mod mesh_wire;
 pub mod pdb_mesh;
 pub mod surfaces;
 #[cfg(feature = "pro")]

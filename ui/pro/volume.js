@@ -44,12 +44,13 @@ uint labelAt(vec3 t) {
   return l == 0u || texelFetch(lut, ivec2(int(l), 0), 0).a < 0.5 ? 0u : l;
 }
 
-// Shaded colour of the label at t, lit by the outline of its region.
+// Shaded colour of the label at t, lit by the outline of its region (right-handed R = (1, -1, -1)).
 vec3 labelColor(uint l, vec3 t, vec3 rd) {
-  vec3 g = vec3(
+  vec3 d = vec3(
     float(labelAt(t + vec3(texel.x, 0, 0)) == l) - float(labelAt(t - vec3(texel.x, 0, 0)) == l),
     float(labelAt(t - vec3(0, texel.y, 0)) == l) - float(labelAt(t + vec3(0, texel.y, 0)) == l),
-    float(labelAt(t + vec3(0, 0, texel.z)) == l) - float(labelAt(t - vec3(0, 0, texel.z)) == l));
+    float(labelAt(t - vec3(0, 0, texel.z)) == l) - float(labelAt(t + vec3(0, 0, texel.z)) == l));
+  vec3 g = d / max(extent * texel, vec3(1e-5));
   vec3 n = length(g) > 1e-5 ? -normalize(g) : -rd;
   return texelFetch(lut, ivec2(int(l), 0), 0).rgb * (0.35 + 0.65 * abs(dot(n, -rd)));
 }
@@ -72,7 +73,7 @@ float sampleCh(int c, vec3 t) {
 
 vec3 toTex(vec3 p) {
   vec3 t = p / extent * 0.5 + 0.5;
-  return vec3(t.x, 1.0 - t.y, t.z);
+  return vec3(t.x, 1.0 - t.y, 1.0 - t.z);
 }
 
 void main() {
@@ -134,10 +135,11 @@ void main() {
       for (int c = 0; c < ${MAX_CHANNELS}; c++) {
         if (c >= nch) break;
         if (sampleCh(c, tc) > threshold[c]) {
-          vec3 g = vec3(
+          vec3 d = vec3(
             sampleCh(c, tc + vec3(texel.x, 0, 0)) - sampleCh(c, tc - vec3(texel.x, 0, 0)),
             sampleCh(c, tc - vec3(0, texel.y, 0)) - sampleCh(c, tc + vec3(0, texel.y, 0)),
-            sampleCh(c, tc + vec3(0, 0, texel.z)) - sampleCh(c, tc - vec3(0, 0, texel.z)));
+            sampleCh(c, tc - vec3(0, 0, texel.z)) - sampleCh(c, tc + vec3(0, 0, texel.z)));
+          vec3 g = d / max(extent * texel, vec3(1e-5));
           vec3 n = length(g) > 1e-5 ? -normalize(g) : -rd;
           float diff = abs(dot(n, -rd));
           surf = color[c] * (0.25 + 0.75 * diff) * brightness;
@@ -340,9 +342,14 @@ void main() { outColor = vec4(1.0); }`;
       this.remap = new Float32Array(MAX_CHANNELS * 2).fill(1);
       this.labelTex = null;
       this.setLabels(null);
-      // levels[mode] = [start, full] in 0..1 of the volume's value range (surface uses start only).
-      // levels[3] is unused (segmentation surfaces); slice = depth of their XY slice in 0..1.
-      this.settings = { mode: 0, levels: [[0, 1], [0.25, 1], [0.25, 1], [0, 1]], opacity: 0.2, brightness: 1.2, zScale: 1, showLabels: true, labelOpacity: 0.7, invert: false, smooth: 0, showSlice: true, slice: 0.5, ortho: false, fig: null };
+      // levels[3] is unused (mode 3 = publication surfaces / raw-density isosurface / molecules).
+      this.settings = {
+        mode: 0, levels: [[0, 1], [0.25, 1], [0.25, 1], [0, 1]],
+        opacity: 0.2, brightness: 1.2, zScale: 1, showLabels: true, labelOpacity: 0.7,
+        invert: false, smooth: 0, showSlice: true, slice: 0.5, ortho: false, fig: null,
+        showIso: true, showSeg: true, showMolecules: true,
+        isoColor: [0.66, 0.78, 0.88], glassOpacity: 0, clipMin: [0, 0, 0], clipMax: [1, 1, 1],
+      };
       // fig (figure.js): null, or {bg: [r, g, b, a], ao, gloss, outline, width, line, slice} for
       // the segmentation surfaces drawn as a figure; ortho: parallel projection (true scale bars).
       this.scene = null; // surfaces.js SurfaceScene, made when surfaces arrive
@@ -587,14 +594,18 @@ void main() { outColor = vec4(1.0); }`;
       gl.viewport(x0, 0, vw, h);
       this.lastViewport = [x0, 0, vw, h];
       const s = this.settings;
-      const { vp, eye } = this.camera(vw / h);
+      const cam = this.camera(vw / h, h);
+      const { vp, eye } = cam;
       if (s.mode === 3) {
-        this.last = { vp, eye, viewport: [x0, 0, vw, h], w, h };
+        this.last = { vp, eye, clipNF: cam.clipNF, pixelWorld: cam.pixelWorld, viewport: [x0, 0, vw, h], w, h };
         if (!this.scene) return;
-        // Dragging stays smooth on any GPU: the occlusion rays wait for the still frame.
+        // Dragging stays smooth on any GPU: 16-dir AO during drag, 64-dir when still.
         this.quick = fast;
-        if (s.fig) this.drawFigure(null, w, h, this.last.viewport, 1);
-        else this.scene.draw(this.sceneOptions());
+        if (s.fig || (s.glassOpacity > 0.001 && this.scene.isoData)) {
+          this.drawFigure(null, w, h, this.last.viewport, 1);
+        } else {
+          this.scene.draw(this.sceneOptions());
+        }
         return;
       }
       gl.useProgram(this.prog);
@@ -665,9 +676,9 @@ void main() { outColor = vec4(1.0); }`;
       this.draw();
     }
 
-    /// View-projection for a viewport of this aspect, and the eye (a point,
-    /// or with the parallel projection the direction towards the viewer).
-    camera(aspect) {
+    /// View-projection for a viewport of this aspect, with scene-sphere tightened near/far
+    /// so hardware depth and Jacobian curvature veto work identically in ortho & perspective.
+    camera(aspect, hPx = 600) {
       const s = this.settings;
       const eye = [
         this.dist * Math.cos(this.pitch) * Math.sin(this.yaw),
@@ -676,47 +687,99 @@ void main() { outColor = vec4(1.0); }`;
       ];
       const t = this.target;
       const pan = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -t[0], -t[1], -t[2], 1]);
-      // The parallel projection frames what the perspective one shows at the target.
+      const rad = Math.hypot(...this.extent()) + 0.2;
+      const halfH = this.dist * Math.tan(FOVY / 2);
+      const near = s.ortho ? this.dist - rad * 1.4 : Math.max(0.05, this.dist - rad * 1.5);
+      const far = s.ortho ? this.dist + rad * 1.4 : Math.max(near + 0.5, this.dist + rad * 1.5);
       const proj = s.ortho
-        ? orthographic(this.dist * Math.tan(FOVY / 2), aspect, this.dist - 4, this.dist + 4)
-        : perspective(FOVY, aspect, 0.05, 20);
+        ? orthographic(halfH, aspect, near, far)
+        : perspective(FOVY, aspect, near, far);
       const vp = mul(proj, mul(lookAt(eye), pan));
-      return { vp, eye: s.ortho ? eye : eye.map((v, i) => v + t[i]) };
+      const pixelWorld = (2 * halfH) / Math.max(1, hPx);
+      return { vp, eye: s.ortho ? eye : eye.map((v, i) => v + t[i]), clipNF: [near, far], pixelWorld };
     }
 
-    /// The surfaces as a figure (settings.fig) into framebuffer `dst` (null =
-    /// canvas) of w x h, the scene in `viewport`; outlines scaled by `scale`.
+    /// Orthographic camera directly from orthonormal right-handed `(right, up, back)` basis
+    /// (zero lookAt Y-pole singularity for XZ / YZ orthogonal panorama strips!).
+    cameraFromBasis(right, up, back, halfW, halfH, hPx, target = [0, 0, 0]) {
+      const rad = Math.hypot(...this.extent()) + 0.25;
+      const dist = rad * 1.6;
+      const ex = target[0] + back[0] * dist;
+      const ey = target[1] + back[1] * dist;
+      const ez = target[2] + back[2] * dist;
+      const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      const view = new Float32Array([
+        right[0], up[0], back[0], 0,
+        right[1], up[1], back[1], 0,
+        right[2], up[2], back[2], 0,
+        -dot(right, [ex, ey, ez]), -dot(up, [ex, ey, ez]), -dot(back, [ex, ey, ez]), 1,
+      ]);
+      const near = dist - rad * 1.35;
+      const far = dist + rad * 1.35;
+      const nf = 1 / (near - far);
+      const proj = new Float32Array([
+        1 / Math.max(1e-5, halfW), 0, 0, 0,
+        0, 1 / Math.max(1e-5, halfH), 0, 0,
+        0, 0, 2 * nf, 0,
+        0, 0, (far + near) * nf, 1,
+      ]);
+      return {
+        vp: mul(proj, view),
+        eye: back.slice(),
+        clipNF: [near, far],
+        pixelWorld: (2 * halfH) / Math.max(1, hPx),
+      };
+    }
+
+    /// The surfaces as a publication figure (64-dir AO MRT + optional Fresnel glass + hybrid contours).
     drawFigure(dst, w, h, viewport, scale) {
       const gl = this.gl, s = this.settings;
       if (!this.figure) this.figure = new window.TifMrcViewPro.surfaces.FigureTarget(gl);
+      const fig = s.fig || {
+        bg: [1, 1, 1, 1], ao: 0.72, keyLight: 0.35, fillLight: 0.15, ambient: 0.92,
+        gloss: 0.25, outline: 0.35, idOutline: 0.15, width: 1.0, line: [0.06, 0.06, 0.08], cue: 0.12,
+      };
+      const glassOp = Math.max(fig.glassOpacity || 0, s.glassOpacity || 0);
+      const opts = { ...this.sceneOptions(), mrt: true, glassOpacity: glassOp };
       this.figure.begin(w, h);
       gl.viewport(...viewport);
-      this.scene.draw(this.sceneOptions());
-      // With the parallel projection depth runs evenly from dist - 4 to dist + 4;
-      // the box lies within its half diagonal of the target.
-      const r = Math.hypot(...this.extent()) / 8;
-      this.figure.compose(dst, w, h, { ...s.fig, width: (s.fig.width || 1.5) * scale * (window.devicePixelRatio || 1), cue: s.ortho ? s.fig.cue || 0 : 0, cueRange: [0.5 - r, 0.5 + r] });
+      this.scene.draw(opts);
+      if (glassOp > 0.001 && this.scene.isoData) {
+        this.figure.renderGlass(this.scene, opts, viewport);
+      }
+      const rad = Math.hypot(...this.extent());
+      const [near, far] = (this.last && this.last.clipNF) || [Math.max(0.05, this.dist - rad * 1.4), this.dist + rad * 1.4];
+      const midZ = (near + far) * 0.5;
+      const cueRange = [midZ - rad * 0.95, midZ + rad * 0.95];
+      this.figure.compose(dst, w, h, {
+        ...fig,
+        glassOpacity: glassOp,
+        width: (fig.width || 1.15) * scale * (this.exporting ? 1 : (window.devicePixelRatio || 1)),
+        cue: fig.cue || 0,
+        cueRange,
+        ortho: s.ortho,
+        clipNF: [near, far],
+        pixelWorld: (this.last && this.last.pixelWorld) || (2 / Math.max(1, h)),
+      });
     }
 
-    /// The figure as it is on screen, rendered at w x h pixels (same view,
-    /// same aspect as the screen's free part): RGBA rows from the top.
-    snapshot(w, h) {
+    /// Renders an exact camera frame at w x h into an offscreen RGBA8 buffer (top-down rows).
+    snapshotCamera(w, h, cam, figOverride = null, orthoOverride = null, outlineScale = null) {
       const gl = this.gl, s = this.settings;
       if (!this.scene || !this.vol) return null;
-      const fig = s.fig || { bg: [1, 1, 1, 1], ao: 0, outline: 0 };
-      const keep = s.fig;
-      s.fig = fig;
+      const keepFig = s.fig, keepOrtho = s.ortho;
+      s.fig = figOverride || s.fig || window.TifMrcViewPro.surfaces.LIGHTING_PRESETS.soft.fig;
+      if (orthoOverride !== null) s.ortho = orthoOverride;
       this.exporting = true;
-      const { vp, eye } = this.camera(w / h);
       const prev = this.last;
-      this.last = { vp, eye, viewport: [0, 0, w, h], w, h };
+      this.last = { vp: cam.vp, eye: cam.eye, clipNF: cam.clipNF, pixelWorld: cam.pixelWorld, viewport: [0, 0, w, h], w, h };
+
       const fbo = gl.createFramebuffer(), rb = gl.createRenderbuffer();
       gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
       gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, w, h);
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, rb);
-      // Outlines keep their width relative to the picture.
-      const scale = h / Math.max(1, prev ? prev.h : h);
+      const scale = outlineScale ?? (h / Math.max(1, prev ? prev.h : h));
       this.drawFigure(fbo, w, h, [0, 0, w, h], scale);
       const px = new Uint8Array(w * h * 4);
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
@@ -724,14 +787,30 @@ void main() { outColor = vec4(1.0); }`;
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.deleteFramebuffer(fbo);
       gl.deleteRenderbuffer(rb);
-      this.figure.free(); // do not keep a poster-sized target around
-      s.fig = keep;
+      if (this.figure) this.figure.free();
+
+      s.fig = keepFig;
+      s.ortho = keepOrtho;
       this.exporting = false;
       this.last = prev;
-      // GL rows run from the bottom.
       const out = new Uint8Array(px.length), row = w * 4;
       for (let y = 0; y < h; y++) out.set(px.subarray((h - 1 - y) * row, (h - y) * row), y * row);
       return out;
+    }
+
+    /// The figure as it is on screen, rendered at w x h pixels (same view & aspect).
+    snapshot(w, h) {
+      if (!this.scene || !this.vol) return null;
+      const cam = this.camera(w / h, h);
+      return this.snapshotCamera(w, h, cam);
+    }
+
+    /// Renders one orthogonal panorama panel using an explicit det=+1 world basis.
+    snapshotWithBasis(w, h, panelSpec, figOverride = null) {
+      if (!this.scene || !this.vol) return null;
+      const cam = this.cameraFromBasis(panelSpec.right, panelSpec.up, panelSpec.back, panelSpec.halfW, panelSpec.halfH, h);
+      const scale = Math.max(1, Math.min(w, h) / 720);
+      return this.snapshotCamera(w, h, cam, figOverride, true, scale);
     }
 
     /// Length in the image's units of one pixel of a picture `hPx` high with
@@ -749,15 +828,17 @@ void main() { outColor = vec4(1.0); }`;
       return Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
     }
 
-    /// Surfaces plus the XY slice of the first channel, its grey levels at
-    /// mean ± 3 standard deviations; the camera of the last frame.
+    /// Surfaces + raw-density isosurface + molecules + half-voxel-exact XY slice.
     sceneOptions() {
       const s = this.settings, ext = this.extent(), st = (this.stats || [])[0];
+      const dz = Math.max(2, (S.info && S.info.sizeZ) || (this.vol && this.vol.d) || 2);
+      // Exact half-voxel alignment matching R = (1, -1, -1): u = ((D.z-1)*f + 0.5)/D.z, zWorld = E.z*(1 - 2*u)
+      const uSlice = ((dz - 1) * s.slice + 0.5) / dz;
       const slice = s.showSlice && this.textures.length ? {
         tex: this.textures[0], unit: MAX_CHANNELS + 2,
         remap: [this.remap[0], this.remap[1]],
         window: st && st.sd > 1e-3 ? [st.m - 3 * st.sd, st.m + 3 * st.sd] : [0, 1],
-        z: (s.slice - 0.5) * 2 * ext[2],
+        z: ext[2] * (1 - 2 * uSlice),
       } : null;
       const f = s.fig;
       const labels = f && f.ao > 0 && this.hasLabels && this.labDims
@@ -765,10 +846,33 @@ void main() { outColor = vec4(1.0); }`;
       return {
         vp: this.last.vp, eye: this.last.eye, extent: ext, slice: f && f.slice === false ? null : slice,
         colorOf: this.objectColor, selected: this.exporting ? -1 : this.selected,
-        ortho: s.ortho, ao: f ? f.ao : 0, quick: !!this.quick && !this.exporting, gloss: f ? f.gloss : 0.35, labels,
+        ortho: s.ortho,
+        ao: f ? f.ao : 0.72,
+        keyLight: f ? f.keyLight : 0.38,
+        fillLight: f ? f.fillLight : 0.16,
+        ambient: f ? f.ambient : 0.88,
+        quick: !!this.quick && !this.exporting,
+        gloss: f ? f.gloss : 0.25,
+        exporting: !!this.exporting,
+        labels,
+        showIso: s.showIso !== false,
+        showSeg: s.showSeg !== false,
         showMolecules: s.showMolecules !== false,
+        isoColor: s.isoColor || [0.66, 0.78, 0.88],
+        isoDustFilter: this.isoDustFilter || { metric: "size", limit: 0, hidden: [] },
+        glassOpacity: Math.max((f && f.glassOpacity) || 0, s.glassOpacity || 0),
+        clipMin: s.clipMin || [0, 0, 0],
+        clipMax: s.clipMax || [1, 1, 1],
+        segCacheKey: this.segCacheKey || "",
         molColorOf: this.molColorOf,
       };
+    }
+
+    /// Raw-density TMVM v2 isosurface parsed by surfaces.js `parseTmvm`, or null.
+    setIsoMesh(mesh) {
+      if (!this.scene && mesh) this.scene = new window.TifMrcViewPro.surfaces.SurfaceScene(this.gl);
+      if (this.scene) this.scene.setIsoMesh(mesh);
+      this.draw();
     }
 
     /// Mesh parsed by surfaces.js, or null.
@@ -861,7 +965,7 @@ void main() { outColor = vec4(1.0); }`;
         <option value="0">最大强度投影</option>
         <option value="1">半透明</option>
         <option value="2">表面</option>
-        <option value="3" id="vp-mode-seg" hidden>分割表面</option>
+        <option value="3" id="vp-mode-seg">三维渲染 / 等值面</option>
       </select>
     </label>
     <div id="vp-levels">
@@ -886,12 +990,49 @@ void main() { outColor = vec4(1.0); }`;
       </label>
     </div>
     <div id="vp-seg-rows" hidden>
-      <label class="vp-check" title="在分割表面下面显示一张 XY 断层切片"><input type="checkbox" id="vp-slice-on" checked> 切片</label>
+      <div class="vp-iso" id="vp-iso-box">
+        <div class="vp-row">
+          <label class="vp-check" title="直接从原始断层密度提取 Flying-Edges 高精度等值面（无需分割标签即可出图）"><input type="checkbox" id="vp-iso-on" checked> 原始密度等值面</label>
+          <label class="vp-check" title="封闭被裁剪边界切开的实体断面"><input type="checkbox" id="vp-iso-cap"> 封口</label>
+        </div>
+        <div id="vp-iso-ctrl">
+          <label>等值面阈值 (<span id="vp-iso-sigma-val">1.50</span> σ)<input type="range" id="vp-iso-sigma" min="0.2" max="4.5" step="0.05" value="1.5"></label>
+          <label>密度平滑 (<span id="vp-iso-smooth-val">0.75</span> 体素)<input type="range" id="vp-iso-smooth" min="0" max="2.5" step="0.25" value="0.75"></label>
+          <label title="按 ChimeraX Hide Dust 逻辑隐藏小于指定尺寸的零碎噪声块">隐藏碎渣 (<span id="vp-iso-dust-val">关</span>)<input type="range" id="vp-iso-dust" min="0" max="1" step="0.01" value="0"></label>
+          <label>表面着色 (Color Zone)
+            <select id="vp-iso-color">
+              <option value="uniform">单色（柔蓝灰）</option>
+              <option value="labels">按分割标签 (Color Zone)</option>
+              <option value="pdb">按分子链 (PDB Zone)</option>
+              <option value="height">按 Z 高度渐变</option>
+              <option value="radial">按径向距离渐变</option>
+            </select>
+          </label>
+          <div class="vp-row" id="vp-iso-zone-row" hidden>
+            <label class="vp-inline">半径(Å)<input type="number" id="vp-iso-zrad" min="2" max="200" step="2" value="18" style="width:54px"></label>
+            <label class="vp-inline" id="vp-iso-cmap-wrap" hidden>色带
+              <select id="vp-iso-cmap">
+                <option value="viridis">Viridis</option>
+                <option value="magma">Magma</option>
+                <option value="turbo">Turbo</option>
+                <option value="bwr">BWR</option>
+                <option value="locres">LocRes</option>
+              </select>
+            </label>
+          </div>
+          <label title="单层菲涅耳玻璃半透明包膜，适合在等值面内部展示不透明卡通 PDB 分子">玻璃包膜透明度 (<span id="vp-iso-glass-val">0%</span>)<input type="range" id="vp-iso-glass" min="0" max="0.6" step="0.02" value="0"></label>
+          <div class="vp-row">
+            <label>Z 裁前<input type="range" id="vp-clip-z0" min="0" max="0.95" step="0.01" value="0"></label>
+            <label>Z 裁后<input type="range" id="vp-clip-z1" min="0.05" max="1" step="0.01" value="1"></label>
+          </div>
+        </div>
+      </div>
+      <label class="vp-check" title="在三维结构下方显示一张正交 XY 断层切片"><input type="checkbox" id="vp-slice-on" checked> 切片</label>
       <label>切片位置 <input type="range" id="vp-slice" min="0" max="1" step="0.001" value="0.5"></label>
       <div class="vp-obj" id="vp-obj" hidden></div>
       <div class="vp-row">
         <button id="vp-obj-all" hidden>全部显示</button>
-        <button id="vp-export-obj" title="把显示中的分割表面导出成 OBJ 网格（附 .mtl 颜色），Blender、ChimeraX、Amira 等都能打开">导出网格</button>
+        <button id="vp-export-obj" title="导出带颜色和分区的 glTF 2.0 (.glb) 或 OBJ 网格，可直接导入 Blender / ChimeraX">导出网格</button>
         <button id="vp-export-png" title="把当前 3D 画面存成 PNG 图片">保存图片</button>
       </div>
     </div>
@@ -902,15 +1043,28 @@ void main() { outColor = vec4(1.0); }`;
       </div>
       <div id="vp-pdb-ctrl" hidden>
         <div class="vp-mol-name" id="vp-pdb-name"></div>
-        <label class="vp-check"><input type="checkbox" id="vp-pdb-show" checked> 显示分子</label>
-        <label>分子配色
-          <select id="vp-pdb-color">
-            <option value="pair">二聚体金青 (链对)</option>
-            <option value="chain">按链区分</option>
-            <option value="bfactor">按置信度 (B-factor)</option>
+        <div class="vp-row">
+          <label class="vp-check"><input type="checkbox" id="vp-pdb-show" checked> 显示分子</label>
+          <button id="vp-pdb-fit" class="small" title="局部刚体相关性精修（ChimeraX Fit in Map）：自动优化分子在密度中的刚体位置与旋转，不重建网格">贴合密度</button>
+        </div>
+        <label>分子形态
+          <select id="vp-pdb-repr">
+            <option value="cartoon">卡通飘带 (Cartoon)</option>
+            <option value="tube">骨架管 (Tube)</option>
+            <option value="spheres">原子球 (Goodsell)</option>
           </select>
         </label>
-        <label>骨架管径 (<span id="vp-pdb-rad-val">4.0</span> Å)<input type="range" id="vp-pdb-rad" min="1.5" max="12" step="0.5" value="4"></label>
+        <label>分子配色
+          <select id="vp-pdb-color">
+            <option value="chain">按链区分</option>
+            <option value="ss">二级结构 (α螺旋/β折叠)</option>
+            <option value="goodsell">Goodsell 亚基柔和色</option>
+            <option value="pair">二聚体金青 (链对)</option>
+            <option value="bfactor">置信度 / B-factor</option>
+            <option value="element">原子元素 (CPK)</option>
+          </select>
+        </label>
+        <label id="vp-pdb-rad-row" hidden>骨架管径 (<span id="vp-pdb-rad-val">2.5</span> Å)<input type="range" id="vp-pdb-rad" min="1.0" max="10" step="0.5" value="2.5"></label>
       </div>
     </div>
     <label id="vp-br-row">亮度 <input type="range" id="vp-br" min="0.2" max="4" step="0.05" value="1.2"></label>
@@ -935,13 +1089,19 @@ void main() { outColor = vec4(1.0); }`;
     const labels = window.TifMrcViewPro.labels;
     const hasLab = !!(labels && labels.token() === S.token && labels.any());
     const hasMol = !!(molecules && molToken === S.token);
-    $("vp-mode-seg").hidden = !(hasLab || hasMol);
-    $("vp-mode-seg").textContent = hasMol ? (hasLab ? "分割表面 + 分子" : "切片 + 分子") : "分割表面";
+    const hasIso = !!(isoMesh && isoToken === S.token);
+    $("vp-mode-seg").hidden = false;
+    $("vp-mode-seg").textContent = hasMol ? "三维渲染 + 分子" : hasLab ? "三维渲染 / 分割表面" : "三维渲染 / 等值面";
     $("vp-op-row").hidden = mode !== 1;
     $("vp-levels").hidden = mode === 3;
     $("vp-br-row").hidden = mode === 3;
     $("vp-seg-rows").hidden = mode !== 3;
-    $("vp-export-obj").hidden = !hasLab;
+    $("vp-iso-ctrl").hidden = !$("vp-iso-on").checked;
+    const cMode = $("vp-iso-color").value;
+    $("vp-iso-zone-row").hidden = !(cMode === "labels" || cMode === "pdb" || cMode === "height" || cMode === "radial");
+    $("vp-iso-cmap-wrap").hidden = !(cMode === "height" || cMode === "radial");
+    $("vp-pdb-rad-row").hidden = $("vp-pdb-repr").value !== "tube";
+    $("vp-export-obj").hidden = !(hasLab || hasIso);
     $("vp-lab-rows").hidden = mode === 3 || !hasLab;
     $("vp-hi").hidden = mode === 2;
     $("vp-lo-label").textContent = mode === 2 ? "等值面" : "范围";
@@ -1157,7 +1317,10 @@ void main() { outColor = vec4(1.0); }`;
       await loadLabels();
       const secs = ((performance.now() - started) / 1000).toFixed(1);
       status(`${vol.w} × ${vol.h} × ${vol.d} 体素 · ${secs} 秒`);
-      if (view && view.settings.mode === 3) await loadSurfaces();
+      if (view && view.settings.mode === 3) {
+        await loadSurfaces();
+        if ($("vp-iso-on").checked) await loadIsoMesh(1);
+      }
     } catch (e) {
       status(String(e));
     }
@@ -1169,8 +1332,6 @@ void main() { outColor = vec4(1.0); }`;
   async function loadLabels() {
     const labels = window.TifMrcViewPro.labels;
     const has = !!(labels && labels.token() === S.token && labels.any());
-    const hasMol = !!(molecules && molToken === S.token);
-    if (!has && !hasMol && view && view.settings.mode === 3) setMode(0);
     syncRows();
     if (!view || !view.vol) return;
     if (!has) { view.setLabels(null); return; }
@@ -1187,18 +1348,149 @@ void main() { outColor = vec4(1.0); }`;
     }
   }
 
-  // --- segmentation surfaces & PDB molecular overlay (mode 3) ---
-  let surfaces = null; // parsed mesh shown
+  // --- raw-density isosurface, segmentation surfaces & PDB molecules (mode 3) ---
+  let surfaces = null; // parsed segmentation mesh
   let surfToken = 0;
-  let surfStale = true; // the labels changed since the surfaces were made
+  let surfStale = true;
   const hiddenObjects = new Set();
-  let dust = 0; // objects of fewer pixels are not drawn (figure.js)
+  let dust = 0;
 
-  let molecules = null; // parsed PDB/mmCIF backbone mesh
+  let isoMesh = null; // parsed TMVM v2 raw-density isosurface
+  let isoToken = 0;
+  let isoReqSeq = 0;
+  let isoBusy = false;
+  let isoPendingStride = 0;
+  let isoDustFilter = { metric: "size", limit: 0, hidden: [] };
+
+  let molecules = null; // parsed TMVM v2 (or v1) PDB/mmCIF structure
   let molToken = 0;
   let molPath = "";
-  let molColorMode = "pair";
-  let molRadius = 4.0;
+  let molRepr = "cartoon";
+  let molColorMode = "chain";
+  let molRadius = 2.5;
+  let molTransform = null; // 4x4 row-major Mat4d from last fitmap
+  let lastFitResult = null;
+
+  function buildIsoColorSpec() {
+    const mode = $("vp-iso-color").value;
+    const zrad = Math.max(1, parseFloat($("vp-iso-zrad").value) || 18);
+    const cmap = $("vp-iso-cmap").value || "viridis";
+    if (mode === "labels") return { kind: "labels", radiusA: zrad, otherRgb: [214, 210, 202] };
+    if (mode === "pdb" && molPath) {
+      return { kind: "pdb", path: molPath, radiusA: zrad, otherRgb: [214, 210, 202], transform: molTransform };
+    }
+    if (mode === "height") {
+      return { kind: "scalar", field: { kind: "axis", dir: [0, 0, 1] }, colormap: cmap, otherRgb: [214, 210, 202] };
+    }
+    if (mode === "radial" && S.info) {
+      return {
+        kind: "scalar",
+        field: { kind: "radial", centerPx: [S.info.width * 0.5, S.info.height * 0.5, S.info.sizeZ * 0.5] },
+        colormap: cmap,
+        otherRgb: [214, 210, 202],
+      };
+    }
+    return { kind: "uniform", rgb: [168, 200, 224] };
+  }
+
+  /// Latest-only Flying-Edges raw-density isosurface extraction (`stride=2` during drag, `1` on release).
+  async function loadIsoMesh(stride = 1) {
+    if (!view || !view.vol || !$("vp-iso-on").checked) return;
+    if (isoBusy) {
+      isoPendingStride = isoPendingStride ? Math.min(isoPendingStride, stride) : stride;
+      return;
+    }
+    isoBusy = true;
+    const token = S.token;
+    const mySeq = ++isoReqSeq;
+    const sigma = parseFloat($("vp-iso-sigma").value) || 1.5;
+    const smoothSigma = parseFloat($("vp-iso-smooth").value) || 0;
+    const cap = $("vp-iso-cap").checked;
+    const invert = !!(view && view.settings.invert);
+    status(stride > 1 ? "正在预览密度等值面…" : "正在提取高清密度等值面…");
+    try {
+      const buf = await invoke("density_iso", {
+        req: {
+          token, c: 0, t: S.t || 0,
+          sigma, invert, smoothSigma, stride, cap,
+          apixOverride: currentPixelSizeA(),
+          color: buildIsoColorSpec(),
+        },
+      });
+      if (token !== S.token || mySeq !== isoReqSeq || !view || !view.vol) return;
+      const m = window.TifMrcViewPro.surfaces.parseTmvm(buf);
+      isoMesh = m;
+      isoToken = token;
+      view.settings.showIso = $("vp-iso-on").checked;
+      view.setIsoMesh(m);
+      if (view.scene) view.scene.setColormap($("vp-iso-cmap").value || "viridis");
+      applyIsoDustSlider();
+      syncRows();
+      const mm = m.meta || {};
+      const dt = ((mm.elapsedMs || 0) / 1000).toFixed(2);
+      status(`等值面 ${m.nTri.toLocaleString()} 三角形 · ${m.nComp.toLocaleString()} 连通块 · ${mm.sigma ? mm.sigma.toFixed(2) : sigma.toFixed(2)} σ · ${dt} 秒`);
+    } catch (e) {
+      status(String(e));
+    } finally {
+      isoBusy = false;
+      if (isoPendingStride) {
+        const nextS = isoPendingStride;
+        isoPendingStride = 0;
+        loadIsoMesh(nextS);
+      }
+    }
+  }
+
+  /// Instant Color-Zone / scalar recoloring of the cached isosurface without re-extracting triangles!
+  async function recolorIsoMesh() {
+    if (!view || !isoMesh || isoToken !== S.token) return;
+    const token = S.token;
+    status("正在更新表面着色…");
+    try {
+      const buf = await invoke("density_iso_recolor", { token, color: buildIsoColorSpec() });
+      if (token !== S.token || !view) return;
+      const m = window.TifMrcViewPro.surfaces.parseTmvm(buf);
+      isoMesh = m;
+      view.setIsoMesh(m);
+      if (view.scene) view.scene.setColormap($("vp-iso-cmap").value || "viridis");
+      status(`着色完成（${(m.meta && m.meta.zones ? m.meta.zones.length : 1)} 分区）`);
+    } catch (e) {
+      status(String(e));
+    }
+  }
+
+  function applyIsoDustSlider() {
+    const t = parseFloat($("vp-iso-dust").value) || 0;
+    const maxS = (isoMesh && isoMesh.meta && isoMesh.meta.dustMaxSize) || 0;
+    if (!isoMesh || !(t > 0) || !(maxS > 0)) {
+      isoDustFilter = { metric: "size", limit: 0, hidden: [] };
+      $("vp-iso-dust-val").textContent = "关";
+    } else {
+      const lo = Math.max(1, maxS * 0.01);
+      const hi = Math.max(lo * 2, maxS * 0.65);
+      const cut = lo * Math.pow(hi / lo, t);
+      isoDustFilter = { metric: "size", limit: cut, hidden: [] };
+      const dr = window.TifMrcViewPro.surfaces.visibleDrawRanges(isoMesh.ctab, isoMesh.nTri, isoDustFilter);
+      const unit = cut >= 100 ? `${(cut / 10).toFixed(1)} nm` : `${cut.toFixed(0)} Å`;
+      $("vp-iso-dust-val").textContent = `隐藏 ${dr.hidden} 块 · ≥${unit}`;
+    }
+    if (view) {
+      view.isoDustFilter = isoDustFilter;
+      if (view.scene) view.scene.shadowAtlas.invalidate();
+      view.draw();
+    }
+  }
+
+  function reprSpec() {
+    if (molRepr === "tube") return { kind: "tube", radiusA: molRadius };
+    if (molRepr === "spheres") return { kind: "spheres", goodsellRadii: molColorMode === "goodsell", residueLod: false };
+    return { kind: "cartoon", scale: 1.0, nucleicRungs: true };
+  }
+
+  function rustMolColorMode() {
+    const m = { chain: "chain", ss: "secondaryStructure", goodsell: "goodsell", pair: "pair", bfactor: "bFactor", element: "element" };
+    return m[molColorMode] || "chain";
+  }
   const CHAIN_PALETTE = [
     [1.00, 0.82, 0.40], [0.00, 0.96, 0.83], [1.00, 0.42, 0.55], [0.45, 0.78, 1.00],
     [0.68, 0.92, 0.36], [0.85, 0.58, 1.00], [1.00, 0.62, 0.28], [0.36, 0.88, 0.62],
@@ -1239,14 +1531,19 @@ void main() { outColor = vec4(1.0); }`;
     return null;
   }
 
-  async function loadMoleculePath(path) {
+  async function loadMoleculePath(path, keepTransform = false) {
     if (!view || !view.vol || !path) return;
     const token = S.token;
-    status("正在解析分子骨架…");
+    if (!keepTransform) { molTransform = null; lastFitResult = null; }
+    status("正在生成原子分子网格 (Cartoon/Spheres)…");
     const started = performance.now();
     try {
-      const buf = await invoke("pdb_overlay_mesh", {
-        token, path, radiusA: molRadius, pixelSizeA: currentPixelSizeA(),
+      const buf = await invoke("molecule_mesh", {
+        token, path,
+        repr: reprSpec(),
+        colorMode: rustMolColorMode(),
+        apixOverride: currentPixelSizeA(),
+        transform: molTransform,
       });
       if (token !== S.token || !view || !view.vol) return;
       const mol = window.TifMrcViewPro.surfaces.parseMolecules(buf);
@@ -1258,7 +1555,8 @@ void main() { outColor = vec4(1.0); }`;
       view.setMolecules(mol);
       $("vp-pdb-clear").hidden = false;
       $("vp-pdb-ctrl").hidden = false;
-      $("vp-pdb-name").textContent = `${mol.name} (${mol.chains.length} 链 · ${mol.nResidues.toLocaleString()} 残基)`;
+      const ssTag = mol.meta && mol.meta.ssSource === "estimated" ? " · P-SEA推定" : "";
+      $("vp-pdb-name").textContent = `${mol.name} (${mol.chains.length} 链 · ${mol.nResidues.toLocaleString()} 残基${ssTag})`;
       $("vp-pdb-name").title = path;
       if (view.settings.mode !== 3) {
         setMode(3);
@@ -1266,15 +1564,57 @@ void main() { outColor = vec4(1.0); }`;
         if (labels && labels.token() === S.token && labels.any() && (surfStale || surfToken !== S.token)) {
           await loadSurfaces();
         }
+        if ($("vp-iso-on").checked && (!isoMesh || isoToken !== S.token)) {
+          await loadIsoMesh(1);
+        }
       } else {
         syncRows();
         view.draw();
       }
       const secs = ((performance.now() - started) / 1000).toFixed(2);
-      if (mol.inBounds === 0) {
-        status(`已载入 ${mol.chains.length} 链，但坐标超出当前断层范围（请确认 PDB 已与当前 MRC 对齐）`);
+      const countText = mol.sph ? `${mol.sph.count.toLocaleString()} 原子球` : `${(mol.tri.length / 3).toLocaleString()} 三角形`;
+      status(`分子 ${mol.chains.length} 链 · ${countText} · ${secs} 秒`);
+    } catch (e) {
+      status(String(e));
+    }
+  }
+
+  /// Bounded local rigid-body correlation fitting (`fitmap`) — updates GPU `molToPixel` with ZERO re-meshing!
+  async function runMoleculeFit() {
+    if (!view || !molPath || !molecules || molToken !== S.token) return;
+    const token = S.token;
+    const apix = currentPixelSizeA() || [4, 4, 4];
+    const resA = Math.max(6.0, Math.min(25.0, apix[0] * 2.5));
+    const start = molTransform || [
+      [1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1],
+    ];
+    status("正在局部刚体贴合密度 (Fit in Map)…");
+    try {
+      const reply = await invoke("molecule_fit", {
+        token, path: molPath,
+        opts: {
+          mode: { kind: "simMap", resolutionA: resA, maskFrac: 0.2, aboutMean: true },
+          sign: view.settings.invert ? -1.0 : 1.0,
+          translate: true, rotate: true,
+          maxSteps: 1200, stepMax: 0.5, stepMin: 0.01,
+          maxShiftA: 25.0, maxAngleDeg: 30.0,
+          start,
+        },
+        c: 0, t: S.t || 0,
+        smoothSigma: parseFloat($("vp-iso-smooth").value) || 0,
+        apixOverride: currentPixelSizeA(),
+      });
+      if (token !== S.token || !view || !view.scene) return;
+      const f = reply.fit;
+      lastFitResult = f;
+      if (f.improved) {
+        molTransform = f.transform;
+        view.scene.setMoleculeTransform(reply.molToPixel, reply.molNormalMat);
+        view.draw();
+        status(`贴合完成：CC ${f.ccBefore.toFixed(3)} → ${f.ccAfter.toFixed(3)} · 平移 ${f.shiftA.toFixed(2)} Å · 旋转 ${f.angleDeg.toFixed(2)}°`);
+        if ($("vp-iso-color").value === "pdb") recolorIsoMesh();
       } else {
-        status(`分子 ${mol.chains.length} 链 · ${(mol.tri.length / 3).toLocaleString()} 三角形 · ${secs} 秒`);
+        status(`未更新位姿：${f.rejectedReason || "相关系数未提升"} (CC=${f.ccBefore.toFixed(3)})`);
       }
     } catch (e) {
       status(String(e));
@@ -1285,13 +1625,12 @@ void main() { outColor = vec4(1.0); }`;
     molecules = null;
     molToken = 0;
     molPath = "";
+    molTransform = null;
+    lastFitResult = null;
     $("vp-pdb-clear").hidden = true;
     $("vp-pdb-ctrl").hidden = true;
     $("vp-pdb-name").textContent = "";
     if (view) view.setMolecules(null);
-    const labels = window.TifMrcViewPro.labels;
-    const hasLab = !!(labels && labels.token() === S.token && labels.any());
-    if (!hasLab && view && view.settings.mode === 3) setMode(0);
     syncRows();
   }
 
@@ -1425,25 +1764,38 @@ void main() { outColor = vec4(1.0); }`;
     await labels.relabelObject(i, label);
   }
 
-  /// Saves the shown surfaces as OBJ; the dialog starts in `dir` when given
-  /// (the figure flow's 5_figures). Returns the path saved, or null.
+  /// Saves the shown raw-density isosurface or segmentation surfaces as colored glTF 2.0 (.glb) or OBJ.
   async function exportMesh(dir) {
     const labels = window.TifMrcViewPro.labels;
-    if (!surfaces || !labels || surfToken !== S.token) return null;
+    const hasIso = !!(isoMesh && isoToken === S.token && view && view.settings.showIso !== false);
+    const hasLab = !!(surfaces && labels && surfToken === S.token);
+    if (!hasIso && !hasLab) return null;
     const stem = S.info.path.split(/[\\/]/).pop().replace(/\.[^.]+$/, "");
-    const path = await invoke("pick_save_path", { dir: dir || saveDir(), name: `${stem}_surfaces.obj`, filter: "OBJ", exts: ["obj"] }).catch(() => null);
+    const defName = hasIso ? `${stem}_isosurface.glb` : `${stem}_surfaces.glb`;
+    const path = await invoke("pick_save_path", {
+      dir: dir || saveDir(), name: defName, filter: "glTF 2.0 / OBJ", exts: ["glb", "obj"],
+    }).catch(() => null);
     if (!path) return null;
     if (!dir) setSaveDir(dirname(path));
-    const shown = [...new Set(surfaces.objects.map((o) => o.label))].filter((k) => !labels.hidden(k));
-    const materials = shown.map((k) => ({ label: k, name: labels.nameOf(k), color: labels.colorOf(k) }));
     const pz = S.info.pixelSize && S.info.pixelSize[2];
     const known = !!(S.px && pz > 0);
-    status("正在导出网格…");
+    const scale = known ? [S.px.x, S.px.y, pz] : [1, 1, 1];
+    const unit = known ? S.px.unit : "pixel";
+    status("正在导出带颜色 3D 网格…");
     try {
+      if (hasIso) {
+        const stats = await invoke("density_iso_export", {
+          token: S.token, path, filter: isoDustFilter, scale, unit,
+        });
+        status(`已导出 ${path} (${stats.triangles.toLocaleString()} 三角形 · ${stats.nodes} 分区)`);
+        return path;
+      }
+      const shown = [...new Set(surfaces.objects.map((o) => o.label))].filter((k) => !labels.hidden(k));
+      const materials = shown.map((k) => ({ label: k, name: labels.nameOf(k), color: labels.colorOf(k) }));
       await invoke("labels_surfaces_export", {
         token: S.token, path, materials,
         skip: [...new Set([...hiddenObjects, ...surfaces.objects.map((o, i) => (o.pixels < dust ? i : -1)).filter((i) => i >= 0)])],
-        scale: known ? [S.px.x, S.px.y, pz] : [1, 1, 1], unit: known ? S.px.unit : "pixel",
+        scale, unit,
       });
       status(`已导出 ${path}`);
       return path;
@@ -1475,12 +1827,21 @@ void main() { outColor = vec4(1.0); }`;
     }
   }
 
-  /// Opens the 3D view showing the segmentation as surfaces.
+  /// Opens the 3D publication view (supports labels, raw-density isosurface, and/or PDB molecules!).
   function openSurfaces() {
     if (canvas3d.hidden) open();
     if (!view) return;
     if (view.settings.mode !== 3) setMode(3);
-    if (view.vol && shownToken === S.token && (surfStale || surfToken !== S.token)) loadSurfaces();
+    const labels = window.TifMrcViewPro.labels;
+    const hasLab = !!(labels && labels.token() === S.token && labels.any());
+    if (view.vol && shownToken === S.token) {
+      if (hasLab && (surfStale || surfToken !== S.token)) loadSurfaces();
+      if (!hasLab) {
+        $("vp-iso-on").checked = true;
+        view.settings.showIso = true;
+      }
+      if ($("vp-iso-on").checked && (!isoMesh || isoToken !== S.token)) loadIsoMesh(1);
+    }
   }
 
   function open() {
@@ -1513,9 +1874,13 @@ void main() { outColor = vec4(1.0); }`;
     dust = 0;
     if (window.TifMrcViewPro.figure) window.TifMrcViewPro.figure.closed3d();
     surfaces = null;
+    isoMesh = null;
+    isoToken = 0;
     molecules = null;
     molToken = 0;
     molPath = "";
+    molTransform = null;
+    lastFitResult = null;
     $("vp-pdb-clear").hidden = true;
     $("vp-pdb-ctrl").hidden = true;
     $("vp-pdb-name").textContent = "";
@@ -1602,8 +1967,55 @@ void main() { outColor = vec4(1.0); }`;
   };
   bind("vp-mode", "mode", (v) => +v);
   $("vp-mode").addEventListener("change", () => {
-    if (view && view.settings.mode === 3 && (surfStale || surfToken !== S.token)) loadSurfaces();
+    if (!view || view.settings.mode !== 3) return;
+    if (surfStale || surfToken !== S.token) loadSurfaces();
+    if ($("vp-iso-on").checked && (!isoMesh || isoToken !== S.token)) loadIsoMesh(1);
   });
+  $("vp-iso-on").addEventListener("change", (e) => {
+    if (!view) return;
+    view.settings.showIso = e.target.checked;
+    syncRows();
+    if (e.target.checked && (!isoMesh || isoToken !== S.token)) loadIsoMesh(1);
+    else { if (view.scene) view.scene.shadowAtlas.invalidate(); view.draw(); }
+  });
+  $("vp-iso-cap").addEventListener("change", () => loadIsoMesh(1));
+  $("vp-iso-sigma").addEventListener("input", (e) => {
+    $("vp-iso-sigma-val").textContent = parseFloat(e.target.value).toFixed(2);
+    loadIsoMesh(2); // fast level-1 prefiltered preview while dragging
+  });
+  $("vp-iso-sigma").addEventListener("change", () => loadIsoMesh(1));
+  $("vp-iso-smooth").addEventListener("input", (e) => {
+    $("vp-iso-smooth-val").textContent = parseFloat(e.target.value).toFixed(2);
+  });
+  $("vp-iso-smooth").addEventListener("change", () => loadIsoMesh(1));
+  $("vp-iso-dust").addEventListener("input", applyIsoDustSlider);
+  $("vp-iso-color").addEventListener("change", () => { syncRows(); recolorIsoMesh(); });
+  $("vp-iso-zrad").addEventListener("change", recolorIsoMesh);
+  $("vp-iso-cmap").addEventListener("change", () => {
+    if (view && view.scene) view.scene.setColormap($("vp-iso-cmap").value || "viridis");
+    recolorIsoMesh();
+  });
+  $("vp-iso-glass").addEventListener("input", (e) => {
+    const g = parseFloat(e.target.value) || 0;
+    $("vp-iso-glass-val").textContent = `${Math.round(g * 100)}%`;
+    if (!view) return;
+    view.settings.glassOpacity = g;
+    if (view.scene) view.scene.shadowAtlas.invalidate();
+    view.draw();
+  });
+  const syncClip = () => {
+    if (!view) return;
+    const z0 = Math.min(parseFloat($("vp-clip-z0").value) || 0, (parseFloat($("vp-clip-z1").value) || 1) - 0.02);
+    const z1 = Math.max(parseFloat($("vp-clip-z1").value) || 1, z0 + 0.02);
+    view.settings.clipMin = [0, 0, z0];
+    view.settings.clipMax = [1, 1, z1];
+    if (view.scene) view.scene.shadowAtlas.invalidate();
+    view.draw(true);
+    clearTimeout(view.settle);
+    view.settle = setTimeout(() => view.draw(), 120);
+  };
+  $("vp-clip-z0").addEventListener("input", syncClip);
+  $("vp-clip-z1").addEventListener("input", syncClip);
   $("vp-slice-on").addEventListener("change", (e) => {
     if (!view) return;
     view.settings.showSlice = e.target.checked;
@@ -1656,17 +2068,24 @@ void main() { outColor = vec4(1.0); }`;
     view.settings.showMolecules = e.target.checked;
     view.draw();
   });
+  $("vp-pdb-fit").addEventListener("click", runMoleculeFit);
+  $("vp-pdb-repr").addEventListener("change", (e) => {
+    molRepr = e.target.value;
+    syncRows();
+    if (molPath) loadMoleculePath(molPath, true);
+  });
   $("vp-pdb-color").addEventListener("change", (e) => {
     molColorMode = e.target.value;
-    if (view) view.draw();
+    if (molPath) loadMoleculePath(molPath, true);
+    else if (view) view.draw();
   });
   let pdbRadTimer = 0;
   $("vp-pdb-rad").addEventListener("input", (e) => {
     molRadius = parseFloat(e.target.value);
     $("vp-pdb-rad-val").textContent = molRadius.toFixed(1);
-    if (!molPath) return;
+    if (!molPath || molRepr !== "tube") return;
     clearTimeout(pdbRadTimer);
-    pdbRadTimer = setTimeout(() => loadMoleculePath(molPath), 120);
+    pdbRadTimer = setTimeout(() => loadMoleculePath(molPath, true), 120);
   });
   bind("vp-op", "opacity", parseFloat);
   bind("vp-br", "brightness", parseFloat);
@@ -1677,7 +2096,8 @@ void main() { outColor = vec4(1.0); }`;
     view.settings.invert = e.target.checked;
     autoLevels();
     syncLevels();
-    view.draw();
+    if (view.settings.mode === 3 && $("vp-iso-on").checked) loadIsoMesh(1);
+    else view.draw();
   });
   $("vp-smooth").addEventListener("change", (e) => {
     if (!view) return;
@@ -1728,18 +2148,47 @@ void main() { outColor = vec4(1.0); }`;
 
   window.TifMrcViewPro.volume = {
     open, close, openSurfaces, parseVolume, labelsChanged, materialsChanged,
-    setFigure, exportMesh,
+    setFigure, exportMesh, loadIsoMesh, recolorIsoMesh,
     view: () => view,
     isOpen: () => !canvas3d.hidden,
     canvas: canvas3d,
-    /** Surfaces of the shown image are loaded and up to date. */
-    surfacesReady: () => !!(view && surfaces && surfToken === S.token && !surfStale && view.settings.mode === 3),
+    /** Publication 3D scene is ready (either segmentation surfaces OR raw-density isosurface OR molecules). */
+    surfacesReady: () => {
+      if (!view || view.settings.mode !== 3) return false;
+      const segOk = !!(surfaces && surfToken === S.token && !surfStale);
+      const isoOk = !!(isoMesh && isoToken === S.token);
+      const molOk = !!(molecules && molToken === S.token);
+      return segOk || isoOk || molOk;
+    },
     /** Objects hidden in 3D only. */
     hiddenObjects: () => hiddenObjects.size,
     showAll: () => { hiddenObjects.clear(); showObject(-1); },
     mesh: () => surfaces,
-    /** Hides objects of fewer than `n` pixels (0 = none). */
-    setDust: (n) => { dust = n; if (view) { showObject(-1); } },
+    isoMesh: () => (isoToken === S.token ? isoMesh : null),
+    molecules: () => (molToken === S.token ? molecules : null),
+    /** Hides segmentation objects of fewer than `n` pixels (0 = none), and syncs iso dust slider if raw-density iso is active. */
+    setDust: (n) => {
+      dust = n;
+      if (view) {
+        view.segCacheKey = `${n}:${hiddenObjects.size}`;
+        if (view.scene) view.scene.shadowAtlas.invalidate();
+        showObject(-1);
+      }
+    },
+    setIsoDustFrac: (frac) => {
+      $("vp-iso-dust").value = String(frac);
+      applyIsoDustSlider();
+    },
+    provenance: () => ({
+      image: S.info ? S.info.path : null,
+      dims: S.info ? [S.info.width, S.info.height, S.info.sizeZ] : null,
+      pixelSizeA: currentPixelSizeA(),
+      iso: isoMesh && isoToken === S.token ? isoMesh.meta : null,
+      isoDustFilter,
+      molecule: molecules && molToken === S.token ? { path: molPath, repr: molRepr, colorMode: molColorMode, meta: molecules.meta } : null,
+      fitmap: lastFitResult,
+      camera: view ? { yaw: view.yaw, pitch: view.pitch, dist: view.dist, target: view.target, ortho: view.settings.ortho, zScale: view.settings.zScale } : null,
+    }),
     status: (t) => status(t),
   };
 })();

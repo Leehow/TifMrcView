@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -30,6 +30,19 @@ struct AppState {
     save_paths: SavePaths,
     /// Pro label maps of the open images.
     labels: crate::labels::Store,
+    /// Per-document raw-density isosurface & smoothed grid caches.
+    density: Mutex<HashMap<u64, Arc<Mutex<DensityDocCache>>>>,
+    /// Parsed PDB / mmCIF structure cache keyed by canonical path.
+    structures: Mutex<HashMap<String, Arc<crate::pdb_mesh::Structure>>>,
+    /// Monotonic mesh identifier for `TMVM` v2 payloads.
+    iso_mesh_seq: AtomicU64,
+}
+
+#[derive(Default)]
+struct DensityDocCache {
+    grid: Option<Arc<crate::density_grid::DensityGrid>>,
+    iso: Option<Arc<crate::iso_pipeline::CachedIsoMesh>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Paths the user chose (or quick-save picked) to write to; `save_file`
@@ -47,7 +60,14 @@ impl SavePaths {
     }
 
     fn allowed(&self, path: &str) -> bool {
-        self.0.lock().unwrap().contains(Path::new(path))
+        let set = self.0.lock().unwrap();
+        if set.contains(Path::new(path)) {
+            return true;
+        }
+        if let Some(base) = path.strip_suffix(".figure.json") {
+            return set.contains(Path::new(base));
+        }
+        false
     }
 }
 
@@ -274,6 +294,16 @@ fn prune_labels(state: &AppState) {
             if let Err(err) = e.labels.save(&path) {
                 eprintln!("saving {}: {err}", path.display());
             }
+        }
+    }
+    let dropped_density: Vec<_> = {
+        let mut dstore = state.density.lock().unwrap();
+        let tokens: Vec<u64> = dstore.keys().copied().filter(|t| !open.contains(t)).collect();
+        tokens.into_iter().filter_map(|t| dstore.remove(&t)).collect()
+    };
+    for d in dropped_density {
+        if let Some(c) = d.lock().unwrap().cancel.take() {
+            c.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -3986,6 +4016,387 @@ async fn pdb_overlay_mesh(
     Ok(Response::new(bytes))
 }
 
+fn density_cache_entry(state: &AppState, token: u64) -> Arc<Mutex<DensityDocCache>> {
+    let mut map = state.density.lock().unwrap();
+    map.entry(token)
+        .or_insert_with(|| Arc::new(Mutex::new(DensityDocCache::default())))
+        .clone()
+}
+
+/// Extracts a raw-density Flying-Edges isosurface (+ connected components & optional Color Zone)
+/// from the open volume and returns a `TMVM` v2 binary payload. No label map required!
+#[tauri::command]
+async fn density_iso(
+    state: State<'_, AppState>,
+    req: crate::iso_pipeline::DensityIsoReq,
+) -> CmdResult<Response> {
+    let img = current(&state, req.token)?;
+    let entry = density_cache_entry(&state, req.token);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cached_grid = {
+        let mut guard = entry.lock().unwrap();
+        if let Some(prev) = guard.cancel.replace(cancel.clone()) {
+            prev.store(true, Ordering::Relaxed);
+        }
+        guard.grid.clone()
+    };
+    let labels_arc = state.labels.lock().unwrap().get(&req.token).cloned();
+    let struct_cache_snap = if let Some(crate::iso_pipeline::IsoColorSpec::Pdb { ref path, .. }) = req.color {
+        state.structures.lock().unwrap().get(path).cloned()
+    } else {
+        None
+    };
+    let mesh_id = (state.iso_mesh_seq.fetch_add(1, Ordering::Relaxed) + 1) as u32;
+
+    let (grid, cached, bytes, parsed_struct) = blocking(move || {
+        let info = img.info();
+        let (w, h, d) = (info.width, info.height, info.size_z);
+        let roi = match req.roi {
+            Some([x0, y0, z0, x1, y1, z1]) => [
+                x0.min(w.saturating_sub(2)),
+                y0.min(h.saturating_sub(2)),
+                z0.min(d.saturating_sub(2)),
+                x1.clamp(x0.min(w.saturating_sub(2)) + 2, w),
+                y1.clamp(y0.min(h.saturating_sub(2)) + 2, h),
+                z1.clamp(z0.min(d.saturating_sub(2)) + 2, d),
+            ],
+            None => [0, 0, 0, w, h, d],
+        };
+        let (rw, rh, rd) = (roi[3] - roi[0], roi[4] - roi[1], roi[5] - roi[2]);
+        let bin = match req.bin_override {
+            Some([a, b]) if a >= 1 && b >= 1 => [a, b],
+            _ => {
+                let (f, fz) = crate::volume::factors(rw, rh, rd, crate::density_grid::MAX_ISO_VOXELS);
+                [f, fz]
+            }
+        };
+        let want_key = crate::density_grid::GridKey {
+            token: req.token,
+            c: req.c,
+            t: req.t,
+            roi,
+            bin,
+            smooth_milli: (req.smooth_sigma.max(0.0) * 1000.0).round() as u32,
+        };
+        let grid = match cached_grid {
+            Some(g) if g.key == want_key => g,
+            _ => Arc::new(crate::density_grid::DensityGrid::load(
+                &img,
+                req.token,
+                req.c,
+                req.t,
+                req.roi,
+                req.bin_override,
+                req.smooth_sigma,
+                req.apix_override,
+                &cancel,
+            )?),
+        };
+
+        let mut newly_parsed: Option<(String, Arc<crate::pdb_mesh::Structure>)> = None;
+        let structure_opt: Option<Arc<crate::pdb_mesh::Structure>> =
+            if let Some(crate::iso_pipeline::IsoColorSpec::Pdb { ref path, .. }) = req.color {
+                if let Some(s) = struct_cache_snap {
+                    Some(s)
+                } else {
+                    let s = Arc::new(crate::pdb_mesh::parse_structure(Path::new(path))?);
+                    newly_parsed = Some((path.clone(), s.clone()));
+                    Some(s)
+                }
+            } else {
+                None
+            };
+
+        let aux_vol: Option<crate::density_grid::DensityGrid> =
+            if let Some(crate::iso_pipeline::IsoColorSpec::Volume { ref path, .. }) = req.color {
+                let aux_img = OpenImage::new(0, crate::formats::open(Path::new(path))?, 128 << 20);
+                Some(crate::density_grid::DensityGrid::load(
+                    &aux_img,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    0.0,
+                    None,
+                    &cancel,
+                )?)
+            } else {
+                None
+            };
+
+        let labels_guard = labels_arc.as_ref().map(|a| a.lock().unwrap());
+        let labels_ref = labels_guard.as_ref().map(|e| &e.labels);
+        let (cached, bytes) = crate::iso_pipeline::build_density_iso(
+            grid.clone(),
+            mesh_id,
+            &req,
+            labels_ref,
+            structure_opt.as_deref(),
+            aux_vol.as_ref(),
+            &cancel,
+        )?;
+        Ok((grid, Arc::new(cached), bytes, newly_parsed))
+    })
+    .await?;
+
+    if let Some((path, st)) = parsed_struct {
+        let mut smap = state.structures.lock().unwrap();
+        if smap.len() >= 16 {
+            smap.clear();
+        }
+        smap.insert(path, st);
+    }
+    {
+        let mut guard = entry.lock().unwrap();
+        guard.grid = Some(grid);
+        guard.iso = Some(cached);
+    }
+    Ok(Response::new(bytes))
+}
+
+/// Recolors the cached raw-density isosurface (Uniform / Labels / PDB / Scalar / Volume)
+/// without re-extracting triangles, returning an updated `TMVM` v2 payload.
+#[tauri::command]
+async fn density_iso_recolor(
+    state: State<'_, AppState>,
+    token: u64,
+    color: crate::iso_pipeline::IsoColorSpec,
+) -> CmdResult<Response> {
+    let entry = density_cache_entry(&state, token);
+    let prev = entry
+        .lock()
+        .unwrap()
+        .iso
+        .clone()
+        .ok_or_else(|| "尚未提取等值面，请先生成密度等值面".to_string())?;
+    let labels_arc = state.labels.lock().unwrap().get(&token).cloned();
+    let struct_cache_snap = if let crate::iso_pipeline::IsoColorSpec::Pdb { ref path, .. } = color {
+        state.structures.lock().unwrap().get(path).cloned()
+    } else {
+        None
+    };
+
+    let (updated, bytes, newly_parsed) = blocking(move || {
+        let mut newly_parsed = None;
+        let structure_opt = if let crate::iso_pipeline::IsoColorSpec::Pdb { ref path, .. } = color {
+            if let Some(s) = struct_cache_snap {
+                Some(s)
+            } else {
+                let s = Arc::new(crate::pdb_mesh::parse_structure(Path::new(path))?);
+                newly_parsed = Some((path.clone(), s.clone()));
+                Some(s)
+            }
+        } else {
+            None
+        };
+        let cancel = AtomicBool::new(false);
+        let aux_vol = if let crate::iso_pipeline::IsoColorSpec::Volume { ref path, .. } = color {
+            let aux_img = OpenImage::new(0, crate::formats::open(Path::new(path))?, 128 << 20);
+            Some(crate::density_grid::DensityGrid::load(
+                &aux_img, 0, 0, 0, None, None, 0.0, None, &cancel,
+            )?)
+        } else {
+            None
+        };
+        let labels_guard = labels_arc.as_ref().map(|a| a.lock().unwrap());
+        let labels_ref = labels_guard.as_ref().map(|e| &e.labels);
+        let (new_color, mode_name) = crate::iso_pipeline::apply_color_spec(
+            &prev.pos,
+            &prev.tri,
+            &prev.grid,
+            &color,
+            labels_ref,
+            structure_opt.as_deref(),
+            aux_vol.as_ref(),
+        )?;
+        let updated = crate::iso_pipeline::CachedIsoMesh {
+            mesh_id: prev.mesh_id,
+            grid: prev.grid.clone(),
+            pos: prev.pos.clone(),
+            nrm: prev.nrm.clone(),
+            tri: prev.tri.clone(),
+            comp: prev.comp.clone(),
+            ctab: prev.ctab.clone(),
+            color: new_color,
+            color_mode: mode_name,
+            level: prev.level,
+            sigma: prev.sigma,
+            sign: prev.sign,
+            stride: prev.stride,
+            cap: prev.cap,
+            smooth_sigma: prev.smooth_sigma,
+            dust_max_size: prev.dust_max_size,
+            elapsed_ms: prev.elapsed_ms,
+        };
+        let bytes = updated.encode_tmvm()?;
+        Ok((Arc::new(updated), bytes, newly_parsed))
+    })
+    .await?;
+
+    if let Some((path, st)) = newly_parsed {
+        let mut smap = state.structures.lock().unwrap();
+        if smap.len() >= 16 {
+            smap.clear();
+        }
+        smap.insert(path, st);
+    }
+    entry.lock().unwrap().iso = Some(updated);
+    Ok(Response::new(bytes))
+}
+
+/// Exports the cached raw-density isosurface as a colored binary glTF 2.0 (`.glb`)
+/// with per-zone named nodes or a vertex-colored `.obj`, honoring the active Hide-Dust filter.
+#[tauri::command]
+async fn density_iso_export(
+    state: State<'_, AppState>,
+    token: u64,
+    path: String,
+    filter: crate::mesh_components::DustFilter,
+    scale: [f32; 3],
+    unit: String,
+) -> CmdResult<crate::mesh_export::ExportStats> {
+    if !state.save_paths.allowed(&path) {
+        return Err(format!("不允许写入：{path}"));
+    }
+    let entry = density_cache_entry(&state, token);
+    let cached = entry
+        .lock()
+        .unwrap()
+        .iso
+        .clone()
+        .ok_or_else(|| "尚未提取等值面，请先生成密度等值面".to_string())?;
+    blocking(move || cached.export_mesh_file(Path::new(&path), &filter, scale, &unit)).await
+}
+
+/// Loads a PDB / mmCIF structure and returns a `TMVM` v2 payload (Cartoon Ribbons,
+/// Tube, or Goodsell/vdW Spheres) in native Ångström coordinates with `molToPixel` metadata.
+#[tauri::command]
+async fn molecule_mesh(
+    state: State<'_, AppState>,
+    token: u64,
+    path: String,
+    repr: crate::pdb_mesh::MolRepresentation,
+    color_mode: crate::pdb_mesh::MolColorMode,
+    apix_override: Option<[f32; 3]>,
+    transform: Option<crate::geom3::Mat4d>,
+) -> CmdResult<Response> {
+    let img = current(&state, token)?;
+    let cached_st = state.structures.lock().unwrap().get(&path).cloned();
+    let mesh_id = (state.iso_mesh_seq.fetch_add(1, Ordering::Relaxed) + 1) as u32;
+    let path_clone = path.clone();
+
+    let (bytes, newly_parsed) = blocking(move || {
+        let info = img.info();
+        let dims = [info.width as u32, info.height as u32, info.size_z as u32];
+        let (apix_a, origin_a) = crate::iso_pipeline::image_physical_frame(&img, apix_override);
+        let t = transform.unwrap_or(crate::geom3::MAT4_IDENTITY);
+        let (st, newly) = match cached_st {
+            Some(s) => (s, None),
+            None => {
+                let s = Arc::new(crate::pdb_mesh::parse_structure(Path::new(&path_clone))?);
+                (s.clone(), Some(s))
+            }
+        };
+        let bytes = crate::pdb_mesh::encode_structure_tmvm_in_frame(
+            &st, dims, apix_a, origin_a, &t, mesh_id, &repr, color_mode,
+        )?;
+        Ok((bytes, newly))
+    })
+    .await?;
+
+    if let Some(st) = newly_parsed {
+        let mut smap = state.structures.lock().unwrap();
+        if smap.len() >= 16 {
+            smap.clear();
+        }
+        smap.insert(path, st);
+    }
+    Ok(Response::new(bytes))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MoleculeFitReply {
+    fit: crate::fitmap::FitResult,
+    mol_to_pixel: [f32; 16],
+    mol_normal_mat: [f32; 9],
+}
+
+/// Runs bounded local rigid-body correlation fitting (`fitmap`) of an atomic model
+/// into the open volume, returning the updated transform + GPU matrices (zero re-meshing!).
+#[tauri::command]
+async fn molecule_fit(
+    state: State<'_, AppState>,
+    token: u64,
+    path: String,
+    opts: crate::fitmap::FitOpts,
+    c: Option<usize>,
+    t: Option<usize>,
+    smooth_sigma: Option<f32>,
+    apix_override: Option<[f32; 3]>,
+) -> CmdResult<MoleculeFitReply> {
+    let img = current(&state, token)?;
+    let entry = density_cache_entry(&state, token);
+    let cached_grid = entry.lock().unwrap().grid.clone();
+    let cached_st = state.structures.lock().unwrap().get(&path).cloned();
+    let path_clone = path.clone();
+
+    let (reply, newly_grid, newly_st) = blocking(move || {
+        let cancel = AtomicBool::new(false);
+        let (grid, ng) = match cached_grid {
+            Some(g) => (g, None),
+            None => {
+                let g = Arc::new(crate::density_grid::DensityGrid::load(
+                    &img,
+                    token,
+                    c.unwrap_or(0),
+                    t.unwrap_or(0),
+                    None,
+                    None,
+                    smooth_sigma.unwrap_or(0.0),
+                    apix_override,
+                    &cancel,
+                )?);
+                (g.clone(), Some(g))
+            }
+        };
+        let (st, ns) = match cached_st {
+            Some(s) => (s, None),
+            None => {
+                let s = Arc::new(crate::pdb_mesh::parse_structure(Path::new(&path_clone))?);
+                (s.clone(), Some(s))
+            }
+        };
+        let atom_xyz: Vec<[f32; 3]> = st.atoms.iter().map(|a| a.xyz).collect();
+        let atom_z: Vec<u8> = st.atoms.iter().map(|a| a.atomic_num).collect();
+        let pts = match opts.mode {
+            crate::fitmap::FitMode::SimMap { resolution_a, mask_frac, .. } => {
+                crate::fitmap::build_sim_map_points(&atom_xyz, &atom_z, resolution_a, mask_frac)
+            }
+            crate::fitmap::FitMode::Atoms => crate::fitmap::build_atom_points(&atom_xyz, 0.0),
+        };
+        let fit = crate::fitmap::fit_rigid(&pts, &grid, &opts, &cancel);
+        let (apix_a, origin_a) = crate::iso_pipeline::image_physical_frame(&img, apix_override);
+        let mol_to_pixel = crate::iso_pipeline::mol_to_pixel_mat4(apix_a, origin_a, &fit.transform);
+        let mol_normal_mat = crate::iso_pipeline::mol_normal_mat3(apix_a, &fit.transform);
+        Ok((MoleculeFitReply { fit, mol_to_pixel, mol_normal_mat }, ng, ns))
+    })
+    .await?;
+
+    if let Some(g) = newly_grid {
+        entry.lock().unwrap().grid = Some(g);
+    }
+    if let Some(s) = newly_st {
+        let mut smap = state.structures.lock().unwrap();
+        if smap.len() >= 16 {
+            smap.clear();
+        }
+        smap.insert(path, s);
+    }
+    Ok(reply)
+}
+
 #[tauri::command]
 async fn pick_pdb(app: AppHandle, dir: String) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;
@@ -4450,6 +4861,11 @@ pub fn run() {
             pick_model,
             pick_pdb,
             pdb_overlay_mesh,
+            density_iso,
+            density_iso_recolor,
+            density_iso_export,
+            molecule_mesh,
+            molecule_fit,
         ])
         .build(tauri::generate_context!())
         .expect("error while building TifMrcView")
@@ -4471,6 +4887,8 @@ pub fn run() {
             if let tauri::RunEvent::Exit = &_event {
                 let state = _app.state::<AppState>();
                 state.current.lock().unwrap().clear();
+                state.density.lock().unwrap().clear();
+                state.structures.lock().unwrap().clear();
                 #[cfg(feature = "pro")]
                 state.documents.close_all();
                 prune_labels(&state);
