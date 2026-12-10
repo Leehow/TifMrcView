@@ -56,11 +56,17 @@ USAGE
         [--steps N] [--rh-guard] [--infer cross|full|avg] [--no-recal] [--no-halves]
         [--strength F] [--iterations N] [--out file.mrc]
   tmv inspect <image|stack>      Print dimensions, pixel size, noise stats & half-map hints
-  tmv autoseg <vol.mrc>          Zero-click 3D Cryo-ET morphological segmentation → .labels.tif
+  tmv autoseg <vol.mrc>          Zero-click 3D Cryo-ET & resin morphological segmentation → .labels.tif
         --out <labels.tif> [--profile auto|cell|complex|resin] [--quality fast|standard|full]
-        [--sam auto|2.1|3.1|hybrid|off] [--classes membrane,vesicle,microtubule,bundle,filament,particle,object]
-        [--membrane-model ckpt | --no-membrain] [--require list] [--rename "old=new,..."]
+        [--classes membrane,vesicle,microtubule,bundle,filament,particle]
+        [--membrane-model tmv-seg-m.safetensors|ckpt | --no-membrain] [--require list] [--rename "old=new,..."]
         [--pixel Å] [--bright] [--budget-s N] [--merge-into-labels]
+  tmv seg learn <vol.mrc>        Train pure-CPU 37-channel physical-scale 3D Forest from sparse scribbles
+        --scribbles <labels.tif> --out <model.tmvseg.json> [--pixel Å] [--trees 32]
+  tmv seg apply <vol.mrc>        Tiled streaming 3D Forest prediction → .labels.tif
+        --model <model.tmvseg.json> --out <pred.labels.tif> [--pixel Å] [--min-conf 0.5] [--tile-xy 256] [--tile-z 64]
+  tmv seg eval <pred.tif>        Quantitative 3D SurfaceDice@2nm, clDice, PQ@0.5, VI & ARAND evaluation
+        --gt <gt.labels.tif> [--pixel Å] [--json <metrics.json>]
   tmv ncc <even.mrc> <odd.mrc>   Streaming 3D Gaussian-weighted local half-map NCC → float MRC
         --out <ncc.mrc> [--window-a FWHM] [--pixel Å]
   tmv iso <vol.mrc>              Extract raw-density Flying-Edges isosurface (TMVM / GLB / OBJ)
@@ -89,8 +95,8 @@ USAGE
         [--pixel Å] [--size PX] [--no-legend] [--no-bar] [--transparent]
         [--bundle DIR | --render-bundle DIR] [--dry-run] [--glb out.glb]
   tmv info [--capabilities]      Version, GPU, models & headless WebGL2 renderer capabilities
-  tmv setup [--membrane membrain.ckpt] [--sam]
-                                 Remember the MemBrain-seg model; download SAM 2.1
+  tmv setup [--membrane tmv-seg-m.safetensors|membrain.ckpt]
+                                 Remember the native TmvSegNet-M or optional MemBrain-seg model
   tmv mcp                        Run Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
 
   Every choice is made automatically, as in the app. --for picks what the

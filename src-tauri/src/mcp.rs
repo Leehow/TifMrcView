@@ -25,7 +25,8 @@ Use `tmv_info` (with `capabilities: true` to probe headless WebGL2 rendering) to
 `tmv_inspect` to inspect an MRC/TIFF file before running, \
 `tmv_denoise` / `tmv_denoise_batch` for 3D zero-phase IcoSym-3D denoising, \
 `tmv_tomo` / `tmv_membranes` / `tmv_ctf` / `tmv_sta` / `tmv_spa` for reconstruction & averaging, \
-and the zero-click 3D publication figure suite: `tmv_autoseg` (automated MemBrain/Hessian/RANSAC/Filaments/DoG/SAM 3D segmentation), \
+and the zero-click 3D segmentation & publication figure suite: `tmv_autoseg` (automated native TmvSegNet-M / Hessian / RANSAC / Filaments / DoG 3D segmentation), \
+`tmv_seg_learn`/`tmv_seg_apply`/`tmv_seg_eval` (pure-CPU 37-channel physical-scale 3D Forest few-stroke segmentation & quantitative 3D evaluation), \
 `tmv_ncc` (streaming local half-map NCC), `tmv_fitmap` (bounded rigid-body PDB fit), `tmv_iso`, `tmv_mol`, \
 and `tmv_figure` (headless WebGL2 single-panel or 3-panel Goodsell panorama PNG + reproducible `.figure.json` v2).";
 
@@ -231,6 +232,9 @@ fn call_tool(name: &str, args: &Value) -> Value {
             exec_for_mcp("membranes", &argv)
         })(),
         "tmv_autoseg" => run_autoseg_tool(args),
+        "tmv_seg_learn" => run_seg_learn_tool(args),
+        "tmv_seg_apply" => run_seg_apply_tool(args),
+        "tmv_seg_eval" => run_seg_eval_tool(args),
         "tmv_ncc" => run_ncc_tool(args),
         "tmv_iso" => run_iso_tool(args),
         "tmv_mol" => run_mol_tool(args),
@@ -441,6 +445,42 @@ fn run_autoseg_tool(args: &Value) -> Result<Value> {
     push_num(&mut argv, "budget-s", num_arg(args, "budget_s"));
     if bool_arg(args, "merge_into_labels") { argv.push("--merge-into-labels".into()); }
     exec_for_mcp("autoseg", &argv)
+}
+
+fn run_seg_learn_tool(args: &Value) -> Result<Value> {
+    let input = str_arg(args, "input").ok_or_else(|| anyhow!("missing required argument `input`"))?;
+    let scribbles = str_arg(args, "scribbles").ok_or_else(|| anyhow!("missing required argument `scribbles`"))?;
+    let out = str_arg(args, "out").ok_or_else(|| anyhow!("missing required argument `out`"))?;
+    let mut argv = vec!["learn".to_string(), input.to_string()];
+    push_opt(&mut argv, "scribbles", Some(scribbles));
+    push_opt(&mut argv, "out", Some(out));
+    push_num(&mut argv, "pixel", num_arg(args, "pixel"));
+    push_u64(&mut argv, "trees", args.get("trees").and_then(Value::as_u64));
+    exec_for_mcp("seg", &argv)
+}
+
+fn run_seg_apply_tool(args: &Value) -> Result<Value> {
+    let input = str_arg(args, "input").ok_or_else(|| anyhow!("missing required argument `input`"))?;
+    let model = str_arg(args, "model").ok_or_else(|| anyhow!("missing required argument `model`"))?;
+    let out = str_arg(args, "out").ok_or_else(|| anyhow!("missing required argument `out`"))?;
+    let mut argv = vec!["apply".to_string(), input.to_string()];
+    push_opt(&mut argv, "model", Some(model));
+    push_opt(&mut argv, "out", Some(out));
+    push_num(&mut argv, "pixel", num_arg(args, "pixel"));
+    push_num(&mut argv, "min-conf", num_arg(args, "min_conf"));
+    push_u64(&mut argv, "tile-xy", args.get("tile_xy").and_then(Value::as_u64));
+    push_u64(&mut argv, "tile-z", args.get("tile_z").and_then(Value::as_u64));
+    exec_for_mcp("seg", &argv)
+}
+
+fn run_seg_eval_tool(args: &Value) -> Result<Value> {
+    let pred = str_arg(args, "pred").ok_or_else(|| anyhow!("missing required argument `pred`"))?;
+    let gt = str_arg(args, "gt").ok_or_else(|| anyhow!("missing required argument `gt`"))?;
+    let mut argv = vec!["eval".to_string(), pred.to_string()];
+    push_opt(&mut argv, "gt", Some(gt));
+    push_num(&mut argv, "pixel", num_arg(args, "pixel"));
+    push_opt(&mut argv, "json", str_arg(args, "json"));
+    exec_for_mcp("seg", &argv)
 }
 
 fn run_ncc_tool(args: &Value) -> Result<Value> {
@@ -765,7 +805,7 @@ fn tool_definitions() -> Value {
 
     tools.push(json!({
         "name": "tmv_autoseg",
-        "description": "Zero-click 3D Cryo-ET morphological segmentation combining MemBrain-seg (with out-of-domain credibility check & pure-math 3D Hessian Sheetness fallback), RANSAC spherical vesicles, lumen-verified microtubules vs tube bundles, fine-scale thin filaments, multi-scale 3D DoG/Hessian particles, and bounded zero-click SAM 2.1/3.1 residual 2D→3D discovery. Writes isolated `.labels.tif` + `.autoseg.json` manifest without touching raw input folders.",
+        "description": "Zero-click 3D Cryo-ET & resin morphological segmentation combining native Apache-2.0 TmvSegNet-M (or optional MemBrain-seg with out-of-domain credibility check & pure-math 3D Hessian Sheetness fallback), RANSAC spherical vesicles, lumen-verified microtubules vs tube bundles, fine-scale thin filaments, and multi-scale 3D DoG/Hessian particles. Writes isolated `.labels.tif` + `.autoseg.json` manifest without touching raw input folders.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -773,18 +813,70 @@ fn tool_definitions() -> Value {
                 "out": { "type": "string", "description": "Output `.labels.tif` path (required unless `merge_into_labels: true`)." },
                 "profile": { "type": "string", "enum": ["auto", "cell", "complex", "resin"], "description": "Specimen profile (`cell` cryo-FIB lamella, `complex` macromolecular/basal-body, `resin` plastic section)." },
                 "quality": { "type": "string", "enum": ["fast", "standard", "full"], "description": "Accuracy/speed budget (default: `standard`)." },
-                "sam": { "type": "string", "enum": ["auto", "2.1", "3.1", "hybrid", "off"], "description": "Zero-click SAM residual discovery policy (default: `auto`)." },
-                "classes": { "type": "string", "description": "Comma-separated morphological classes to enable: `membrane,vesicle,microtubule,bundle,filament,particle,object`." },
-                "membrane_model": { "type": "string", "description": "Optional explicit MemBrain-seg `.ckpt` path." },
-                "no_membrain": { "type": "boolean", "description": "Force pure-math 3D Hessian sheetness detector (skip MemBrain-seg)." },
-                "require": { "type": "string", "description": "Comma-separated required backends (`membrain`, `sam21`, `sam31`) that must fail fast if unavailable." },
+                "sam": { "type": "string", "enum": ["auto", "2.1", "3.1", "hybrid", "off"], "description": "Deprecated compatibility flag (SAM removed from 3D autoseg)." },
+                "classes": { "type": "string", "description": "Comma-separated morphological classes to enable: `membrane,vesicle,microtubule,bundle,filament,particle`." },
+                "membrane_model": { "type": "string", "description": "Optional explicit `.safetensors` (TmvSegNet-M) or `.ckpt` (MemBrain-seg) path." },
+                "no_membrain": { "type": "boolean", "description": "Force pure-math 3D Hessian sheetness detector (skip neural membrane detector)." },
+                "require": { "type": "string", "description": "Comma-separated required backends (`membrain`) that must fail fast if unavailable." },
                 "rename": { "type": "string", "description": "Comma-separated morphological-to-biological display renames, e.g. `膜=微绒毛质膜,丝束=肌动蛋白丝束`." },
                 "pixel": { "type": "number", "description": "Pixel size in Å if missing from header." },
                 "bright": { "type": "boolean", "description": "Set true if biological density is bright (positive) rather than dark EM density." },
-                "budget_s": { "type": "number", "description": "Time budget in seconds for SAM residual stage (default: 120)." },
+                "budget_s": { "type": "number", "description": "Time budget in seconds for neural membrane inference." },
                 "merge_into_labels": { "type": "boolean", "description": "Allow writing directly to the input's default `.labels.tif` path." }
             },
             "required": ["input"],
+            "additionalProperties": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "tmv_seg_learn",
+        "description": "Train a pure-CPU 37-channel physical-scale pyramid 3D Random Forest (`tmv-voxel-forest-features3d-v1`) from sparse multi-class scribbles on 1-5 slices of a Cryo-ET or heavy-metal resin tomogram, saving a reusable `.tmvseg.json` model.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input": { "type": "string", "description": "Path to 3D tomogram `.mrc` / `.tif`." },
+                "scribbles": { "type": "string", "description": "Path to 16-bit sparse scribble `.tif` stack (`0`=unlabelled, `>0`=class ID)." },
+                "out": { "type": "string", "description": "Output `.tmvseg.json` model path." },
+                "pixel": { "type": "number", "description": "Pixel size in Å if missing from header." },
+                "trees": { "type": "integer", "description": "Number of trees in the 3D random forest (default: 32)." }
+            },
+            "required": ["input", "scribbles", "out"],
+            "additionalProperties": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "tmv_seg_apply",
+        "description": "Apply a trained physical-scale 3D Forest `.tmvseg.json` model across an entire 3D tomogram using memory-bounded tiled streaming (`<= 1 GiB` scratch) and write a 16-bit `.labels.tif` stack.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input": { "type": "string", "description": "Path to 3D tomogram `.mrc` / `.tif`." },
+                "model": { "type": "string", "description": "Path to `.tmvseg.json` model created by `tmv_seg_learn`." },
+                "out": { "type": "string", "description": "Output 16-bit `.labels.tif` path." },
+                "pixel": { "type": "number", "description": "Pixel size in Å if missing from header." },
+                "min_conf": { "type": "number", "description": "Minimum confidence threshold in `[0, 1]` (voxels below are set to 0)." },
+                "tile_xy": { "type": "integer", "description": "Streaming XY tile size (default: 256)." },
+                "tile_z": { "type": "integer", "description": "Streaming Z tile size (default: 64)." }
+            },
+            "required": ["input", "model", "out"],
+            "additionalProperties": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "tmv_seg_eval",
+        "description": "Quantitatively evaluate a 3D segmentation `.labels.tif` against ground truth using exact anisotropic 3D EDT Surface Dice (`τ=max(2nm,1vox)` & fixed `2nm`), 3D `clDice/clRecall/clPrecision`, `PQ@0.5`, `VI_split`, `VI_merge`, and `ARAND`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pred": { "type": "string", "description": "Path to predicted 16-bit `.labels.tif`." },
+                "gt": { "type": "string", "description": "Path to ground-truth 16-bit `.labels.tif`." },
+                "pixel": { "type": "number", "description": "Isotropic voxel size in Å (default: 10.0)." },
+                "json": { "type": "string", "description": "Optional path to write full JSON metrics report." }
+            },
+            "required": ["pred", "gt"],
             "additionalProperties": false
         }
     }));
@@ -991,7 +1083,7 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for expected in [
             "tmv_info", "tmv_inspect", "tmv_denoise", "tmv_denoise_batch", "tmv_tomo",
-            "tmv_autoseg", "tmv_ncc", "tmv_iso", "tmv_mol", "tmv_fitmap", "tmv_figure",
+            "tmv_autoseg", "tmv_seg_learn", "tmv_seg_apply", "tmv_seg_eval", "tmv_ncc", "tmv_iso", "tmv_mol", "tmv_fitmap", "tmv_figure",
         ] {
             assert!(names.contains(&expected), "missing MCP tool `{expected}`");
         }
