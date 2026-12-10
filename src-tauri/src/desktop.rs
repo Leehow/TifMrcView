@@ -1867,7 +1867,8 @@ async fn spectrum_values(
     blocking(move || spectrum::values(&img, &axis, c, z, t, region)).await
 }
 
-/// Power spectrum of a region of one slice; see `fft::power_spectrum`.
+/// Power spectrum of a region of one slice (or averaged across the Z stack
+/// when `stack_avg` is true); see `fft::power_spectrum_stack`.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn power_spectrum(
@@ -1878,9 +1879,11 @@ async fn power_spectrum(
     c: usize,
     region: [f64; 4],
     n: usize,
+    stack_avg: Option<bool>,
 ) -> CmdResult<Response> {
     let img = current(&state, token)?;
-    let bytes = blocking(move || fft::power_spectrum(&img, c, z, t, region, n)).await?;
+    let avg = stack_avg.unwrap_or(false);
+    let bytes = blocking(move || fft::power_spectrum_stack(&img, c, z, t, region, n, avg)).await?;
     Ok(Response::new(bytes))
 }
 

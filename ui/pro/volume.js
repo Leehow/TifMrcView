@@ -1356,6 +1356,11 @@ void main() { outColor = vec4(1.0); }`;
     canvas3d.hidden = false;
     panel.hidden = false;
     btn.classList.add("on");
+    if (S.info && S.info.sizeZ > 1) {
+      const frac = Math.max(0, Math.min(1, S.z / (S.info.sizeZ - 1)));
+      view.settings.slice = frac;
+      $("vp-slice").value = frac;
+    }
     syncRows();
     view.draw();
     load();
@@ -1374,6 +1379,7 @@ void main() { outColor = vec4(1.0); }`;
     btn.classList.remove("on");
     if (view) view.dispose();
     shownToken = 0;
+    if (S.info) requestRender();
   }
 
   btn.addEventListener("click", () => (canvas3d.hidden ? open() : close()));
@@ -1456,7 +1462,35 @@ void main() { outColor = vec4(1.0); }`;
     view.settings.showSlice = e.target.checked;
     view.draw();
   });
-  bind("vp-slice", "slice", parseFloat);
+  let syncingSliceFrom3d = false;
+  $("vp-slice").addEventListener("input", (e) => {
+    if (!view) return;
+    const frac = parseFloat(e.target.value);
+    view.settings.slice = frac;
+    syncRows();
+    view.draw(true);
+    clearTimeout(view.settle);
+    view.settle = setTimeout(() => view.draw(), 150);
+    if (S.info && S.info.sizeZ > 1 && S.axis === "xy") {
+      const z = Math.max(0, Math.min(S.info.sizeZ - 1, Math.round(frac * (S.info.sizeZ - 1))));
+      if (z !== S.z) {
+        syncingSliceFrom3d = true;
+        S.z = z;
+        $("zslider").value = z;
+        updateZLabel();
+        syncingSliceFrom3d = false;
+      }
+    }
+  });
+  document.addEventListener("tmv-slice", ({ detail }) => {
+    if (syncingSliceFrom3d || !view || canvas3d.hidden || !S.info || S.info.sizeZ <= 1 || S.axis !== "xy") return;
+    const frac = Math.max(0, Math.min(1, detail.z / (S.info.sizeZ - 1)));
+    view.settings.slice = frac;
+    $("vp-slice").value = frac;
+    view.draw(true);
+    clearTimeout(view.settle);
+    view.settle = setTimeout(() => view.draw(), 150);
+  });
   $("vp-obj-all").addEventListener("click", () => {
     hiddenObjects.clear();
     showObject(-1);

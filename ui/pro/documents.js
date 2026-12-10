@@ -174,6 +174,7 @@
       $("folder-name").textContent = basename(S.folder.dir || "");
       $("folder-name").title = S.folder.dir || "";
       $("btn-reveal").hidden = false;
+      refreshFolder(S.info.path, true, true).catch(() => {});
     }
     setModel(S.model);
     clampView(); draw(); requestRender(); watchLoad();
@@ -240,6 +241,18 @@
       return doc;
     });
   }
+
+  // Keep all open tabs in the same folder in sync whenever the sidebar rescans disk,
+  // so switching back to an older tab never resurrects a stale file list.
+  document.addEventListener("tmv-folder-synced", ({ detail }) => {
+    const f = detail?.folder;
+    if (!f || !f.dir || f.remote) return;
+    for (const doc of tabs) {
+      if (doc.type !== "image" || !doc.state?.folder || doc.state.folder.dir !== f.dir) continue;
+      const idx = f.files.indexOf(doc.path);
+      doc.state.folder = { ...f, index: idx };
+    }
+  });
 
   // At most MAX_TABS tabs: close the stalest idle image tab for a new one.
   async function makeRoom() {
