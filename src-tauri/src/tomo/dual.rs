@@ -61,7 +61,8 @@ impl LocalWarpTps {
             out[1] += w[1] * k;
             out[2] += w[2] * k;
         }
-        [out[0].clamp(-3.0, 3.0), out[1].clamp(-3.0, 3.0), out[2].clamp(-3.0, 3.0)]
+        let cap = (self.max_resid_px * 1.5).clamp(3.0, 12.0);
+        [out[0].clamp(-cap, cap), out[1].clamp(-cap, cap), out[2].clamp(-cap, cap)]
     }
 
     /// Fits a regularized Thin-Plate Spline to `(xa, ya) -> (dxb, dyb, dzb)` residual vectors.
@@ -1266,7 +1267,7 @@ pub fn warp_b_to_a_geom(dims_a: [usize; 3], vol_b: &[f32], dims_b: [usize; 3], r
 /// Computes the global DC mean offset `(mean_a - mean_b)` inside `mask_b > 0.5` ONCE on the full
 /// volumes so `full / even / odd` share an identical linear offset (no per-half drift, no mismatched
 /// full-volume `std_a/std_b` distortion).
-fn overlap_mean_offset(vol_a: &[f32], vol_b_reg: &[f32], mask_b: &[f32], dims: [usize; 3]) -> f32 {
+pub fn overlap_mean_offset(vol_a: &[f32], vol_b_reg: &[f32], mask_b: &[f32], dims: [usize; 3]) -> f32 {
     let [wa, ha, da] = dims;
     let (sa, sb, cnt) = (0..da)
         .into_par_iter()
@@ -1294,7 +1295,7 @@ fn overlap_mean_offset(vol_a: &[f32], vol_b_reg: &[f32], mask_b: &[f32], dims: [
     }
 }
 
-fn apply_mean_offset(vol_b_reg: &mut [f32], mask_b: &[f32], delta: f32) {
+pub fn apply_mean_offset(vol_b_reg: &mut [f32], mask_b: &[f32], delta: f32) {
     if delta.abs() <= 1e-12 {
         return;
     }
@@ -2351,6 +2352,663 @@ fn load_mrc_vol(path: &str) -> Result<(Buf, [usize; 3], f64)> {
     Ok((out, dims, px))
 }
 
+/// Axis-aligned 3D region of interest inside a full aligned tilt-series frame `[W, H, nz]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoiBox {
+    pub x0: usize,
+    pub y0: usize,
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+}
+
+#[inline]
+fn lerp_row(row: &[f32], x: f64) -> f32 {
+    let w = row.len();
+    let i = x.floor();
+    if i >= 0.0 && i < (w - 1) as f64 {
+        let idx = i as usize;
+        let f = (x - i) as f32;
+        return row[idx] * (1.0 - f) + row[idx + 1] * f;
+    }
+    if i < -1.0 || i >= w as f64 {
+        return 0.0;
+    }
+    let f = (x - i) as f32;
+    let a = if i >= 0.0 && i < w as f64 { row[i as usize] } else { 0.0 };
+    let b = if i + 1.0 >= 0.0 && i + 1.0 < w as f64 { row[(i + 1.0) as usize] } else { 0.0 };
+    a * (1.0 - f) + b * f
+}
+
+/// Exact streaming ROI Weighted Back-Projection from per-view aligned (and optionally
+/// CTF phase-flipped) `full_w × full_h` planes. Applies the FULL-WIDTH 1D ramp filter
+/// (`2 * full_w` zero-padded FFT, zero horizontal truncation) only to `roi.y0..roi.y0+roi.ny`,
+/// preserves exact full-frame `z_offset` and `y_slope` depth geometry, and accumulates
+/// `(full, even, odd)` simultaneously in a single pass over the tilt series.
+pub fn wbp_roi_from_planes(
+    full_w: usize,
+    full_h: usize,
+    angles: &[f64],
+    roi: RoiBox,
+    z_offset: f64,
+    y_slope: f64,
+    filter: super::recon::Filter,
+    get_plane: &mut dyn FnMut(usize) -> Result<Vec<f32>>,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<(Buf, Buf, Buf)> {
+    let nv = angles.len();
+    if nv < 6 {
+        bail!("ROI WBP 需要至少 6 个可用倾角");
+    }
+    if roi.nx == 0 || roi.ny == 0 || roi.nz == 0 || roi.x0 + roi.nx > full_w || roi.y0 + roi.ny > full_h {
+        bail!("ROI 范围超出图像尺寸 ({full_w}x{full_h})");
+    }
+
+    // Alternating even/odd tilt split sorted by refined tilt angle (identical to `pipeline::reconstruct`).
+    let mut order: Vec<usize> = (0..nv).collect();
+    order.sort_by(|&i, &j| angles[i].total_cmp(&angles[j]));
+    let mut is_even = vec![false; nv];
+    let mut angles_even = Vec::with_capacity((nv + 1) / 2);
+    let mut angles_odd = Vec::with_capacity(nv / 2);
+    let mut half_idx = vec![0usize; nv];
+    for (rank, &v) in order.iter().enumerate() {
+        if rank % 2 == 0 {
+            is_even[v] = true;
+            half_idx[v] = angles_even.len();
+            angles_even.push(angles[v]);
+        } else {
+            is_even[v] = false;
+            half_idx[v] = angles_odd.len();
+            angles_odd.push(angles[v]);
+        }
+    }
+    // Keep even/odd view weights identical to `pipeline::reconstruct` (which filters `views` in original order).
+    let mut ev_angles_orig = Vec::with_capacity(angles_even.len());
+    let mut od_angles_orig = Vec::with_capacity(angles_odd.len());
+    for v in 0..nv {
+        if is_even[v] {
+            half_idx[v] = ev_angles_orig.len();
+            ev_angles_orig.push(angles[v]);
+        } else {
+            half_idx[v] = od_angles_orig.len();
+            od_angles_orig.push(angles[v]);
+        }
+    }
+
+    let g_full = super::recon::Geometry::new(full_w, roi.nz, angles, z_offset)?;
+    let g_even = super::recon::Geometry::new(full_w, roi.nz, &ev_angles_orig, z_offset)?;
+    let g_odd = super::recon::Geometry::new(full_w, roi.nz, &od_angles_orig, z_offset)?;
+    let scale_full: Vec<f32> = g_full.weight.iter().map(|&k| (k / nv as f64) as f32).collect();
+    let scale_even: Vec<f32> = g_even.weight.iter().map(|&k| (k / ev_angles_orig.len() as f64) as f32).collect();
+    let scale_odd: Vec<f32> = g_odd.weight.iter().map(|&k| (k / od_angles_orig.len() as f64) as f32).collect();
+
+    let n_fft = (2 * full_w).next_power_of_two();
+    let fft1 = Fft::new(n_fft);
+    let ramp = super::recon::ramp(n_fft, filter);
+    let hw = (full_w - 1) as f64 / 2.0;
+    let hh = (full_h - 1) as f64 / 2.0;
+    let hz = (roi.nz - 1) as f64 / 2.0;
+    let row_dz: Vec<f64> = (0..roi.ny)
+        .map(|iy| {
+            let y_full = roi.y0 + iy;
+            if y_slope != 0.0 {
+                (y_slope * (y_full as f64 - hh)).round()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    let vox = roi.nx * roi.ny * roi.nz;
+    let mut vol_full = Buf::zeros(vox);
+    let mut vol_even = Buf::zeros(vox);
+    let mut vol_odd = Buf::zeros(vox);
+    let plane_roi = roi.nx * roi.ny;
+
+    for v in 0..nv {
+        super::check_cancel()?;
+        let plane = get_plane(v)?;
+        if plane.len() != full_w * full_h {
+            bail!("对齐视图尺寸不符: 期望 {}x{}, 实际 {}", full_w, full_h, plane.len());
+        }
+        // Subtract full-plane mean per view (identical to `recon::reconstruct::view_means`)
+        // so exposure/thickness DC drift never biases the WBP ramp zero-bin.
+        let plane_mean = (plane.iter().map(|&x| x as f64).sum::<f64>() / (full_w * full_h) as f64) as f32;
+        // Full-width 1D ramp filter on ONLY the ROI Y rows (exact zero-truncation).
+        let mut filt = vec![0.0f32; roi.ny * full_w];
+        filt.par_chunks_mut(full_w).enumerate().for_each(|(iy, dst)| {
+            let src = &plane[(roi.y0 + iy) * full_w..(roi.y0 + iy + 1) * full_w];
+            let mut re = vec![0.0f32; n_fft];
+            let mut im = vec![0.0f32; n_fft];
+            for x in 0..full_w {
+                re[x] = src[x] - plane_mean;
+            }
+            fft1.run(&mut re, &mut im);
+            for k in 0..n_fft {
+                let g = ramp[k.min(n_fft - k)];
+                re[k] *= g;
+                im[k] *= -g;
+            }
+            fft1.run(&mut re, &mut im);
+            let inv_n = 1.0f32 / n_fft as f32;
+            for x in 0..full_w {
+                dst[x] = re[x] * inv_n;
+            }
+        });
+        drop(plane);
+
+        let [cos_t, sin_t] = g_full.trig[v];
+        let sf = scale_full[v];
+        let (sh, half_buf) = if is_even[v] {
+            (scale_even[half_idx[v]], &mut vol_even)
+        } else {
+            (scale_odd[half_idx[v]], &mut vol_odd)
+        };
+        let x0_base = cos_t * (roi.x0 as f64 - hw) + hw;
+
+        vol_full
+            .par_chunks_mut(plane_roi)
+            .zip(half_buf.par_chunks_mut(plane_roi))
+            .enumerate()
+            .for_each(|(z, (f_sl, h_sl))| {
+                let z_base = z as f64 - hz + z_offset;
+                for iy in 0..roi.ny {
+                    let depth = z_base + row_dz[iy];
+                    let d0 = x0_base + sin_t * depth;
+                    let f_row = &filt[iy * full_w..(iy + 1) * full_w];
+                    let dst_off = iy * roi.nx;
+                    let df = &mut f_sl[dst_off..dst_off + roi.nx];
+                    let dh = &mut h_sl[dst_off..dst_off + roi.nx];
+                    for ix in 0..roi.nx {
+                        let val = lerp_row(f_row, d0 + cos_t * ix as f64);
+                        df[ix] += sf * val;
+                        dh[ix] += sh * val;
+                    }
+                }
+            });
+        progress(v + 1, nv);
+    }
+
+    vol_full.trim();
+    vol_even.trim();
+    vol_odd.trim();
+    Ok((vol_full, vol_even, vol_odd))
+}
+
+/// Streams a raw tilt-series image one view at a time (`bin = 1` or higher) to reconstruct an
+/// exact native-resolution ROI `(full, even, odd)` WBP triplet without ever holding the full
+/// aligned stack in RAM.
+pub fn wbp_roi_streaming(
+    img: &std::sync::Arc<crate::image::OpenImage>,
+    a: &super::Alignment,
+    bin: usize,
+    ctf: Option<super::output::FlipWith<'_>>,
+    roi: RoiBox,
+    z_offset: f64,
+    y_slope: f64,
+    filter: super::recon::Filter,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<(Buf, Buf, Buf)> {
+    super::output::validate(img, a, bin)?;
+    let info = img.info();
+    let (w, h) = (info.width / bin, info.height / bin);
+    let kept: Vec<&super::View> = a.views.iter().filter(|v| !v.excluded).collect();
+    let angles: Vec<f64> = kept.iter().map(|v| v.refined()).collect();
+
+    wbp_roi_from_planes(
+        w,
+        h,
+        &angles,
+        roi,
+        z_offset,
+        y_slope,
+        filter,
+        &mut |k| {
+            let v = kept[k];
+            let r = super::geometry::rotation(a.axis + v.rotation);
+            let (page, s) = info.locate(0, v.file_index, 0);
+            let pp = img.page(page)?;
+            let pp = &pp[s.min(pp.len() - 1)];
+            let src: Vec<f32> = (0..pp.w * pp.h).map(|i| pp.data.get_f64(i) as f32).collect();
+            let mean = (src.iter().map(|&x| x as f64).sum::<f64>() / src.len() as f64) as f32;
+            let fill = |x: f64, y: f64| {
+                if x < 0.0 || y < 0.0 || x > (pp.w - 1) as f64 || y > (pp.h - 1) as f64 {
+                    mean
+                } else {
+                    super::track::sample(&src, pp.w, pp.h, x, y)
+                }
+            };
+            let mut plane = vec![0.0f32; w * h];
+            let x_c = (info.width - 1) as f64 / 2.0;
+            let y_c = (info.height - 1) as f64 / 2.0;
+            let x_pad = (info.width - w * bin) as f64 / 2.0;
+            let y_pad = (info.height - h * bin) as f64 / 2.0;
+            plane.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                for (x, o) in row.iter_mut().enumerate() {
+                    let mut sum = 0.0f32;
+                    for dy in 0..bin {
+                        let vv = (y * bin + dy) as f64 + y_pad - y_c;
+                        for dx in 0..bin {
+                            let u = (x * bin + dx) as f64 + x_pad - x_c;
+                            let sx = v.mag * (r[0][0] * u + r[0][1] * vv) + v.shift[0] + x_c;
+                            let sy = v.mag * (r[1][0] * u + r[1][1] * vv) + v.shift[1] + y_c;
+                            sum += fill(sx, sy);
+                        }
+                    }
+                    *o = sum / (bin * bin) as f32;
+                }
+            });
+            if let Some((fits, optics, pixel_a)) = ctf {
+                if let Some(f) = fits.tilts.iter().find(|f| f.z == v.file_index) {
+                    let psi = 90.0 - (a.axis + v.rotation);
+                    super::ctf::flip(&mut plane, w, h, &super::ctf::Flip {
+                        optics: crate::ctf::Optics::of(optics.kv, optics.cs_mm, optics.amplitude),
+                        df1: f.df1,
+                        df2: f.df2,
+                        angle: (f.angle - psi).to_radians(),
+                        theta: v.refined(),
+                        gradient: fits.gradient,
+                        pixel_a: pixel_a * bin as f64,
+                        offset: 0.0,
+                    });
+                }
+            }
+            Ok(plane)
+        },
+        progress,
+    )
+}
+
+/// Refines an initial 3×4 centered ROI affine (`init_m`, e.g. 4×-scaled from `bin4` registration)
+/// directly at native `bin1` resolution via 2-pass 3D Hann-windowed patch cross-correlation,
+/// IRLS Huber affine estimation, and regularized 2D Thin-Plate Spline (TPS) local warping.
+pub fn refine_registration_from_init(
+    vol_a: &[f32],
+    dims_a: [usize; 3],
+    vol_b: &[f32],
+    dims_b: [usize; 3],
+    init_m: [[f64; 4]; 3],
+    patch_xy: usize,
+    patch_z: usize,
+    max_dxy: isize,
+    max_dpz: isize,
+    inlier_cut: f64,
+) -> Result<DualRegistration> {
+    let [wa, ha, da] = dims_a;
+    let [wb, hb, db] = dims_b;
+    if vol_a.len() != wa * ha * da || vol_b.len() != wb * hb * db {
+        bail!("精细配准体数据尺寸不符");
+    }
+    let pw = patch_xy.next_power_of_two().min(wa.min(ha));
+    let pz = patch_z.next_power_of_two().min(da);
+    let (cxa, cya, cza) = ((wa - 1) as f64 / 2.0, (ha - 1) as f64 / 2.0, (da - 1) as f64 / 2.0);
+    let (cxb, cyb, czb) = ((wb - 1) as f64 / 2.0, (hb - 1) as f64 / 2.0, (db - 1) as f64 / 2.0);
+
+    // Locate the real specimen Z-slab via central slice variance so patches sit squarely on biological signal.
+    let stride_xy = (wa.max(ha) / 128).max(1);
+    let z_vars: Vec<f64> = (0..da)
+        .into_par_iter()
+        .map(|z| {
+            let (mut s, mut s2, mut c) = (0.0f64, 0.0f64, 0usize);
+            let mut y = ha / 6;
+            while y < ha - ha / 6 {
+                let row = (z * ha + y) * wa;
+                let mut x = wa / 6;
+                while x < wa - wa / 6 {
+                    let v = vol_a[row + x] as f64;
+                    s += v;
+                    s2 += v * v;
+                    c += 1;
+                    x += stride_xy;
+                }
+                y += stride_xy;
+            }
+            if c == 0 { 0.0 } else { let m = s / c as f64; (s2 / c as f64 - m * m).max(0.0) }
+        })
+        .collect();
+    let (z_peak, v_peak) = z_vars
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(i, &v)| (i, v))
+        .unwrap_or((da / 2, 0.0));
+    let margin_z = (pz / 2 + 2).min(da / 2);
+    let z_min_valid = margin_z.min(da.saturating_sub(1));
+    let z_max_valid = da.saturating_sub(margin_z + 1).max(z_min_valid);
+    let thresh = 0.25 * v_peak;
+    let z_lo = z_vars.iter().position(|&v| v >= thresh).unwrap_or(z_peak).clamp(z_min_valid, z_max_valid);
+    let z_hi = z_vars.iter().rposition(|&v| v >= thresh).unwrap_or(z_peak).clamp(z_lo, z_max_valid);
+    let z_positions: Vec<usize> = if z_hi >= z_lo + pz / 2 {
+        vec![z_lo + (z_hi - z_lo) / 3, z_hi - (z_hi - z_lo) / 3]
+    } else {
+        vec![z_peak.clamp(z_min_valid, z_max_valid)]
+    };
+
+    let margin_x = pw / 2 + 8;
+    let margin_y = pw / 2 + 8;
+    let gx_n = ((wa.saturating_sub(2 * margin_x)) / (pw * 2)).clamp(3, 8);
+    let gy_n = ((ha.saturating_sub(2 * margin_y)) / (pw * 2)).clamp(3, 6);
+    let mut centers = Vec::with_capacity(z_positions.len() * gx_n * gy_n);
+    for &cz in &z_positions {
+        for gy in 0..gy_n {
+            let cy = margin_y + ((ha.saturating_sub(2 * margin_y)) * (2 * gy + 1)) / (2 * gy_n);
+            for gx in 0..gx_n {
+                let cx = margin_x + ((wa.saturating_sub(2 * margin_x)) * (2 * gx + 1)) / (2 * gx_n);
+                centers.push([cx, cy, cz]);
+            }
+        }
+    }
+
+    let win_xy = crate::fft::hann(pw);
+    let win_z = crate::fft::hann(pz);
+    let n3 = pw * pw * pz;
+    let mut cur_m = init_m;
+    let mut last_obs: Vec<([f64; 3], [f64; 3], f64)> = Vec::new();
+    let mut inliers = 0usize;
+    let mut rms = 0.0f64;
+    let mut mean_ncc = 0.0f64;
+
+    for pass in 0..3 {
+        let search_xy = if pass == 0 { max_dxy } else if pass == 1 { (max_dxy / 2).max(6) } else { 4 };
+        let search_z = if pass == 0 { max_dpz } else if pass == 1 { (max_dpz / 2).max(4) } else { 3 };
+        let m_ref = cur_m;
+        let patch_obs: Vec<([f64; 3], [f64; 3], f64)> = centers
+            .par_iter()
+            .filter_map(|&[cx, cy, cz]| {
+                let x0 = cx.saturating_sub(pw / 2).min(wa - pw);
+                let y0 = cy.saturating_sub(pw / 2).min(ha - pw);
+                let z0 = cz.saturating_sub(pz / 2).min(da - pz);
+                let mut a_buf = vec![0.0f32; n3];
+                let mut b_buf = vec![0.0f32; n3];
+                let mut valid = 0usize;
+                for kz in 0..pz {
+                    let za = (z0 + kz) as f64 - cza;
+                    for ky in 0..pw {
+                        let ya = (y0 + ky) as f64 - cya;
+                        for kx in 0..pw {
+                            let xa = (x0 + kx) as f64 - cxa;
+                            let idx = (kz * pw + ky) * pw + kx;
+                            a_buf[idx] = vol_a[((z0 + kz) * ha + (y0 + ky)) * wa + (x0 + kx)];
+                            let xb = m_ref[0][0] * xa + m_ref[0][1] * ya + m_ref[0][2] * za + m_ref[0][3] + cxb;
+                            let yb = m_ref[1][0] * xa + m_ref[1][1] * ya + m_ref[1][2] * za + m_ref[1][3] + cyb;
+                            let zb = m_ref[2][0] * xa + m_ref[2][1] * ya + m_ref[2][2] * za + m_ref[2][3] + czb;
+                            if let Some(vb) = sample_trilinear(vol_b, dims_b, xb, yb, zb) {
+                                b_buf[idx] = vb;
+                                valid += 1;
+                            }
+                        }
+                    }
+                }
+                if valid < (n3 * 7) / 10 {
+                    return None;
+                }
+                let norm_win = |buf: &mut [f32]| -> bool {
+                    // Subtract the Hann-weighted mean so local intensity offsets (e.g. thick membranes
+                    // or bright vesicles inside a patch) do NOT create a zero-lag window bias!
+                    let (mut sw, mut sx) = (0.0f64, 0.0f64);
+                    for kz in 0..pz {
+                        let wz = win_z[kz] as f64;
+                        for ky in 0..pw {
+                            let wzy = wz * win_xy[ky] as f64;
+                            let off = (kz * pw + ky) * pw;
+                            for kx in 0..pw {
+                                let w = wzy * win_xy[kx] as f64;
+                                sw += w;
+                                sx += w * buf[off + kx] as f64;
+                            }
+                        }
+                    }
+                    let mw = sx / sw.max(1e-12);
+                    let mut v = 0.0f64;
+                    for kz in 0..pz {
+                        let wz = win_z[kz] as f64;
+                        for ky in 0..pw {
+                            let wzy = wz * win_xy[ky] as f64;
+                            let off = (kz * pw + ky) * pw;
+                            for kx in 0..pw {
+                                let d = (buf[off + kx] as f64 - mw) * (wzy * win_xy[kx] as f64);
+                                v += d * d;
+                            }
+                        }
+                    }
+                    if v < 1e-10 { return false; }
+                    let inv = 1.0 / (v / n3 as f64).sqrt();
+                    for kz in 0..pz {
+                        let wz = win_z[kz];
+                        for ky in 0..pw {
+                            let wy = win_xy[ky] * wz;
+                            let off = (kz * pw + ky) * pw;
+                            for kx in 0..pw {
+                                buf[off + kx] = ((buf[off + kx] as f64 - mw) * inv) as f32 * (wy * win_xy[kx]);
+                            }
+                        }
+                    }
+                    true
+                };
+                if !norm_win(&mut a_buf) || !norm_win(&mut b_buf) {
+                    return None;
+                }
+                let (fx, fy, fz) = (Fft::new(pw), Fft::new(pw), Fft::new(pz));
+                let mut ai = vec![0.0f32; n3];
+                let mut bi = vec![0.0f32; n3];
+                fft3_rect(&fx, &fy, &fz, pw, pw, pz, &mut a_buf, &mut ai, false);
+                fft3_rect(&fx, &fy, &fz, pw, pw, pz, &mut b_buf, &mut bi, false);
+                let mut cr = vec![0.0f32; n3];
+                let mut ci = vec![0.0f32; n3];
+                for i in 0..n3 {
+                    cr[i] = a_buf[i] * b_buf[i] + ai[i] * bi[i];
+                    ci[i] = a_buf[i] * bi[i] - ai[i] * b_buf[i];
+                }
+                fft3_rect(&fx, &fy, &fz, pw, pw, pz, &mut cr, &mut ci, true);
+                let ea: f64 = a_buf.iter().zip(&ai).map(|(&r, &i)| (r as f64).powi(2) + (i as f64).powi(2)).sum::<f64>() / n3 as f64;
+                let eb: f64 = b_buf.iter().zip(&bi).map(|(&r, &i)| (r as f64).powi(2) + (i as f64).powi(2)).sum::<f64>() / n3 as f64;
+                let norm = (ea * eb).sqrt().max(1e-12);
+                let at = |dx: isize, dy: isize, dz: isize| {
+                    let ix = dx.rem_euclid(pw as isize) as usize;
+                    let iy = dy.rem_euclid(pw as isize) as usize;
+                    let iz = dz.rem_euclid(pz as isize) as usize;
+                    cr[(iz * pw + iy) * pw + ix] as f64 / norm
+                };
+                let (mut bv, mut bdx, mut bdy, mut bdz) = (f64::NEG_INFINITY, 0isize, 0isize, 0isize);
+                for dz in -search_z..=search_z {
+                    for dy in -search_xy..=search_xy {
+                        for dx in -search_xy..=search_xy {
+                            let v = at(dx, dy, dz);
+                            if v > bv { bv = v; bdx = dx; bdy = dy; bdz = dz; }
+                        }
+                    }
+                }
+                if bv < 0.12 {
+                    return None;
+                }
+                let ddx = bdx as f64 + parabolic_offset(at(bdx - 1, bdy, bdz), bv, at(bdx + 1, bdy, bdz));
+                let ddy = bdy as f64 + parabolic_offset(at(bdx, bdy - 1, bdz), bv, at(bdx, bdy + 1, bdz));
+                let ddz = bdz as f64 + parabolic_offset(at(bdx, bdy, bdz - 1), bv, at(bdx, bdy, bdz + 1));
+                let pa = [
+                    x0 as f64 + (pw as f64 - 1.0) / 2.0 - cxa,
+                    y0 as f64 + (pw as f64 - 1.0) / 2.0 - cya,
+                    z0 as f64 + (pz as f64 - 1.0) / 2.0 - cza,
+                ];
+                let ps = [pa[0] + ddx, pa[1] + ddy, pa[2] + ddz];
+                let pb_true = [
+                    m_ref[0][0] * ps[0] + m_ref[0][1] * ps[1] + m_ref[0][2] * ps[2] + m_ref[0][3],
+                    m_ref[1][0] * ps[0] + m_ref[1][1] * ps[1] + m_ref[1][2] * ps[2] + m_ref[1][3],
+                    m_ref[2][0] * ps[0] + m_ref[2][1] * ps[1] + m_ref[2][2] * ps[2] + m_ref[2][3],
+                ];
+                Some((pa, pb_true, bv))
+            })
+            .collect();
+
+        if patch_obs.len() < 6 {
+            break;
+        }
+        let (z_min, z_max) = patch_obs
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (pa, _, _)| (lo.min(pa[2]), hi.max(pa[2])));
+        let single_z_slab = (z_max - z_min) < 16.0;
+        let z_mean = patch_obs.iter().map(|(pa, _, _)| pa[2]).sum::<f64>() / patch_obs.len() as f64;
+        let mut weights: Vec<f64> = patch_obs.iter().map(|o| o.2.max(0.05)).collect();
+        let mut cand_m = m_ref;
+        let mut ok = true;
+        for _iter in 0..4 {
+            if single_z_slab {
+                let mut ata3 = [[0.0f64; 3]; 3];
+                let mut atb3 = [[0.0f64; 3]; 3];
+                for (k, (pa, pb_t, _)) in patch_obs.iter().enumerate() {
+                    let w = weights[k];
+                    let x = [pa[0], pa[1], 1.0];
+                    for r in 0..3 {
+                        for c in 0..3 { ata3[r][c] += w * x[r] * x[c]; }
+                        for axis in 0..3 {
+                            let target = pb_t[axis] - m_ref[axis][2] * pa[2];
+                            atb3[axis][r] += w * x[r] * target;
+                        }
+                    }
+                }
+                ok = true;
+                for axis in 0..3 {
+                    if let Some(sol) = solve_3x3(ata3, atb3[axis]) {
+                        cand_m[axis] = [sol[0], sol[1], m_ref[axis][2], sol[2]];
+                    } else { ok = false; }
+                }
+            } else {
+                let mut ata = [[0.0f64; 4]; 4];
+                let mut atb = [[0.0f64; 4]; 3];
+                for (k, (pa, pb_t, _)) in patch_obs.iter().enumerate() {
+                    let w = weights[k];
+                    let x = [pa[0], pa[1], pa[2] - z_mean, 1.0];
+                    for r in 0..4 {
+                        for c in 0..4 { ata[r][c] += w * x[r] * x[c]; }
+                        for axis in 0..3 { atb[axis][r] += w * x[r] * pb_t[axis]; }
+                    }
+                }
+                let ridge = 1e-4;
+                for r in 0..4 {
+                    ata[r][r] += ridge;
+                    for axis in 0..3 {
+                        let init_r = if r == 3 { m_ref[axis][3] + m_ref[axis][2] * z_mean } else { m_ref[axis][r] };
+                        atb[axis][r] += ridge * init_r;
+                    }
+                }
+                ok = true;
+                for axis in 0..3 {
+                    if let Some(sol) = solve_4x4(ata, atb[axis]) {
+                        cand_m[axis] = [sol[0], sol[1], sol[2], sol[3] - sol[2] * z_mean];
+                    } else { ok = false; }
+                }
+            }
+            if !ok { break; }
+            let res: Vec<f64> = patch_obs
+                .iter()
+                .map(|(pa, pb_t, _)| {
+                    let pred = [
+                        cand_m[0][0] * pa[0] + cand_m[0][1] * pa[1] + cand_m[0][2] * pa[2] + cand_m[0][3],
+                        cand_m[1][0] * pa[0] + cand_m[1][1] * pa[1] + cand_m[1][2] * pa[2] + cand_m[1][3],
+                        cand_m[2][0] * pa[0] + cand_m[2][1] * pa[1] + cand_m[2][2] * pa[2] + cand_m[2][3],
+                    ];
+                    ((pred[0] - pb_t[0]).powi(2) + (pred[1] - pb_t[1]).powi(2) + (pred[2] - pb_t[2]).powi(2)).sqrt()
+                })
+                .collect();
+            let mut sorted = res.clone();
+            sorted.sort_by(f64::total_cmp);
+            let med = sorted[sorted.len() / 2].max(0.5);
+            let cut = 2.0 * med;
+            for (k, &r) in res.iter().enumerate() {
+                let base_w = patch_obs[k].2.max(0.05);
+                weights[k] = if r <= cut { base_w } else { base_w * (cut / r) };
+            }
+        }
+        let det = cand_m[0][0] * (cand_m[1][1] * cand_m[2][2] - cand_m[1][2] * cand_m[2][1])
+            - cand_m[0][1] * (cand_m[1][0] * cand_m[2][2] - cand_m[1][2] * cand_m[2][0])
+            + cand_m[0][2] * (cand_m[1][0] * cand_m[2][1] - cand_m[1][1] * cand_m[2][0]);
+        if ok && (0.75..=1.35).contains(&det) {
+            cur_m = cand_m;
+            last_obs = patch_obs;
+        }
+    }
+
+    let mut local_warp: Option<LocalWarpTps> = None;
+    let mut tps_pts: Vec<([f64; 2], [f64; 3])> = Vec::new();
+    let mut sq_sum = 0.0f64;
+    let mut ncc_sum = 0.0f64;
+    // Average multi-Z patches at the same (xa, ya) before fitting 2D TPS so TPS matrix stays well-conditioned.
+    let mut xy_buckets: Vec<([f64; 2], [f64; 3], f64)> = Vec::new();
+    for (pa, pb_t, cc) in &last_obs {
+        let pred = [
+            cur_m[0][0] * pa[0] + cur_m[0][1] * pa[1] + cur_m[0][2] * pa[2] + cur_m[0][3],
+            cur_m[1][0] * pa[0] + cur_m[1][1] * pa[1] + cur_m[1][2] * pa[2] + cur_m[1][3],
+            cur_m[2][0] * pa[0] + cur_m[2][1] * pa[1] + cur_m[2][2] * pa[2] + cur_m[2][3],
+        ];
+        let resid = [pb_t[0] - pred[0], pb_t[1] - pred[1], pb_t[2] - pred[2]];
+        let r2 = resid[0] * resid[0] + resid[1] * resid[1] + resid[2] * resid[2];
+        if r2.sqrt() <= inlier_cut {
+            sq_sum += r2;
+            ncc_sum += *cc;
+            inliers += 1;
+            if let Some(b) = xy_buckets.iter_mut().find(|b| (b.0[0] - pa[0]).abs() < 1.0 && (b.0[1] - pa[1]).abs() < 1.0) {
+                let w = cc.max(0.05);
+                b.1[0] += resid[0] * w;
+                b.1[1] += resid[1] * w;
+                b.1[2] += resid[2] * w;
+                b.2 += w;
+            } else {
+                let w = cc.max(0.05);
+                xy_buckets.push(([pa[0], pa[1]], [resid[0] * w, resid[1] * w, resid[2] * w], w));
+            }
+        }
+    }
+    if inliers > 0 {
+        rms = (sq_sum / inliers as f64).sqrt();
+        mean_ncc = ncc_sum / inliers as f64;
+    }
+    for (xy, rsum, wsum) in xy_buckets {
+        tps_pts.push((xy, [rsum[0] / wsum, rsum[1] / wsum, rsum[2] / wsum]));
+    }
+    let mut rms_after_tps = rms;
+    if tps_pts.len() >= 8 && rms > 0.15 {
+        if let Some(tps) = LocalWarpTps::fit(&tps_pts) {
+            let mut sq_tps = 0.0f64;
+            let mut cnt_tps = 0usize;
+            for (pa, pb_t, _) in &last_obs {
+                let pred = [
+                    cur_m[0][0] * pa[0] + cur_m[0][1] * pa[1] + cur_m[0][2] * pa[2] + cur_m[0][3],
+                    cur_m[1][0] * pa[0] + cur_m[1][1] * pa[1] + cur_m[1][2] * pa[2] + cur_m[1][3],
+                    cur_m[2][0] * pa[0] + cur_m[2][1] * pa[1] + cur_m[2][2] * pa[2] + cur_m[2][3],
+                ];
+                let resid = [pb_t[0] - pred[0], pb_t[1] - pred[1], pb_t[2] - pred[2]];
+                if (resid[0] * resid[0] + resid[1] * resid[1] + resid[2] * resid[2]).sqrt() <= inlier_cut {
+                    let d = tps.eval(pa[0], pa[1]);
+                    let e2 = (resid[0] - d[0]).powi(2) + (resid[1] - d[1]).powi(2) + (resid[2] - d[2]).powi(2);
+                    sq_tps += e2;
+                    cnt_tps += 1;
+                }
+            }
+            if cnt_tps > 0 {
+                rms_after_tps = (sq_tps / cnt_tps as f64).sqrt();
+            }
+            local_warp = Some(tps);
+        }
+    }
+
+    let azimuth_deg = cur_m[0][1].atan2(cur_m[0][0]).to_degrees();
+    let scale_xy = 0.5 * (cur_m[0][0].hypot(cur_m[0][1]) + cur_m[1][0].hypot(cur_m[1][1]));
+    eprintln!(
+        "dual_axis refine_bin1: azimuth={azimuth_deg:+.3}° shift=({:+.2},{:+.2},{:+.2}) scale_xy={scale_xy:.5} inliers={inliers}/{} rms_affine={rms:.3}px rms_tps={rms_after_tps:.3}px tps_pts={} ncc={mean_ncc:.3}",
+        cur_m[0][3], cur_m[1][3], cur_m[2][3], last_obs.len(), tps_pts.len()
+    );
+    Ok(DualRegistration {
+        affine_a_to_b: cur_m,
+        azimuth_deg,
+        shift_xyz: [cur_m[0][3], cur_m[1][3], cur_m[2][3]],
+        scale_xy,
+        ncc: mean_ncc,
+        inliers,
+        rms_voxels: rms_after_tps,
+        local_warp,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2631,5 +3289,142 @@ mod tests {
             max_diff = max_diff.max((out_f[i] - avg).abs());
         }
         assert!(max_diff < 1e-4, "T4 exact linearity failed: max |dual_full - 0.5*(ev+od)| = {max_diff}");
+    }
+
+    #[test]
+    fn wbp_roi_streaming_matches_full_volume_with_y_slope() {
+        let (w, h, nz) = (48usize, 40usize, 16usize);
+        let angles: Vec<f64> = (-60..=60).step_by(10).map(|a| a as f64).collect();
+        let z_offset = 1.5;
+        let y_slope = 0.08;
+        // Synthetic projections (smooth 2D pattern varying in x, y, view)
+        let mut stack = vec![0.0f32; angles.len() * w * h];
+        for (v, &ang) in angles.iter().enumerate() {
+            let rad = ang.to_radians();
+            for y in 0..h {
+                for x in 0..w {
+                    let xf = (x as f64 - 23.5) / 10.0;
+                    let yf = (y as f64 - 19.5) / 10.0;
+                    let val = (xf * rad.cos() + yf * 0.5).sin() + 0.4 * (2.0 * xf - yf).cos();
+                    stack[(v * h + y) * w + x] = val as f32;
+                }
+            }
+        }
+        // Full-frame reference via `pipeline::volume` (with exact same `y_slope` and `z_offset`)
+        let align = super::super::Alignment {
+            width: w,
+            height: h,
+            bin: 1,
+            axis: 0.0,
+            patch: super::super::track::PatchConfig::default_for(w, h),
+            residual: 0.0,
+            quality: "ok".into(),
+            views: vec![],
+            tracks: super::super::track::Tracks {
+                observations: vec![],
+                points: 0,
+                cc: vec![],
+                counts: vec![],
+                ms: 0.0,
+                cpu_pair_ms: 0.0,
+                gpu_pair_ms: None,
+                backend: String::new(),
+            },
+            ms: 0.0,
+            tilt_offset: 0.0,
+        };
+        let params = super::super::recon::Params {
+            thickness: nz,
+            method: super::super::recon::Method::Wbp,
+            iterations: 1,
+            lambda: 0.5,
+            non_negative: false,
+            z_offset,
+            y_slope,
+            filter: super::super::recon::Filter::Ramp,
+            backend: "cpu".into(),
+        };
+        let how = super::super::pipeline::Build { alignment: &align, bin: 1, params: &params, ctf: None, ctf_3d: false };
+        let full_ref = super::super::pipeline::volume(&how, stack.clone(), w, h, &angles).unwrap();
+
+        let roi = RoiBox { x0: 8, y0: 6, nx: 28, ny: 24, nz };
+        let (roi_full, roi_ev, roi_od) = wbp_roi_from_planes(
+            w,
+            h,
+            &angles,
+            roi,
+            z_offset,
+            y_slope,
+            super::super::recon::Filter::Ramp,
+            &mut |v| Ok(stack[v * w * h..(v + 1) * w * h].to_vec()),
+            &|_, _| {},
+        )
+        .unwrap();
+
+        let mut max_err = 0.0f32;
+        for z in 0..roi.nz {
+            for iy in 0..roi.ny {
+                for ix in 0..roi.nx {
+                    let got = roi_full[(z * roi.ny + iy) * roi.nx + ix];
+                    let exp = full_ref[(z * h + (roi.y0 + iy)) * w + (roi.x0 + ix)];
+                    max_err = max_err.max((got - exp).abs());
+                }
+            }
+        }
+        assert!(max_err < 1e-4, "wbp_roi_from_planes diverged from full pipeline::volume: max_err={max_err}");
+        // Even and odd halves must both be non-trivial and correlated with full
+        let ev_norm: f64 = roi_ev.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+        let od_norm: f64 = roi_od.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+        assert!(ev_norm > 1.0 && od_norm > 1.0, "even/odd halves must have signal");
+    }
+
+    #[test]
+    fn refine_registration_from_init_recovers_subpixel_bin1_shift() {
+        let dims = [128usize, 128, 48];
+        let [w, h, d] = dims;
+        let len = w * h * d;
+        let eval_gt = |x: f64, y: f64, z: f64| -> f32 {
+            let mut v = 0.0f64;
+            for k in 0..18 {
+                let fk = k as f64;
+                let bx = -42.0 + (k % 6) as f64 * 16.5 + (fk * 1.7).sin() * 3.0;
+                let by = -38.0 + (k / 6) as f64 * 36.0 + (fk * 2.3).cos() * 4.0;
+                let bz = ((k % 3) as f64 - 1.0) * 6.0;
+                let r2 = ((x - bx) / 3.2).powi(2) + ((y - by) / 3.2).powi(2) + ((z - bz) / 2.8).powi(2);
+                v += (if k % 2 == 0 { 1.0 } else { -0.9 }) * (-0.5 * r2).exp();
+            }
+            v as f32
+        };
+        let (cx, cy, cz) = ((w - 1) as f64 / 2.0, (h - 1) as f64 / 2.0, (d - 1) as f64 / 2.0);
+        let mut va = vec![0.0f32; len];
+        let mut vb = vec![0.0f32; len];
+        // True transform A -> B: rotate -89.4° + shift (+2.6, -1.8, +1.2)
+        let phi = (-89.4f64).to_radians();
+        let (sn, cs) = phi.sin_cos();
+        let (tx, ty, tz) = (2.6, -1.8, 1.2);
+        for z in 0..d {
+            for y in 0..h {
+                for x in 0..w {
+                    let (xa, ya, za) = (x as f64 - cx, y as f64 - cy, z as f64 - cz);
+                    va[(z * h + y) * w + x] = eval_gt(xa, ya, za);
+                    let dx = xa - tx;
+                    let dy = ya - ty;
+                    let dz = za - tz;
+                    let ax = cs * dx - sn * dy;
+                    let ay = sn * dx + cs * dy;
+                    vb[(z * h + y) * w + x] = eval_gt(ax, ay, dz);
+                }
+            }
+        }
+        // Perturbed initial guess (off by ~2.5 px and 0.6° as if scaled 4x from bin4)
+        let phi0 = (-90.0f64).to_radians();
+        let (s0, c0) = phi0.sin_cos();
+        let init_m = [[c0, s0, 0.0, 0.0], [-s0, c0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+        let reg = refine_registration_from_init(&va, dims, &vb, dims, init_m, 32, 32, 8, 6, 4.0).unwrap();
+        assert!((reg.azimuth_deg - (-89.4)).abs() < 0.2, "expected azimuth ≈ -89.4°, got {:.3}°", reg.azimuth_deg);
+        assert!((reg.shift_xyz[0] - tx).abs() < 0.15, "expected tx ≈ {tx}, got {:.3}", reg.shift_xyz[0]);
+        assert!((reg.shift_xyz[1] - ty).abs() < 0.15, "expected ty ≈ {ty}, got {:.3}", reg.shift_xyz[1]);
+        assert!((reg.shift_xyz[2] - tz).abs() < 0.15, "expected tz ≈ {tz}, got {:.3}", reg.shift_xyz[2]);
+        assert!(reg.rms_voxels < 0.15, "expected refined RMS < 0.15 px, got {:.3}", reg.rms_voxels);
     }
 }
