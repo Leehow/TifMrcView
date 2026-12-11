@@ -28,14 +28,22 @@
     <p id="pp-ico-model-name" class="dim pp-ico-only" hidden></p>
     <p id="pp-n2n-note" class="dim"></p>
     <div class="al-row"><button id="pp-n2n" class="small primary">IcoSym-3D 去噪并打开</button></div>
-    <p class="dim">缺失楔补偿：补回倾转角之外缺失的信息，减轻沿电子束方向的拉长。参数自动选择。</p>
+    <p class="dim"><b>OctaWedge 去缺失楔 / 缺失锥</b>：八面体等变 + 三级自动金字塔 + 最小损失物理自监督，补回倾转角外缺失信息并减轻 Z 向拉长；支持直接指定 bin4 / bin2 / bin1。</p>
     <div class="al-opts">
+      <label class="al-wide">OctaWedge 目标分辨率
+        <select id="pp-wedge-bin">
+          <option value="current" selected>跟随上方输入断层</option>
+          <option value="4">bin 4（快速去楔）</option>
+          <option value="2">bin 2（高分辨率 · 3D-CTF WBP）</option>
+          <option value="1">bin 1（原始像素 · 3D-CTF WBP）</option>
+        </select>
+      </label>
       <label class="al-check al-wide" title="有奇偶两半时，一次训练会自动同时输出两份断层：① 高频保留版（_wedge.mrc，保留完整高频幅度，供 STA / 模板匹配 / 挑颗粒）；② Self-Wiener 展示版（_wedge_wiener.mrc，零重训一键降噪，适合视觉展示与出图）。勾选此项仅控制完成后优先在视口打开展示版。">
         <input id="pp-wedge-wiener" type="checkbox">完成后优先打开 Self-Wiener 展示版（两种版本均会自动同时生成）
       </label>
     </div>
     <p id="pp-wedge-note" class="dim"></p>
-    <div class="al-row"><button id="pp-wedge" class="small primary">缺失楔补偿并打开</button></div>`;
+    <div class="al-row"><button id="pp-wedge" class="small primary">OctaWedge 去缺失楔并打开</button></div>`;
 
   function syncMethodUi() {
     const isIco = $("pp-denoise-method").value === "icosym";
@@ -70,12 +78,14 @@
     for (const t of usable.slice().reverse()) {
       const o = document.createElement("option");
       o.value = t.path;
-      o.textContent = W.name(t.path);
+      const px = d?.optics?.pixelA ? ` · ${(d.optics.pixelA * t.bin).toFixed(1)} Å` : "";
+      o.textContent = `bin ${t.bin}${px} · ${W.name(t.path)}`;
       sel.append(o);
     }
     if (usable.some((t) => t.path === keep)) sel.value = keep;
     syncMethodUi();
-    $("pp-n2n").disabled = $("pp-wedge").disabled = !usable.length;
+    $("pp-n2n").disabled = !usable.length;
+    $("pp-wedge").disabled = !usable.length && !d?.alignment;
   }
 
   function note() {
@@ -136,12 +146,51 @@
   };
 
   $("pp-wedge").onclick = async () => {
-    const r = await W.step("缺失楔补偿", "tomo_wedge", {
-      source: $("pp-source").value,
+    const binChoice = $("pp-wedge-bin").value;
+    let source = $("pp-source").value;
+    if (binChoice !== "current") {
+      const wantBin = Number(binChoice);
+      const d = W.dataset;
+      const existing = (d?.tomograms ?? []).slice().reverse().find(
+        (t) => t.kind === "full" && t.bin === wantBin && t.halves
+      );
+      if (existing) {
+        source = existing.path;
+      } else {
+        if (!d?.alignment) return W.status("请先在③完成倾转对齐后再选择 bin 重构并去楔");
+        const px = d?.optics?.pixelA || 0;
+        const hasCtf = !!d?.ctf;
+        const hasHalves = !!((d?.even && d?.odd) || (d?.angles?.length ?? 0) >= 16);
+        const refT = (d?.tomograms ?? []).find((t) => t.kind === "full");
+        const refZ = refT ? Math.round((refT.thickness * refT.bin) / wantBin) : Math.round(1024 / wantBin);
+        const thickness = Math.max(64, Math.min(2048, refZ));
+        const zOffset = refT?.zOffset ? (refT.zOffset * refT.bin) / wantBin : 0;
+        const reconRes = await W.step(`OctaWedge 准备 bin ${wantBin} 断层`, "tomo_reconstruct", {
+          bin: wantBin,
+          halves: hasHalves,
+          phaseFlip: hasCtf,
+          ctf3d: hasCtf && (px > 0 ? px * wantBin <= 10.0 : wantBin <= 2),
+          params: {
+            method: "wbp",
+            thickness,
+            iterations: 1,
+            lambda: 1,
+            nonNegative: false,
+            zOffset,
+            filter: "ramp",
+            backend: "auto",
+          },
+        });
+        if (!reconRes || !reconRes.paths?.length) return;
+        source = reconRes.paths[0];
+      }
+    }
+    const r = await W.step("OctaWedge 去缺失楔", "tomo_wedge", {
+      source,
       selfWiener: $("pp-wedge-wiener").checked,
     });
     if (!r) return;
-    W.status(`缺失楔补偿完成 · ${(r.ms / 1000).toFixed(1)} s${r.note ? ` · ${r.note.replace(/^缺失楔补偿：/, "")}` : ""}`);
+    W.status(`OctaWedge 去缺失楔完成 · ${(r.ms / 1000).toFixed(1)} s${r.note ? ` · ${r.note.replace(/^缺失楔补偿：/, "")}` : ""}`);
     await openPath(r.paths[0]);
   };
 

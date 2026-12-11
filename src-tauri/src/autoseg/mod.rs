@@ -203,7 +203,18 @@ const COL_PARTICLE_SM: [u8; 3] = [86, 202, 186];  // seafoam teal
 fn class_enabled(opts: &AutoSegOpts, key: &str) -> bool {
     match &opts.classes {
         None => true,
-        Some(list) => list.iter().any(|s| s.eq_ignore_ascii_case(key)),
+        Some(list) => list.iter().any(|s| {
+            let norm = match s.trim().to_ascii_lowercase().as_str() {
+                "membranes" | "mem" => "membrane",
+                "vesicles" | "ves" => "vesicle",
+                "microtubules" | "mt" => "microtubule",
+                "bundles" | "tube_bundles" => "bundle",
+                "filaments" | "thin_filaments" | "thin_filament" | "actin" | "f-actin" => "filament",
+                "particles" | "ribosome" | "ribosomes" => "particle",
+                other => other,
+            };
+            norm.eq_ignore_ascii_case(key)
+        }),
     }
 }
 
