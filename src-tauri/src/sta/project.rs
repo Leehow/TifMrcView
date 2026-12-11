@@ -2352,37 +2352,50 @@ pub fn run_unoriented_seeds(
         live,
     )?;
 
-    // 3. Pass::Fine (2 * BOX = 64³ at half voxel) with strictly independent half-map resampling!
-    let n_fine = 2 * BOX;
-    let coarse = voxel_a;
-    let want = voxel_a / 2.0;
-    let mut big: Vec<Vec<f32>> = vec![];
-    let mut start_fine: Vec<Pose> = vec![];
-    let mut kept: Vec<bool> = vec![];
-    for (i, s) in sources.iter().enumerate() {
-        if !cuts.iter().any(|c| c.source == i) {
-            continue;
+    // 3. Multi-level Pass::Fine (`32³ -> 64³ -> 128³` while halves reach >=75% Nyquist and voxel > 5 Å),
+    // strictly resampling `out.halves[0]` & `out.halves[1]` independently to preserve Gold-Standard split!
+    let mut n_cur = BOX;
+    for _fine_lvl in 0..2 {
+        let next_n = 2 * n_cur;
+        if next_n > 128 {
+            break;
         }
-        check_cancel()?;
-        progress("裁出更细的颗粒", i, sources.len());
-        let (v, dims, got, bin) = binned(&s.path, want)?;
-        for (c, p) in cuts.iter_mut().zip(&out.poses).filter(|(c, _)| c.source == i) {
-            let centre: [f64; 3] = std::array::from_fn(|k| c.at[k] + p.t[k] * c.bin as f64);
-            let at = centre.map(|x| ((x - (bin as f64 - 1.0) / 2.0) / bin as f64).round().max(0.0) as usize);
-            match cube_n(&v, dims, at, n_fine) {
-                Some(cube) => {
-                    big.push(cube);
-                    start_fine.push(Pose { r: p.r, t: [0.0; 3], score: p.score });
-                    c.at = at.map(|x| x as f64 * bin as f64 + (bin as f64 - 1.0) / 2.0);
-                    c.bin = bin;
-                    kept.push(true);
-                }
-                None => kept.push(false),
+        if _fine_lvl > 0 && (voxel_a <= 5.0 || super::refine::extent(&out.fsc) < 0.75 * (n_cur / 2) as f64) {
+            break;
+        }
+        let coarse = voxel_a;
+        let want = voxel_a / 2.0;
+        let mut big: Vec<Vec<f32>> = vec![];
+        let mut start_fine: Vec<Pose> = vec![];
+        let mut kept: Vec<bool> = vec![];
+        let mut new_voxel = voxel_a;
+        for (i, s) in sources.iter().enumerate() {
+            if !cuts.iter().any(|c| c.source == i) {
+                continue;
             }
+            check_cancel()?;
+            progress("裁出更细的颗粒", i, sources.len());
+            let (v, dims, got, bin) = binned(&s.path, want)?;
+            for (c, p) in cuts.iter_mut().zip(&out.poses).filter(|(c, _)| c.source == i) {
+                let centre: [f64; 3] = std::array::from_fn(|k| c.at[k] + p.t[k] * c.bin as f64);
+                let at = centre.map(|x| ((x - (bin as f64 - 1.0) / 2.0) / bin as f64).round().max(0.0) as usize);
+                match cube_n(&v, dims, at, next_n) {
+                    Some(cube) => {
+                        big.push(cube);
+                        start_fine.push(Pose { r: p.r, t: [0.0; 3], score: p.score });
+                        c.at = at.map(|x| x as f64 * bin as f64 + (bin as f64 - 1.0) / 2.0);
+                        c.bin = bin;
+                        kept.push(true);
+                    }
+                    None => kept.push(false),
+                }
+            }
+            new_voxel = got;
         }
-        voxel_a = got;
-    }
-    if big.len() >= 20 {
+        if big.len() < 20 || (coarse / new_voxel) < 1.25 {
+            break;
+        }
+        voxel_a = new_voxel;
         let mut order: Vec<usize> = (0..cuts.len()).collect();
         order.sort_by_key(|i| cuts[*i].source);
         let mut it = kept.iter();
@@ -2398,19 +2411,19 @@ pub fn run_unoriented_seeds(
             }
         }
         cuts = sorted;
-        let wedges_f: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(n_fine, s.tilts[0], s.tilts[1])).collect();
+        let wedges_f: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(next_n, s.tilts[0], s.tilts[1])).collect();
         let wedge_of_f: Vec<usize> = cuts.iter().map(|c| c.source).collect();
         let fine_halves = halves_of(&cuts);
-        let radius_f = (0.5 * size_a / voxel_a + 2.0).min(n_fine as f64 / 2.0 - 3.0);
+        let radius_f = (0.5 * size_a / voxel_a + 2.0).min(next_n as f64 / 2.0 - 3.0);
         let resample_half = |m: &[f32]| {
             if (coarse / voxel_a - 2.0).abs() < 1e-3 {
-                crate::spa::fourier::resample3(m, BOX, n_fine)
+                crate::spa::fourier::resample3(m, n_cur, next_n)
             } else {
-                rescale_cube(m, BOX, coarse, n_fine, voxel_a)
+                rescale_cube(m, n_cur, coarse, next_n, voxel_a)
             }
         };
         let half_refs = [resample_half(&out.halves[0]), resample_half(&out.halves[1])];
-        let set_f = Set { n: n_fine, particles: &big, wedges: &wedges_f, wedge_of: &wedge_of_f, radius: radius_f };
+        let set_f = Set { n: next_n, particles: &big, wedges: &wedges_f, wedge_of: &wedge_of_f, radius: radius_f };
         out = super::refine::align_halves_on(
             dev,
             &set_f,
@@ -2421,6 +2434,7 @@ pub fn run_unoriented_seeds(
             &|s, a, b| progress(&s.replacen("对齐", "精细对齐", 1), a, b),
             live,
         )?;
+        n_cur = next_n;
     }
 
     let mut report = Report {
@@ -2481,10 +2495,10 @@ pub fn run_unoriented_seeds(
             }
         }
     }
-    if tilted_kept && opts.refine_2d_poses {
+    if tilted_kept {
         let n_cur = (out.map.len() as f64).cbrt().round() as usize;
         let weight = shell_weight(&out.fsc);
-        if let Ok(ref_t) = from_tilts(sources, &cuts, &out.poses, n_cur, final_voxel, size_a, &sym, Some((&out.halves, &weight)), true, progress) {
+        if let Ok(ref_t) = from_tilts(sources, &cuts, &out.poses, n_cur, final_voxel, size_a, &sym, Some((&out.halves, &weight)), opts.refine_2d_poses, progress) {
             let better_r = strength(&ref_t.fsc, final_voxel) > strength(&out.fsc, final_voxel) * 1.01;
             report.views_refined = Some(better_r);
             if better_r {
