@@ -224,7 +224,7 @@ fn validate_value_type(v: &Value, schema: &Value, ctx: &str) -> Result<(), TmvEr
 fn tmv_job_schema_compact() -> Value {
     json!({
         "name": "tmv_job",
-        "description": "Manage async background jobs (`status`|`wait`|`cancel`|`list`|`log`).",
+        "description": "Manage async jobs.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -242,7 +242,7 @@ fn tmv_job_schema_compact() -> Value {
 fn tmv_help_schema_compact() -> Value {
     json!({
         "name": "tmv_help",
-        "description": "Concise docs (<=600 tok): `index`, `conventions`, `profiles`, `tool/<name>`, `op/<id>`, `flag/<code>`, `error/<code>`, `recipe/<name>`.",
+        "description": "Docs: `index`, `conventions`, `profiles`, `tool/<n>`, `op/<id>`, `recipe/<n>`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -257,7 +257,7 @@ fn tmv_help_schema_compact() -> Value {
 fn tmv_view_schema_l1() -> Value {
     json!({
         "name": "tmv_view",
-        "description": "Pure-Rust QC sheet (`audit|slices|fft|overlay|compare|ctf|dock`) & metrics.",
+        "description": "Rust QC sheet & metrics.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -279,7 +279,7 @@ fn build_l1_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "tmv_inspect",
-            "description": "Inspect MRC/TIFF dims, pixel size (Å), tilts, halves, and recommended pipeline.",
+            "description": "Inspect MRC/TIFF dims, pixel Å, tilts, halves.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
@@ -306,7 +306,7 @@ fn build_l1_tools() -> Vec<Value> {
         }),
         json!({
             "name": "tmv_tomo",
-            "description": "One-click cryo-ET reconstruction (single or auto dual-axis) from tilt series/.mdoc/folder.",
+            "description": "Cryo-ET reconstruction (single or dual-axis).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -335,7 +335,7 @@ fn build_l1_tools() -> Vec<Value> {
         }),
         json!({
             "name": "tmv_autoseg",
-            "description": "Zero-click 3D segmentation (membranes, vesicles, microtubules, filaments, particles) into isolated .labels.tif.",
+            "description": "Zero-click 3D segmentation to .labels.tif.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -351,7 +351,7 @@ fn build_l1_tools() -> Vec<Value> {
         }),
         json!({
             "name": "tmv_dock",
-            "description": "Auto-dock PDB/mmCIF into volume with geometry constraints, wall residualization & honest P0 tiers.",
+            "description": "Auto-dock PDB/mmCIF into volume with geometry constraints & P0 tiers.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -399,7 +399,7 @@ fn build_l1_tools() -> Vec<Value> {
         }),
         json!({
             "name": "tmv_figure",
-            "description": "Publication 3D figure PNG + `.figure.json` (single or 3-panel Goodsell panorama).",
+            "description": "3D figure PNG + `.figure.json` (single or Goodsell panorama).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -567,7 +567,7 @@ fn build_standard_tools() -> Vec<Value> {
                         "no_membrain": { "type": "boolean" },
                         "bright": { "type": "boolean" },
                         "membrane_model": { "type": "string" },
-                        "pyramid_volumes": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit OctaWedge companion volumes (`<path>[@ox,oy,oz][:pixelA]`). Auto-discovered by default." },
+                        "pyramid_volumes": { "type": "array", "items": { "type": "string" } },
                         "no_auto_pyramid_volumes": { "type": "boolean" },
                         "require_pyramid_volumes": { "type": "boolean" }
                     },
