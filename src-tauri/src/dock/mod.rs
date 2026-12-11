@@ -329,7 +329,7 @@ pub fn run(req: &DockRequest, policy: Option<&WritePolicy>) -> Result<DockManife
     }
 
     // Load & co-registration-verify optional segmentation `.labels.tif`
-    let labels_opt: Option<Labels> = if let Some(ref lp) = req.labels {
+    let mut labels_opt: Option<Labels> = if let Some(ref lp) = req.labels {
         let lbl = Labels::load(Path::new(lp), frame.dims[0], frame.dims[1], frame.dims[2])
             .with_context(|| format!("failed to load labels `{lp}`"))?;
         frame.verify_co_registered(Path::new(lp), [lbl.w, lbl.h, lbl.d], "labels")?;
@@ -337,6 +337,63 @@ pub fn run(req: &DockRequest, policy: Option<&WritePolicy>) -> Result<DockManife
     } else {
         None
     };
+
+    // Provenance Zero-Contamination Guard (`04_final_design.md` §4.1):
+    // When `<labels>.tracks.json` (v2 FilamentGraph) exists beside `.labels.tif`,
+    // `tmv dock` strips all inferred `VerifiedBridge` spans from the filament layer by default
+    // so atomic models are placed ONLY on `PointProv::Detected` `SingleFilament` segments!
+    if let (Some(ref lp), Some(ref mut lbl)) = (&req.labels, &mut labels_opt) {
+        let tr_path = std::path::PathBuf::from(format!("{lp}.tracks.json"));
+        if tr_path.is_file() {
+            if let Ok(raw_tr) = std::fs::read_to_string(&tr_path) {
+                if let Ok(graph) = serde_json::from_str::<crate::autoseg::bridge::FilamentGraph>(&raw_tr) {
+                    if graph.lineage == crate::autoseg::bridge::EvidenceLineage::UserDerived {
+                        frozen.warnings.push(
+                            "FilamentGraph carries `EvidenceLineage::UserDerived` (derived from custom `vol.expr`); treat docking placements as exploratory.".into(),
+                        );
+                    }
+                    if graph.verified_bridges().next().is_some() {
+                        if let Some((track_lid, _)) = resolve_label_id(lbl, req.domain.layer.as_deref(), "track") {
+                            let bridge_mask = crate::autoseg::bridge::rasterize_filament_graph(
+                                &graph,
+                                None,
+                                3.0,
+                                crate::autoseg::bridge::RasterProv::BridgesOnly,
+                            );
+                            let [nx, ny, nz] = frame.dims;
+                            if bridge_mask.len() == nx * ny * nz {
+                                let plane = nx * ny;
+                                let mut removed = 0usize;
+                                let mut updates = Vec::new();
+                                for z in 0..nz {
+                                    let Some(sl) = lbl.slice(z) else { continue };
+                                    let base = z * plane;
+                                    let mut changed = false;
+                                    let mut next = sl.to_vec();
+                                    for i in 0..plane {
+                                        if next[i] == track_lid && bridge_mask[base + i] {
+                                            next[i] = 0;
+                                            removed += 1;
+                                            changed = true;
+                                        }
+                                    }
+                                    if changed {
+                                        updates.push((z, next));
+                                    }
+                                }
+                                if !updates.is_empty() {
+                                    lbl.apply_classes(&updates, 0);
+                                    frozen.warnings.push(format!(
+                                        "Provenance guard excluded {removed} inferred `VerifiedBridge` voxels from track docking (consuming strictly `PointProv::Detected` segments)."
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let membrane_label_id = labels_opt
         .as_ref()

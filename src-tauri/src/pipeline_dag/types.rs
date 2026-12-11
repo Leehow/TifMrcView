@@ -2,11 +2,16 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::artifacts::{pid_temp_path, VolumeFrame};
+use crate::autoseg::bridge::{
+    DetectedTrack, EvidenceLineage, FilamentGraph, ParentCoverageInterval,
+};
+use crate::autoseg::lumen::{AnchorRegion, TrackSelection, TrackTable};
 use crate::contract::PortType;
 
 /// Runtime value stored in a pipeline node's output slot.
@@ -19,6 +24,31 @@ pub enum SlotValue {
     EdgeCost { data: F32Buf, frame: VolumeFrame },
     Labels { data: Vec<u16>, frame: VolumeFrame },
     Mask { data: Vec<bool>, frame: VolumeFrame },
+    VerifyField {
+        data: F32Buf,
+        excl: Vec<bool>,
+        frame: VolumeFrame,
+        source_sha256: Option<String>,
+        lineage: EvidenceLineage,
+    },
+    AxisFieldU8 {
+        data: Vec<u8>,
+        frame: VolumeFrame,
+    },
+    TrackSet {
+        tracks: Vec<DetectedTrack>,
+        coarse_trunks: Vec<DetectedTrack>,
+        parent_coverage: Vec<ParentCoverageInterval>,
+        dims: [usize; 3],
+        apix_a: [f32; 3],
+        origin_a: [f32; 3],
+        lineage: EvidenceLineage,
+        source_sha256: Option<String>,
+    },
+    FilamentGraph(Arc<FilamentGraph>),
+    AnchorRegion(Arc<AnchorRegion>),
+    TrackTable(Arc<TrackTable>),
+    TrackSelection(Arc<TrackSelection>),
     Json(Value),
     Png {
         bytes: Vec<u8>,
@@ -98,6 +128,13 @@ impl SlotValue {
             Self::EdgeCost { .. } => PortType::EdgeCostF32,
             Self::Labels { .. } => PortType::LabelsU16,
             Self::Mask { .. } => PortType::MaskBool,
+            Self::VerifyField { .. } => PortType::VerifyField,
+            Self::AxisFieldU8 { .. } => PortType::AxisFieldU8,
+            Self::TrackSet { .. } => PortType::TrackSet,
+            Self::FilamentGraph(_) => PortType::FilamentGraph,
+            Self::AnchorRegion(_) => PortType::AnchorRegion,
+            Self::TrackTable(_) => PortType::TrackTable,
+            Self::TrackSelection(_) => PortType::TrackSelection,
             Self::Json(_) => PortType::JsonValue,
             Self::Png { .. } => PortType::PngImage,
         }
@@ -109,8 +146,21 @@ impl SlotValue {
             | Self::ScoreField { data, .. }
             | Self::LogOdds { data, .. }
             | Self::EdgeCost { data, .. } => data.resident_bytes(),
+            Self::VerifyField { data, excl, .. } => data.resident_bytes() + excl.len() as u64,
+            Self::AxisFieldU8 { data, .. } => data.len() as u64,
             Self::Labels { data, .. } => (data.len() * 2) as u64,
             Self::Mask { data, .. } => data.len() as u64,
+            Self::AnchorRegion(r) => {
+                r.state_2bit.len() as u64
+                    + r.coarse_conf
+                        .as_ref()
+                        .map(|(v, _, _)| (v.len() * 4) as u64)
+                        .unwrap_or(0)
+            }
+            Self::TrackSet { tracks, .. } => (tracks.len() * 256) as u64,
+            Self::FilamentGraph(g) => ((g.tracks.len() + g.bridges.len()) * 256) as u64,
+            Self::TrackTable(t) => (t.rows.len() * 96) as u64,
+            Self::TrackSelection(s) => (s.selected_ids.len() * 32) as u64,
             Self::Json(_) => 1024,
             Self::Png { bytes, .. } => bytes.len() as u64,
         }
@@ -121,7 +171,8 @@ impl SlotValue {
             Self::Volume { data, .. }
             | Self::ScoreField { data, .. }
             | Self::LogOdds { data, .. }
-            | Self::EdgeCost { data, .. } => data.spill_to_dir(scratch_dir, tag),
+            | Self::EdgeCost { data, .. }
+            | Self::VerifyField { data, .. } => data.spill_to_dir(scratch_dir, tag),
             _ => Ok(0),
         }
     }
@@ -131,7 +182,8 @@ impl SlotValue {
             Self::Volume { data, .. }
             | Self::ScoreField { data, .. }
             | Self::LogOdds { data, .. }
-            | Self::EdgeCost { data, .. } => data.cleanup_spill(),
+            | Self::EdgeCost { data, .. }
+            | Self::VerifyField { data, .. } => data.cleanup_spill(),
             _ => {}
         }
     }

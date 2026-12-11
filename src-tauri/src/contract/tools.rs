@@ -423,6 +423,37 @@ fn build_l1_tools() -> Vec<Value> {
 // ---------------------------------------------------------------------------
 
 fn l3_trio_compact() -> Vec<Value> {
+    let op_props = json!({
+        "op": { "type": "string" },
+        "input": { "type": "string" },
+        "input_b": { "type": "string" },
+        "labels": { "type": "string" },
+        "out": { "type": "string" },
+        "roi": { "type": "array", "items": { "type": "integer" } },
+        "pixel": { "type": "number" },
+        "sigma_nm": { "type": "number" },
+        "threshold": { "type": "number" },
+        "iterations": { "type": "integer" },
+        "cone_deg": { "type": "number" },
+        "bin": { "type": "integer" },
+        "bright": { "type": "boolean" },
+        "mode": { "type": "string" },
+        "half_origin": { "type": "string", "enum": ["true_tilt_split", "true_movie_frame_split", "manual_half_files", "z_interleaved", "adjacent_slice_shift", "unavailable"] },
+        "expr": { "type": "string" },
+        "expr_schema": { "type": "string" },
+        "out_dtype": { "type": "string" },
+        "nan_policy": { "type": "string" },
+        "lo_nm": { "type": "number" },
+        "hi_nm": { "type": "number" },
+        "relation": { "type": "string" },
+        "max_hops": { "type": "integer" },
+        "max_outside_nm": { "type": "number" },
+        "prov": { "type": "string" },
+        "dry_run": { "type": "boolean" }
+    });
+    let mut node_props = op_props.as_object().unwrap().clone();
+    node_props.remove("dry_run");
+    node_props.insert("id".into(), json!({ "type": "string" }));
     vec![
         json!({
             "name": "tmv_ops",
@@ -431,7 +462,7 @@ fn l3_trio_compact() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "category": { "type": "string", "enum": ["vol", "fft", "qc", "view", "geometry", "tilt", "recon", "dual", "denoise", "wedge", "seg", "surface", "fit"] },
+                    "category": { "type": "string", "enum": ["vol", "fft", "qc", "view", "geometry", "tilt", "recon", "dual", "denoise", "wedge", "seg", "fil", "geom", "expr", "surface", "fit"] },
                     "op": { "type": "string" }
                 },
                 "additionalProperties": false
@@ -443,24 +474,7 @@ fn l3_trio_compact() -> Vec<Value> {
             "description": "EXPERT: Run one typed L3 operator (`tmv_ops` lists IDs). Prefer L1/L2 tools unless you need custom low-level control.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "op": { "type": "string" },
-                    "input": { "type": "string" },
-                    "input_b": { "type": "string" },
-                    "labels": { "type": "string" },
-                    "out": { "type": "string" },
-                    "roi": { "type": "array", "items": { "type": "integer" } },
-                    "pixel": { "type": "number" },
-                    "sigma_nm": { "type": "number" },
-                    "threshold": { "type": "number" },
-                    "iterations": { "type": "integer" },
-                    "cone_deg": { "type": "number" },
-                    "bin": { "type": "integer" },
-                    "bright": { "type": "boolean" },
-                    "mode": { "type": "string" },
-                    "half_origin": { "type": "string", "enum": ["true_tilt_split", "true_movie_frame_split", "manual_half_files", "z_interleaved", "adjacent_slice_shift", "unavailable"] },
-                    "dry_run": { "type": "boolean" }
-                },
+                "properties": op_props,
                 "required": ["op"],
                 "additionalProperties": false
             }
@@ -476,24 +490,7 @@ fn l3_trio_compact() -> Vec<Value> {
                         "type": "array",
                         "items": {
                             "type": "object",
-                            "properties": {
-                                "id": { "type": "string" },
-                                "op": { "type": "string" },
-                                "input": { "type": "string" },
-                                "input_b": { "type": "string" },
-                                "labels": { "type": "string" },
-                                "out": { "type": "string" },
-                                "roi": { "type": "array", "items": { "type": "integer" } },
-                                "pixel": { "type": "number" },
-                                "sigma_nm": { "type": "number" },
-                                "threshold": { "type": "number" },
-                                "iterations": { "type": "integer" },
-                                "cone_deg": { "type": "number" },
-                                "bin": { "type": "integer" },
-                                "bright": { "type": "boolean" },
-                                "mode": { "type": "string" },
-                                "half_origin": { "type": "string", "enum": ["true_tilt_split", "true_movie_frame_split", "manual_half_files", "z_interleaved", "adjacent_slice_shift", "unavailable"] }
-                            },
+                            "properties": Value::Object(node_props),
                             "required": ["id", "op"],
                             "additionalProperties": false
                         }
@@ -673,6 +670,9 @@ fn build_l2_tools() -> Vec<Value> {
                 }
                 "tmv_autoseg" => {
                     props.insert("specimen_profile".into(), json!({ "type": "string", "enum": ["auto", "cell", "complex", "resin"], "description": "Specimen profile (preferred over `profile` to avoid confusion with MCP startup `--profile`)." }));
+                    props.insert("filament_bridge".into(), json!({ "type": "string", "enum": ["auto", "off"], "description": "1-DOF contrast-verified gap completion (`auto` default, `off` for raw detected fragments)." }));
+                    props.insert("filament_pyramid".into(), json!({ "type": "string", "enum": ["auto", "off"], "description": "Physical-scale `bin4->bin2` cascading inheritance bundle-splitting pyramid (`auto` default)." }));
+                    props.insert("filament_anchor".into(), json!({ "type": "string", "description": "Optional non-destructive anatomical anchor (`none` default, `lumen`, `shell:0..40nm`, or `mask:<path>`)." }));
                     props.insert("dry_run".into(), json!({ "type": "boolean" }));
                     props.insert("wait_s".into(), json!({ "type": "integer", "minimum": 0, "maximum": 45 }));
                 }

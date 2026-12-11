@@ -4732,6 +4732,10 @@ struct DesktopAutoSegReq {
     sam: Option<String>,
     #[serde(default)]
     pixel_a: Option<f32>,
+    #[serde(default)]
+    filament_bridge: Option<String>,
+    #[serde(default)]
+    filament_anchor: Option<String>,
 }
 
 #[tauri::command]
@@ -4791,6 +4795,15 @@ async fn autoseg_run(app: AppHandle, req: DesktopAutoSegReq) -> CmdResult<serde_
                     _ => SamPolicy::Auto,
                 },
                 pixel_a_override: req.pixel_a,
+                filament_bridge: match req.filament_bridge.as_deref().unwrap_or("auto") {
+                    "off" => crate::autoseg::rods::BridgeMode::Off,
+                    _ => crate::autoseg::rods::BridgeMode::Auto,
+                },
+                filament_anchor: req
+                    .filament_anchor
+                    .as_deref()
+                    .and_then(|s| crate::autoseg::FilamentAnchorOpt::parse_spec(s).ok())
+                    .unwrap_or(crate::autoseg::FilamentAnchorOpt::None),
                 ..Default::default()
             };
             let emit = |stage: &str, done: usize, total: usize| {

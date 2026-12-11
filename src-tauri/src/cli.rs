@@ -59,6 +59,8 @@ USAGE
   tmv autoseg <vol.mrc>          Zero-click 3D Cryo-ET & resin morphological segmentation → .labels.tif
         --out <labels.tif> [--profile auto|cell|complex|resin] [--quality fast|standard|full]
         [--classes membrane,vesicle,microtubule,bundle,filament,particle]
+        [--filament-bridge auto|off] [--filament-pyramid auto|off]
+        [--filament-anchor none|lumen|shell:0..40nm|mask:<path>]
         [--membrane-model tmv-seg-m.safetensors|ckpt | --no-membrain] [--require list] [--rename "old=new,..."]
         [--pixel Å] [--bright] [--budget-s N] [--merge-into-labels]
   tmv seg learn <vol.mrc>        Train pure-CPU 37-channel physical-scale 3D Forest from sparse scribbles
@@ -2334,6 +2336,23 @@ fn parse_autoseg_opts(o: &Opts) -> Result<crate::autoseg::AutoSegOpts> {
                 }
             }
         }
+    }
+    if let Some(fb) = o.get("filament-bridge") {
+        opts.filament_bridge = match fb.to_ascii_lowercase().as_str() {
+            "auto" | "on" | "true" => crate::autoseg::rods::BridgeMode::Auto,
+            "off" | "none" | "false" => crate::autoseg::rods::BridgeMode::Off,
+            other => bail!("--filament-bridge: unknown `{other}` (use auto|off)"),
+        };
+    }
+    if let Some(fp) = o.get("filament-pyramid") {
+        opts.filament_pyramid = match fp.to_ascii_lowercase().as_str() {
+            "auto" | "on" | "true" => crate::autoseg::rods::PyramidMode::Auto,
+            "off" | "none" | "false" => crate::autoseg::rods::PyramidMode::Off,
+            other => bail!("--filament-pyramid: unknown `{other}` (use auto|off)"),
+        };
+    }
+    if let Some(fa) = o.get("filament-anchor") {
+        opts.filament_anchor = crate::autoseg::FilamentAnchorOpt::parse_spec(fa)?;
     }
     Ok(opts)
 }

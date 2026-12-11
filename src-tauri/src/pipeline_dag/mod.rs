@@ -9,6 +9,7 @@
 //! - Full `.tmv-meta.json` DAG provenance recording for deterministic replay.
 
 pub mod executor;
+pub mod expr;
 pub mod ops_exec;
 pub mod types;
 

@@ -254,8 +254,15 @@ pub fn execute_operator(
             } else if let Some(SlotValue::Mask { data, frame }) = inputs.get("mask") {
                 let u: Vec<u16> = data.iter().map(|&b| if b { 1 } else { 0 }).collect();
                 (u, frame.clone())
+            } else if let Some(SlotValue::AnchorRegion(r)) = inputs.get("region") {
+                let n = r.dims[0] * r.dims[1] * r.dims[2];
+                let u: Vec<u16> = (0..n).map(|i| r.get(i) as u16).collect();
+                let mut fr = VolumeFrame::isotropic(r.dims, r.apix_a[0] as f64, true);
+                fr.voxel_size_a = [r.apix_a[0] as f64, r.apix_a[1] as f64, r.apix_a[2] as f64];
+                fr.origin_a = [r.origin_a[0] as f64, r.origin_a[1] as f64, r.origin_a[2] as f64];
+                (u, fr)
             } else {
-                bail!("E_INVALID_ARGS: `vol.save_labels` requires `labels` or `mask` input port");
+                bail!("E_INVALID_ARGS: `vol.save_labels` requires `labels`, `mask`, or `region` input port");
             };
             let [w, h, d] = frame.dims;
             let plane = w * h;
@@ -919,6 +926,578 @@ pub fn execute_operator(
             }
             let val = crate::cli::exec_for_mcp("fitmap", &argv)?;
             out.insert("report".into(), SlotValue::Json(val));
+        }
+
+        // --- Pillar 0 & 1: Filament Pyramid, 1-DOF Gap Completion & Immutable Graph ---
+        "fil.evidence" => {
+            let (vol, frame) = take_volume(inputs, "volume", node.input.as_deref(), node.pixel, half_origin)?;
+            if !frame.spacing_calibrated {
+                bail!("E_PIXEL_UNCALIBRATED: `fil.evidence` requires calibrated voxel size (Å/px)");
+            }
+            let dark = !node.bright.unwrap_or(false);
+            let pos = to_pos_standardized(&vol, dark);
+            let apix = [
+                frame.voxel_size_a[0] as f32,
+                frame.voxel_size_a[1] as f32,
+                frame.voxel_size_a[2] as f32,
+            ];
+            let excl = match inputs.get("excl") {
+                Some(SlotValue::Mask { data, frame: ef }) => {
+                    frame.check_compatible_with(ef, "fil.evidence")?;
+                    data.clone()
+                }
+                _ => vec![false; vol.len()],
+            };
+            let empty_mt = vec![false; vol.len()];
+            let ev = crate::autoseg::rods::build_classical_evidence_public(&pos, frame.dims, apix, &excl, &empty_mt)
+                .ok_or_else(|| anyhow!("E_INVALID_ARGS: volume too small or constant for `fil.evidence`"))?;
+            let mut ev_frame = frame.clone();
+            ev_frame.dims = ev.dims;
+            ev_frame.voxel_size_a = [
+                (ev.apix_nm[0] * 10.0) as f64,
+                (ev.apix_nm[1] * 10.0) as f64,
+                (ev.apix_nm[2] * 10.0) as f64,
+            ];
+            let axis_u8 = crate::autoseg::rods::quantize_axis_field_u8(&ev.dir1);
+            let src_hash = node.input.as_deref().and_then(|p| sha256_file(Path::new(p)).ok().map(|(h, _)| h));
+            out.insert(
+                "verify".into(),
+                SlotValue::VerifyField {
+                    data: F32Buf::Ram(ev.verify_filt),
+                    excl: ev.excl,
+                    frame: ev_frame.clone(),
+                    source_sha256: src_hash,
+                    lineage: crate::autoseg::bridge::EvidenceLineage::Canonical,
+                },
+            );
+            out.insert(
+                "score".into(),
+                SlotValue::ScoreField {
+                    data: F32Buf::Ram(ev.score),
+                    frame: ev_frame.clone(),
+                },
+            );
+            out.insert(
+                "axis".into(),
+                SlotValue::AxisFieldU8 {
+                    data: axis_u8,
+                    frame: ev_frame,
+                },
+            );
+        }
+
+        "fil.pyramid_detect" => {
+            let (vol, frame) = take_volume(inputs, "volume", node.input.as_deref(), node.pixel, half_origin)?;
+            if !frame.spacing_calibrated {
+                bail!("E_PIXEL_UNCALIBRATED: `fil.pyramid_detect` requires calibrated voxel size (Å/px)");
+            }
+            let dark = !node.bright.unwrap_or(false);
+            let pos = to_pos_standardized(&vol, dark);
+            let apix = [
+                frame.voxel_size_a[0] as f32,
+                frame.voxel_size_a[1] as f32,
+                frame.voxel_size_a[2] as f32,
+            ];
+            let origin_a = [
+                frame.origin_a[0] as f32,
+                frame.origin_a[1] as f32,
+                frame.origin_a[2] as f32,
+            ];
+            let excl = match inputs.get("excl") {
+                Some(SlotValue::Mask { data, frame: ef }) => {
+                    frame.check_compatible_with(ef, "fil.pyramid_detect")?;
+                    data.clone()
+                }
+                _ => vec![false; vol.len()],
+            };
+            let empty_mt = vec![false; vol.len()];
+            let src_hash = node.input.as_deref().and_then(|p| sha256_file(Path::new(p)).ok().map(|(h, _)| h));
+            let pyr_mode = match node.mode.as_deref().unwrap_or("pyramid") {
+                "native" | "off" => crate::autoseg::rods::PyramidMode::Off,
+                _ => crate::autoseg::rods::PyramidMode::Auto,
+            };
+            let opts = crate::autoseg::rods::ThinFilamentOpts {
+                pyramid_mode: pyr_mode,
+                bridge_mode: crate::autoseg::rods::BridgeMode::Off, // Bridge runs cleanly in `fil.bridge`
+                filament_class: crate::autoseg::bridge::FilamentClass::Actin,
+                origin_a,
+                source_sha256: src_hash.clone(),
+            };
+            let (_mask, _legacy, _det, graph) = crate::autoseg::rods::detect_thin_filaments_with_opts(
+                &pos,
+                frame.dims,
+                apix,
+                &excl,
+                &empty_mt,
+                &opts,
+            );
+            let ev = crate::autoseg::rods::build_classical_evidence_public(&pos, frame.dims, apix, &excl, &empty_mt)
+                .ok_or_else(|| anyhow!("E_INVALID_ARGS: failed to build VerifyField in `fil.pyramid_detect`"))?;
+            let mut ev_frame = frame.clone();
+            ev_frame.dims = ev.dims;
+            ev_frame.voxel_size_a = [
+                (ev.apix_nm[0] * 10.0) as f64,
+                (ev.apix_nm[1] * 10.0) as f64,
+                (ev.apix_nm[2] * 10.0) as f64,
+            ];
+            let axis_u8 = crate::autoseg::rods::quantize_axis_field_u8(&ev.dir1);
+            out.insert(
+                "tracks".into(),
+                SlotValue::TrackSet {
+                    tracks: graph.tracks,
+                    coarse_trunks: graph.coarse_trunks,
+                    parent_coverage: graph.parent_coverage,
+                    dims: frame.dims,
+                    apix_a: apix,
+                    origin_a,
+                    lineage: crate::autoseg::bridge::EvidenceLineage::Canonical,
+                    source_sha256: src_hash.clone(),
+                },
+            );
+            out.insert(
+                "verify".into(),
+                SlotValue::VerifyField {
+                    data: F32Buf::Ram(ev.verify_filt),
+                    excl: ev.excl,
+                    frame: ev_frame.clone(),
+                    source_sha256: src_hash,
+                    lineage: crate::autoseg::bridge::EvidenceLineage::Canonical,
+                },
+            );
+            out.insert(
+                "axis".into(),
+                SlotValue::AxisFieldU8 {
+                    data: axis_u8,
+                    frame: ev_frame,
+                },
+            );
+        }
+
+        "fil.bridge" => {
+            let Some(SlotValue::TrackSet {
+                tracks,
+                coarse_trunks,
+                parent_coverage,
+                dims: tr_dims,
+                apix_a: tr_apix,
+                origin_a: tr_origin,
+                lineage: tr_lin,
+                source_sha256: tr_hash,
+            }) = inputs.get("tracks")
+            else {
+                bail!("E_INVALID_ARGS: `fil.bridge` requires `tracks: TrackSet` input");
+            };
+            let Some(SlotValue::VerifyField {
+                data: ver_buf,
+                excl,
+                frame: ver_frame,
+                source_sha256: ver_hash,
+                lineage: ver_lin,
+            }) = inputs.get("verify")
+            else {
+                bail!("E_INVALID_ARGS: `fil.bridge` requires `verify: VerifyField` input");
+            };
+            if let (Some(h1), Some(h2)) = (tr_hash, ver_hash) {
+                if h1 != h2 {
+                    bail!("E_FRAME_MISMATCH: `tracks` and `verify` originate from different source tomograms");
+                }
+            }
+            let cls = match node.mode.as_deref().unwrap_or("actin").to_ascii_lowercase().as_str() {
+                "microtubule" | "mt" => crate::autoseg::bridge::FilamentClass::Microtubule,
+                "flexible" => crate::autoseg::bridge::FilamentClass::Flexible,
+                _ => crate::autoseg::bridge::FilamentClass::Actin,
+            };
+            let mut bcfg = crate::autoseg::bridge::BridgeConfig::for_class(cls);
+            if let Some(z) = node.threshold {
+                bcfg.z_min = z as f32;
+                bcfg.z_min_no_pool = (z as f32 + 0.4).max(bcfg.z_min);
+            }
+            let ver_vec = ver_buf.to_vec()?;
+            let ver_apix = [
+                ver_frame.voxel_size_a[0] as f32,
+                ver_frame.voxel_size_a[1] as f32,
+                ver_frame.voxel_size_a[2] as f32,
+            ];
+            let comb_lin = if *tr_lin == crate::autoseg::bridge::EvidenceLineage::UserDerived
+                || *ver_lin == crate::autoseg::bridge::EvidenceLineage::UserDerived
+            {
+                crate::autoseg::bridge::EvidenceLineage::UserDerived
+            } else {
+                crate::autoseg::bridge::EvidenceLineage::Canonical
+            };
+            let mut graph = crate::autoseg::bridge::link_filament_gaps(
+                tracks.clone(),
+                coarse_trunks.clone(),
+                parent_coverage.clone(),
+                &ver_vec,
+                excl,
+                ver_frame.dims,
+                ver_apix,
+                *tr_origin,
+                comb_lin,
+                tr_hash.clone(),
+                &bcfg,
+            );
+            graph.dims = *tr_dims;
+            graph.apix_a = *tr_apix;
+            let n_ver = graph.verified_bridges().count();
+            let n_amb = graph
+                .bridges
+                .iter()
+                .filter(|b| b.kind == crate::autoseg::bridge::EdgeKind::AmbiguousGap)
+                .count();
+            let n_short = graph
+                .bridges
+                .iter()
+                .filter(|b| b.kind == crate::autoseg::bridge::EdgeKind::ShortGapUntested)
+                .count();
+            let n_und = graph
+                .bridges
+                .iter()
+                .filter(|b| b.kind == crate::autoseg::bridge::EdgeKind::Undetermined)
+                .count();
+            let report = json!({
+                "tracks": graph.tracks.len(),
+                "proposals": graph.bridges.len(),
+                "verifiedBridges": n_ver,
+                "ambiguousGaps": n_amb,
+                "shortGapsUntested": n_short,
+                "undetermined": n_und,
+                "junctions": graph.junctions.len(),
+                "mergedChains": graph.merged_chains.len(),
+                "lineage": graph.lineage,
+            });
+            out.insert("graph".into(), SlotValue::FilamentGraph(std::sync::Arc::new(graph)));
+            out.insert("report".into(), SlotValue::Json(report));
+        }
+
+        "fil.junctions" => {
+            let Some(SlotValue::FilamentGraph(g)) = inputs.get("graph") else {
+                bail!("E_INVALID_ARGS: `fil.junctions` requires `graph: FilamentGraph`");
+            };
+            out.insert("graph".into(), SlotValue::FilamentGraph(g.clone()));
+        }
+
+        "fil.rasterize" => {
+            let Some(SlotValue::FilamentGraph(g)) = inputs.get("graph") else {
+                bail!("E_INVALID_ARGS: `fil.rasterize` requires `graph: FilamentGraph`");
+            };
+            let sel = match inputs.get("selection") {
+                Some(SlotValue::TrackSelection(s)) => Some(&s.selected_ids),
+                _ => None,
+            };
+            let r_nm = node.sigma_nm.unwrap_or(2.5) as f32;
+            let prov = match node.prov.as_deref().unwrap_or("all_verified").to_ascii_lowercase().as_str() {
+                "detected_only" | "detected" => crate::autoseg::bridge::RasterProv::DetectedOnly,
+                "bridges_only" | "bridges" => crate::autoseg::bridge::RasterProv::BridgesOnly,
+                _ => crate::autoseg::bridge::RasterProv::AllVerified,
+            };
+            let mask = crate::autoseg::bridge::rasterize_filament_graph(g, sel, r_nm, prov);
+            let mut frame = VolumeFrame::isotropic(g.dims, g.apix_a[0] as f64, true);
+            frame.voxel_size_a = [g.apix_a[0] as f64, g.apix_a[1] as f64, g.apix_a[2] as f64];
+            frame.origin_a = [g.origin_a[0] as f64, g.origin_a[1] as f64, g.origin_a[2] as f64];
+            out.insert("mask".into(), SlotValue::Mask { data: mask, frame });
+        }
+
+        // --- Pillar 2: Universal Three-State Anatomical Anchoring ---
+        "geom.region" | "geom.shell" | "geom.tube_lumen" => {
+            let (mask, frame) = if let Some(SlotValue::Mask { data, frame }) = inputs.get("mask") {
+                (data.clone(), frame.clone())
+            } else if let Some(lp) = node.labels.as_deref() {
+                let (u, dims) = crate::autoseg::eval::load_labels_u16(Path::new(lp))?;
+                let px = node.pixel.ok_or_else(|| anyhow!("E_PIXEL_UNCALIBRATED: pass `pixel` (Å/px)"))?;
+                // If `<labels>.autoseg.json` exists alongside a multi-class label volume,
+                // automatically select membrane class IDs for `geom.tube_lumen` unless none exist.
+                let mut mem_ids: std::collections::HashSet<u16> = std::collections::HashSet::new();
+                if node.op == "geom.tube_lumen" {
+                    let man_p = std::path::PathBuf::from(format!("{lp}.autoseg.json"));
+                    if let Ok(txt) = std::fs::read_to_string(&man_p) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if let Some(classes) = v.get("classes").and_then(|c| c.as_array()) {
+                                for c in classes {
+                                    let kind = c.get("morphologicalKind").and_then(|s| s.as_str()).unwrap_or("");
+                                    let name = c.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                                    if kind.eq_ignore_ascii_case("membrane") || name.contains("膜") {
+                                        if let Some(id) = c.get("label").and_then(|x| x.as_u64()) {
+                                            mem_ids.insert(id as u16);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let mask: Vec<bool> = if !mem_ids.is_empty() {
+                    u.into_iter().map(|v| mem_ids.contains(&v)).collect()
+                } else {
+                    u.into_iter().map(|v| v > 0).collect()
+                };
+                (mask, VolumeFrame::isotropic(dims, px, true))
+            } else {
+                bail!("E_INVALID_ARGS: `{}` requires `mask` port or `labels` path", node.op);
+            };
+            let apix = [
+                frame.voxel_size_a[0] as f32,
+                frame.voxel_size_a[1] as f32,
+                frame.voxel_size_a[2] as f32,
+            ];
+            let orig = [
+                frame.origin_a[0] as f32,
+                frame.origin_a[1] as f32,
+                frame.origin_a[2] as f32,
+            ];
+            let reg = match node.op.as_str() {
+                "geom.region" => crate::autoseg::lumen::geom_region(&mask, frame.dims, apix, orig),
+                "geom.shell" => {
+                    let lo = node.lo_nm.unwrap_or(0.0) as f32;
+                    let hi = node.hi_nm.unwrap_or(40.0) as f32;
+                    crate::autoseg::lumen::geom_shell(&mask, frame.dims, apix, orig, lo, hi)
+                }
+                _ => {
+                    let mut cfg = crate::autoseg::lumen::TubeLumenCfg::default();
+                    if let Some(d0) = node.lo_nm { cfg.d_min_nm = d0 as f32; }
+                    if let Some(d1) = node.hi_nm { cfg.d_max_nm = d1 as f32; }
+                    let owned_vol: Option<Vec<f32>> = if inputs.contains_key("volume") || node.input.is_some() {
+                        match take_volume(inputs, "volume", node.input.as_deref(), node.pixel, half_origin) {
+                            Ok((v, vf)) if vf.dims == frame.dims => Some(v),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    crate::autoseg::lumen::geom_tube_lumen_with_vol(
+                        &mask,
+                        owned_vol.as_deref(),
+                        frame.dims,
+                        apix,
+                        orig,
+                        &cfg,
+                    )
+                }
+            };
+            if let Some(ref out_p) = node.out {
+                let guarded = guard_output(Some(policy), Path::new(out_p), node.labels.as_deref().map(Path::new), false)?;
+                let [w, h, d] = reg.dims;
+                let plane = w * h;
+                let mut lbl = crate::labels::Labels::new(w, h, d);
+                let slices: Vec<(usize, Vec<u16>)> = (0..d)
+                    .map(|z| {
+                        let base = z * plane;
+                        (z, (0..plane).map(|k| reg.get(base + k) as u16).collect())
+                    })
+                    .collect();
+                lbl.apply_classes(&slices, 0);
+                if let Some(parent) = guarded.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                lbl.write_stack(&guarded)?;
+            }
+            out.insert("region".into(), SlotValue::AnchorRegion(std::sync::Arc::new(reg)));
+        }
+
+        "fil.measure" => {
+            let Some(SlotValue::FilamentGraph(g)) = inputs.get("graph") else {
+                bail!("E_INVALID_ARGS: `fil.measure` requires `graph: FilamentGraph`");
+            };
+            let Some(SlotValue::AnchorRegion(r)) = inputs.get("region") else {
+                bail!("E_INVALID_ARGS: `fil.measure` requires `region: AnchorRegion`");
+            };
+            let table = crate::autoseg::lumen::fil_measure(g, r);
+            out.insert("table".into(), SlotValue::TrackTable(std::sync::Arc::new(table)));
+        }
+
+        "fil.select" => {
+            let Some(SlotValue::TrackTable(t)) = inputs.get("table") else {
+                bail!("E_INVALID_ARGS: `fil.select` requires `table: TrackTable`");
+            };
+            let rel = match node.relation.as_deref().unwrap_or("passes_through").to_ascii_lowercase().as_str() {
+                "either_end_in" => crate::autoseg::lumen::AnchorRelation::EitherEndIn,
+                "both_ends_in" => crate::autoseg::lumen::AnchorRelation::BothEndsIn,
+                _ => crate::autoseg::lumen::AnchorRelation::PassesThrough,
+            };
+            let cfg = crate::autoseg::lumen::SelectCfg {
+                relation: rel,
+                min_inside_nm: node.lo_nm.unwrap_or(18.0) as f32,
+                min_frac_in: node.threshold.unwrap_or(0.15) as f32,
+                max_unknown_nm: node.hi_nm.map(|v| v as f32).unwrap_or(f32::INFINITY),
+                min_len_nm: 0.0,
+            };
+            let sel = crate::autoseg::lumen::fil_select(t, &cfg);
+            out.insert("selection".into(), SlotValue::TrackSelection(std::sync::Arc::new(sel)));
+        }
+
+        "fil.reach" => {
+            let Some(SlotValue::FilamentGraph(g)) = inputs.get("graph") else {
+                bail!("E_INVALID_ARGS: `fil.reach` requires `graph: FilamentGraph`");
+            };
+            let Some(SlotValue::TrackTable(t)) = inputs.get("table") else {
+                bail!("E_INVALID_ARGS: `fil.reach` requires `table: TrackTable`");
+            };
+            let Some(SlotValue::TrackSelection(s)) = inputs.get("seed") else {
+                bail!("E_INVALID_ARGS: `fil.reach` requires `seed: TrackSelection`");
+            };
+            let cfg = crate::autoseg::lumen::ReachCfg {
+                max_hops: node.max_hops.unwrap_or(2),
+                max_outside_nm: node.max_outside_nm.unwrap_or(220.0) as f32,
+            };
+            let reached = crate::autoseg::lumen::fil_reach(g, t, s, &cfg);
+            out.insert("selection".into(), SlotValue::TrackSelection(std::sync::Arc::new(reached)));
+        }
+
+        // --- Pillar 3: Sandboxed Physical-Unit Expression DSL ---
+        "expr.check" => {
+            let expr_src = node
+                .expr
+                .as_deref()
+                .ok_or_else(|| anyhow!("E_INVALID_ARGS: `expr.check` requires `expr` string"))?;
+            let schema = if let Some(ref custom) = node.expr_schema {
+                let mut map = std::collections::BTreeMap::new();
+                for pair in custom.split(',') {
+                    if let Some((k, v)) = pair.split_once(':') {
+                        let (k, v) = (k.trim(), v.trim());
+                        if k.is_empty() { continue; }
+                        let ty = match v.to_ascii_lowercase().as_str() {
+                            "bool" => super::expr::ExprType::Bool,
+                            "lengthnm" | "nm" => super::expr::ExprType::LengthNm,
+                            "anglerad" | "rad" | "deg" => super::expr::ExprType::AngleRad,
+                            "scoresd" | "sd" => super::expr::ExprType::ScoreSd,
+                            _ => super::expr::ExprType::Scalar,
+                        };
+                        map.insert(k.to_string(), ty);
+                    }
+                }
+                map
+            } else if node.mode.as_deref() == Some("vol") {
+                std::collections::BTreeMap::from([
+                    ("a".into(), super::expr::ExprType::Scalar),
+                    ("b".into(), super::expr::ExprType::Scalar),
+                    ("s".into(), super::expr::ExprType::ScoreSd),
+                    ("m".into(), super::expr::ExprType::Bool),
+                ])
+            } else {
+                super::expr::track_table_schema()
+            };
+            let diag = super::expr::check_expr_json(expr_src, &schema);
+            out.insert("report".into(), SlotValue::Json(diag));
+        }
+
+        "track.filter" => {
+            let Some(SlotValue::TrackTable(t)) = inputs.get("table") else {
+                bail!("E_INVALID_ARGS: `track.filter` requires `table: TrackTable`");
+            };
+            let expr_src = node
+                .expr
+                .as_deref()
+                .ok_or_else(|| anyhow!("E_INVALID_ARGS: `track.filter` requires `expr` boolean formula"))?;
+            let sel = super::expr::eval_track_filter(t, expr_src)?;
+            out.insert("selection".into(), SlotValue::TrackSelection(std::sync::Arc::new(sel)));
+        }
+
+        "vol.expr" => {
+            let expr_src = node
+                .expr
+                .as_deref()
+                .ok_or_else(|| anyhow!("E_INVALID_ARGS: `vol.expr` requires `expr` formula"))?;
+            let mut schema = std::collections::BTreeMap::new();
+            let mut bufs: HashMap<String, Vec<f32>> = HashMap::new();
+            let mut ref_frame: Option<VolumeFrame> = None;
+
+            if inputs.contains_key("a") || node.input.is_some() {
+                let (v, f) = take_volume(inputs, "a", node.input.as_deref(), node.pixel, half_origin.clone())?;
+                ref_frame = Some(f);
+                schema.insert("a".into(), super::expr::ExprType::Scalar);
+                bufs.insert("a".into(), v);
+            }
+            if inputs.contains_key("b") || node.input_b.is_some() {
+                let (v, f) = take_volume(inputs, "b", node.input_b.as_deref(), node.pixel, half_origin.clone())?;
+                if let Some(ref rf) = ref_frame {
+                    rf.check_compatible_with(&f, "vol.expr")?;
+                } else {
+                    ref_frame = Some(f);
+                }
+                schema.insert("b".into(), super::expr::ExprType::Scalar);
+                bufs.insert("b".into(), v);
+            }
+            if let Some(SlotValue::ScoreField { data, frame }) = inputs.get("s") {
+                if let Some(ref rf) = ref_frame {
+                    rf.check_compatible_with(frame, "vol.expr")?;
+                } else {
+                    ref_frame = Some(frame.clone());
+                }
+                schema.insert("s".into(), super::expr::ExprType::ScoreSd);
+                bufs.insert("s".into(), data.to_vec()?);
+            }
+            if let Some(SlotValue::Mask { data, frame }) = inputs.get("m") {
+                if let Some(ref rf) = ref_frame {
+                    rf.check_compatible_with(frame, "vol.expr")?;
+                } else {
+                    ref_frame = Some(frame.clone());
+                }
+                schema.insert("m".into(), super::expr::ExprType::Bool);
+                bufs.insert("m".into(), data.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect());
+            }
+            // Optional user unit overrides for bound ports (e.g. `a:LengthNm,s:ScoreSd`)
+            if let Some(ref custom) = node.expr_schema {
+                for pair in custom.split(',') {
+                    if let Some((k, v)) = pair.split_once(':') {
+                        let (k, v) = (k.trim(), v.trim());
+                        if schema.contains_key(k) {
+                            let ty = match v.to_ascii_lowercase().as_str() {
+                                "bool" => super::expr::ExprType::Bool,
+                                "lengthnm" | "nm" => super::expr::ExprType::LengthNm,
+                                "anglerad" | "rad" | "deg" => super::expr::ExprType::AngleRad,
+                                "scoresd" | "sd" => super::expr::ExprType::ScoreSd,
+                                _ => super::expr::ExprType::Scalar,
+                            };
+                            schema.insert(k.to_string(), ty);
+                        }
+                    }
+                }
+            }
+            let frame = ref_frame.ok_or_else(|| anyhow!("E_INVALID_ARGS: `vol.expr` requires at least one bound input (`a`, `b`, `s`, or `m`)"))?;
+            let prog = super::expr::CompiledExpr::compile(expr_src, &schema, super::expr::MAX_AST_NODES)
+                .map_err(|d| anyhow!("{d}"))?;
+            let nan_pol = match node.nan_policy.as_deref().unwrap_or("error") {
+                "propagate" => super::expr::NanPolicy::Propagate,
+                _ => super::expr::NanPolicy::Error,
+            };
+            let slices: Vec<&[f32]> = prog
+                .var_order
+                .iter()
+                .map(|name| bufs[name].as_slice())
+                .collect();
+            let total = frame.dims[0] * frame.dims[1] * frame.dims[2];
+            let mut result = vec![0.0f32; total];
+            super::expr::eval_volume_expr_into(&prog, &slices, frame.dims, nan_pol, &mut result)?;
+            if prog.out_type == super::expr::ExprType::Bool {
+                let bmask: Vec<bool> = result.iter().map(|&v| v != 0.0).collect();
+                out.insert("mask".into(), SlotValue::Mask { data: bmask, frame: frame.clone() });
+            }
+            out.insert("volume".into(), SlotValue::Volume { data: F32Buf::Ram(result), frame });
+        }
+
+        "vol.as" => {
+            let (vol, frame) = take_volume(inputs, "volume", node.input.as_deref(), node.pixel, half_origin)?;
+            match node.mode.as_deref().unwrap_or("score") {
+                "logodds" => {
+                    for &v in &vol {
+                        if !v.is_finite() || v.abs() > 25.0 {
+                            bail!("E_RANGE_CHECK: `vol.as(logodds)` requires finite values in [-25, 25]");
+                        }
+                    }
+                    out.insert("log_odds".into(), SlotValue::LogOdds { data: F32Buf::Ram(vol), frame });
+                }
+                _ => {
+                    for &v in &vol {
+                        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                            bail!("E_RANGE_CHECK: `vol.as(score)` requires finite values in [0, 1]");
+                        }
+                    }
+                    out.insert("score".into(), SlotValue::ScoreField { data: F32Buf::Ram(vol), frame });
+                }
+            }
         }
 
         other => bail!("E_INVALID_ARGS: unsupported L3 operator `{other}`"),

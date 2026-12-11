@@ -751,6 +751,9 @@ fn build_cli_invocation(session: &Session, name: &str, args: &Value) -> Result<(
             if b_arg("no_membrain") { argv.push("--no-membrain".into()); }
             push_opt(&mut argv, "require", s_arg("require"));
             push_opt(&mut argv, "rename", s_arg("rename"));
+            push_opt(&mut argv, "filament-bridge", s_arg("filament_bridge"));
+            push_opt(&mut argv, "filament-pyramid", s_arg("filament_pyramid"));
+            push_opt(&mut argv, "filament-anchor", s_arg("filament_anchor"));
             push_num(&mut argv, "pixel", n_arg("pixel"));
             if b_arg("bright") { argv.push("--bright".into()); }
             push_num(&mut argv, "budget-s", n_arg("budget_s"));

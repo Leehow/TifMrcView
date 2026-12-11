@@ -74,17 +74,17 @@
     <div class="fig-step" id="fig-s1">
       <div class="fig-title"><span class="fig-n">1</span>场景内容与自动分割</div>
       <div class="fig-row">
-        <button class="primary" id="fig-autoseg" title="全自动识别膜、囊泡、微管、丝束、大分子颗粒与 SAM 残余细胞器，零手工涂抹直接用于 Color Zone 渲染">⚡ 全自动分割</button>
+        <button class="primary" id="fig-autoseg" title="全自动识别膜、囊泡、微管、细丝/丝束与大分子颗粒，零手工涂抹直接用于 Color Zone 渲染">⚡ 全自动分割</button>
         <select id="fig-as-profile" title="自动分割场景配置" style="width:auto;font-size:11px;">
           <option value="auto">通用自动</option>
           <option value="cell">细胞薄片</option>
           <option value="complex">复合物/基体</option>
           <option value="resin">树脂双轴</option>
         </select>
-        <select id="fig-as-sam" title="SAM 残余发现策略" style="width:auto;font-size:11px;">
-          <option value="auto">SAM 2.1</option>
-          <option value="hybrid">SAM 3.1+2.1</option>
-          <option value="off">仅数学/膜</option>
+        <select id="fig-as-anchor" title="细丝空间锚定范围（默认保留全部细丝，按需仅保留膜管内部或膜附近相连细丝）" style="width:auto;font-size:11px;">
+          <option value="none">全部细丝</option>
+          <option value="lumen">仅膜管内相连</option>
+          <option value="shell:0..40nm">仅膜旁 40nm</option>
         </select>
       </div>
       <div id="fig-list" role="list"></div>
@@ -321,8 +321,8 @@
     if (F.busy || !usable()) return;
     F.busy = "autoseg";
     const profile = $("fig-as-profile").value || "auto";
-    const sam = $("fig-as-sam").value || "auto";
-    status("正在运行全自动三维分割（膜 / 囊泡 / 微管 / 丝束 / 颗粒 / SAM）…");
+    const filamentAnchor = $("fig-as-anchor")?.value || "none";
+    status("正在运行全自动三维分割（膜 / 囊泡 / 微管 / 细丝 / 颗粒）…");
     sync();
     try {
       const rep = await invoke("autoseg_run", {
@@ -332,7 +332,9 @@
           t: S.t || 0,
           profile,
           quality: "standard",
-          sam,
+          sam: "off",
+          filamentBridge: "auto",
+          filamentAnchor,
           pixelA: S.px && S.px.x > 0 ? (S.px.unit === "nm" ? S.px.x * 10 : S.px.x) : null,
         },
       });

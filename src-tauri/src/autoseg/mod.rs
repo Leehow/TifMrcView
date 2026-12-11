@@ -5,11 +5,16 @@
 //! discovery & 3D lifting to produce isolated, provenance-tagged `.labels.tif` stacks that
 //! drive Uniform-Threshold Raw-Density Color Zone publication figures with ZERO manual painting.
 
+pub mod bridge;
 pub mod eval;
 pub mod features3d;
+pub mod filament_net;
 pub mod grid;
+pub mod lumen;
+pub mod matching;
 pub mod ncc;
 pub mod particles;
+pub mod pyramid;
 pub mod rods;
 pub mod sam_auto;
 pub mod scale_space;
@@ -54,6 +59,47 @@ pub enum AutoSegQuality {
     Full,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum FilamentAnchorOpt {
+    None,
+    Lumen,
+    Shell { lo_nm: f32, hi_nm: f32 },
+    Mask(PathBuf),
+}
+
+impl FilamentAnchorOpt {
+    pub fn parse_spec(s: &str) -> Result<Self> {
+        let t = s.trim();
+        let low = t.to_ascii_lowercase();
+        if low.is_empty() || low == "none" || low == "off" {
+            return Ok(Self::None);
+        }
+        if low == "lumen" || low == "tube_lumen" {
+            return Ok(Self::Lumen);
+        }
+        if let Some(rest) = low.strip_prefix("shell:") {
+            let clean = rest.trim_end_matches("nm").trim();
+            let (a, b) = clean
+                .split_once("..")
+                .ok_or_else(|| anyhow::anyhow!("--filament-anchor shell syntax: shell:<lo>..<hi>nm (e.g. shell:0..40nm)"))?;
+            let lo: f32 = a.trim().parse().context("invalid shell lo_nm")?;
+            let hi: f32 = b.trim().parse().context("invalid shell hi_nm")?;
+            if !lo.is_finite() || !hi.is_finite() || lo < 0.0 || hi <= lo {
+                bail!("--filament-anchor shell requires 0 <= lo < hi");
+            }
+            return Ok(Self::Shell { lo_nm: lo, hi_nm: hi });
+        }
+        if let Some(rest) = t.strip_prefix("mask:").or_else(|| t.strip_prefix("MASK:")) {
+            let p = PathBuf::from(rest.trim());
+            if !p.is_file() {
+                bail!("--filament-anchor mask file not found: {}", p.display());
+            }
+            return Ok(Self::Mask(p));
+        }
+        bail!("--filament-anchor: unknown `{s}` (use none|lumen|shell:0..40nm|mask:<path>)")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AutoSegOpts {
     pub profile: AutoSegProfile,
@@ -67,6 +113,9 @@ pub struct AutoSegOpts {
     pub budget_s: f64,
     pub require: Vec<String>,
     pub rename: HashMap<String, String>,
+    pub filament_bridge: rods::BridgeMode,
+    pub filament_pyramid: rods::PyramidMode,
+    pub filament_anchor: FilamentAnchorOpt,
 }
 
 impl Default for AutoSegOpts {
@@ -83,6 +132,9 @@ impl Default for AutoSegOpts {
             budget_s: 120.0,
             require: vec![],
             rename: HashMap::new(),
+            filament_bridge: rods::BridgeMode::Auto,
+            filament_pyramid: rods::PyramidMode::Auto,
+            filament_anchor: FilamentAnchorOpt::None,
         }
     }
 }
@@ -113,6 +165,8 @@ pub struct AutoSegReport {
     pub input: String,
     pub labels: String,
     pub manifest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tracks_json: Option<String>,
     pub vesicles_csv: Option<String>,
     pub profile: AutoSegProfile,
     pub quality: AutoSegQuality,
@@ -170,6 +224,32 @@ pub fn segment_volume(
     cancel: &AtomicBool,
     progress: &(dyn Fn(&str, usize, usize) + Sync),
 ) -> Result<(Labels, Vec<vesicles::Vesicle>, AutoSegReport)> {
+    let (labels, ves, rep, _tracks_v2) = segment_volume_with_provenance(
+        raw_vol,
+        dims,
+        apix_a,
+        [0.0, 0.0, 0.0],
+        None,
+        input_name,
+        opts,
+        cancel,
+        progress,
+    )?;
+    Ok((labels, ves, rep))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn segment_volume_with_provenance(
+    raw_vol: &[f32],
+    dims: [usize; 3],
+    apix_a: [f32; 3],
+    origin_a: [f32; 3],
+    source_sha256: Option<String>,
+    input_name: &str,
+    opts: &AutoSegOpts,
+    cancel: &AtomicBool,
+    progress: &(dyn Fn(&str, usize, usize) + Sync),
+) -> Result<(Labels, Vec<vesicles::Vesicle>, AutoSegReport, Option<serde_json::Value>)> {
     let t0 = Instant::now();
     let job_id = grid::SegJobToken::new(None).job_id;
     let mut stage_timings_ms: BTreeMap<String, f64> = BTreeMap::new();
@@ -270,12 +350,19 @@ pub fn segment_volume(
     stage_timings_ms.insert("vesicles".into(), t_ves.elapsed().as_secs_f64() * 1e3);
     check_cancel(cancel)?;
 
-    // Stage 2: Microtubules (hollow), Tube Bundles, and Thin Filaments / Bundles
+    // Stage 2: Microtubules (hollow), Tube Bundles, and Thin Filaments / Bundles (Pillar 0 + 1)
     let t_rods = Instant::now();
     let want_mt = class_enabled(opts, "microtubule") || class_enabled(opts, "bundle");
     let want_thin = class_enabled(opts, "filament") && opts.profile != AutoSegProfile::Resin;
-    let rod_res = if want_mt || want_thin {
-        rods::detect_rods(
+    let thin_opts = rods::ThinFilamentOpts {
+        pyramid_mode: opts.filament_pyramid,
+        bridge_mode: opts.filament_bridge,
+        filament_class: bridge::FilamentClass::Actin,
+        origin_a,
+        source_sha256,
+    };
+    let mut rod_res = if want_mt || want_thin {
+        rods::detect_rods_with_opts(
             raw_vol,
             &pos_std,
             dims,
@@ -283,6 +370,7 @@ pub fn segment_volume(
             !opts.bright_density,
             &sheet_res.mask,
             want_thin,
+            &thin_opts,
             progress,
         )
     } else {
@@ -295,11 +383,103 @@ pub fn segment_volume(
             tube_bundles_count: 0,
             thin_filaments_mask: vec![false; total],
             thin_filaments_components: 0,
+            thin_polylines: Vec::new(),
             thin_is_bundle: true,
+            thin_detector: "none".into(),
+            thin_graph: None,
         }
     };
     stage_timings_ms.insert("filaments".into(), t_rods.elapsed().as_secs_f64() * 1e3);
     check_cancel(cancel)?;
+
+    // Optional Pillar 2: Universal Three-State Anatomical Anchoring (default None -> zero overfitting!)
+    let effective_anchor = if opts.filament_anchor != FilamentAnchorOpt::None {
+        opts.filament_anchor.clone()
+    } else if let Ok(env_a) = std::env::var("TMV_FILAMENT_ANCHOR") {
+        FilamentAnchorOpt::parse_spec(&env_a).unwrap_or(FilamentAnchorOpt::None)
+    } else {
+        FilamentAnchorOpt::None
+    };
+
+    let mut tracks_v2_json: Option<serde_json::Value> = rod_res
+        .thin_graph
+        .as_ref()
+        .and_then(|g| serde_json::to_value(g).ok());
+
+    if effective_anchor != FilamentAnchorOpt::None {
+        if let Some(ref graph) = rod_res.thin_graph {
+            let t_anch = Instant::now();
+            let region_opt = match &effective_anchor {
+                FilamentAnchorOpt::None => None,
+                FilamentAnchorOpt::Lumen => {
+                    if sheet_res.fraction > 0.0 {
+                        Some(lumen::geom_tube_lumen_with_vol(
+                            &sheet_res.mask,
+                            Some(&pos_std),
+                            dims,
+                            apix_a,
+                            origin_a,
+                            &lumen::TubeLumenCfg::default(),
+                        ))
+                    } else {
+                        warnings.push("filament-anchor=lumen requested but no membranes were detected".into());
+                        None
+                    }
+                }
+                FilamentAnchorOpt::Shell { lo_nm, hi_nm } => {
+                    if sheet_res.fraction > 0.0 {
+                        Some(lumen::geom_shell(
+                            &sheet_res.mask,
+                            dims,
+                            apix_a,
+                            origin_a,
+                            *lo_nm,
+                            *hi_nm,
+                        ))
+                    } else {
+                        warnings.push("filament-anchor=shell requested but no membranes were detected".into());
+                        None
+                    }
+                }
+                FilamentAnchorOpt::Mask(path) => {
+                    let (u, mdims) = eval::load_labels_u16(path)?;
+                    if mdims != dims {
+                        bail!("--filament-anchor mask dims {:?} != volume dims {:?}", mdims, dims);
+                    }
+                    let bmask: Vec<bool> = u.into_iter().map(|v| v > 0).collect();
+                    Some(lumen::geom_region(&bmask, dims, apix_a, origin_a))
+                }
+            };
+            if let Some(region) = region_opt {
+                let table = lumen::fil_measure(graph, &region);
+                let seed = lumen::fil_select(&table, &lumen::SelectCfg::default());
+                let reached = lumen::fil_reach(graph, &table, &seed, &lumen::ReachCfg::default());
+                let paint_r = if mean_px < 11.5 { 2.0 } else { 2.5 };
+                let mut anchored_mask = bridge::rasterize_filament_graph(
+                    graph,
+                    Some(&reached.selected_ids),
+                    paint_r,
+                    bridge::RasterProv::AllVerified,
+                );
+                for i in 0..total {
+                    if sheet_res.mask[i] || rod_res.microtubules_mask[i] {
+                        anchored_mask[i] = false;
+                    }
+                }
+                rod_res.thin_filaments_mask = anchored_mask;
+                rod_res.thin_filaments_components = reached.selected_ids.len();
+                if let Some(serde_json::Value::Object(ref mut obj)) = tracks_v2_json {
+                    if let Ok(sel_v) = serde_json::to_value(&reached) {
+                        obj.insert("selection".into(), sel_v);
+                    }
+                    if let Ok(rc_v) = serde_json::to_value(&region.construction) {
+                        obj.insert("anchorConstruction".into(), rc_v);
+                    }
+                }
+            }
+            stage_timings_ms.insert("filament_anchor".into(), t_anch.elapsed().as_secs_f64() * 1e3);
+        }
+    }
 
     // Memory-compact P0 fusion buffer: collapse canonical boolean masks into one compact u8
     // volume immediately (1=MT, 2=Vesicle, 3=Membrane, 4=TubeBundle, 5=ThinFilament) and drop
@@ -332,6 +512,7 @@ pub fn segment_volume(
     let tb_count = rod_res.tube_bundles_count;
     let thin_components = rod_res.thin_filaments_components;
     let thin_is_bundle = rod_res.thin_is_bundle;
+    let thin_detector = rod_res.thin_detector;
     let lumen_checked = rod_res.lumen_checked;
     drop(is_ves);
     drop(rod_res.microtubules_mask);
@@ -391,7 +572,7 @@ pub fn segment_volume(
     let id_mem = if has_mem { register(&mut labels, "膜", "membrane", COL_MEMBRANE, &sheet_detector) } else { 0 };
     let id_tb = if has_tb { register(&mut labels, "管状束", "bundle", COL_TUBE_BUNDLE, "filaments-bundle") } else { 0 };
     let thin_name = if thin_is_bundle { "丝束" } else { "细丝" };
-    let id_thin = if has_thin { register(&mut labels, thin_name, "filament", COL_THIN_FIL, "hessian-rod") } else { 0 };
+    let id_thin = if has_thin { register(&mut labels, thin_name, "filament", COL_THIN_FIL, &thin_detector) } else { 0 };
 
     let mut part_id_map: HashMap<u16, (u16, String, [u8; 3], usize)> = HashMap::new();
     for (sub_id, name, cnt) in &part_res.groups {
@@ -465,7 +646,7 @@ pub fn segment_volume(
     add_rep(id_ves, "vesicle", "ransac-vesicle", COL_VESICLE, ves_list.len());
     add_rep(id_mem, "membrane", &sheet_detector, COL_MEMBRANE, sheet_components);
     add_rep(id_tb, "bundle", "filaments-bundle", COL_TUBE_BUNDLE, tb_count);
-    add_rep(id_thin, "filament", "hessian-rod", COL_THIN_FIL, thin_components);
+    add_rep(id_thin, "filament", &thin_detector, COL_THIN_FIL, thin_components);
     for (_, (lid, _, rgb, cnt)) in &part_id_map {
         add_rep(*lid, "particle", "dog-blob", *rgb, *cnt);
     }
@@ -486,12 +667,13 @@ pub fn segment_volume(
         input: input_name.into(),
         labels: String::new(),
         manifest: String::new(),
+        tracks_json: None,
         vesicles_csv: None,
         profile: opts.profile,
         quality: opts.quality,
         dims,
         apix_a,
-        mrc_origin_a: [0.0, 0.0, 0.0],
+        mrc_origin_a: origin_a,
         job_id,
         quality_state: quality_state.into(),
         classes: class_reports,
@@ -507,7 +689,7 @@ pub fn segment_volume(
         peak_rss_mib: grid::peak_rss_mib(),
         seconds: t0.elapsed().as_secs_f64(),
     };
-    Ok((labels, ves_list, report))
+    Ok((labels, ves_list, report, tracks_v2_json))
 }
 
 /// File-to-file `tmv autoseg` entry point writing strictly to isolated output destinations
@@ -537,8 +719,18 @@ pub fn segment_file(
     let (v, dims, _px_file) = crate::tomo::pipeline::load(input_path)
         .with_context(|| format!("failed to load tomogram `{input_path}`"))?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
-    let (mut labels, ves_list, mut report) =
-        segment_volume(&v, dims, affine.spacing_a, input_path, opts, cancel, progress)?;
+    let src_hash = crate::artifacts::sha256_file(Path::new(input_path)).ok().map(|(h, _)| h);
+    let (mut labels, ves_list, mut report, tracks_v2_json) = segment_volume_with_provenance(
+        &v,
+        dims,
+        affine.spacing_a,
+        affine.origin_a,
+        src_hash,
+        input_path,
+        opts,
+        cancel,
+        progress,
+    )?;
     report.mrc_origin_a = affine.origin_a;
     report.stage_timings_ms.insert("load".into(), load_ms);
 
@@ -554,6 +746,12 @@ pub fn segment_file(
     let stem = out_labels_path.to_string_lossy();
     let manifest_path = format!("{stem}.autoseg.json");
     report.manifest = manifest_path.clone();
+
+    if let Some(v2) = tracks_v2_json {
+        let tr_path = format!("{stem}.tracks.json");
+        std::fs::write(&tr_path, serde_json::to_vec_pretty(&v2)?)?;
+        report.tracks_json = Some(tr_path);
+    }
 
     if !ves_list.is_empty() {
         let csv_path = format!("{stem}.vesicles.csv");

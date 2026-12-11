@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use super::ops_exec::{execute_operator, PortMap};
 use super::types::SlotValue;
 use crate::artifacts::{memory::check_budget, SystemMemory, WritePolicy};
+use crate::autoseg::bridge::EvidenceLineage;
 use crate::contract::{find_op, OpSpec};
 
 pub const MAX_NODES: usize = 32;
@@ -49,6 +50,26 @@ pub struct PipelineNode {
     pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub half_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr_schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_dtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nan_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lo_nm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hi_nm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hops: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_outside_nm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prov: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -288,6 +309,16 @@ pub fn exec_single_op_json(
         "bright": payload.get("bright"),
         "mode": payload.get("mode"),
         "half_origin": payload.get("half_origin"),
+        "expr": payload.get("expr"),
+        "expr_schema": payload.get("expr_schema"),
+        "out_dtype": payload.get("out_dtype"),
+        "nan_policy": payload.get("nan_policy"),
+        "lo_nm": payload.get("lo_nm"),
+        "hi_nm": payload.get("hi_nm"),
+        "relation": payload.get("relation"),
+        "max_hops": payload.get("max_hops"),
+        "max_outside_nm": payload.get("max_outside_nm"),
+        "prov": payload.get("prov"),
     }))?;
     node.id = "n0".into();
 
@@ -355,6 +386,7 @@ pub fn exec_pipeline(
     let spill_threshold = sys.safe_host_budget_bytes / 2;
 
     let mut live_slots: HashMap<(String, String), SlotValue> = HashMap::new();
+    let mut tainted_slots: HashSet<(String, String)> = HashSet::new();
     let mut node_reports: serde_json::Map<String, Value> = serde_json::Map::new();
     let mut inline_png: Option<Value> = None;
     let mut spilled_bytes_total = 0u64;
@@ -365,12 +397,16 @@ pub fn exec_pipeline(
         let node = node_map[node_id.as_str()];
         emit(&format!("dag {}/{}: {} ({})", idx + 1, total, node.id, node.op), idx, total);
 
-        // Gather input ports for this node.
+        // Gather input ports for this node & track end-to-end UserDerived taint propagation.
         let mut node_inputs: PortMap = HashMap::new();
         let mut consumed_keys: Vec<(String, String)> = Vec::new();
+        let mut input_tainted = node.op == "vol.expr";
         for e in &spec.edges {
             if e.to_node == *node_id {
                 let key = (e.from_node.clone(), e.from_port.clone());
+                if tainted_slots.contains(&key) {
+                    input_tainted = true;
+                }
                 if let Some(val) = live_slots.get(&key) {
                     node_inputs.insert(e.to_port.clone(), val.clone());
                     consumed_keys.push(key);
@@ -378,7 +414,26 @@ pub fn exec_pipeline(
             }
         }
 
-        let outputs = execute_operator(node, &node_inputs, policy, Some(&spec_val))?;
+        let mut outputs = execute_operator(node, &node_inputs, policy, Some(&spec_val))?;
+        if input_tainted {
+            for (pname, slot) in outputs.iter_mut() {
+                tainted_slots.insert((node.id.clone(), pname.clone()));
+                match slot {
+                    SlotValue::VerifyField { lineage, .. } => {
+                        *lineage = EvidenceLineage::UserDerived;
+                    }
+                    SlotValue::TrackSet { lineage, .. } => {
+                        *lineage = EvidenceLineage::UserDerived;
+                    }
+                    SlotValue::FilamentGraph(g) => {
+                        let mut cloned = (**g).clone();
+                        cloned.lineage = EvidenceLineage::UserDerived;
+                        *g = std::sync::Arc::new(cloned);
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // Decrement refcounts & drop finished intermediates immediately!
         for key in consumed_keys {
@@ -420,10 +475,54 @@ pub fn exec_pipeline(
                 | SlotValue::LogOdds { frame, .. }
                 | SlotValue::EdgeCost { frame, .. }
                 | SlotValue::Labels { frame, .. }
-                | SlotValue::Mask { frame, .. } => {
+                | SlotValue::Mask { frame, .. }
+                | SlotValue::VerifyField { frame, .. }
+                | SlotValue::AxisFieldU8 { frame, .. } => {
                     summary.insert(
                         port_name.clone(),
                         json!({ "type": slot.port_type().as_str(), "dims": frame.dims }),
+                    );
+                }
+                SlotValue::TrackSet { tracks, lineage, .. } => {
+                    summary.insert(
+                        port_name.clone(),
+                        json!({ "type": "TrackSet", "tracks": tracks.len(), "lineage": lineage }),
+                    );
+                }
+                SlotValue::FilamentGraph(g) => {
+                    let n_ver = g.verified_bridges().count();
+                    summary.insert(
+                        port_name.clone(),
+                        json!({
+                            "type": "FilamentGraph",
+                            "tracks": g.tracks.len(),
+                            "verifiedBridges": n_ver,
+                            "junctions": g.junctions.len(),
+                            "lineage": g.lineage,
+                        }),
+                    );
+                }
+                SlotValue::AnchorRegion(r) => {
+                    summary.insert(
+                        port_name.clone(),
+                        json!({
+                            "type": "AnchorRegion",
+                            "engine": r.construction.engine,
+                            "insideVoxels": r.construction.inside_voxels,
+                            "unknownVoxels": r.construction.unknown_voxels,
+                        }),
+                    );
+                }
+                SlotValue::TrackTable(t) => {
+                    summary.insert(
+                        port_name.clone(),
+                        json!({ "type": "TrackTable", "rows": t.rows.len() }),
+                    );
+                }
+                SlotValue::TrackSelection(s) => {
+                    summary.insert(
+                        port_name.clone(),
+                        json!({ "type": "TrackSelection", "selected": s.selected_ids.len() }),
                     );
                 }
             }
@@ -565,6 +664,82 @@ mod tests {
         assert_eq!(
             r1["nodes"]["save"]["report"]["foregroundVoxels"],
             r2["nodes"]["save"]["report"]["foregroundVoxels"]
+        );
+    }
+
+    #[test]
+    fn expr_check_and_vol_expr_taint_propagation_enforce_scientific_provenance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pol = WritePolicy::from_startup(vec![tmp.path().to_path_buf()], Some(tmp.path().to_path_buf())).unwrap();
+
+        // 1. Zero-data `expr.check` validates units statically
+        let ok = exec_single_op_json(
+            &json!({
+                "op": "expr.check",
+                "expr": "inside_nm >= 20nm && verified_z >= 5.5sd && either_end_in"
+            }),
+            &pol,
+            &|_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(ok["nodes"]["n0"]["report"]["ok"], true);
+        assert_eq!(ok["nodes"]["n0"]["report"]["outType"], "Bool");
+
+        let bad = exec_single_op_json(
+            &json!({
+                "op": "expr.check",
+                "expr": "inside_nm >= 20"
+            }),
+            &pol,
+            &|_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(bad["nodes"]["n0"]["report"]["ok"], false);
+        assert_eq!(bad["nodes"]["n0"]["report"]["code"], "E_UNIT_MISMATCH");
+
+        // 2. Feeding `vol.expr` into `fil.pyramid_detect -> fil.bridge` MUST propagate `UserDerived` taint!
+        let dims = [32, 32, 16];
+        let mut vol = vec![0.0f32; dims[0] * dims[1] * dims[2]];
+        for (i, v) in vol.iter_mut().enumerate() {
+            *v = ((i * 37) % 100) as f32 * 0.01;
+        }
+        let in_mrc = tmp.path().join("taint_test.mrc");
+        crate::tomo::output::write_mrc(in_mrc.to_str().unwrap(), &vol, dims, 14.0, false).unwrap();
+
+        let taint_spec = PipelineSpec {
+            name: Some("taint_check".into()),
+            nodes: vec![
+                PipelineNode {
+                    id: "f".into(),
+                    op: "vol.expr".into(),
+                    input: Some(in_mrc.to_string_lossy().into()),
+                    expr: Some("a * 2.0 + 0.5".into()),
+                    ..Default::default()
+                },
+                PipelineNode {
+                    id: "det".into(),
+                    op: "fil.pyramid_detect".into(),
+                    mode: Some("native".into()),
+                    ..Default::default()
+                },
+                PipelineNode {
+                    id: "br".into(),
+                    op: "fil.bridge".into(),
+                    ..Default::default()
+                },
+            ],
+            edges: vec![
+                PipelineEdge { from_node: "f".into(), from_port: "volume".into(), to_node: "det".into(), to_port: "volume".into() },
+                PipelineEdge { from_node: "det".into(), from_port: "tracks".into(), to_node: "br".into(), to_port: "tracks".into() },
+                PipelineEdge { from_node: "det".into(), from_port: "verify".into(), to_node: "br".into(), to_port: "verify".into() },
+            ],
+            dry_run: false,
+        };
+        let res = exec_pipeline(&taint_spec, &pol, &|_, _, _| {}).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(
+            res["nodes"]["br"]["graph"]["lineage"], "userDerived",
+            "vol.expr output MUST taint downstream FilamentGraph as userDerived! got: {res}"
         );
     }
 }

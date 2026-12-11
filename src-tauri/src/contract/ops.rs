@@ -19,6 +19,13 @@ pub enum PortType {
     Mesh3d,
     Transform4x4,
     Spectrum2d,
+    VerifyField,
+    AxisFieldU8,
+    TrackSet,
+    FilamentGraph,
+    AnchorRegion,
+    TrackTable,
+    TrackSelection,
     JsonValue,
     PngImage,
 }
@@ -36,6 +43,13 @@ impl PortType {
             Self::Mesh3d => "Mesh3D",
             Self::Transform4x4 => "Transform4x4",
             Self::Spectrum2d => "Spectrum2D",
+            Self::VerifyField => "VerifyField",
+            Self::AxisFieldU8 => "AxisField<u8>",
+            Self::TrackSet => "TrackSet",
+            Self::FilamentGraph => "FilamentGraph",
+            Self::AnchorRegion => "AnchorRegion",
+            Self::TrackTable => "TrackTable",
+            Self::TrackSelection => "TrackSelection",
             Self::JsonValue => "Json",
             Self::PngImage => "PngImage",
         }
@@ -147,6 +161,73 @@ const P_PNG_OUT: &[PortSpec] = &[
 const P_DUAL_WARP_OUT: &[PortSpec] = &[
     PortSpec { name: "volume", port_type: PortType::VolumeF32, required: true, description: "Axis-B volume warped into Axis-A frame" },
     PortSpec { name: "mask", port_type: PortType::MaskBool, required: true, description: "Valid overlap mask in Axis-A frame" },
+];
+const P_FIL_EVIDENCE_IN: &[PortSpec] = &[
+    PortSpec { name: "volume", port_type: PortType::VolumeF32, required: false, description: "Canonical source volume (or `input` path)" },
+    PortSpec { name: "excl", port_type: PortType::MaskBool, required: false, description: "Optional exclusion mask (membranes / microtubules)" },
+];
+const P_FIL_EVIDENCE_OUT: &[PortSpec] = &[
+    PortSpec { name: "verify", port_type: PortType::VerifyField, required: true, description: "Unforgeable whitened DoG physical verification field" },
+    PortSpec { name: "score", port_type: PortType::ScoreFieldF32, required: true, description: "Calibrated directional filament score field" },
+    PortSpec { name: "axis", port_type: PortType::AxisFieldU8, required: true, description: "Compact 136-dir codebook u8 orientation field" },
+];
+const P_FIL_PYRAMID_OUT: &[PortSpec] = &[
+    PortSpec { name: "tracks", port_type: PortType::TrackSet, required: true, description: "Immutable Detected tracks + Pillar 0 parent-child ledger" },
+    PortSpec { name: "verify", port_type: PortType::VerifyField, required: true, description: "Unforgeable physical verification field" },
+    PortSpec { name: "axis", port_type: PortType::AxisFieldU8, required: true, description: "Compact 136-dir codebook u8 orientation field" },
+];
+const P_FIL_BRIDGE_IN: &[PortSpec] = &[
+    PortSpec { name: "tracks", port_type: PortType::TrackSet, required: true, description: "Immutable Detected TrackSet" },
+    PortSpec { name: "verify", port_type: PortType::VerifyField, required: true, description: "Canonical VerifyField bound to same source" },
+];
+const P_FIL_BRIDGE_OUT: &[PortSpec] = &[
+    PortSpec { name: "graph", port_type: PortType::FilamentGraph, required: true, description: "Immutable FilamentGraph with BridgeProof[] & JunctionRecord[]" },
+    PortSpec { name: "report", port_type: PortType::JsonValue, required: true, description: "Summary counts of VerifiedGap / AmbiguousGap / ShortGapUntested / Undetermined" },
+];
+const P_GRAPH_IN: &[PortSpec] = &[
+    PortSpec { name: "graph", port_type: PortType::FilamentGraph, required: true, description: "FilamentGraph" },
+];
+const P_GRAPH_OUT: &[PortSpec] = &[
+    PortSpec { name: "graph", port_type: PortType::FilamentGraph, required: true, description: "FilamentGraph" },
+];
+const P_FIL_RASTER_IN: &[PortSpec] = &[
+    PortSpec { name: "graph", port_type: PortType::FilamentGraph, required: true, description: "FilamentGraph to rasterize" },
+    PortSpec { name: "selection", port_type: PortType::TrackSelection, required: false, description: "Optional TrackSelection filter" },
+];
+const P_REGION_OUT: &[PortSpec] = &[
+    PortSpec { name: "region", port_type: PortType::AnchorRegion, required: true, description: "2-bit packed three-state AnchorRegion {Inside, Unknown, Outside}" },
+];
+const P_MEASURE_IN: &[PortSpec] = &[
+    PortSpec { name: "graph", port_type: PortType::FilamentGraph, required: true, description: "FilamentGraph" },
+    PortSpec { name: "region", port_type: PortType::AnchorRegion, required: true, description: "Three-state AnchorRegion" },
+];
+const P_TABLE_OUT: &[PortSpec] = &[
+    PortSpec { name: "table", port_type: PortType::TrackTable, required: true, description: "Typed per-track physical measurements" },
+];
+const P_TABLE_IN: &[PortSpec] = &[
+    PortSpec { name: "table", port_type: PortType::TrackTable, required: true, description: "Typed TrackTable from `fil.measure`" },
+];
+const P_SEL_OUT: &[PortSpec] = &[
+    PortSpec { name: "selection", port_type: PortType::TrackSelection, required: true, description: "Non-destructive TrackSelection with per-track reasons" },
+];
+const P_REACH_IN: &[PortSpec] = &[
+    PortSpec { name: "graph", port_type: PortType::FilamentGraph, required: true, description: "FilamentGraph" },
+    PortSpec { name: "table", port_type: PortType::TrackTable, required: true, description: "TrackTable" },
+    PortSpec { name: "seed", port_type: PortType::TrackSelection, required: true, description: "Seed TrackSelection (Unknown voxels excluded)" },
+];
+const P_VOL_EXPR_IN: &[PortSpec] = &[
+    PortSpec { name: "a", port_type: PortType::VolumeF32, required: false, description: "Volume input bound as `a` (or `input` path)" },
+    PortSpec { name: "b", port_type: PortType::VolumeF32, required: false, description: "Optional second volume input bound as `b` (or `input_b`)" },
+    PortSpec { name: "s", port_type: PortType::ScoreFieldF32, required: false, description: "Optional ScoreField bound as `s`" },
+    PortSpec { name: "m", port_type: PortType::MaskBool, required: false, description: "Optional Mask<bool> bound as `m` (0.0/1.0)" },
+];
+const P_VOL_EXPR_OUT: &[PortSpec] = &[
+    PortSpec { name: "volume", port_type: PortType::VolumeF32, required: true, description: "UserDerived evaluated f32 volume (tagged EvidenceLineage::UserDerived)" },
+    PortSpec { name: "mask", port_type: PortType::MaskBool, required: false, description: "Boolean mask when expression evaluates to Bool (or non-zero)" },
+];
+const P_VOL_AS_OUT: &[PortSpec] = &[
+    PortSpec { name: "score", port_type: PortType::ScoreFieldF32, required: false, description: "Clamped ScoreField [0..1] when mode=score" },
+    PortSpec { name: "log_odds", port_type: PortType::LogOddsF32, required: false, description: "Bounded LogOdds when mode=logodds" },
 ];
 
 /// Complete catalog of real, executable L3 operators (P1 core + P2 extended).
@@ -656,6 +737,207 @@ pub const OPS: &[OpSpec] = &[
         outputs: P_JSON_OUT,
         params_hint: "input (volume), labels (pdb/cif path), out (optional json)",
     },
+
+    // --- Pillar 0 & 1: Filament Pyramid, 1-DOF Gap Completion & Immutable Graph ---
+    OpSpec {
+        id: "fil.evidence",
+        category: "fil",
+        summary: "Compute canonical 3D block-quantile whitened DoG VerifyField, directional score, and compact AxisField<u8>.",
+        exec_class: ExecClass::WholeRoi,
+        needs_gpu: false,
+        host_bytes_per_voxel: 12,
+        host_fixed_bytes: 16 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_FIL_EVIDENCE_IN,
+        outputs: P_FIL_EVIDENCE_OUT,
+        params_hint: "input/volume, excl?, pixel, bright",
+    },
+    OpSpec {
+        id: "fil.pyramid_detect",
+        category: "fil",
+        summary: "Physical-scale adaptive `bin4->bin2` cascading inheritance filament detector returning immutable TrackSet + VerifyField + AxisField<u8>.",
+        exec_class: ExecClass::WholeRoi,
+        needs_gpu: false,
+        host_bytes_per_voxel: 14,
+        host_fixed_bytes: 24 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_FIL_EVIDENCE_IN,
+        outputs: P_FIL_PYRAMID_OUT,
+        params_hint: "input/volume, excl?, pixel, bright, mode=pyramid|native",
+    },
+    OpSpec {
+        id: "fil.bridge",
+        category: "fil",
+        summary: "1-DOF contrast-verified frozen-Hermite gap completion with K=64 same-compartment decoy null, exact Blossom matching, chain pruning & ambiguity backoff.",
+        exec_class: ExecClass::WholeRoi,
+        needs_gpu: false,
+        host_bytes_per_voxel: 4,
+        host_fixed_bytes: 16 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_FIL_BRIDGE_IN,
+        outputs: P_FIL_BRIDGE_OUT,
+        params_hint: "tracks, verify, mode=actin|microtubule|flexible, threshold (z_min)",
+    },
+    OpSpec {
+        id: "fil.junctions",
+        category: "fil",
+        summary: "Audit / export independent Arp2/3 tip-to-side 55-85 deg branch JunctionRecord[] without merging tracks.",
+        exec_class: ExecClass::Header,
+        needs_gpu: false,
+        host_bytes_per_voxel: 0,
+        host_fixed_bytes: 4 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_GRAPH_IN,
+        outputs: P_GRAPH_OUT,
+        params_hint: "graph",
+    },
+    OpSpec {
+        id: "fil.rasterize",
+        category: "fil",
+        summary: "Rasterize FilamentGraph (and optional TrackSelection) into Mask<bool> honoring `prov=detected_only|all_verified|bridges_only`.",
+        exec_class: ExecClass::WholeRoi,
+        needs_gpu: false,
+        host_bytes_per_voxel: 2,
+        host_fixed_bytes: 4 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_FIL_RASTER_IN,
+        outputs: P_MASK_OUT,
+        params_hint: "graph, selection?, sigma_nm (paint radius, default 2.5), prov=detected_only|all_verified|bridges_only",
+    },
+
+    // --- Pillar 2: Generalizable Three-State Anatomical Anchoring ---
+    OpSpec {
+        id: "geom.region",
+        category: "geom",
+        summary: "Construct exact two-state AnchorRegion from any binary mask or ROI.",
+        exec_class: ExecClass::WholeRoi,
+        needs_gpu: false,
+        host_bytes_per_voxel: 1,
+        host_fixed_bytes: 2 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_MASK_IN,
+        outputs: P_REGION_OUT,
+        params_hint: "mask (or labels path), pixel",
+    },
+    OpSpec {
+        id: "geom.shell",
+        category: "geom",
+        summary: "Construct physical EDT distance shell AnchorRegion `[lo_nm, hi_nm]` around any membrane/surface mask.",
+        exec_class: ExecClass::WholeRoi,
+        needs_gpu: false,
+        host_bytes_per_voxel: 6,
+        host_fixed_bytes: 4 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_MASK_IN,
+        outputs: P_REGION_OUT,
+        params_hint: "mask (or labels path), pixel, lo_nm, hi_nm",
+    },
+    OpSpec {
+        id: "geom.tube_lumen",
+        category: "geom",
+        summary: "Missing-wedge & open-end-safe three-state tubular lumen extraction (2x zero-padded Hockney GWN + XY opposing-wall consistency + convex-cleft veto).",
+        exec_class: ExecClass::WholeRoi,
+        needs_gpu: false,
+        host_bytes_per_voxel: 2,
+        host_fixed_bytes: 48 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_MASK_IN,
+        outputs: P_REGION_OUT,
+        params_hint: "mask (or labels path), pixel, lo_nm (d_min_nm, default 30), hi_nm (d_max_nm, default 220)",
+    },
+    OpSpec {
+        id: "fil.measure",
+        category: "fil",
+        summary: "Measure immutable Detected tracks against a three-state AnchorRegion (inside_nm, unknown_nm, either_end_in, local_nematic_order).",
+        exec_class: ExecClass::Header,
+        needs_gpu: false,
+        host_bytes_per_voxel: 0,
+        host_fixed_bytes: 8 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_MEASURE_IN,
+        outputs: P_TABLE_OUT,
+        params_hint: "graph, region",
+    },
+    OpSpec {
+        id: "fil.select",
+        category: "fil",
+        summary: "Fixed-schema polarity-free TrackSelection (`passes_through|either_end_in|both_ends_in`, excluding Unknown & UnresolvedBundle).",
+        exec_class: ExecClass::Header,
+        needs_gpu: false,
+        host_bytes_per_voxel: 0,
+        host_fixed_bytes: 2 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_TABLE_IN,
+        outputs: P_SEL_OUT,
+        params_hint: "table, relation=passes_through|either_end_in|both_ends_in, lo_nm (min_inside_nm), threshold (min_frac_in)",
+    },
+    OpSpec {
+        id: "fil.reach",
+        category: "fil",
+        summary: "Bounded BFS graph propagation from seed TrackSelection strictly across `VerifiedGap` bridges (never jumps crossings/junctions).",
+        exec_class: ExecClass::Header,
+        needs_gpu: false,
+        host_bytes_per_voxel: 0,
+        host_fixed_bytes: 2 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_REACH_IN,
+        outputs: P_SEL_OUT,
+        params_hint: "graph, table, seed, max_hops (default 2), max_outside_nm (default 220)",
+    },
+
+    // --- Pillar 3: Sandboxed Physical-Unit Expression DSL ---
+    OpSpec {
+        id: "vol.expr",
+        category: "expr",
+        summary: "Sandboxed physical-unit pointwise volume formula (Pratt parser + AST fusion + in-place reuse + streaming spill; tags output UserDerived).",
+        exec_class: ExecClass::WholeRoi,
+        needs_gpu: false,
+        host_bytes_per_voxel: 4,
+        host_fixed_bytes: 8 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_VOL_EXPR_IN,
+        outputs: P_VOL_EXPR_OUT,
+        params_hint: "a?, b?, s?, m?, expr (required), out_dtype=f32|f16|u8, nan_policy=error|propagate",
+    },
+    OpSpec {
+        id: "vol.as",
+        category: "expr",
+        summary: "Explicit range-checked semantic cast from Volume<f32> to ScoreField<f32> ([0..1]) or LogOdds<f32> ([-20..20]).",
+        exec_class: ExecClass::WholeRoi,
+        needs_gpu: false,
+        host_bytes_per_voxel: 4,
+        host_fixed_bytes: 4 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_VOL_IN,
+        outputs: P_VOL_AS_OUT,
+        params_hint: "volume, mode=score|logodds",
+    },
+    OpSpec {
+        id: "track.filter",
+        category: "expr",
+        summary: "Sandboxed physical-unit boolean expression filter over TrackTable (`inside_nm >= 20nm && local_nematic_order >= 0.4`).",
+        exec_class: ExecClass::Header,
+        needs_gpu: false,
+        host_bytes_per_voxel: 0,
+        host_fixed_bytes: 2 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_TABLE_IN,
+        outputs: P_SEL_OUT,
+        params_hint: "table, expr (required Bool formula with nm/ang/deg/rad/sd units)",
+    },
+    OpSpec {
+        id: "expr.check",
+        category: "expr",
+        summary: "Zero-data static dry-run validator for `vol.expr` / `track.filter` formulas returning type, AST nodes, SHA-256, or E_UNIT_MISMATCH diagnostics.",
+        exec_class: ExecClass::Header,
+        needs_gpu: false,
+        host_bytes_per_voxel: 0,
+        host_fixed_bytes: 1 << 20,
+        gpu_peak_bytes: 0,
+        inputs: &[],
+        outputs: P_JSON_OUT,
+        params_hint: "expr (required), mode=track|vol, expr_schema (optional map of ident->Scalar|LengthNm|AngleRad|ScoreSd|Bool)",
+    },
 ];
 
 pub fn all_ops() -> &'static [OpSpec] {
@@ -738,8 +1020,22 @@ pub fn ops_schema_native_tools() -> Vec<Value> {
             if matches!(op.category, "seg" | "surface") {
                 props.insert("bright".into(), json!({ "type": "boolean" }));
             }
-            if matches!(op.category, "vol" | "fft" | "qc" | "view" | "seg") {
+            if matches!(op.category, "vol" | "fft" | "qc" | "view" | "seg" | "fil" | "expr") {
                 props.insert("mode".into(), json!({ "type": "string" }));
+            }
+            if matches!(op.category, "fil" | "geom") {
+                props.insert("lo_nm".into(), json!({ "type": "number" }));
+                props.insert("hi_nm".into(), json!({ "type": "number" }));
+                props.insert("relation".into(), json!({ "type": "string" }));
+                props.insert("max_hops".into(), json!({ "type": "integer" }));
+                props.insert("max_outside_nm".into(), json!({ "type": "number" }));
+                props.insert("prov".into(), json!({ "type": "string" }));
+            }
+            if matches!(op.category, "expr") {
+                props.insert("expr".into(), json!({ "type": "string" }));
+                props.insert("expr_schema".into(), json!({ "type": "string" }));
+                props.insert("out_dtype".into(), json!({ "type": "string" }));
+                props.insert("nan_policy".into(), json!({ "type": "string" }));
             }
             if matches!(op.category, "qc") {
                 props.insert("half_origin".into(), json!({ "type": "string", "enum": ["true_tilt_split", "true_movie_frame_split", "manual_half_files", "z_interleaved", "adjacent_slice_shift", "unavailable"] }));
