@@ -1500,10 +1500,107 @@ pub fn execute_operator(
             }
         }
 
+        "script.run" => {
+            let named_inputs = parse_string_map(node.named_inputs.as_ref())?;
+            let params = parse_json_obj_opt(node.params.as_ref())?;
+            let read_policy = crate::artifacts::ReadPolicy::from_write_policy(policy);
+            let req = crate::script::RecipeRunRequest {
+                recipe: node.recipe.clone(),
+                recipe_sha: node.recipe_sha.clone(),
+                named_inputs,
+                wired_inputs: inputs.clone(),
+                params,
+                out_dir: node.out.as_deref().map(std::path::PathBuf::from),
+                dry_run: false,
+                sandbox_level: crate::artifacts::SandboxLevel::ProcessOnly,
+            };
+            let (res, slots) = crate::script::execute_recipe(&req, policy, &read_policy)?;
+            out.insert("report".into(), SlotValue::Json(serde_json::to_value(&res)?));
+            for (k, v) in slots {
+                out.insert(k, v);
+            }
+        }
+
+        "obj.cc" => {
+            let (mask, frame) = match inputs.get("mask") {
+                Some(SlotValue::Mask { data, frame }) => (data.clone(), frame.clone()),
+                _ => {
+                    let p = node.labels.as_deref().or(node.input.as_deref())
+                        .ok_or_else(|| anyhow!("E_INVALID_ARGS: obj.cc requires `mask` port or `labels` path"))?;
+                    let (v, f) = load_volume_from_path(p, node.pixel, half_origin)?;
+                    (v.into_iter().map(|x| x > 0.5).collect(), f)
+                }
+            };
+            let conn = node.iterations.unwrap_or(6) as u8;
+            let min_vol = node.threshold.unwrap_or(0.0);
+            let objs = crate::autoseg::objects::obj_cc(&mask, &frame, conn, min_vol)?;
+            out.insert("objects".into(), SlotValue::ObjectMap(std::sync::Arc::new(objs)));
+        }
+
+        "obj.measure" => {
+            let Some(SlotValue::ObjectMap(objs)) = inputs.get("objects") else {
+                bail!("E_INVALID_ARGS: obj.measure requires wired `objects` ObjectMap");
+            };
+            let tbl = crate::autoseg::objects::obj_measure(objs, &[], None, None)?;
+            out.insert("table".into(), SlotValue::ObjTable(std::sync::Arc::new(tbl)));
+        }
+
+        "surf.extract" => {
+            let Some(SlotValue::ObjectMap(objs)) = inputs.get("objects") else {
+                bail!("E_INVALID_ARGS: surf.extract requires wired `objects` ObjectMap");
+            };
+            let spacing = node.sigma_nm.unwrap_or(8.0);
+            let flat_max = node.threshold.unwrap_or(0.6);
+            let sf = crate::autoseg::objects::surf_extract(objs, spacing, 10.0, flat_max)?;
+            out.insert("surfels".into(), SlotValue::SurfelSet(std::sync::Arc::new(sf)));
+        }
+
         other => bail!("E_INVALID_ARGS: unsupported L3 operator `{other}`"),
     }
 
     Ok(out)
+}
+
+fn parse_string_map(v: Option<&Value>) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(v) = v else { return Ok(out); };
+    let owned;
+    let obj = if let Some(s) = v.as_str() {
+        if s.trim().is_empty() {
+            return Ok(out);
+        }
+        owned = serde_json::from_str::<Value>(s)
+            .map_err(|e| anyhow!("E_INVALID_ARGS: `named_inputs` JSON parse error: {e}"))?;
+        owned.as_object()
+    } else {
+        v.as_object()
+    };
+    let Some(map) = obj else {
+        bail!("E_INVALID_ARGS: `named_inputs` must be a JSON object or JSON object string");
+    };
+    for (k, val) in map {
+        let s = val
+            .as_str()
+            .ok_or_else(|| anyhow!("E_INVALID_ARGS: `named_inputs.{k}` must be a file path string"))?;
+        out.insert(k.clone(), s.to_string());
+    }
+    Ok(out)
+}
+
+fn parse_json_obj_opt(v: Option<&Value>) -> Result<Option<Value>> {
+    let Some(v) = v else { return Ok(None); };
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(s) = v.as_str() {
+        if s.trim().is_empty() {
+            return Ok(None);
+        }
+        let parsed: Value = serde_json::from_str(s)
+            .map_err(|e| anyhow!("E_INVALID_ARGS: `params` JSON parse error: {e}"))?;
+        return Ok(Some(parsed));
+    }
+    Ok(Some(v.clone()))
 }
 
 /// Real 3D Chambolle–Pock primal-dual total-variation segmentation on calibrated `LogOdds<f32>`

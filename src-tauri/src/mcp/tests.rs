@@ -388,3 +388,64 @@ fn mcp_standard_l3_ops_and_pipeline_and_type_rejection() {
     assert_eq!(r5["result"]["isError"], true);
     assert_eq!(r5["result"]["structuredContent"]["code"], "E_PSEUDO_HALVES");
 }
+
+#[test]
+fn mcp_standard_tms1_script_help_check_and_sandbox_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = McpOptions::default();
+    opts.profile = Profile::Standard;
+    opts.workspace = Some(dir.path().to_path_buf());
+    opts.roots = vec![dir.path().to_path_buf()];
+    opts.in_process_workers = true;
+
+    let golden = r#"
+P = params(d_min=35nm, d_max=65nm, psi_min=0.85, max_gap=45nm, step=1.5nm)
+ves_c  = obj.cc(anchor.state(inp.anchor, "Inside"), conn=6, min_vol=1.5e4nm3)
+vm     = obj.measure(ves_c, features=["volume", "deq", "sphericity", "closed"])
+ves_ok = tbl.filter(vm, vm.closed and vm.sphericity >= P.psi_min and vm.deq_nm >= P.d_min and vm.deq_nm <= P.d_max)
+ves    = obj.keep(ves_c, ves_ok)
+az     = obj.cc(labels.material(inp.zone, "active_zone"), conn=6, min_vol=5e3nm3)
+pairs  = tbl.filter(obj.dist(ves, az), dist_nm >= 0nm and dist_nm <= P.max_gap)
+profs  = vol.sample_segment(inp.vol, pairs, step_nm=P.step)
+seeds  = sta.seeds_from_pairs(pairs, origin="src_surface", axis="src_center_to_dst")
+emit("vesicles", ves_ok); emit("tethers", profs); emit("seeds", seeds)
+"#;
+
+    let resps = run_session(
+        opts,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            // 1. Single-source machine docs via `tmv_help(topic="script_api")`
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tmv_help","arguments":{"topic":"script_api"}}}),
+            // 2. Pure read-only dry_run check of Golden 2 via `tmv_op(op="script.run")` (zero disk writes!)
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tmv_op","arguments":{
+                "op": "script.run",
+                "recipe": golden,
+                "dry_run": true
+            }}}),
+            // 3. Adversarial sandbox escape (`while true:`) rejected cleanly at dry_run!
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tmv_op","arguments":{
+                "op": "script.run",
+                "recipe": "while true:\n  x = 1\n",
+                "dry_run": true
+            }}}),
+        ],
+    );
+
+    let r2 = resps.iter().find(|r| r["id"] == 2).unwrap();
+    let r3 = resps.iter().find(|r| r["id"] == 3).unwrap();
+    let r4 = resps.iter().find(|r| r["id"] == 4).unwrap();
+
+    assert_eq!(r2["result"]["isError"], false, "help err: {r2}");
+    assert!(r2["result"]["structuredContent"]["content"].as_str().unwrap().contains("TMS-1"));
+
+    assert_eq!(r3["result"]["isError"], false, "golden dry_run err: {r3}");
+    assert_eq!(r3["result"]["structuredContent"]["dryRun"], true);
+    assert_eq!(r3["result"]["structuredContent"]["scriptChecks"]["n0"]["ok"], true);
+    // Verify pure read-only check wrote ZERO script files to workspace!
+    assert!(!dir.path().join(".tmv").join("scripts").exists());
+
+    assert_eq!(r4["result"]["isError"], true);
+    let err_txt = r4["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(err_txt.contains("E_SANDBOX_FORBIDDEN"), "got: {err_txt}");
+}

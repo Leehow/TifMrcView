@@ -287,7 +287,7 @@ pub fn main(args: Vec<String>) -> i32 {
         Ok(o) => o,
         Err(e) => return fail(cmd, &e, None),
     };
-    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc" | "dock") {
+    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc" | "dock" | "seeds") {
         if let Some(extra) = opts.more.first() {
             return fail(cmd, &anyhow!("unexpected argument `{extra}` (one input at a time)"), result_file(cmd, &opts));
         }
@@ -340,6 +340,7 @@ fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
         "motion" => motion_cmd(opts),
         "view" => view_cmd(opts),
         "sta" => sta(opts),
+        "seeds" => seeds_cmd(opts),
         "membranes" | "membrane" => membranes(opts),
         "autoseg" => autoseg_cmd(opts),
         "seg-learn" => seg_learn_cmd(opts),
@@ -365,7 +366,7 @@ fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
 pub(crate) fn exec_for_mcp(cmd: &str, args: &[String]) -> Result<Value> {
     init_runtime();
     let opts = Opts::parse_for(cmd, args)?;
-    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc" | "dock") {
+    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc" | "dock" | "seeds") {
         if let Some(extra) = opts.more.first() {
             bail!("unexpected argument `{extra}` (one input at a time)");
         }
@@ -1152,6 +1153,8 @@ enum StaMode {
     Points(String),
     /// Every kind of mark (points, lines, surfaces, spheres, painted membranes), as the workspace runs them.
     Marks(String),
+    /// Direct verified binary seed handoff (`TMVSEED1`: `tmv sta --seeds seeds.tmvseed`).
+    Seeds(String),
     /// A density map (MRC or EM) the user brings as the template.
     Template(String),
     /// The kinds among the particles of a finished average, and (`--keep`) the average of some of them.
@@ -1163,14 +1166,15 @@ fn sta_mode(o: &Opts) -> Result<StaMode> {
     let pick = o.get("pick").map(|s| s.parse::<usize>().with_context(|| format!("--pick: `{s}` is not a card number (0, 1, 2, …)"))).transpose()?;
     let points = o.get("points");
     let marks = o.get("marks");
+    let seeds = o.get("seeds");
     let template = o.get("template");
     let auto = o.flag("auto");
     let kinds = o.flag("kinds");
     if o.get("keep").is_some() && !kinds {
         bail!("--keep goes with --kinds (tmv sta --kinds --keep 1,3 …)");
     }
-    if [pick.is_some(), points.is_some(), marks.is_some(), template.is_some(), auto, kinds].iter().filter(|b| **b).count() > 1 {
-        bail!("--pick, --points, --marks, --template, --kinds and --auto exclude each other (--pick N / --points or --marks marks.json / --template map.mrc: what the user chose; --kinds: look at a finished average; --auto: the program chooses)");
+    if [pick.is_some(), points.is_some(), marks.is_some(), seeds.is_some(), template.is_some(), auto, kinds].iter().filter(|b| **b).count() > 1 {
+        bail!("--pick, --points, --marks, --seeds, --template, --kinds and --auto exclude each other");
     }
     if kinds {
         return Ok(StaMode::Kinds(o.get("keep").map(crate::sta::placed::parse_keep).transpose()?));
@@ -1179,6 +1183,7 @@ fn sta_mode(o: &Opts) -> Result<StaMode> {
         (Some(n), _) => StaMode::Pick(n),
         (_, Some(f)) => StaMode::Points(f.to_string()),
         _ if marks.is_some() => StaMode::Marks(marks.unwrap().to_string()),
+        _ if seeds.is_some() => StaMode::Seeds(seeds.unwrap().to_string()),
         _ if template.is_some() => StaMode::Template(template.unwrap().to_string()),
         _ if auto => StaMode::Auto,
         _ => StaMode::Find,
@@ -1210,7 +1215,10 @@ fn sta_marks(o: &Opts, file: &str, found: &[auto_sta::Resolved], out: &Path, pro
         _ => {}
     };
     let dev = || Ok(device());
-    let mut v = run_marks(&inputs, &marks, size.as_deref(), o.flag("only"), Some(&out.to_string_lossy()), &dev, &emit, &|_| String::new())?;
+    let labels_override = o.get("labels");
+    let mut v = crate::sta::paint::with_label_override(labels_override, || {
+        run_marks(&inputs, &marks, size.as_deref(), o.flag("only"), Some(&out.to_string_lossy()), &dev, &emit, &|_| String::new())
+    })?;
     progress.done();
     let r = &v["report"];
     let map = r["map"].as_str().unwrap_or("average.mrc");
@@ -1231,6 +1239,70 @@ fn sta_marks(o: &Opts, file: &str, found: &[auto_sta::Resolved], out: &Path, pro
     v["tomograms"] = json!(tomograms);
     v["open"] = v["report"]["map"].clone();
     Ok(v)
+}
+
+/// `tmv sta --seeds <path>.tmvseed`: direct verified seed injection (`TMVSEED1`) with
+/// polar search cone enforcement (`<= 60°` default) and post-alignment `flip_audit`.
+fn sta_seeds(o: &Opts, seed_file: &str, found: &[auto_sta::Resolved], out: &Path, progress: &Progress, tomograms: Vec<Value>) -> Result<Value> {
+    let inputs: Vec<String> = found.iter().map(|f| f.tomogram.clone()).collect();
+    let emit = |name: &str, v: Value| match name {
+        "sta-progress" => progress.report(
+            v["label"].as_str().unwrap_or(""),
+            v["done"].as_u64().unwrap_or(0) as usize,
+            v["total"].as_u64().unwrap_or(0) as usize,
+        ),
+        "sta-note" => eprintln!("tmv sta: {v}"),
+        _ => {}
+    };
+    let polar_cone = o.number("polar-cone")?;
+    let max_particles = o.get("max-particles").map(|s| s.parse::<usize>().context("--max-particles")).transpose()?;
+    let mut v = crate::sta::seeds::run_seeds(
+        &inputs,
+        Path::new(seed_file),
+        o.get("size"),
+        polar_cone,
+        max_particles,
+        Some(&out.to_string_lossy()),
+        &emit,
+        &|_| String::new(),
+    )?;
+    progress.done();
+    let r = &v["report"];
+    let map = r["map"].as_str().unwrap_or("average.mrc");
+    match r["resolutionA"].as_f64() {
+        Some(a) => eprintln!("tmv sta: done: {a:.1} Å resolution from {} particles (inputSeeds={}, usedSeeds={}); average: {map}", r["particles"], v["inputSeeds"], v["usedSeeds"]),
+        None => eprintln!("tmv sta: done: {} particles averaged (inputSeeds={}, usedSeeds={}); average: {map}", r["particles"], v["inputSeeds"], v["usedSeeds"]),
+    }
+    if let Some(w) = v["flipAudit"]["warning"].as_str() {
+        eprintln!("tmv sta: WARNING: {w}");
+    }
+    if let Value::Object(m) = &mut v {
+        m.remove("result");
+    }
+    v["tomograms"] = json!(tomograms);
+    v["open"] = v["report"]["map"].clone();
+    Ok(v)
+}
+
+/// `tmv seeds dump <path.tmvseed> [--limit N]`: inspect a canonical `TMVSEED1` binary seed file.
+fn seeds_cmd(o: &Opts) -> Result<Value> {
+    let sub = o.input.as_deref().unwrap_or("");
+    let (action, path) = if sub == "dump" {
+        let p = o.more.first().map(String::as_str).ok_or_else(|| anyhow!("usage: tmv seeds dump <file.tmvseed> [--limit N]"))?;
+        ("dump", p)
+    } else if !sub.is_empty() {
+        ("dump", sub)
+    } else {
+        bail!("usage: tmv seeds dump <file.tmvseed> [--limit N]");
+    };
+    let limit = o.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(20);
+    match action {
+        "dump" => {
+            let sf = crate::sta::seeds::SeedFile::read(Path::new(path))?;
+            Ok(sf.dump_summary(limit))
+        }
+        other => bail!("unknown seeds subcommand `{other}` (use `tmv seeds dump <file.tmvseed>`)"),
+    }
 }
 
 /// `tmv sta --template map.mrc|.em`: the map the user already has is the
@@ -1370,11 +1442,17 @@ fn card_line(c: &crate::sta::project::Card) -> String {
 /// like the chosen card (`sta::auto::auto`). Without a choice it stops at the cards.
 fn sta(o: &Opts) -> Result<Value> {
     use crate::sta::project as sp;
-    let inputs: Vec<String> = o.input.iter().chain(&o.more).cloned().collect();
-    if inputs.is_empty() {
-        bail!("give at least one tilt series or tomogram: tmv sta [--pick N | --points marks.json | --template map.mrc | --auto] [--out DIR] [--pixel Å] INPUT [MORE …]");
-    }
     let mode = sta_mode(o)?;
+    let mut inputs: Vec<String> = o.input.iter().chain(&o.more).cloned().collect();
+    if inputs.is_empty() {
+        if let StaMode::Seeds(ref seed_file) = mode {
+            let sf = crate::sta::seeds::SeedFile::read(Path::new(seed_file))?;
+            inputs = sf.sources.into_iter().map(|s| s.path).collect();
+        }
+    }
+    if inputs.is_empty() {
+        bail!("give at least one tilt series or tomogram: tmv sta [--pick N | --points marks.json | --marks marks.json | --seeds file.tmvseed | --template map.mrc | --auto] [--out DIR] [--pixel Å] INPUT [MORE …]");
+    }
     let out = sta_out(o, &inputs[0])?;
     let progress = Progress::new();
     let note = |n: auto_sta::Note| sta_note(&n, &progress);
@@ -1436,6 +1514,9 @@ fn sta(o: &Opts) -> Result<Value> {
     }
     if let StaMode::Marks(file) = &mode {
         return sta_marks(o, file, &found, &out, &progress, tomograms);
+    }
+    if let StaMode::Seeds(file) = &mode {
+        return sta_seeds(o, file, &found, &out, &progress, tomograms);
     }
     if let StaMode::Template(map) = &mode {
         return sta_template(map, &found, &out, &progress, tomograms);

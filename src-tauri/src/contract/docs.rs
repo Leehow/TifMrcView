@@ -32,6 +32,7 @@ const INDEX_DOC: &str = r#"# TifMrcView Pro MCP Help Index
 Call `tmv_help({ topic })` or read `tmv://docs/<topic>`:
 - `conventions`: Coordinate frames, half-open ROI, dark polarity, `y_slope`, 5-decade FFT, FSC rules.
 - `profiles`: L1 / standard / L2 / legacy / l3-native selection & `--root`/`--workspace` flags.
+- `script_api`: Machine-generated `TMS-1` sandboxed recipe language & 3D object/surface operator reference.
 - `tool/<name>`: Compact schema & usage for any tool (e.g. `tool/tmv_dock`, `tool/tmv_tomo`).
 - `op/<id>`: Full port types, execution class & memory formula for any L3 op (e.g. `op/seg.sheetness`).
 - `flag/<code>`: Meaning & remediation for diagnostic flags (`F_LAMELLA_TILT`, `F_Z_CLIPPED`, `F_OOD_MEMBRANE`, `F_DUAL_REG_WEAK`, `F_PSEUDO_HALVES`).
@@ -59,6 +60,10 @@ pub fn render_topic(topic: &str, profile: Profile) -> Result<(String, String)> {
     }
     if norm == "profiles" {
         return Ok(("profiles".into(), PROFILES_DOC.into()));
+    }
+    if norm == "script_api" || norm == "script" {
+        let doc = crate::script::render_script_api_docs();
+        return Ok(("script_api".into(), serde_json::to_string(&doc)?));
     }
     if norm == "system" {
         let mem = crate::artifacts::SystemMemory::detect();

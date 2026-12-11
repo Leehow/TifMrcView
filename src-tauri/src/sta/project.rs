@@ -1853,6 +1853,24 @@ pub struct Drawn {
 /// is the size of one particle, Å); `both` when the sense of the axes is
 /// not known. Seeds that end on the same particle are merged.
 pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, out_dir: &str, progress: Progress, live: Live) -> Result<Report> {
+    let (report, _) = run_drawn_with_cone(sources, drawn, both, size_a, None, out_dir, progress, live)?;
+    Ok(report)
+}
+
+/// Like `run_drawn`, with optional verified-seed polar cone enforcement (`polar_cone_deg`,
+/// e.g. `Some(60.0)`) and post-alignment `FlipAudit`. When `polar_cone_deg` is `Some`,
+/// verified seed positions and normals are preserved verbatim (skipping heuristic `on_surfaces`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_drawn_with_cone(
+    sources: &[Source],
+    drawn: &[Drawn],
+    both: bool,
+    size_a: f64,
+    polar_cone_deg: Option<f64>,
+    out_dir: &str,
+    progress: Progress,
+    live: Live,
+) -> Result<(Report, Option<super::seeds::FlipAudit>)> {
     let started = Instant::now();
     let mut size_a = size_a;
     let mut cuts: Vec<Cut> = vec![];
@@ -1862,7 +1880,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
     // there, and a pattern that repeats in it is aligned for itself.
     let mut on_layer: Vec<Drawn> = vec![];
     let mut lattice = None;
-    if !both {
+    if !both && polar_cone_deg.is_none() {
         match on_surfaces(sources, drawn, size_a, true, progress, live)? {
             Surfaces::Lattice(l) => lattice = Some(l),
             Surfaces::Plain(d) => on_layer = d,
@@ -1872,7 +1890,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
     let mut apart = None;
     let mut detail = None;
     let mut pattern: Option<Pattern> = None;
-    let drawn: &[Drawn] = if both || lattice.is_some() { drawn } else { &on_layer };
+    let drawn: &[Drawn] = if both || lattice.is_some() || polar_cone_deg.is_some() { drawn } else { &on_layer };
     if let Some(l) = lattice {
         cuts = l.cuts;
         size_a = l.size_a;
@@ -1941,6 +1959,11 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
     let at: Vec<[f64; 3]> = keep.iter().map(|i| std::array::from_fn(|k| cuts[*i].at[k] / cuts[*i].bin as f64 + poses[*i].t[k])).collect();
     let of: Vec<usize> = keep.iter().map(|i| cuts[*i].source).collect();
     let keep: Vec<usize> = halves_by_groups(&at, &of, 1.5 * 0.5 * size_a / voxel_a).into_iter().map(|j| keep[j]).collect();
+    let kept_axes: Vec<[f64; 3]> = if axes.len() == candidates {
+        keep.iter().map(|&i| axes[i]).collect()
+    } else {
+        vec![]
+    };
     let poses: Vec<Pose> = keep.iter().map(|i| poses[*i]).collect();
     let particles: Vec<Vec<f32>> = keep.iter().map(|i| particles[*i].clone()).collect();
     let wedge_of: Vec<usize> = keep.iter().map(|i| wedge_of[*i]).collect();
@@ -1954,11 +1977,22 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
     let sym = super::options::symmetry_group(Path::new(out_dir));
     let halves = halves_of(&cuts);
     let set = Set { n: BOX, particles: &particles, wedges: &wedges, wedge_of: &wedge_of, radius };
+    let cone_constraint = polar_cone_deg.filter(|_| !both && kept_axes.len() == cuts.len());
     let out = match detail {
         // The pattern was found at this detail: the first round must see it
         // too and may not slide a place onto the next row.
         Some((band, slide)) => super::refine::align_from_halves(&set, &model, &poses, &halves, band, slide, &sym, progress, live)?,
-        None => super::refine::align_halves_on(None, &set, [&model, &model], &poses, &halves, &sym, progress, live)?,
+        None => super::refine::align_halves_with_cone(
+            None,
+            &set,
+            [&model, &model],
+            &poses,
+            &halves,
+            &sym,
+            cone_constraint.map(|deg| (kept_axes.as_slice(), deg)),
+            progress,
+            live,
+        )?,
     };
     // A pattern is found at a sampling that only just shows it; what its
     // places look like is averaged from finer voxels where there are any.
@@ -2047,7 +2081,8 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
         }
     }
     save(&mut report, sources, &cuts, &out, out_dir, size_a, final_voxel, started)?;
-    Ok(report)
+    let flip_audit = cone_constraint.map(|deg| super::seeds::FlipAudit::compute(&kept_axes, &out.poses, deg));
+    Ok((report, flip_audit))
 }
 
 /// One row of a saved `particles.csv`.

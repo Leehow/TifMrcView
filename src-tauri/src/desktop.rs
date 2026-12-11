@@ -3259,6 +3259,172 @@ async fn sta_shapes_average(app: AppHandle, out: String) -> CmdResult<serde_json
     }).await
 }
 
+// --- Minimalist Desktop STA Selection & Review + `.tmvrecipe` Card Commands ---
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_session_open(
+    out: String,
+    inputs: Vec<String>,
+    intent: Option<String>,
+    label_source: Option<String>,
+) -> CmdResult<serde_json::Value> {
+    blocking(move || {
+        crate::sta::selection::open_or_get_session(
+            &out,
+            &inputs,
+            intent.as_deref().unwrap_or("membrane"),
+            label_source.as_deref().unwrap_or("auto"),
+        )
+    })
+    .await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_index_tomogram(app: AppHandle, session_id: String, tomo_idx: u16) -> CmdResult<serde_json::Value> {
+    blocking(move || {
+        let progress = |label: &str, done: usize, total: usize| {
+            let _ = app.emit("sta-progress", serde_json::json!({ "label": label, "done": done, "total": total }));
+        };
+        crate::sta::selection::index_tomogram_cmd(&session_id, tomo_idx, &progress)
+    })
+    .await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_summary(session_id: String) -> CmdResult<serde_json::Value> {
+    blocking(move || crate::sta::selection::summary_cmd(&session_id)).await
+}
+
+/// Binary zero-IPC `TMVSCOR1` `ScoreTable` delivered directly via Tauri 2 `tauri::ipc::Response`.
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_score_table(session_id: String) -> CmdResult<Response> {
+    let bytes = blocking(move || crate::sta::selection::score_table_bytes_cmd(&session_id)).await?;
+    Ok(Response::new(bytes))
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_overlay_chunk(session_id: String, tomo_idx: u16, z_chunk: usize) -> CmdResult<serde_json::Value> {
+    blocking(move || crate::sta::selection::overlay_chunk_cmd(&session_id, tomo_idx, z_chunk)).await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_probe(
+    session_id: String,
+    tomo_idx: u16,
+    pos_vox: [f32; 3],
+    view_frame_id: Option<String>,
+) -> CmdResult<Option<crate::sta::selection::ProbeHit>> {
+    blocking(move || {
+        crate::sta::selection::probe_cmd(
+            &session_id,
+            tomo_idx,
+            pos_vox,
+            view_frame_id.as_deref().unwrap_or("default"),
+        )
+    })
+    .await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_add_example(
+    session_id: String,
+    op_id: String,
+    hit_id: String,
+    side_pos_vox: [f32; 3],
+    is_negative: Option<bool>,
+) -> CmdResult<serde_json::Value> {
+    blocking(move || {
+        crate::sta::selection::add_example_cmd(
+            &session_id,
+            op_id,
+            &hit_id,
+            side_pos_vox,
+            is_negative.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_decide(
+    session_id: String,
+    op_id: String,
+    action: crate::sta::selection::JournalAction,
+) -> CmdResult<serde_json::Value> {
+    blocking(move || crate::sta::selection::decide_cmd(&session_id, op_id, action)).await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_undo(session_id: String, op_id: String) -> CmdResult<serde_json::Value> {
+    blocking(move || crate::sta::selection::undo_cmd(&session_id, op_id)).await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_freeze_and_run(
+    app: AppHandle,
+    session_id: String,
+    op_id: String,
+    selection_digest: String,
+    t_q: u8,
+    ready_mode: Option<String>,
+    size_a: Option<f32>,
+) -> CmdResult<serde_json::Value> {
+    let job = StaJob::begin()?;
+    blocking(move || {
+        let _job = job;
+        let emit = |name: &str, v: serde_json::Value| { let _ = app.emit(name, v); };
+        crate::sta::selection::freeze_and_run_cmd(
+            &session_id,
+            op_id,
+            &selection_digest,
+            t_q,
+            ready_mode.as_deref().unwrap_or("ready_only"),
+            size_a,
+            &emit,
+            &base64,
+        )
+    })
+    .await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_recipe_load(path: String) -> CmdResult<crate::sta::recipe::ValidatedRecipeCard> {
+    blocking(move || crate::sta::recipe::load_recipe_card(std::path::Path::new(&path))).await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_recipe_run(
+    card: crate::sta::recipe::ValidatedRecipeCard,
+    named_inputs: std::collections::BTreeMap<String, String>,
+    params: std::collections::BTreeMap<String, serde_json::Value>,
+    journal: Option<Vec<serde_json::Value>>,
+    out: String,
+) -> CmdResult<serde_json::Value> {
+    blocking(move || {
+        let (v, _) = crate::sta::recipe::run_recipe_card(
+            &card,
+            named_inputs,
+            params,
+            journal.unwrap_or_default(),
+            std::path::Path::new(&out),
+        )?;
+        Ok(v)
+    })
+    .await
+}
+
 /// "Are there different kinds?" (Pro): the particles of the average `which`
 /// ("auto", "points", "drawn", "own"; none: the newest) of `out` are sorted into
 /// kinds (`sta::placed::run_kinds`). Events as `sta_run`. Returns {kinds: [{id
@@ -5375,6 +5541,18 @@ pub fn run() {
             #[cfg(feature = "pro")] sta_shapes_section,
             #[cfg(feature = "pro")] sta_shapes_set,
             #[cfg(feature = "pro")] sta_shapes_average,
+            #[cfg(feature = "pro")] sta_pick_session_open,
+            #[cfg(feature = "pro")] sta_pick_index_tomogram,
+            #[cfg(feature = "pro")] sta_pick_summary,
+            #[cfg(feature = "pro")] sta_pick_score_table,
+            #[cfg(feature = "pro")] sta_pick_overlay_chunk,
+            #[cfg(feature = "pro")] sta_pick_probe,
+            #[cfg(feature = "pro")] sta_pick_add_example,
+            #[cfg(feature = "pro")] sta_pick_decide,
+            #[cfg(feature = "pro")] sta_pick_undo,
+            #[cfg(feature = "pro")] sta_pick_freeze_and_run,
+            #[cfg(feature = "pro")] sta_recipe_load,
+            #[cfg(feature = "pro")] sta_recipe_run,
             #[cfg(feature = "pro")] sta_kinds,
             #[cfg(feature = "pro")] sta_kinds_saved,
             #[cfg(feature = "pro")] sta_kinds_keep,

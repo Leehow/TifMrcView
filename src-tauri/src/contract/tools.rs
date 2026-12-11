@@ -449,6 +449,10 @@ fn l3_trio_compact() -> Vec<Value> {
         "max_hops": { "type": "integer" },
         "max_outside_nm": { "type": "number" },
         "prov": { "type": "string" },
+        "recipe": { "type": "string" },
+        "recipe_sha": { "type": "string" },
+        "named_inputs": { "type": "string" },
+        "params": { "type": "string" },
         "dry_run": { "type": "boolean" }
     });
     let mut node_props = op_props.as_object().unwrap().clone();
@@ -457,12 +461,12 @@ fn l3_trio_compact() -> Vec<Value> {
     vec![
         json!({
             "name": "tmv_ops",
-            "description": "EXPERT: Search L3 operator catalog (<=8 rows) or describe one `op`. Prefer L1/L2 tools for routine tasks.",
+            "description": "Search L3 ops (<=8) or inspect `op`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "category": { "type": "string", "enum": ["vol", "fft", "qc", "view", "geometry", "tilt", "recon", "dual", "denoise", "wedge", "seg", "fil", "geom", "expr", "surface", "fit"] },
+                    "category": { "type": "string", "enum": ["vol", "fft", "qc", "view", "geometry", "tilt", "recon", "dual", "denoise", "wedge", "seg", "fil", "geom", "expr", "surface", "fit", "script", "obj", "surf"] },
                     "op": { "type": "string" }
                 },
                 "additionalProperties": false
@@ -471,7 +475,7 @@ fn l3_trio_compact() -> Vec<Value> {
         }),
         json!({
             "name": "tmv_op",
-            "description": "EXPERT: Run one typed L3 operator (`tmv_ops` lists IDs). Prefer L1/L2 tools unless you need custom low-level control.",
+            "description": "Run one L3 op (`script.run` runs TMS-1; see `tmv_help(script_api)`).",
             "inputSchema": {
                 "type": "object",
                 "properties": op_props,
@@ -481,7 +485,7 @@ fn l3_trio_compact() -> Vec<Value> {
         }),
         json!({
             "name": "tmv_pipeline",
-            "description": "EXPERT: Execute a strongly-typed zero-I/O L3 DAG (<=32 nodes, <=64 edges) with static port/frame/memory validation.",
+            "description": "Run typed zero-I/O L3 DAG (<=32 nodes, <=64 edges).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

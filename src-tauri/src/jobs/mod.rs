@@ -792,6 +792,7 @@ fn run_job_worker_inner(dir: &Path) -> Result<()> {
                 crate::cli::exec_for_mcp(cmd, &req.cli_args)
             }
             "op" => {
+                let _sandbox = crate::artifacts::apply_worker_sandbox_limits(req.hard_timeout_s, 16u64 << 30, 1024);
                 let payload = req
                     .payload
                     .as_ref()
@@ -799,6 +800,7 @@ fn run_job_worker_inner(dir: &Path) -> Result<()> {
                 crate::pipeline_dag::exec_single_op_json(payload, &policy, &emit)
             }
             "pipeline" => {
+                let _sandbox = crate::artifacts::apply_worker_sandbox_limits(req.hard_timeout_s, 16u64 << 30, 1024);
                 let payload = req
                     .payload
                     .as_ref()

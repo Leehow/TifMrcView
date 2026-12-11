@@ -154,6 +154,10 @@ pub mod jobs;
 #[cfg(feature = "pro")]
 pub mod pipeline_dag;
 
+/// Sandboxed `TMS-1` static SSA physical-unit recipe compiler & transactional runner.
+#[cfg(feature = "pro")]
+pub mod script;
+
 /// Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`tmv mcp`).
 #[cfg(feature = "pro")]
 pub mod mcp;

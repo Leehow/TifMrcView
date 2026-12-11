@@ -57,6 +57,25 @@ fn key_of(path: &str) -> Option<Key> {
 
 static MASK: Mutex<Option<(Key, Option<Arc<Mask>>)>> = Mutex::new(None);
 
+std::thread_local! {
+    static LABEL_OVERRIDE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with an explicit isolated `.labels.tif` override (used by `tmv sta --marks --labels <path>`
+/// so compatibility marks never overwrite the tomogram's adjacent manual `.labels.tif`).
+pub fn with_label_override<T>(label_file: Option<&str>, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let prev = LABEL_OVERRIDE.with(|c| std::mem::replace(&mut *c.borrow_mut(), label_file.map(str::to_string)));
+    let res = f();
+    LABEL_OVERRIDE.with(|c| {
+        *c.borrow_mut() = prev;
+    });
+    res
+}
+
+fn resolved_labels_path(tomogram: &str) -> String {
+    LABEL_OVERRIDE.with(|c| c.borrow().clone()).unwrap_or_else(|| labels_path(tomogram, 0))
+}
+
 fn load_mask(tomogram: &str, label_file: &str) -> Result<Option<Mask>> {
     let img = crate::tomo::pipeline::open(tomogram)?;
     let info = img.info();
@@ -82,7 +101,7 @@ fn load_mask(tomogram: &str, label_file: &str) -> Result<Option<Mask>> {
 /// The membrane voxels of the label map beside `tomogram`; `None` when there
 /// is no label map or it has no membrane material (not segmented yet).
 pub fn mask_of(tomogram: &str) -> Result<Option<Arc<Mask>>> {
-    let file = labels_path(tomogram, 0);
+    let file = resolved_labels_path(tomogram);
     let Some(key) = key_of(&file) else { return Ok(None) };
     if let Some((k, m)) = MASK.lock().unwrap().as_ref() {
         if *k == key {
@@ -123,7 +142,7 @@ static SEEDS: Mutex<Recent<SeedsKey, Arc<Vec<Seed>>>> = Mutex::new(Recent(Vec::n
 /// indices); `None` when the file has no segmented membrane.
 pub fn touched_of(m: &Mark) -> Result<Option<(Arc<Mask>, Arc<Vec<u32>>)>> {
     let Some(mask) = mask_of(&m.tomogram)? else { return Ok(None) };
-    let Some(key) = key_of(&labels_path(&m.tomogram, 0)) else { return Ok(None) };
+    let Some(key) = key_of(&resolved_labels_path(&m.tomogram)) else { return Ok(None) };
     let k = (key, m.strokes.clone());
     if let Some(v) = TOUCHED.lock().unwrap().get(&k) {
         return Ok(Some((mask, v)));
@@ -150,7 +169,7 @@ pub fn seeds_of(m: &Mark, size_a: f64) -> Result<(usize, Arc<Vec<Seed>>)> {
         return Ok((0, Arc::new(vec![])));
     }
     let spacing = 0.5 * size_a / mask.px;
-    let Some(key) = key_of(&labels_path(&m.tomogram, 0)) else { return Ok((0, Arc::new(vec![]))) };
+    let Some(key) = key_of(&resolved_labels_path(&m.tomogram)) else { return Ok((0, Arc::new(vec![]))) };
     let k = (key, m.strokes.clone(), spacing.to_bits());
     if let Some(s) = SEEDS.lock().unwrap().get(&k) {
         return Ok((voxels.len(), s));

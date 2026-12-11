@@ -13,6 +13,7 @@ pub mod grid;
 pub mod lumen;
 pub mod matching;
 pub mod ncc;
+pub mod objects;
 pub mod particles;
 pub mod pyramid;
 pub mod rods;

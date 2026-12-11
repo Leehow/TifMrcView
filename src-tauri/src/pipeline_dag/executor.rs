@@ -70,6 +70,16 @@ pub struct PipelineNode {
     pub max_outside_nm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prov: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe_sha: Option<String>,
+    /// JSON object or JSON-encoded string mapping script input alias -> authorized file path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_inputs: Option<Value>,
+    /// JSON object or JSON-encoded string of TMS-1 `params(...)` overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,32 +163,35 @@ pub fn validate_pipeline(spec: &PipelineSpec) -> Result<DagPlan> {
                 e.from_port
             );
         };
-        let Some(in_port) = to_op.input_port(&e.to_port) else {
-            bail!(
-                "E_PIPELINE_INVALID: node `{}` ({}) has no input port `{}`",
-                e.to_node,
-                to_op.id,
-                e.to_port
-            );
-        };
-        if out_port.port_type != in_port.port_type {
-            let hint = if out_port.port_type == crate::contract::PortType::ScoreFieldF32
-                && in_port.port_type == crate::contract::PortType::LogOddsF32
-            {
-                "; insert `seg.score_to_logodds` to calibrate ScoreField -> LogOdds"
-            } else {
-                ""
+        let dynamic_script_in = to_op.id == "script.run" && e.to_port.starts_with("inp.");
+        if !dynamic_script_in {
+            let Some(in_port) = to_op.input_port(&e.to_port) else {
+                bail!(
+                    "E_PIPELINE_INVALID: node `{}` ({}) has no input port `{}`",
+                    e.to_node,
+                    to_op.id,
+                    e.to_port
+                );
             };
-            bail!(
-                "E_TYPE_MISMATCH: edge `{}#{} [{}]` -> `{}#{} [{}]` has incompatible port types{}",
-                e.from_node,
-                e.from_port,
-                out_port.port_type.as_str(),
-                e.to_node,
-                e.to_port,
-                in_port.port_type.as_str(),
-                hint
-            );
+            if out_port.port_type != in_port.port_type {
+                let hint = if out_port.port_type == crate::contract::PortType::ScoreFieldF32
+                    && in_port.port_type == crate::contract::PortType::LogOddsF32
+                {
+                    "; insert `seg.score_to_logodds` to calibrate ScoreField -> LogOdds"
+                } else {
+                    ""
+                };
+                bail!(
+                    "E_TYPE_MISMATCH: edge `{}#{} [{}]` -> `{}#{} [{}]` has incompatible port types{}",
+                    e.from_node,
+                    e.from_port,
+                    out_port.port_type.as_str(),
+                    e.to_node,
+                    e.to_port,
+                    in_port.port_type.as_str(),
+                    hint
+                );
+            }
         }
         if !wired_inputs.insert((e.to_node.as_str(), e.to_port.as_str())) {
             bail!("E_PIPELINE_INVALID: multiple edges target `{}#{}`", e.to_node, e.to_port);
@@ -319,6 +332,10 @@ pub fn exec_single_op_json(
         "max_hops": payload.get("max_hops"),
         "max_outside_nm": payload.get("max_outside_nm"),
         "prov": payload.get("prov"),
+        "recipe": payload.get("recipe"),
+        "recipe_sha": payload.get("recipe_sha"),
+        "named_inputs": payload.get("named_inputs"),
+        "params": payload.get("params"),
     }))?;
     node.id = "n0".into();
 
@@ -357,6 +374,21 @@ pub fn exec_pipeline(
         );
     }
     if spec.dry_run {
+        // Pure read-only TMS-1 static recipe check (<= 20 ms, zero disk writes!)
+        let mut script_checks = serde_json::Map::new();
+        for node in &spec.nodes {
+            if node.op == "script.run" {
+                let src = crate::script::runtime::load_recipe_source(
+                    node.recipe.as_deref(),
+                    node.recipe_sha.as_deref(),
+                    policy,
+                )?;
+                let params_val = parse_opt_json_map(node.params.as_ref())?;
+                let check = crate::script::check_recipe(&src, params_val.as_ref())
+                    .map_err(|d| anyhow!("{d}"))?;
+                script_checks.insert(node.id.clone(), serde_json::to_value(&check)?);
+            }
+        }
         return Ok(json!({
             "ok": true,
             "dryRun": true,
@@ -364,6 +396,7 @@ pub fn exec_pipeline(
             "plan": plan,
             "nodeCount": spec.nodes.len(),
             "edgeCount": spec.edges.len(),
+            "scriptChecks": script_checks,
         }));
     }
 
@@ -400,7 +433,7 @@ pub fn exec_pipeline(
         // Gather input ports for this node & track end-to-end UserDerived taint propagation.
         let mut node_inputs: PortMap = HashMap::new();
         let mut consumed_keys: Vec<(String, String)> = Vec::new();
-        let mut input_tainted = node.op == "vol.expr";
+        let mut input_tainted = node.op == "vol.expr" || node.op == "script.run";
         for e in &spec.edges {
             if e.to_node == *node_id {
                 let key = (e.from_node.clone(), e.from_port.clone());
@@ -525,6 +558,24 @@ pub fn exec_pipeline(
                         json!({ "type": "TrackSelection", "selected": s.selected_ids.len() }),
                     );
                 }
+                SlotValue::ObjectMap(o) => {
+                    summary.insert(
+                        port_name.clone(),
+                        json!({ "type": "ObjectMap", "nObjects": o.n_objects, "dims": o.dims }),
+                    );
+                }
+                SlotValue::ObjTable(t) => {
+                    summary.insert(
+                        port_name.clone(),
+                        json!({ "type": "ObjTable", "nRows": t.n_rows, "cols": t.columns.len() }),
+                    );
+                }
+                SlotValue::SurfelSet(s) => {
+                    summary.insert(
+                        port_name.clone(),
+                        json!({ "type": "SurfelSet", "nSurfels": s.surfels.len(), "runs": s.run_diags.len() }),
+                    );
+                }
             }
             if needed_downstream {
                 live_slots.insert((node.id.clone(), port_name), slot);
@@ -564,6 +615,22 @@ pub fn exec_pipeline(
         resp["viewImage"] = png;
     }
     Ok(resp)
+}
+
+fn parse_opt_json_map(v: Option<&Value>) -> Result<Option<Value>> {
+    let Some(v) = v else { return Ok(None); };
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(s) = v.as_str() {
+        if s.trim().is_empty() {
+            return Ok(None);
+        }
+        let parsed: Value = serde_json::from_str(s)
+            .map_err(|e| anyhow!("E_INVALID_ARGS: `params` JSON parse error: {e}"))?;
+        return Ok(Some(parsed));
+    }
+    Ok(Some(v.clone()))
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ use crate::autoseg::bridge::{
     DetectedTrack, EvidenceLineage, FilamentGraph, ParentCoverageInterval,
 };
 use crate::autoseg::lumen::{AnchorRegion, TrackSelection, TrackTable};
+use crate::autoseg::objects::{ObjTable, ObjectMap, SurfelSet};
 use crate::contract::PortType;
 
 /// Runtime value stored in a pipeline node's output slot.
@@ -49,6 +50,9 @@ pub enum SlotValue {
     AnchorRegion(Arc<AnchorRegion>),
     TrackTable(Arc<TrackTable>),
     TrackSelection(Arc<TrackSelection>),
+    ObjectMap(Arc<ObjectMap>),
+    ObjTable(Arc<ObjTable>),
+    SurfelSet(Arc<SurfelSet>),
     Json(Value),
     Png {
         bytes: Vec<u8>,
@@ -135,6 +139,9 @@ impl SlotValue {
             Self::AnchorRegion(_) => PortType::AnchorRegion,
             Self::TrackTable(_) => PortType::TrackTable,
             Self::TrackSelection(_) => PortType::TrackSelection,
+            Self::ObjectMap(_) => PortType::ObjectMap,
+            Self::ObjTable(_) => PortType::ObjTable,
+            Self::SurfelSet(_) => PortType::SurfelSet,
             Self::Json(_) => PortType::JsonValue,
             Self::Png { .. } => PortType::PngImage,
         }
@@ -161,6 +168,9 @@ impl SlotValue {
             Self::FilamentGraph(g) => ((g.tracks.len() + g.bridges.len()) * 256) as u64,
             Self::TrackTable(t) => (t.rows.len() * 96) as u64,
             Self::TrackSelection(s) => (s.selected_ids.len() * 32) as u64,
+            Self::ObjectMap(o) => o.resident_bytes(),
+            Self::ObjTable(t) => t.resident_bytes(),
+            Self::SurfelSet(s) => s.resident_bytes(),
             Self::Json(_) => 1024,
             Self::Png { bytes, .. } => bytes.len() as u64,
         }

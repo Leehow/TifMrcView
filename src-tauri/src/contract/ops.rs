@@ -26,6 +26,9 @@ pub enum PortType {
     AnchorRegion,
     TrackTable,
     TrackSelection,
+    ObjectMap,
+    ObjTable,
+    SurfelSet,
     JsonValue,
     PngImage,
 }
@@ -50,6 +53,9 @@ impl PortType {
             Self::AnchorRegion => "AnchorRegion",
             Self::TrackTable => "TrackTable",
             Self::TrackSelection => "TrackSelection",
+            Self::ObjectMap => "ObjectMap",
+            Self::ObjTable => "ObjTable",
+            Self::SurfelSet => "SurfelSet",
             Self::JsonValue => "Json",
             Self::PngImage => "PngImage",
         }
@@ -228,6 +234,24 @@ const P_VOL_EXPR_OUT: &[PortSpec] = &[
 const P_VOL_AS_OUT: &[PortSpec] = &[
     PortSpec { name: "score", port_type: PortType::ScoreFieldF32, required: false, description: "Clamped ScoreField [0..1] when mode=score" },
     PortSpec { name: "log_odds", port_type: PortType::LogOddsF32, required: false, description: "Bounded LogOdds when mode=logodds" },
+];
+const P_OBJ_OUT: &[PortSpec] = &[
+    PortSpec { name: "objects", port_type: PortType::ObjectMap, required: true, description: "Deterministic 3D ObjectMap (0=bg, 1..N)" },
+];
+const P_OBJ_IN: &[PortSpec] = &[
+    PortSpec { name: "objects", port_type: PortType::ObjectMap, required: true, description: "3D ObjectMap" },
+];
+const P_OBJ_TBL_OUT: &[PortSpec] = &[
+    PortSpec { name: "table", port_type: PortType::ObjTable, required: true, description: "Typed columnar ObjTable" },
+];
+const P_SURF_OUT: &[PortSpec] = &[
+    PortSpec { name: "surfels", port_type: PortType::SurfelSet, required: true, description: "3D SurfelSet with PCA normals & run orientation" },
+];
+const P_SCRIPT_OUT: &[PortSpec] = &[
+    PortSpec { name: "report", port_type: PortType::JsonValue, required: true, description: "TMS-1 execution report, result_id, and emitted artifact paths" },
+    PortSpec { name: "clean", port_type: PortType::LabelsU16, required: false, description: "Optional emitted Labels<u16>" },
+    PortSpec { name: "runs", port_type: PortType::ObjTable, required: false, description: "Optional emitted ObjTable" },
+    PortSpec { name: "qc", port_type: PortType::PngImage, required: false, description: "Optional emitted QC overlay PNG" },
 ];
 
 /// Complete catalog of real, executable L3 operators (P1 core + P2 extended).
@@ -937,6 +961,59 @@ pub const OPS: &[OpSpec] = &[
         inputs: &[],
         outputs: P_JSON_OUT,
         params_hint: "expr (required), mode=track|vol, expr_schema (optional map of ident->Scalar|LengthNm|AngleRad|ScoreSd|Bool)",
+    },
+    // --- Sandboxed TMS-1 Script & 3D Object / Surface Algebra ---
+    OpSpec {
+        id: "script.run",
+        category: "script",
+        summary: "Compile, statically check (dry_run), or execute a sandboxed TMS-1 physical-unit SSA recipe with ReadPolicy & atomic result_id publish.",
+        exec_class: ExecClass::WholeVolume,
+        needs_gpu: false,
+        host_bytes_per_voxel: 12,
+        host_fixed_bytes: 64 << 20,
+        gpu_peak_bytes: 0,
+        inputs: &[],
+        outputs: P_SCRIPT_OUT,
+        params_hint: "recipe | recipe_sha, named_inputs (JSON map), params (JSON map), out, dry_run (pure read-only check <=20ms); see tmv_help(topic=\"script_api\")",
+    },
+    OpSpec {
+        id: "obj.cc",
+        category: "obj",
+        summary: "Deterministic 3D connected components on Mask<bool> filtered by physical volume (nm3).",
+        exec_class: ExecClass::WholeVolume,
+        needs_gpu: false,
+        host_bytes_per_voxel: 6,
+        host_fixed_bytes: 8 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_MASK_IN,
+        outputs: P_OBJ_OUT,
+        params_hint: "mask, threshold (min_vol nm3), iterations (conn 6|26)",
+    },
+    OpSpec {
+        id: "obj.measure",
+        category: "obj",
+        summary: "Measure 3D object morphology using bbox-local exact EDT ridge diameter, PC1 p1-p99 extent, elongation, sphericity & border touch.",
+        exec_class: ExecClass::WholeVolume,
+        needs_gpu: false,
+        host_bytes_per_voxel: 4,
+        host_fixed_bytes: 64 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_OBJ_IN,
+        outputs: P_OBJ_TBL_OUT,
+        params_hint: "objects",
+    },
+    OpSpec {
+        id: "surf.extract",
+        category: "surf",
+        summary: "Extract sheet surfels with local PCA normals & flatness guard per object owner.",
+        exec_class: ExecClass::WholeVolume,
+        needs_gpu: false,
+        host_bytes_per_voxel: 4,
+        host_fixed_bytes: 32 << 20,
+        gpu_peak_bytes: 0,
+        inputs: P_OBJ_IN,
+        outputs: P_SURF_OUT,
+        params_hint: "objects, sigma_nm (spacing nm), threshold (flat_max)",
     },
 ];
 
