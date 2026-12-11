@@ -21,7 +21,6 @@ use anyhow::Result;
 use crate::spa::geom::symmetry;
 use crate::sta::project::Source;
 use crate::tomo::dataset::Dataset;
-use deblend::run_stage2b_deblend;
 use export::{export_multiscale_outputs, global_physical_nms, ExportArtifacts};
 use plan::{resolve_pyramid, DegradeKind, MemBudget, PickPyramid, PlanConfig, SupplementMode};
 use propose::{
@@ -30,7 +29,9 @@ use propose::{
 };
 use roi_stream::RoiStream;
 use supplement::{run_stage2c_small_supplement, SupplementConfig, SupplementReport};
-use verify::{verify_proposals_in_memory, DecisionRecord, EvidenceKind, StageOp, TemplateSource, VerifyParams};
+use verify::{
+    run_stage2a_and_2b_streaming, DecisionRecord, EvidenceKind, StageOp, TemplateSource, VerifyParams,
+};
 
 #[derive(Clone, Debug)]
 pub struct RunConfig {
@@ -188,40 +189,6 @@ pub fn run_multiscale_picking(
         }
 
         let ev = pyr.evidence.as_ref().unwrap();
-        let stream = RoiStream::open(&ev.path)?;
-        let raw_box_n = (((pyr.n_eff as f64) * pyr.apix_eff_a / ev.geom.mean_apix_a()).round() as usize).max(pyr.n_eff);
-
-        let prop_centers: Vec<(usize, [isize; 3])> = props
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let v = ev.geom.nm_to_vox(p.center_nm);
-                (i, [v[0].round() as isize, v[1].round() as isize, v[2].round() as isize])
-            })
-            .collect();
-        let prop_extracted_centers_nm: Vec<geom::PhysNm> = prop_centers
-            .iter()
-            .map(|&(_, c)| ev.geom.vox_to_nm([c[0] as f64, c[1] as f64, c[2] as f64]))
-            .collect();
-        let null_centers: Vec<(usize, [isize; 3])> = nulls
-            .iter()
-            .enumerate()
-            .map(|(i, ns)| {
-                let v = ev.geom.nm_to_vox(ns.center_nm);
-                (i, [v[0].round() as isize, v[1].round() as isize, v[2].round() as isize])
-            })
-            .collect();
-
-        let p_ex = stream.read_rois_resampled(&prop_centers, raw_box_n, pyr.n_eff, &mut budget)?;
-        let n_ex = stream.read_rois_resampled(&null_centers, raw_box_n, pyr.n_eff, &mut budget)?;
-        let roi_bytes = (p_ex.len() + n_ex.len()) * pyr.n_eff * pyr.n_eff * pyr.n_eff * 4;
-
-        let prop_rois: Vec<Vec<f32>> = p_ex.iter().map(|r| r.data.clone()).collect();
-        let prop_in: Vec<f32> = p_ex.iter().map(|r| r.in_bounds_frac).collect();
-        let null_rois: Vec<Vec<f32>> = n_ex.iter().map(|r| r.data.clone()).collect();
-        drop(p_ex);
-        drop(n_ex);
-
         let tpl_resized = template_opt
             .map(|spec| resample_template_physical(spec, pyr.n_eff, pyr.apix_eff_a, cfg.dark));
 
@@ -229,42 +196,14 @@ pub fn run_multiscale_picking(
             template_cube: tpl_resized.as_deref(),
             template_source: TemplateSource::ExternalMap,
             symmetry_ops: &sym_ops,
+            dark: cfg.dark,
             z_lo_threshold: cfg.z_lo_threshold,
             z_hi_threshold: cfg.z_hi_threshold,
             k_decoys: cfg.k_decoys,
             seed: cfg.seed ^ (sidx as u64),
         };
-        let mut vout = verify_proposals_in_memory(
-            pyr,
-            props,
-            &prop_extracted_centers_nm,
-            &prop_rois,
-            &prop_in,
-            nulls,
-            &null_rois,
-            &vparams,
-        )?;
-
-        // Stage 2B: Per-proposal local joint NNLS de-blending
-        let mut deblended = Vec::new();
-        if cfg.plan.deblend {
-            if let Some(ref tpl) = tpl_resized {
-                deblended = run_stage2b_deblend(
-                    props,
-                    &mut vout.decisions,
-                    &prop_rois,
-                    &null_rois,
-                    tpl,
-                    &vout.filter_lo,
-                    pyr.n_eff,
-                    pyr.apix_eff_a * 0.1,
-                );
-            }
-        }
-
-        drop(prop_rois);
-        drop(null_rois);
-        budget.release_host(roi_bytes);
+        let (vout, deblended) =
+            run_stage2a_and_2b_streaming(pyr, props, nulls, &vparams, cfg.plan.deblend, &mut budget)?;
 
         let mut src_decisions = vout.decisions;
         src_decisions.extend(deblended);
@@ -282,6 +221,7 @@ pub fn run_multiscale_picking(
                     _ => (vec![6.0, 8.0, 10.5, 14.0], 0.12),
                 };
                 // Stream evidence volume only if it fits within MemBudget
+                let stream = RoiStream::open(&ev.path)?;
                 let ev_bytes = ev.geom.dims[0] * ev.geom.dims[1] * ev.geom.dims[2] * 4;
                 if ev_bytes <= budget.remaining_host() {
                     let (ev_vol, _) = stream.stream_box_bin(1, &mut budget)?;
