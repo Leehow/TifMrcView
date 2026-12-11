@@ -7,7 +7,7 @@ use anyhow::Result;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::deblend::run_stage2b_deblend;
+use super::deblend::{run_stage2b_deblend, DeblendCalib};
 use super::geom::{audit_geometry_drift, GeometryDriftReport, LevelGeom, PhysNm};
 use super::kernel::{
     eval_band_score_at_shift, frozen_local_so3_cone, match_roi_over_rotations, prepare_masked_template_ft,
@@ -879,6 +879,7 @@ pub fn run_stage2a_and_2b_streaming(
     let chunk_size = ((budget.remaining_host() * 45 / 100) / roi_bytes_each.max(1)).clamp(8, 64);
     let mut all_decisions = Vec::with_capacity(proposals.len());
     let mut all_deblended = Vec::new();
+    let mut deblend_calib: Option<DeblendCalib> = None;
     let mut top_chiral_rois: Vec<(f32, DecisionRecord, Vec<f32>)> = Vec::new();
 
     for chunk_start in (0..proposals.len()).step_by(chunk_size) {
@@ -933,7 +934,7 @@ pub fn run_stage2a_and_2b_streaming(
                         .par_iter()
                         .map(|r| if calib.use_lo_half { fourier_downsample_2x(r, n) } else { r.clone() })
                         .collect();
-                    let extra = run_stage2b_deblend(
+                    let (extra, cal) = run_stage2b_deblend(
                         p_slice,
                         &mut chunk_decs,
                         &rois_lo,
@@ -942,7 +943,11 @@ pub fn run_stage2a_and_2b_streaming(
                         &calib.filter_lo_work,
                         calib.lo_n,
                         calib.apix_eff_nm * calib.lo_scale,
+                        deblend_calib,
                     );
+                    if deblend_calib.is_none() {
+                        deblend_calib = Some(cal);
+                    }
                     all_deblended.extend(extra);
                 }
             }

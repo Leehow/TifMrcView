@@ -390,7 +390,56 @@ pub fn calibrate_monomer_p99_drss(
     drss[p99_idx] * 1.05
 }
 
-/// Runs Stage 2B local centered de-blending across all `deblend_trigger` proposals,
+/// Cached per-tomogram Stage 2B monomer amplitude & P99(ΔRSS) calibration (computed ONCE per tomogram!).
+#[derive(Clone, Copy, Debug)]
+pub struct DeblendCalib {
+    pub amp_med: f64,
+    pub p99_drss: f64,
+}
+
+impl DeblendCalib {
+    pub fn build(
+        decisions: &[DecisionRecord],
+        prop_rois: &[Vec<f32>],
+        null_rois: &[Vec<f32>],
+        tpl: &[f32],
+        filter_w: &[f32],
+        n: usize,
+        diam_vox: f64,
+    ) -> Self {
+        let mask = soft_sphere_mask(n, 0.5 * diam_vox, 2.0);
+        let id_mat = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let acc_ids: Vec<usize> = decisions
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.accepted_sta)
+            .take(32)
+            .map(|(i, _)| i)
+            .collect();
+        let mut amps_med: Vec<f64> = acc_ids
+            .par_iter()
+            .filter_map(|&i| {
+                let rot = decisions[i].euler_deg.map_or(id_mat, |e| euler(e[0], e[1], e[2]));
+                let r_tpl = rotate(tpl, n, &rot);
+                let t_ft = super::kernel::prepare_masked_template_ft(&r_tpl, &mask, n);
+                let (yr, yi) = ft3(n, &prop_rois[i]);
+                let wy_re: Vec<f32> = yr.iter().zip(filter_w).map(|(&a, &w)| a * w).collect();
+                let wy_im: Vec<f32> = yi.iter().zip(filter_w).map(|(&a, &w)| a * w).collect();
+                let y_w = ift3(n, &wy_re, &wy_im);
+                let w_t = shifted_whitened_real(&t_ft, filter_w, n, [0.0; 3]);
+                let g: f64 = w_t.iter().map(|&v| (v as f64).powi(2)).sum();
+                let b: f64 = y_w.iter().zip(&w_t).map(|(&a, &c)| (a as f64) * (c as f64)).sum();
+                (g > 1e-12 && b > 0.0).then_some(b / g)
+            })
+            .collect();
+        amps_med.sort_by(f64::total_cmp);
+        let amp_med = if amps_med.is_empty() { 1.0 } else { amps_med[amps_med.len() / 2] };
+        let p99_drss = calibrate_monomer_p99_drss(null_rois, tpl, filter_w, n, diam_vox, amp_med);
+        Self { amp_med, p99_drss }
+    }
+}
+
+/// Runs Stage 2B local centered de-blending across all `deblend_trigger` proposals in parallel,
 /// returning newly added `Stage2BDeblend` child `DecisionRecord`s (inheriting `half_id` & `group_id`)!
 pub fn run_stage2b_deblend(
     proposals: &[Proposal],
@@ -401,114 +450,105 @@ pub fn run_stage2b_deblend(
     filter_w: &[f32],
     n: usize,
     apix_eff_nm: f64,
-) -> Vec<DecisionRecord> {
+    cached_calib: Option<DeblendCalib>,
+) -> (Vec<DecisionRecord>, DeblendCalib) {
     let d_nm = proposals.first().map_or(28.0, |p| p.diam_nm);
     let diam_vox = d_nm / apix_eff_nm;
     let mask = soft_sphere_mask(n, 0.5 * diam_vox, 2.0);
     let id_mat = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-    // Estimate median fitted amplitude `a_med` across accepted Stage 2A particles
-    let mut amps_med = Vec::new();
-    for (i, d) in decisions.iter().enumerate() {
-        if d.accepted_sta {
-            let rot = d.euler_deg.map_or(id_mat, |e| euler(e[0], e[1], e[2]));
-            let r_tpl = rotate(tpl, n, &rot);
+    let calib = cached_calib
+        .unwrap_or_else(|| DeblendCalib::build(decisions, prop_rois, null_rois, tpl, filter_w, n, diam_vox));
+    let amp_med = calib.amp_med;
+    let p99_drss = calib.p99_drss;
+    let amp_lo = 0.45 * amp_med;
+    let amp_hi = 1.65 * amp_med;
+
+    // Evaluate all triggered non-empty-ice proposals in parallel on Rayon (keeps monomer-depressed
+    // touching pairs with `z_lo >= 0.5` eligible per `C-M3`, while skipping empty ice!)
+    let triggers: Vec<usize> = proposals
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| p.deblend_trigger && (decisions[*i].accepted_sta || decisions[*i].z_lo.unwrap_or(-99.0) >= 0.5))
+        .map(|(i, _)| i)
+        .collect();
+
+    let evals: Vec<(usize, Mat, PairFitResult)> = triggers
+        .par_iter()
+        .filter_map(|&i| {
+            let prop = &proposals[i];
+            let rot1 = decisions[i].euler_deg.map_or(id_mat, |e| euler(e[0], e[1], e[2]));
+            let r_tpl = rotate(tpl, n, &rot1);
             let t_ft = super::kernel::prepare_masked_template_ft(&r_tpl, &mask, n);
             let (yr, yi) = ft3(n, &prop_rois[i]);
             let wy_re: Vec<f32> = yr.iter().zip(filter_w).map(|(&a, &w)| a * w).collect();
             let wy_im: Vec<f32> = yi.iter().zip(filter_w).map(|(&a, &w)| a * w).collect();
             let y_w = ift3(n, &wy_re, &wy_im);
-            let w_t = shifted_whitened_real(&t_ft, filter_w, n, [0.0; 3]);
-            let g: f64 = w_t.iter().map(|&v| (v as f64).powi(2)).sum();
-            let b: f64 = y_w.iter().zip(&w_t).map(|(&a, &c)| (a as f64) * (c as f64)).sum();
-            if g > 1e-12 && b > 0.0 {
-                amps_med.push(b / g);
-            }
-        }
-    }
-    amps_med.sort_by(f64::total_cmp);
-    let amp_med = if amps_med.is_empty() { 1.0 } else { amps_med[amps_med.len() / 2] };
 
-    // Self-template synthetic monomer P99(ΔRSS) calibration (zero circularity!)
-    let p99_drss = calibrate_monomer_p99_drss(null_rois, tpl, filter_w, n, diam_vox, amp_med);
+            let init_sh1 = [
+                (decisions[i].center_nm.0[0] - prop.center_nm.0[0]) / apix_eff_nm,
+                (decisions[i].center_nm.0[1] - prop.center_nm.0[1]) / apix_eff_nm,
+                (decisions[i].center_nm.0[2] - prop.center_nm.0[2]) / apix_eff_nm,
+            ];
+            let fit = evaluate_pair_vs_monomer(&y_w, tpl, &t_ft, &rot1, init_sh1, &t_ft, &rot1, filter_w, n, diam_vox);
+            let sep_vox = ((fit.shift2[0] - fit.shift1[0]).powi(2)
+                + (fit.shift2[1] - fit.shift1[1]).powi(2)
+                + (fit.shift2[2] - fit.shift1[2]).powi(2))
+            .sqrt();
+
+            let accept_split = fit.delta_rss > p99_drss
+                && fit.overlap_frac < 0.15
+                && sep_vox >= 0.72 * diam_vox
+                && fit.amp1 >= amp_lo
+                && fit.amp1 <= amp_hi
+                && fit.amp2 >= amp_lo
+                && fit.amp2 <= amp_hi;
+            accept_split.then_some((i, rot1, fit))
+        })
+        .collect();
 
     let mut added = Vec::new();
     let mut next_patch_id = (decisions.len() + 1) as u32;
+    for (i, rot1, fit) in evals {
+        let prop = &proposals[i];
+        // Update parent refined center from joint fit
+        decisions[i].center_nm = PhysNm([
+            prop.center_nm.0[0] + fit.shift1[0] * apix_eff_nm,
+            prop.center_nm.0[1] + fit.shift1[1] * apix_eff_nm,
+            prop.center_nm.0[2] + fit.shift1[2] * apix_eff_nm,
+        ]);
+        decisions[i].accepted_sta = true;
+        decisions[i].reject_reason = None;
 
-    for (i, prop) in proposals.iter().enumerate() {
-        if !prop.deblend_trigger {
-            continue;
-        }
-        let rot1 = decisions[i].euler_deg.map_or(id_mat, |e| euler(e[0], e[1], e[2]));
-        let r_tpl = rotate(tpl, n, &rot1);
-        let t_ft = super::kernel::prepare_masked_template_ft(&r_tpl, &mask, n);
-        let (yr, yi) = ft3(n, &prop_rois[i]);
-        let wy_re: Vec<f32> = yr.iter().zip(filter_w).map(|(&a, &w)| a * w).collect();
-        let wy_im: Vec<f32> = yi.iter().zip(filter_w).map(|(&a, &w)| a * w).collect();
-        let y_w = ift3(n, &wy_re, &wy_im);
-
-        let init_sh1 = [
-            (decisions[i].center_nm.0[0] - prop.center_nm.0[0]) / apix_eff_nm,
-            (decisions[i].center_nm.0[1] - prop.center_nm.0[1]) / apix_eff_nm,
-            (decisions[i].center_nm.0[2] - prop.center_nm.0[2]) / apix_eff_nm,
-        ];
-        let fit = evaluate_pair_vs_monomer(&y_w, tpl, &t_ft, &rot1, init_sh1, &t_ft, &rot1, filter_w, n, diam_vox);
-
-        let amp_lo = 0.45 * amp_med;
-        let amp_hi = 1.65 * amp_med;
-        let sep_vox = ((fit.shift2[0] - fit.shift1[0]).powi(2)
-            + (fit.shift2[1] - fit.shift1[1]).powi(2)
-            + (fit.shift2[2] - fit.shift1[2]).powi(2))
-        .sqrt();
-
-        let accept_split = fit.delta_rss > p99_drss
-            && fit.overlap_frac < 0.15
-            && sep_vox >= 0.72 * diam_vox
-            && fit.amp1 >= amp_lo
-            && fit.amp1 <= amp_hi
-            && fit.amp2 >= amp_lo
-            && fit.amp2 <= amp_hi;
-
-        if accept_split {
-            // Update parent refined center from joint fit
-            decisions[i].center_nm = PhysNm([
-                prop.center_nm.0[0] + fit.shift1[0] * apix_eff_nm,
-                prop.center_nm.0[1] + fit.shift1[1] * apix_eff_nm,
-                prop.center_nm.0[2] + fit.shift1[2] * apix_eff_nm,
-            ]);
-            decisions[i].accepted_sta = true;
-            decisions[i].reject_reason = None;
-
-            let child_center = PhysNm([
-                prop.center_nm.0[0] + fit.shift2[0] * apix_eff_nm,
-                prop.center_nm.0[1] + fit.shift2[1] * apix_eff_nm,
-                prop.center_nm.0[2] + fit.shift2[2] * apix_eff_nm,
-            ]);
-            // Avoid duplicating an existing already-accepted decision within 0.65 D
-            let dup = decisions
-                .iter()
-                .chain(added.iter())
-                .any(|d| d.accepted_sta && d.source_idx == prop.source_idx && d.center_nm.dist_nm(child_center) < 0.65 * d_nm);
-            if !dup {
-                let mut child = decisions[i].clone();
-                child.patch_id = next_patch_id;
-                next_patch_id += 1;
-                child.parent_id = Some(prop.id);
-                child.stage_op = StageOp::Stage2BDeblend;
-                child.evidence_kind = if decisions[i].identity_verified {
-                    EvidenceKind::IdentityVerified
-                } else {
-                    EvidenceKind::RawMorphologySupported
-                };
-                child.center_nm = child_center;
-                child.euler_deg = Some(angles(&rot1));
-                child.half_id = prop.half_id; // Strict same-half inheritance (`C-B2`)!
-                child.group_id = prop.group_id;
-                added.push(child);
-            }
+        let child_center = PhysNm([
+            prop.center_nm.0[0] + fit.shift2[0] * apix_eff_nm,
+            prop.center_nm.0[1] + fit.shift2[1] * apix_eff_nm,
+            prop.center_nm.0[2] + fit.shift2[2] * apix_eff_nm,
+        ]);
+        // Avoid duplicating an existing already-accepted decision within 0.65 D
+        let dup = decisions
+            .iter()
+            .chain(added.iter())
+            .any(|d| d.accepted_sta && d.source_idx == prop.source_idx && d.center_nm.dist_nm(child_center) < 0.65 * d_nm);
+        if !dup {
+            let mut child = decisions[i].clone();
+            child.patch_id = next_patch_id;
+            next_patch_id += 1;
+            child.parent_id = Some(prop.id);
+            child.stage_op = StageOp::Stage2BDeblend;
+            child.evidence_kind = if decisions[i].identity_verified {
+                EvidenceKind::IdentityVerified
+            } else {
+                EvidenceKind::RawMorphologySupported
+            };
+            child.center_nm = child_center;
+            child.euler_deg = Some(angles(&rot1));
+            child.half_id = prop.half_id; // Strict same-half inheritance (`C-B2`)!
+            child.group_id = prop.group_id;
+            added.push(child);
         }
     }
-    added
+    (added, calib)
 }
 
 #[cfg(test)]
