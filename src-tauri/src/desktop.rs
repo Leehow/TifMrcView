@@ -5030,6 +5030,10 @@ struct DesktopAutoSegReq {
     filament_pyramid: Option<String>,
     #[serde(default)]
     filament_anchor: Option<String>,
+    #[serde(default)]
+    auto_discover_pyramid: Option<bool>,
+    #[serde(default)]
+    pyramid_volumes: Option<Vec<String>>,
 }
 
 #[tauri::command]
@@ -5102,12 +5106,22 @@ async fn autoseg_run(app: AppHandle, req: DesktopAutoSegReq) -> CmdResult<serde_
                     .as_deref()
                     .and_then(|s| crate::autoseg::FilamentAnchorOpt::parse_spec(s).ok())
                     .unwrap_or(crate::autoseg::FilamentAnchorOpt::None),
+                pyramid_volumes: crate::autoseg::scale_stack::PyramidVolumeOpts {
+                    auto_discover: req.auto_discover_pyramid.unwrap_or(true),
+                    explicit: req
+                        .pyramid_volumes
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|s| crate::autoseg::scale_stack::CompanionSpec::parse_spec(&s).ok())
+                        .collect(),
+                    require_external: false,
+                },
                 ..Default::default()
             };
             let emit = |stage: &str, done: usize, total: usize| {
                 let _ = app2.emit("autoseg-progress", serde_json::json!({ "stage": stage, "done": done, "total": total }));
             };
-            let (auto_labels, _ves, report) = autoseg::segment_volume(
+            let (auto_labels, _ves, report) = autoseg::segment_in_memory_or_multiscale(
                 &v, n, apix_file, &info.path, &opts, &autoseg::CANCEL, &emit,
             )?;
             drop(v);

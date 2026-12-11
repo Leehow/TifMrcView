@@ -1640,6 +1640,895 @@ pub fn segment_file_pass(dev: &Device, model: &Path, image: &str, pass: Pass, pr
     segment_file_to(dev, model, image, None, pass, false, progress)
 }
 
+// ── Multi-Volume True Pyramid Membrane Inference & W-Grid Fusion (`04_final_design.md §3.3`) ──
+
+pub const MEM_PROV_NONE: u8 = 0;
+pub const MEM_PROV_BIN1_VERIFIED: u8 = 1;
+pub const MEM_PROV_BIN2_VERIFIED: u8 = 2;
+pub const MEM_PROV_COARSE_SUPPORTED: u8 = 3;
+pub const MEM_PROV_COARSE_ONLY: u8 = 4;
+
+/// Runs `TmvSegNet-M` / `MemBrain` on ONE scale volume without synthetic internal coarse pyramid
+/// and without upsampling back to `bin1` (`CR-1`, `CR-7`).
+/// Returns `(logits, grid_dims, grid_apix_a, stats)`.
+#[allow(clippy::too_many_arguments)]
+pub fn infer_logits_on_grid(
+    dev: &Device,
+    net: &Model,
+    values: &[f32],
+    n: [usize; 3],
+    pixel_a: f32,
+    pass: Pass,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(Vec<f32>, [usize; 3], f32, Stats)> {
+    if values.len() != n[0] * n[1] * n[2] {
+        bail!("体数据大小和尺寸不符");
+    }
+    if !(pixel_a.is_finite() && pixel_a > 0.5) {
+        bail!("需要像素大小（Å）");
+    }
+    let is_tmv_seg = matches!(net, Model::TmvSegM(_));
+    let use_native_tmv = is_tmv_seg && (9.0..=16.5).contains(&pixel_a);
+    let (mean, std) = exact_stats(values);
+    let norm: Vec<f32> = values
+        .par_iter()
+        .map(|&x| if x.is_finite() { (x - mean) / std } else { 0.0 })
+        .collect();
+    check_cancel_with(cancel)?;
+    if use_native_tmv {
+        let (logits, stats) =
+            score_patches_with_cancel(dev, net, &norm, n, pass, net.window(), cancel, progress)?;
+        return Ok((logits, n, pixel_a, stats));
+    }
+    let m = grid_at(n, pixel_a);
+    if m.iter().any(|&k| k < 8) {
+        bail!("体积太小：按 10 Å 体素算每边不到 8 个");
+    }
+    let small = resample(&norm, n, m);
+    drop(norm);
+    let (m2, s2) = exact_stats(&small);
+    let small: Vec<f32> = small.into_par_iter().map(|x| (x - m2) / s2).collect();
+    check_cancel_with(cancel)?;
+    let (logits, stats) =
+        score_patches_with_cancel(dev, net, &small, m, pass, net.window(), cancel, progress)?;
+    let eff_apix = ((n[0] as f32 * pixel_a / m[0] as f32)
+        + (n[1] as f32 * pixel_a / m[1] as f32)
+        + (n[2] as f32 * pixel_a / m[2] as f32))
+        / 3.0;
+    Ok((logits, m, eff_apix, stats))
+}
+
+/// Runs `infer_logits_on_grid` directly from a `SlabSource` by streaming Z-slabs onto the
+/// canonical 10 Å grid `m = grid_at(n, pixel_a)` without loading full `bin1` into RAM (`CR-7`).
+#[allow(clippy::too_many_arguments)]
+pub fn infer_logits_from_slab_source(
+    dev: &Device,
+    net: &Model,
+    src: &crate::autoseg::scale_stack::SlabSource,
+    pixel_a: f32,
+    bright_density: bool,
+    pass: Pass,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(Vec<f32>, [usize; 3], f32, Stats)> {
+    let n = src.dims();
+    let m = grid_at(n, pixel_a);
+    if m.iter().any(|&k| k < 8) {
+        bail!("体积太小：按 10 Å 体素算每边不到 8 个");
+    }
+    let mut small = src.resample_box_streamed(m)?;
+    if bright_density {
+        small.par_iter_mut().for_each(|v| {
+            *v = if v.is_finite() { -*v } else { 0.0 };
+        });
+    }
+    let (m2, s2) = exact_stats(&small);
+    small.par_iter_mut().for_each(|x| {
+        *x = if x.is_finite() { (*x - m2) / s2 } else { 0.0 };
+    });
+    check_cancel_with(cancel)?;
+    let (logits, stats) =
+        score_patches_with_cancel(dev, net, &small, m, pass, net.window(), cancel, progress)?;
+    let eff_apix = ((n[0] as f32 * pixel_a / m[0] as f32)
+        + (n[1] as f32 * pixel_a / m[1] as f32)
+        + (n[2] as f32 * pixel_a / m[2] as f32))
+        / 3.0;
+    Ok((logits, m, eff_apix, stats))
+}
+
+/// Resamples a logit volume from `src_affine` onto `dst_affine` using exact face-coordinate
+/// mapping (`CR-3`: valid face domain `0 <= q < n_src`, clamped inside domain, `-10.0` outside).
+pub fn resample_logits_world(
+    src: &[f32],
+    src_affine: &crate::autoseg::grid::VolumeAffine,
+    dst_affine: &crate::autoseg::grid::VolumeAffine,
+) -> Vec<f32> {
+    let [dx, dy, dz] = dst_affine.dims;
+    let [sx, sy, sz] = src_affine.dims;
+    let map_x: Vec<Option<f64>> = (0..dx)
+        .map(|i| {
+            crate::autoseg::scale_stack::fine_to_coarse_coord(
+                i as f64,
+                dst_affine.origin_a[0] as f64,
+                dst_affine.spacing_a[0] as f64,
+                src_affine.origin_a[0] as f64,
+                src_affine.spacing_a[0] as f64,
+                sx,
+            )
+        })
+        .collect();
+    let map_y: Vec<Option<f64>> = (0..dy)
+        .map(|i| {
+            crate::autoseg::scale_stack::fine_to_coarse_coord(
+                i as f64,
+                dst_affine.origin_a[1] as f64,
+                dst_affine.spacing_a[1] as f64,
+                src_affine.origin_a[1] as f64,
+                src_affine.spacing_a[1] as f64,
+                sy,
+            )
+        })
+        .collect();
+    let map_z: Vec<Option<f64>> = (0..dz)
+        .map(|i| {
+            crate::autoseg::scale_stack::fine_to_coarse_coord(
+                i as f64,
+                dst_affine.origin_a[2] as f64,
+                dst_affine.spacing_a[2] as f64,
+                src_affine.origin_a[2] as f64,
+                src_affine.spacing_a[2] as f64,
+                sz,
+            )
+        })
+        .collect();
+    let mut out = vec![-10.0f32; dx * dy * dz];
+    out.par_chunks_mut(dx * dy).enumerate().for_each(|(z, plane)| {
+        let Some(uz) = map_z[z] else { return };
+        for y in 0..dy {
+            let Some(uy) = map_y[y] else { continue };
+            let row = y * dx;
+            for x in 0..dx {
+                let Some(ux) = map_x[x] else { continue };
+                if let Some(v) = sample_trilinear_opt(src, [sx, sy, sz], ux as f32, uy as f32, uz as f32) {
+                    plane[row + x] = v;
+                }
+            }
+        }
+    });
+    out
+}
+
+/// Fused multi-volume membrane output on the canonical 10 Å working grid `W`.
+pub struct MultiScaleMembraneGrid {
+    pub w_dims: [usize; 3],
+    pub w_apix_a: f32,
+    pub logits_w: Vec<f32>,
+    pub mask_w: Vec<bool>,
+    pub prov_w: Vec<u8>,
+    pub components: usize,
+    pub coarse_only_voxels: usize,
+}
+
+/// Multi-volume membrane fusion on canonical 10 Å working grid `W` (`04_final_design.md §3.3`):
+/// - `l1_w`: optional target `bin1` logits on `W`.
+/// - `l2_w`: optional external `bin2` OctaWedge logits on `W`.
+/// - `l4_w`: optional external `bin4` OctaWedge logits resampled onto `W`.
+///
+/// Key hardened invariants (`CR-1`, `CR-10`):
+/// 1. `l1_w` and `l2_w` are peer high-res measurements on `W`: `l1_w` NEVER deletes a verified `l2_w`
+///    wall merely from noise; ONLY an explicit `is_cleft_sandwiched(l1_w)` cleft detection vetoes it.
+/// 2. `l4_w` performs ONE single ridge-crest fold into `F_hi`:
+///    - `prov = 3` (`CoarseSupported`): crest snaps to fine ridge within ±1.5 nm where `F_hi >= -0.75`
+///      and not cleft-sandwiched.
+///    - `prov = 4` (`CoarseOnly` Z-cap): only where `|n_z| >= cos(35°)`, not cleft-sandwiched,
+///      geodesically attached within `<= 40 nm` to a verified component (`>= 500 nm²`), patch area
+///      `<= 0.35 × attached_area`, and rim contact `>= 50%`, painted at fixed 5 nm wall thickness.
+pub fn fuse_multiscale_membrane_logits(
+    l1_w: Option<&[f32]>,
+    l2_w: Option<&[f32]>,
+    l4_w: Option<&[f32]>,
+    w_dims: [usize; 3],
+    w_apix_a: f32,
+) -> MultiScaleMembraneGrid {
+    let [nx, ny, nz] = w_dims;
+    let total = nx * ny * nz;
+    let apix_nm = (w_apix_a * 0.1).max(0.05);
+    let inv_a = 1.0 / apix_nm;
+
+    // Step A: Construct peer high-res base `f_hi` and discrete `prov` (`CR-1`)
+    let mut f_hi = vec![-10.0f32; total];
+    let mut prov = vec![MEM_PROV_NONE; total];
+
+    match (l1_w, l2_w) {
+        (Some(l1), Some(l2)) => {
+            // Smooth `l2` lightly for clean normals when checking `is_cleft_sandwiched(l1)`
+            let sig = [(1.6 * inv_a).clamp(0.8, 3.5) as f64; 3];
+            let l2_cl: Vec<f32> = l2.par_iter().map(|&v| v.clamp(-6.0, 6.0)).collect();
+            let l2_sm = crate::autoseg::scale_space::gauss3_aniso(&l2_cl, w_dims, sig);
+            drop(l2_cl);
+
+            f_hi.par_chunks_mut(nx * ny)
+                .zip(prov.par_chunks_mut(nx * ny))
+                .enumerate()
+                .for_each(|(z, (fp, pp))| {
+                    for y in 0..ny {
+                        let row = y * nx;
+                        for x in 0..nx {
+                            let i = (z * ny + y) * nx + x;
+                            let v1 = l1[i];
+                            let v2 = l2[i];
+                            if v1 > 0.0 {
+                                fp[row + x] = v1.max(v2);
+                                pp[row + x] = MEM_PROV_BIN1_VERIFIED;
+                            } else if v2 > 0.0 {
+                                let n2 = sheet_normal_from_hessian(&l2_sm, w_dims, x, y, z, apix_nm)
+                                    .unwrap_or([0.0, 0.0, 1.0]);
+                                if is_cleft_sandwiched(l1, w_dims, x as f32, y as f32, z as f32, n2, apix_nm) {
+                                    fp[row + x] = v1;
+                                    pp[row + x] = MEM_PROV_NONE;
+                                } else {
+                                    fp[row + x] = v2;
+                                    pp[row + x] = MEM_PROV_BIN2_VERIFIED;
+                                }
+                            } else {
+                                fp[row + x] = v1.max(v2);
+                                pp[row + x] = MEM_PROV_NONE;
+                            }
+                        }
+                    }
+                });
+        }
+        (Some(l1), None) => {
+            f_hi.copy_from_slice(l1);
+            for i in 0..total {
+                if l1[i] > 0.0 {
+                    prov[i] = MEM_PROV_BIN1_VERIFIED;
+                }
+            }
+        }
+        (None, Some(l2)) => {
+            f_hi.copy_from_slice(l2);
+            for i in 0..total {
+                if l2[i] > 0.0 {
+                    prov[i] = MEM_PROV_BIN2_VERIFIED;
+                }
+            }
+        }
+        (None, None) => {
+            return MultiScaleMembraneGrid {
+                w_dims,
+                w_apix_a,
+                logits_w: f_hi,
+                mask_w: vec![false; total],
+                prov_w: prov,
+                components: 0,
+                coarse_only_voxels: 0,
+            };
+        }
+    }
+
+    // Step B: Single ridge-crest fold of true coarse `L4` into `f_hi` (`CR-1`, `CR-10`)
+    let mut fused = f_hi.clone();
+    let mut coarse_supported = vec![false; total];
+    let mut coarse_only_mask = vec![false; total];
+
+    if let Some(lc) = l4_w {
+        if lc.par_iter().any(|&v| v >= 1.0) {
+            let sig_c = [(1.8 * inv_a).clamp(0.8, 4.0) as f64; 3];
+            let lc_cl: Vec<f32> = lc.par_iter().map(|&v| v.clamp(-6.0, 6.0)).collect();
+            let c_smooth = crate::autoseg::scale_space::gauss3_aniso(&lc_cl, w_dims, sig_c);
+            drop(lc_cl);
+
+            // Classify coarse ridge crests into Branch 1 (`CoarseSupported`) vs Branch 2 (`CoarseOnly` Z-cap candidates)
+            let crests: Vec<(usize, [f32; 3], bool)> = (1..nz.saturating_sub(1))
+                .into_par_iter()
+                .flat_map_iter(|z| {
+                    let mut local = Vec::new();
+                    for y in 1..ny.saturating_sub(1) {
+                        let row = (z * ny + y) * nx;
+                        for x in 1..nx.saturating_sub(1) {
+                            let i = row + x;
+                            if lc[i] < 1.0 || prov[i] != MEM_PROV_NONE {
+                                continue;
+                            }
+                            let Some(nc) = sheet_normal_from_hessian(&c_smooth, w_dims, x, y, z, apix_nm) else {
+                                continue;
+                            };
+                            let (xf, yf, zf) = (x as f32, y as f32, z as f32);
+                            let mut is_ridge = true;
+                            for &s_nm in &[1.5f32, 3.0] {
+                                let d = s_nm * inv_a;
+                                let vp = sample_trilinear_opt(&c_smooth, w_dims, xf + d * nc[0], yf + d * nc[1], zf + d * nc[2])
+                                    .unwrap_or(f32::NEG_INFINITY);
+                                let vn = sample_trilinear_opt(&c_smooth, w_dims, xf - d * nc[0], yf - d * nc[1], zf - d * nc[2])
+                                    .unwrap_or(f32::NEG_INFINITY);
+                                if c_smooth[i] + 1e-4 < vp || c_smooth[i] + 1e-4 < vn {
+                                    is_ridge = false;
+                                    break;
+                                }
+                            }
+                            if !is_ridge {
+                                continue;
+                            }
+                            if is_cleft_sandwiched(&f_hi, w_dims, xf, yf, zf, nc, apix_nm) {
+                                continue;
+                            }
+                            // Check if fine layer has weak ridge support within ±1.5 nm along ±nc
+                            let mut best_f = f_hi[i];
+                            let mut best_idx = i;
+                            for &s_nm in &[-1.5f32, -0.75, 0.75, 1.5] {
+                                let d = s_nm * inv_a;
+                                let qx = (xf + d * nc[0]).round() as isize;
+                                let qy = (yf + d * nc[1]).round() as isize;
+                                let qz = (zf + d * nc[2]).round() as isize;
+                                if qx >= 1 && qx + 1 < nx as isize && qy >= 1 && qy + 1 < ny as isize && qz >= 1 && qz + 1 < nz as isize {
+                                    let qi = (qz as usize * ny + qy as usize) * nx + qx as usize;
+                                    if f_hi[qi] > best_f {
+                                        best_f = f_hi[qi];
+                                        best_idx = qi;
+                                    }
+                                }
+                            }
+                            if best_f >= -0.75 {
+                                local.push((best_idx, nc, true));
+                            } else if nc[2].abs() >= 0.819 {
+                                // cos(35 deg) = 0.81915: missing-wedge Z-cap candidate!
+                                local.push((i, nc, false));
+                            }
+                        }
+                    }
+                    local
+                })
+                .collect();
+
+            // Paint Branch 1 (`CoarseSupported`, thin ±2.0 nm band)
+            let mut zcap_crest_cand = vec![false; total];
+            let mut zcap_normals: Vec<(usize, [f32; 3])> = Vec::new();
+            let half_w_nm = 2.0f32;
+            let r_vox = (half_w_nm * inv_a).ceil().clamp(1.0, 3.0) as isize;
+            for (ci, nc, is_supported) in crests {
+                if !is_supported {
+                    zcap_crest_cand[ci] = true;
+                    zcap_normals.push((ci, nc));
+                    continue;
+                }
+                let cz = ci / (nx * ny);
+                let rem = ci % (nx * ny);
+                let cy = rem / nx;
+                let cx = rem % nx;
+                for dz in -r_vox..=r_vox {
+                    let zz = cz as isize + dz;
+                    if zz < 0 || zz >= nz as isize { continue; }
+                    for dy in -r_vox..=r_vox {
+                        let yy = cy as isize + dy;
+                        if yy < 0 || yy >= ny as isize { continue; }
+                        for dx in -r_vox..=r_vox {
+                            let xx = cx as isize + dx;
+                            if xx < 0 || xx >= nx as isize { continue; }
+                            let d_nm = [dx as f32 * apix_nm, dy as f32 * apix_nm, dz as f32 * apix_nm];
+                            let dn = (d_nm[0] * nc[0] + d_nm[1] * nc[1] + d_nm[2] * nc[2]).abs();
+                            let d2 = d_nm[0] * d_nm[0] + d_nm[1] * d_nm[1] + d_nm[2] * d_nm[2];
+                            let dt2 = (d2 - dn * dn).max(0.0);
+                            if dn > half_w_nm || dt2 > (1.5 * apix_nm).powi(2) {
+                                continue;
+                            }
+                            let j = (zz as usize * ny + yy as usize) * nx + xx as usize;
+                            if lc[j] <= 0.0 || prov[j] != MEM_PROV_NONE || coarse_supported[j] {
+                                continue;
+                            }
+                            if is_cleft_sandwiched(&f_hi, w_dims, xx as f32, yy as f32, zz as f32, nc, apix_nm) {
+                                continue;
+                            }
+                            coarse_supported[j] = true;
+                            prov[j] = MEM_PROV_COARSE_SUPPORTED;
+                            fused[j] = fused[j].max(lc[j] - 0.35);
+                        }
+                    }
+                }
+            }
+
+            // Evaluate Branch 2 (`CoarseOnly` Z-caps, hardened CR-10 rule):
+            // Must attach to a verified component (>= 500 nm²), geodesic dist <= 40 nm,
+            // patch crest area <= 0.35 * attached verified area, AND rim contact >= 50%!
+            if !zcap_normals.is_empty() {
+                // Label verified 26-CC on `prov in {1,2,3}`
+                let mut v_comp = vec![0u32; total];
+                let mut comp_voxels: Vec<usize> = vec![0]; // 1-indexed
+                let mut stack = Vec::new();
+                for start in 0..total {
+                    if prov[start] == MEM_PROV_NONE || v_comp[start] != 0 {
+                        continue;
+                    }
+                    let cid = comp_voxels.len() as u32;
+                    let mut cnt = 0usize;
+                    v_comp[start] = cid;
+                    stack.push(start);
+                    while let Some(u) = stack.pop() {
+                        cnt += 1;
+                        let z = u / (nx * ny);
+                        let rem = u % (nx * ny);
+                        let y = rem / nx;
+                        let x = rem % nx;
+                        for dz in -1isize..=1 {
+                            let zz = z as isize + dz;
+                            if zz < 0 || zz >= nz as isize { continue; }
+                            for dy in -1isize..=1 {
+                                let yy = y as isize + dy;
+                                if yy < 0 || yy >= ny as isize { continue; }
+                                for dx in -1isize..=1 {
+                                    if dx == 0 && dy == 0 && dz == 0 { continue; }
+                                    let xx = x as isize + dx;
+                                    if xx < 0 || xx >= nx as isize { continue; }
+                                    let j = (zz as usize * ny + yy as usize) * nx + xx as usize;
+                                    if prov[j] != MEM_PROV_NONE && v_comp[j] == 0 {
+                                        v_comp[j] = cid;
+                                        stack.push(j);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    comp_voxels.push(cnt);
+                }
+
+                // Multi-source geodesic BFS across `zcap_crest_cand` from verified walls up to 40 nm
+                let min_comp_vox = (500.0 / (apix_nm * apix_nm)).round().max(16.0) as usize;
+                let max_geo_nm = 40.0f32;
+                let mut z_dist = vec![f32::INFINITY; total];
+                let mut z_owner = vec![0u32; total];
+                let mut z_touch_verified = vec![false; total];
+                let mut q = std::collections::VecDeque::new();
+
+                for &(ci, _) in &zcap_normals {
+                    let z = ci / (nx * ny);
+                    let rem = ci % (nx * ny);
+                    let y = rem / nx;
+                    let x = rem % nx;
+                    // Check if adjacent (within 2 voxels) to a qualifying verified component
+                    let mut best_cid = 0u32;
+                    'nbr: for dz in -2isize..=2 {
+                        let zz = z as isize + dz;
+                        if zz < 0 || zz >= nz as isize { continue; }
+                        for dy in -2isize..=2 {
+                            let yy = y as isize + dy;
+                            if yy < 0 || yy >= ny as isize { continue; }
+                            for dx in -2isize..=2 {
+                                let xx = x as isize + dx;
+                                if xx < 0 || xx >= nx as isize { continue; }
+                                let j = (zz as usize * ny + yy as usize) * nx + xx as usize;
+                                let cid = v_comp[j];
+                                if cid != 0 && comp_voxels[cid as usize] >= min_comp_vox {
+                                    best_cid = cid;
+                                    break 'nbr;
+                                }
+                            }
+                        }
+                    }
+                    if best_cid != 0 {
+                        z_dist[ci] = apix_nm;
+                        z_owner[ci] = best_cid;
+                        z_touch_verified[ci] = true;
+                        q.push_back(ci);
+                    }
+                }
+
+                while let Some(u) = q.pop_front() {
+                    let du = z_dist[u];
+                    let owner = z_owner[u];
+                    let z = u / (nx * ny);
+                    let rem = u % (nx * ny);
+                    let y = rem / nx;
+                    let x = rem % nx;
+                    for dz in -1isize..=1 {
+                        let zz = z as isize + dz;
+                        if zz < 0 || zz >= nz as isize { continue; }
+                        for dy in -1isize..=1 {
+                            let yy = y as isize + dy;
+                            if yy < 0 || yy >= ny as isize { continue; }
+                            for dx in -1isize..=1 {
+                                if dx == 0 && dy == 0 && dz == 0 { continue; }
+                                let xx = x as isize + dx;
+                                if xx < 0 || xx >= nx as isize { continue; }
+                                let j = (zz as usize * ny + yy as usize) * nx + xx as usize;
+                                if !zcap_crest_cand[j] {
+                                    continue;
+                                }
+                                let step = ((dx * dx + dy * dy + dz * dz) as f32).sqrt() * apix_nm;
+                                let nd = du + step;
+                                if nd <= max_geo_nm && nd + 1e-4 < z_dist[j] {
+                                    z_dist[j] = nd;
+                                    z_owner[j] = owner;
+                                    q.push_back(j);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Group reached Z-cap crests into connected patches and check `area <= 0.35 * attached` & `rim >= 50%`
+                let mut seen_p = vec![false; total];
+                let mut accepted_crest = vec![false; total];
+                for &(start, _) in &zcap_normals {
+                    if z_owner[start] == 0 || seen_p[start] {
+                        continue;
+                    }
+                    let owner = z_owner[start];
+                    let mut patch = Vec::new();
+                    seen_p[start] = true;
+                    stack.push(start);
+                    while let Some(u) = stack.pop() {
+                        patch.push(u);
+                        let z = u / (nx * ny);
+                        let rem = u % (nx * ny);
+                        let y = rem / nx;
+                        let x = rem % nx;
+                        for dz in -1isize..=1 {
+                            let zz = z as isize + dz;
+                            if zz < 0 || zz >= nz as isize { continue; }
+                            for dy in -1isize..=1 {
+                                let yy = y as isize + dy;
+                                if yy < 0 || yy >= ny as isize { continue; }
+                                for dx in -1isize..=1 {
+                                    if dx == 0 && dy == 0 && dz == 0 { continue; }
+                                    let xx = x as isize + dx;
+                                    if xx < 0 || xx >= nx as isize { continue; }
+                                    let j = (zz as usize * ny + yy as usize) * nx + xx as usize;
+                                    if z_owner[j] == owner && !seen_p[j] {
+                                        seen_p[j] = true;
+                                        stack.push(j);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Approximate surface area ratio (crest voxels vs verified component voxels / ~3 wall thickness)
+                    let attached_surf_approx = (comp_voxels[owner as usize] as f32 / 3.0).max(1.0);
+                    if (patch.len() as f32) > 0.35 * attached_surf_approx {
+                        continue;
+                    }
+                    // Boundary rim contact check: among boundary crest voxels of this patch (fewer than 8
+                    // in-plane patch neighbors), require >= 50% touching verified walls!
+                    let mut bnd_tot = 0usize;
+                    let mut bnd_touch = 0usize;
+                    for &u in &patch {
+                        let z = u / (nx * ny);
+                        let rem = u % (nx * ny);
+                        let y = rem / nx;
+                        let x = rem % nx;
+                        let mut p_nbr = 0usize;
+                        for dy in -1isize..=1 {
+                            let yy = y as isize + dy;
+                            if yy < 0 || yy >= ny as isize { continue; }
+                            for dx in -1isize..=1 {
+                                if dx == 0 && dy == 0 { continue; }
+                                let xx = x as isize + dx;
+                                if xx < 0 || xx >= nx as isize { continue; }
+                                let mut found = false;
+                                for dz in -1isize..=1 {
+                                    let zz = z as isize + dz;
+                                    if zz < 0 || zz >= nz as isize { continue; }
+                                    let j = (zz as usize * ny + yy as usize) * nx + xx as usize;
+                                    if z_owner[j] == owner {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if found {
+                                    p_nbr += 1;
+                                }
+                            }
+                        }
+                        if p_nbr < 7 {
+                            bnd_tot += 1;
+                            if z_touch_verified[u] {
+                                bnd_touch += 1;
+                            }
+                        }
+                    }
+                    let rim_frac = if bnd_tot > 0 { bnd_touch as f32 / bnd_tot as f32 } else { 0.0 };
+                    if rim_frac >= 0.50 {
+                        for u in patch {
+                            accepted_crest[u] = true;
+                        }
+                    }
+                }
+
+                // Paint accepted CoarseOnly Z-caps at fixed nominal 5 nm thickness (±2.5 nm along normal)
+                let cap_half_nm = 2.5f32;
+                let r_cap = (cap_half_nm * inv_a).ceil().clamp(1.0, 3.0) as isize;
+                for (ci, nc) in zcap_normals {
+                    if !accepted_crest[ci] {
+                        continue;
+                    }
+                    let cz = ci / (nx * ny);
+                    let rem = ci % (nx * ny);
+                    let cy = rem / nx;
+                    let cx = rem % nx;
+                    for dz in -r_cap..=r_cap {
+                        let zz = cz as isize + dz;
+                        if zz < 0 || zz >= nz as isize { continue; }
+                        for dy in -r_cap..=r_cap {
+                            let yy = cy as isize + dy;
+                            if yy < 0 || yy >= ny as isize { continue; }
+                            for dx in -r_cap..=r_cap {
+                                let xx = cx as isize + dx;
+                                if xx < 0 || xx >= nx as isize { continue; }
+                                let d_nm = [dx as f32 * apix_nm, dy as f32 * apix_nm, dz as f32 * apix_nm];
+                                let dn = (d_nm[0] * nc[0] + d_nm[1] * nc[1] + d_nm[2] * nc[2]).abs();
+                                let d2 = d_nm[0] * d_nm[0] + d_nm[1] * d_nm[1] + d_nm[2] * d_nm[2];
+                                let dt2 = (d2 - dn * dn).max(0.0);
+                                if dn > cap_half_nm || dt2 > (1.2 * apix_nm).powi(2) {
+                                    continue;
+                                }
+                                let j = (zz as usize * ny + yy as usize) * nx + xx as usize;
+                                if prov[j] == MEM_PROV_NONE {
+                                    coarse_only_mask[j] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step C: Global sheet-constrained geodesic recovery + 26-CC cleanup on `W` (`prov in {1,2,3}` only!)
+    let mut ver_mask = recover_sheet_geodesic(&fused, w_dims, w_apix_a, 0.0, -0.75, 6.0, 1.5);
+    for i in 0..total {
+        if coarse_supported[i] {
+            ver_mask[i] = true;
+        }
+    }
+    let min_vox = (MIN_NM3 / (w_apix_a / 10.0).powi(3)).round().max(1.0) as usize;
+    let (ver_clean, components) = clean(&ver_mask, w_dims, min_vox);
+
+    let mut mask_w = vec![false; total];
+    let mut prov_w = vec![MEM_PROV_NONE; total];
+    let mut coarse_only_voxels = 0usize;
+    for i in 0..total {
+        if ver_clean[i] {
+            mask_w[i] = true;
+            prov_w[i] = if prov[i] != MEM_PROV_NONE {
+                prov[i]
+            } else {
+                MEM_PROV_COARSE_SUPPORTED
+            };
+        } else if coarse_only_mask[i] {
+            mask_w[i] = true;
+            prov_w[i] = MEM_PROV_COARSE_ONLY;
+            fused[i] = fused[i].max(0.35);
+            coarse_only_voxels += 1;
+        }
+    }
+
+    MultiScaleMembraneGrid {
+        w_dims,
+        w_apix_a,
+        logits_w: fused,
+        mask_w,
+        prov_w,
+        components,
+        coarse_only_voxels,
+    }
+}
+
+/// Maps a fused 10 Å `MultiScaleMembraneGrid` onto native target dims `target_dims`:
+/// - For `bin2` (`> 6.0 Å/px`): fast trilinear `logits_w` + strict nearest-neighbor discrete `prov_w`.
+/// - For `bin1` (`<= 6.0 Å/px`): XY-tiled (`512×512×32`, halo 8) narrow-band `±3 nm` edge sharpening
+///   against streamed `SlabSource` `bin1` density (eliminating full-`bin1` `f32` logit OOM & staircase!).
+///
+/// Returns `(full_mask, discrete_prov)` on `target_dims`.
+pub fn refine_membrane_to_target_grid(
+    grid: &MultiScaleMembraneGrid,
+    target_src: &crate::autoseg::scale_stack::SlabSource,
+    target_apix_a: [f32; 3],
+    bright_density: bool,
+    target_med_sd: (f32, f32),
+) -> Result<(Vec<bool>, Vec<u8>)> {
+    let [nx, ny, nz] = target_src.dims();
+    let [wx, wy, wz] = grid.w_dims;
+    let total = nx * ny * nz;
+    let mean_px = (target_apix_a[0] + target_apix_a[1] + target_apix_a[2]) / 3.0;
+    let mut out_mask = vec![false; total];
+    let mut out_prov = vec![MEM_PROV_NONE; total];
+
+    let sx = wx as f32 / nx as f32;
+    let sy = wy as f32 / ny as f32;
+    let sz = wz as f32 / nz as f32;
+
+    // Fast path for non-bin1 (`> 6.0 Å/px`): no XY-tile density sharpening needed
+    if mean_px > 6.0 {
+        out_mask
+            .par_chunks_mut(nx * ny)
+            .zip(out_prov.par_chunks_mut(nx * ny))
+            .enumerate()
+            .for_each(|(z, (mp, pp))| {
+                let fz = ((z as f32 + 0.5) * sz - 0.5).clamp(0.0, (wz - 1) as f32);
+                let iz = (fz.round() as usize).min(wz - 1);
+                for y in 0..ny {
+                    let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (wy - 1) as f32);
+                    let iy = (fy.round() as usize).min(wy - 1);
+                    let row = y * nx;
+                    for x in 0..nx {
+                        let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (wx - 1) as f32);
+                        let ix = (fx.round() as usize).min(wx - 1);
+                        let wi = (iz * wy + iy) * wx + ix;
+                        let p = grid.prov_w[wi];
+                        if p != MEM_PROV_NONE {
+                            let lv = sample_trilinear_opt(&grid.logits_w, grid.w_dims, fx, fy, fz)
+                                .unwrap_or(grid.logits_w[wi]);
+                            if p == MEM_PROV_COARSE_ONLY || lv > 0.0 || grid.mask_w[wi] {
+                                mp[row + x] = true;
+                                pp[row + x] = p;
+                            }
+                        }
+                    }
+                }
+            });
+        return Ok((out_mask, out_prov));
+    }
+
+    // `bin1` (`<= 6.0 Å/px`): XY-tiled (`512×512×32`, halo 8) narrow-band `±3 nm` edge sharpening (`CR-7`)
+    let (med, sd) = target_med_sd;
+    let sign = if bright_density { 1.0f32 } else { -1.0f32 };
+    let inv_sd = 1.0 / sd.max(1e-6);
+    let apix_nm = [
+        target_apix_a[0] * 0.1,
+        target_apix_a[1] * 0.1,
+        target_apix_a[2] * 0.1,
+    ];
+    let sig_tile = [
+        (1.4 / apix_nm[0].max(0.05)).clamp(1.0, 4.5) as f64,
+        (1.4 / apix_nm[1].max(0.05)).clamp(1.0, 4.5) as f64,
+        (1.4 / apix_nm[2].max(0.05)).clamp(1.0, 4.5) as f64,
+    ];
+
+    const TILE_XY: usize = 512;
+    const TILE_Z: usize = 32;
+    const HALO: usize = 8;
+
+    let mut z0 = 0usize;
+    while z0 < nz {
+        let z1 = (z0 + TILE_Z).min(nz);
+        let mut y0 = 0usize;
+        while y0 < ny {
+            let y1 = (y0 + TILE_XY).min(ny);
+            let mut x0 = 0usize;
+            while x0 < nx {
+                let x1 = (x0 + TILE_XY).min(nx);
+                // Quick skip if `W` has ZERO active membrane voxels inside this tile's padded bbox
+                let wx0 = (((x0.saturating_sub(HALO)) as f32) * sx).floor().max(0.0) as usize;
+                let wy0 = (((y0.saturating_sub(HALO)) as f32) * sy).floor().max(0.0) as usize;
+                let wz0 = (((z0.saturating_sub(HALO)) as f32) * sz).floor().max(0.0) as usize;
+                let wx1 = (((x1 + HALO) as f32) * sx).ceil().min(wx as f32) as usize;
+                let wy1 = (((y1 + HALO) as f32) * sy).ceil().min(wy as f32) as usize;
+                let wz1 = (((z1 + HALO) as f32) * sz).ceil().min(wz as f32) as usize;
+                let mut any_mem = false;
+                'chk: for wz_i in wz0..wz1 {
+                    for wy_i in wy0..wy1 {
+                        let base = (wz_i * wy + wy_i) * wx;
+                        for wx_i in wx0..wx1 {
+                            if grid.mask_w[base + wx_i] {
+                                any_mem = true;
+                                break 'chk;
+                            }
+                        }
+                    }
+                }
+                if !any_mem {
+                    x0 = x1;
+                    continue;
+                }
+
+                // Read padded tile from `SlabSource` (~48 MB max!) and lightly smooth for sharp bilayer edge
+                let rx0 = x0.saturating_sub(HALO);
+                let ry0 = y0.saturating_sub(HALO);
+                let rz0 = z0.saturating_sub(HALO);
+                let rx1 = (x1 + HALO).min(nx);
+                let ry1 = (y1 + HALO).min(ny);
+                let rz1 = (z1 + HALO).min(nz);
+                let rdims = [rx1 - rx0, ry1 - ry0, rz1 - rz0];
+                let mut tile = target_src.read_box_xyz([rx0, ry0, rz0], rdims)?;
+                tile.par_iter_mut().for_each(|v| {
+                    *v = if v.is_finite() {
+                        (sign * (*v - med) * inv_sd).clamp(-4.5, 4.5)
+                    } else {
+                        0.0
+                    };
+                });
+                let sm = crate::autoseg::scale_space::gauss3_aniso(&tile, rdims, sig_tile);
+                drop(tile);
+
+                // Narrow-band boundary refinement inside `[x0..x1, y0..y1, z0..z1]`
+                let tw = x1 - x0;
+                let th = y1 - y0;
+                let td = z1 - z0;
+                let mut sub_m = vec![false; tw * th * td];
+                let mut sub_p = vec![MEM_PROV_NONE; tw * th * td];
+                sub_m
+                    .par_chunks_mut(tw * th)
+                    .zip(sub_p.par_chunks_mut(tw * th))
+                    .enumerate()
+                    .for_each(|(dz, (mp, pp))| {
+                        let gz = z0 + dz;
+                        let fz = ((gz as f32 + 0.5) * sz - 0.5).clamp(0.0, (wz - 1) as f32);
+                        let iz = (fz.round() as usize).min(wz - 1);
+                        let lz = gz - rz0;
+                        for dy in 0..th {
+                            let gy = y0 + dy;
+                            let fy = ((gy as f32 + 0.5) * sy - 0.5).clamp(0.0, (wy - 1) as f32);
+                            let iy = (fy.round() as usize).min(wy - 1);
+                            let ly = gy - ry0;
+                            let row_d = dy * tw;
+                            for dx in 0..tw {
+                                let gx = x0 + dx;
+                                let fx = ((gx as f32 + 0.5) * sx - 0.5).clamp(0.0, (wx - 1) as f32);
+                                let ix = (fx.round() as usize).min(wx - 1);
+                                let wi = (iz * wy + iy) * wx + ix;
+                                let p_near = grid.prov_w[wi];
+                                let lv = sample_trilinear_opt(&grid.logits_w, grid.w_dims, fx, fy, fz)
+                                    .unwrap_or(grid.logits_w[wi]);
+                                if p_near == MEM_PROV_COARSE_ONLY {
+                                    // CoarseOnly keeps exact 5 nm wall without bin1 noise erosion
+                                    mp[row_d + dx] = true;
+                                    pp[row_d + dx] = MEM_PROV_COARSE_ONLY;
+                                } else if lv > 0.55 && grid.mask_w[wi] {
+                                    mp[row_d + dx] = true;
+                                    pp[row_d + dx] = if p_near != MEM_PROV_NONE {
+                                        p_near
+                                    } else {
+                                        MEM_PROV_COARSE_SUPPORTED
+                                    };
+                                } else if (-0.35..=0.55).contains(&lv) {
+                                    // Narrow-band boundary shell (±3 nm): refine zero-crossing by bin1 bilayer density!
+                                    let lx = gx - rx0;
+                                    let d1 = sm[(lz * rdims[1] + ly) * rdims[0] + lx];
+                                    let adj = lv + 0.25 * (d1 - 0.5).clamp(-1.5, 1.5);
+                                    if adj > 0.0 {
+                                        // Must touch an active W mask neighbor (prevents stray speckle)
+                                        let mut near_p = p_near;
+                                        if near_p == MEM_PROV_NONE {
+                                            'nb: for oz in iz.saturating_sub(1)..=(iz + 1).min(wz - 1) {
+                                                for oy in iy.saturating_sub(1)..=(iy + 1).min(wy - 1) {
+                                                    for ox in ix.saturating_sub(1)..=(ix + 1).min(wx - 1) {
+                                                        let np = grid.prov_w[(oz * wy + oy) * wx + ox];
+                                                        if np != MEM_PROV_NONE && np != MEM_PROV_COARSE_ONLY {
+                                                            near_p = np;
+                                                            break 'nb;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if near_p != MEM_PROV_NONE && near_p != MEM_PROV_COARSE_ONLY {
+                                            mp[row_d + dx] = true;
+                                            pp[row_d + dx] = near_p;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                for dz in 0..td {
+                    let gz = z0 + dz;
+                    for dy in 0..th {
+                        let gy = y0 + dy;
+                        let dst = (gz * ny + gy) * nx + x0;
+                        let src_o = (dz * th + dy) * tw;
+                        out_mask[dst..dst + tw].copy_from_slice(&sub_m[src_o..src_o + tw]);
+                        out_prov[dst..dst + tw].copy_from_slice(&sub_p[src_o..src_o + tw]);
+                    }
+                }
+                x0 = x1;
+            }
+            y0 = y1;
+        }
+        z0 = z1;
+    }
+    Ok((out_mask, out_prov))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1924,5 +2813,63 @@ mod tests {
         // Test 3: Finite-safe exact_stats ignores NaN/Inf cleanly
         let (m, s) = exact_stats(&[1.0, 3.0, f32::NAN, f32::INFINITY]);
         assert!((m - 2.0).abs() < 1e-5 && (s - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn multiscale_membrane_fusion_preserves_peer_l2_blocks_cleft_and_rejects_flat_contamination() {
+        // 48 x 48 x 40 grid @ 10 Å/px (1.0 nm/vox):
+        // - Two parallel vertical sheets at y=16 & y=28 (12 nm cleft at y=22), both positive in L1 & L2.
+        // - A bin2-only crisp vertical wall at y=8 (L2=+2.2, noisy L1=-0.8) -> MUST survive as MEM_PROV_BIN2_VERIFIED!
+        // - A blurry bridge at y=22 in L2/L4 where L1=-1.2 sees the cleft -> MUST be cleft-vetoed!
+        // - A huge flat horizontal contamination slab at z=35 in L4 (touching wall y=16) -> MUST be rejected by CoarseOnly area/rim gate!
+        let n = [48, 48, 40];
+        let total = n[0] * n[1] * n[2];
+        let mut l1 = vec![-2.0f32; total];
+        let mut l2 = vec![-2.0f32; total];
+        let mut l4 = vec![-2.0f32; total];
+        for z in 4..36 {
+            for y in 2..46 {
+                for x in 4..44 {
+                    let i = (z * n[1] + y) * n[0] + x;
+                    // Parallel walls at y=16 and y=28
+                    if (y as isize - 16).abs() <= 1 || (y as isize - 28).abs() <= 1 {
+                        l1[i] = 2.2;
+                        l2[i] = 2.4;
+                        l4[i] = 2.0;
+                    }
+                    // Crisp bin2 wall at y=8 where noisy bin1 dropped to -0.8
+                    if (y as isize - 8).abs() <= 1 && x >= 10 && x <= 38 && z >= 8 && z <= 32 {
+                        l1[i] = -0.8;
+                        l2[i] = 2.3;
+                        l4[i] = 1.8;
+                    }
+                    // Blurry L2/L4 bridge inside 12 nm cleft at y=22 (x=20..24) where L1 sees clean cleft (-1.2)
+                    if x >= 20 && x <= 24 && y >= 18 && y <= 26 && z >= 12 && z <= 28 {
+                        l1[i] = -1.2;
+                        l2[i] = 1.1;
+                        l4[i] = 1.5;
+                    }
+                    // Huge flat horizontal surface contamination slab at z=34 in L4 ONLY (touches y=16!)
+                    if (z as isize - 34).abs() <= 1 {
+                        let dz = (z as f32 - 34.0).abs();
+                        l4[i] = l4[i].max(2.0 * (-0.5 * dz * dz).exp());
+                    }
+                }
+            }
+        }
+        let res = fuse_multiscale_membrane_logits(Some(&l1), Some(&l2), Some(&l4), n, 10.0);
+
+        // 1. Peer bin2 wall at (x=24, y=8, z=20) MUST survive noisy bin1 with prov == MEM_PROV_BIN2_VERIFIED!
+        let idx_b2 = (20 * n[1] + 8) * n[0] + 24;
+        assert!(res.mask_w[idx_b2], "CR-1: crisp bin2 wall must survive noisy bin1!");
+        assert_eq!(res.prov_w[idx_b2], MEM_PROV_BIN2_VERIFIED);
+
+        // 2. 12 nm cleft midline at (x=22, y=22, z=20) MUST be cleft-vetoed!
+        let idx_cleft = (20 * n[1] + 22) * n[0] + 22;
+        assert!(!res.mask_w[idx_cleft], "CR-1: L1 cleft must veto L2/L4 bridge at y=22!");
+
+        // 3. Distant flat contamination slab at (x=38, y=40, z=34) MUST be rejected by CoarseOnly cap rules!
+        let idx_contam = (34 * n[1] + 40) * n[0] + 38;
+        assert!(!res.mask_w[idx_contam], "CR-10: huge horizontal surface contamination must NOT flood as CoarseOnly!");
     }
 }

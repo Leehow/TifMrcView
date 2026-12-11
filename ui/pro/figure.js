@@ -342,7 +342,16 @@
       if (labelsHere() && labels().reload) await labels().reload();
       else if (labelsHere() && labels().refresh) await labels().refresh();
       const clsCount = (rep && rep.classes ? rep.classes.length : 0);
-      status(`自动分割完成：识别 ${clsCount} 类结构（${(rep.seconds || 0).toFixed(1)} 秒），已接入 Color Zone`);
+      const pyrMode = rep && rep.pyramid ? rep.pyramid.mode : null;
+      const pyrBadge =
+        pyrMode === "multi_volume_3scale"
+          ? " · 真3体积金字塔 (bin4+bin2+bin1)"
+          : pyrMode === "multi_volume_2scale"
+            ? " · 真2体积金字塔 (bin4+bin2)"
+            : pyrMode === "multi_volume_hybrid"
+              ? " · 多尺度混合金字塔"
+              : "";
+      status(`自动分割完成：识别 ${clsCount} 类结构（${(rep.seconds || 0).toFixed(1)} 秒${pyrBadge}），已接入 Color Zone`);
       if (!F.three) {
         await make3d();
       }

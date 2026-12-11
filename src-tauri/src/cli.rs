@@ -287,7 +287,7 @@ pub fn main(args: Vec<String>) -> i32 {
         Ok(o) => o,
         Err(e) => return fail(cmd, &e, None),
     };
-    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc" | "dock" | "seeds") {
+    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc" | "dock" | "seeds" | "pyramid-check") {
         if let Some(extra) = opts.more.first() {
             return fail(cmd, &anyhow!("unexpected argument `{extra}` (one input at a time)"), result_file(cmd, &opts));
         }
@@ -343,6 +343,7 @@ fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
         "seeds" => seeds_cmd(opts),
         "membranes" | "membrane" => membranes(opts),
         "autoseg" => autoseg_cmd(opts),
+        "pyramid-check" => pyramid_check_cmd(opts),
         "seg-learn" => seg_learn_cmd(opts),
         "seg-apply" => seg_apply_cmd(opts),
         "seg-eval" => seg_eval_cmd(opts),
@@ -366,7 +367,7 @@ fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
 pub(crate) fn exec_for_mcp(cmd: &str, args: &[String]) -> Result<Value> {
     init_runtime();
     let opts = Opts::parse_for(cmd, args)?;
-    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc" | "dock" | "seeds") {
+    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc" | "dock" | "seeds" | "pyramid-check") {
         if let Some(extra) = opts.more.first() {
             bail!("unexpected argument `{extra}` (one input at a time)");
         }
@@ -505,6 +506,8 @@ impl Opts {
                 | "--inline"
                 | "--high-precision"
                 | "--no-high-precision"
+                | "--no-auto-pyramid-volumes"
+                | "--require-pyramid-volumes"
         )
     }
 
@@ -550,6 +553,14 @@ impl Opts {
 
     fn get(&self, key: &str) -> Option<&str> {
         self.named.iter().rev().find(|(k, _)| k == key).and_then(|(_, v)| v.as_deref())
+    }
+
+    fn get_all(&self, key: &str) -> Vec<&str> {
+        self.named
+            .iter()
+            .filter(|(k, _)| k == key)
+            .filter_map(|(_, v)| v.as_deref())
+            .collect()
     }
 
     fn flag(&self, key: &str) -> bool {
@@ -2437,7 +2448,67 @@ fn parse_autoseg_opts(o: &Opts) -> Result<crate::autoseg::AutoSegOpts> {
     if let Some(fa) = o.get("filament-anchor") {
         opts.filament_anchor = crate::autoseg::FilamentAnchorOpt::parse_spec(fa)?;
     }
+    if o.flag("no-auto-pyramid-volumes") {
+        opts.pyramid_volumes.auto_discover = false;
+    }
+    if o.flag("require-pyramid-volumes") {
+        opts.pyramid_volumes.require_external = true;
+    }
+    for raw in o.get_all("pyramid-volumes") {
+        // Split only on `;` or commas NOT part of `@x,y,z` by scanning top-level comma tokens or `;`
+        // (supports repeated `--pyramid-volumes a.mrc --pyramid-volumes b.mrc` cleanly, plus `a.mrc;b.mrc`
+        // and plain comma lists without `@x,y,z`!)
+        let parts: Vec<&str> = if raw.contains(';') {
+            raw.split(';').collect()
+        } else if !raw.contains('@') && raw.contains(',') {
+            raw.split(',').collect()
+        } else {
+            vec![raw]
+        };
+        for p in parts {
+            let t = p.trim();
+            if !t.is_empty() {
+                opts.pyramid_volumes
+                    .explicit
+                    .push(crate::autoseg::scale_stack::CompanionSpec::parse_spec(t)?);
+            }
+        }
+    }
     Ok(opts)
+}
+
+fn pyramid_check_cmd(o: &Opts) -> Result<Value> {
+    let input = o.input()?;
+    let pixel_ov = o.number("pixel")?.map(|v| v as f32);
+    let mut pv = crate::autoseg::scale_stack::PyramidVolumeOpts::default();
+    if o.flag("no-auto-pyramid-volumes") {
+        pv.auto_discover = false;
+    }
+    if o.flag("require-pyramid-volumes") {
+        pv.require_external = true;
+    }
+    for extra in &o.more {
+        pv.explicit
+            .push(crate::autoseg::scale_stack::CompanionSpec::parse_spec(extra)?);
+    }
+    for raw in o.get_all("pyramid-volumes") {
+        let parts: Vec<&str> = if raw.contains(';') {
+            raw.split(';').collect()
+        } else if !raw.contains('@') && raw.contains(',') {
+            raw.split(',').collect()
+        } else {
+            vec![raw]
+        };
+        for p in parts {
+            let t = p.trim();
+            if !t.is_empty() {
+                pv.explicit
+                    .push(crate::autoseg::scale_stack::CompanionSpec::parse_spec(t)?);
+            }
+        }
+    }
+    let rep = crate::autoseg::register::check_pyramid_cli(Path::new(input), pixel_ov, &pv)?;
+    Ok(serde_json::to_value(rep)?)
 }
 
 fn autoseg_cmd(o: &Opts) -> Result<Value> {
@@ -3868,6 +3939,9 @@ fn wedge_cmd(o: &Opts) -> Result<Value> {
         cfg.display_bfactor = bf as f32;
         non_default = true;
     }
+    if let Some(ep) = o.get("emit-pyramid") {
+        cfg.emit_pyramid = crate::wedge_pyramid::EmitPyramid::parse(ep)?;
+    }
     let tmin = o.signed_f32("tilt-min")?.unwrap_or(-60.0);
     let tmax = o.signed_f32("tilt-max")?.unwrap_or(60.0);
     let (dev, backend) = device();
@@ -3905,10 +3979,19 @@ fn wedge_cmd(o: &Opts) -> Result<Value> {
         let tmp = crate::artifacts::pid_temp_path(&guarded);
         crate::tomo::output::write_mrc(tmp.to_str().unwrap(), vol_out, shape, px.max(1.0), false)?;
         std::fs::rename(&tmp, &guarded)?;
+        let pyr_manifest = crate::wedge_pyramid::commit_pyramid_outputs(
+            &guarded,
+            None,
+            shape,
+            px.max(1.0),
+            false,
+            &dual.pyramid_levels,
+        )?;
         Ok(json!({
             "command": "wedge",
             "mode": "halves",
             "output": guarded.to_string_lossy(),
+            "pyramidManifest": pyr_manifest.map(|p| p.to_string_lossy().into_owned()),
             "dims": shape,
             "pixelA": px,
             "backend": backend,

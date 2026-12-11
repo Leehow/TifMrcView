@@ -23,7 +23,12 @@ use super::scale_space::{
 pub struct SheetResult {
     /// Full-resolution membrane/sheet voxel mask (`n[0] * n[1] * n[2]`).
     pub mask: Vec<bool>,
-    /// Detector provenance (`"membrain"` | `"hessian-sheet"` | `"none"`).
+    /// Optional discrete per-voxel membrane provenance (`0=none, 1=bin1, 2=bin2, 3=coarseSupported, 4=coarseOnly`).
+    #[serde(skip)]
+    pub prov: Option<Vec<u8>>,
+    /// Number of voxels contributed exclusively as hardened `CoarseOnly` Z-caps (`prov == 4`).
+    pub coarse_only_voxels: usize,
+    /// Detector provenance (`"membrain"` | `"tmvseg-m"` | `"tmvseg-m-multiscale"` | `"hessian-sheet"` | `"none"`).
     pub detector: String,
     /// Number of kept 3D sheet components.
     pub components: usize,
@@ -33,6 +38,25 @@ pub struct SheetResult {
     pub sheetness_ratio: f32,
     /// Warnings / fallback notes (e.g., MemBrain credibility gate trigger).
     pub warnings: Vec<String>,
+}
+
+impl SheetResult {
+    /// Returns the verified-only membrane mask (`prov != MEM_PROV_COARSE_ONLY`) for filament
+    /// hard exclusion and dual-mode vesicle closure auditing (`CR-10`).
+    pub fn verified_exclusion_mask(&self) -> std::borrow::Cow<'_, [bool]> {
+        match &self.prov {
+            Some(p) if self.coarse_only_voxels > 0 => {
+                let m: Vec<bool> = self
+                    .mask
+                    .par_iter()
+                    .zip(p.par_iter())
+                    .map(|(&b, &pv)| b && pv != crate::membrane::MEM_PROV_COARSE_ONLY)
+                    .collect();
+                std::borrow::Cow::Owned(m)
+            }
+            _ => std::borrow::Cow::Borrowed(&self.mask),
+        }
+    }
 }
 
 /// Computes multi-scale 3D Frangi-style sheetness score & principal normal on foreground-positive
@@ -118,6 +142,8 @@ pub fn detect_hessian_sheets(
     if all_s.is_empty() {
         return SheetResult {
             mask: vec![false; n[0] * n[1] * n[2]],
+            prov: None,
+            coarse_only_voxels: 0,
             detector: "hessian-sheet".into(),
             components: 0,
             fraction: 0.0,
@@ -129,9 +155,11 @@ pub fn detect_hessian_sheets(
     let p995 = all_s[((all_s.len() - 1) * 995) / 1000];
     let p90 = all_s[((all_s.len() - 1) * 90) / 100];
     let p50 = all_s[all_s.len() / 2];
-    if p995 <= 1e-6 || p995 < (p90 - p50).max(1e-4) * 3.5 {
+    if p995 <= 1e-6 || p95_or_guard(p995, p90, p50) {
         return SheetResult {
             mask: vec![false; n[0] * n[1] * n[2]],
+            prov: None,
+            coarse_only_voxels: 0,
             detector: "hessian-sheet".into(),
             components: 0,
             fraction: 0.0,
@@ -220,12 +248,19 @@ pub fn detect_hessian_sheets(
     let fg = full_mask.iter().filter(|&&b| b).count();
     SheetResult {
         mask: full_mask,
+        prov: None,
+        coarse_only_voxels: 0,
         detector: "hessian-sheet".into(),
         components: comps,
         fraction: fg as f32 / (n[0] * n[1] * n[2]).max(1) as f32,
         sheetness_ratio: ratio,
         warnings: vec![],
     }
+}
+
+#[inline]
+fn p95_or_guard(p995: f32, p90: f32, p50: f32) -> bool {
+    p995 < (p90 - p50).max(1e-4) * 3.5
 }
 
 /// Runs MemBrain-seg 3D DynUNet when `model_path` is available, performs an out-of-domain
@@ -322,6 +357,8 @@ pub fn detect_membranes(
                         }
                         return Ok(SheetResult {
                             mask: seg.mask,
+                            prov: None,
+                            coarse_only_voxels: 0,
                             detector: det_tag,
                             components: seg.components,
                             fraction: frac,
@@ -349,4 +386,259 @@ pub fn detect_membranes(
     let mut fallback = detect_hessian_sheets(pos_std_vol, n, apix_a, resin_mode, 1500.0);
     fallback.warnings.extend(warnings);
     Ok(fallback)
+}
+
+/// True multi-volume (`bin4 + bin2 + bin1`) cascading membrane detector operating on the canonical
+/// 10 Å working grid `W` with peer high-res base (`bin2 + bin1`), single coarse ridge fold (`bin4`),
+/// hardened `CoarseOnly` Z-caps, and XY-tiled `bin1` narrow-band boundary refinement (`04_final_design.md §3.3`).
+#[allow(clippy::too_many_arguments)]
+pub fn detect_membranes_multiscale(
+    stack: &super::scale_stack::ScaleStack,
+    target_med_sd: (f32, f32),
+    model_path: Option<&Path>,
+    resin_mode: bool,
+    bright_density: bool,
+    pass: crate::membrane::Pass,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &(dyn Fn(&str, usize, usize) + Sync),
+) -> Result<SheetResult> {
+    let n = stack.target_affine.dims;
+    let apix_a = stack.target_affine.spacing_a;
+    let mean_px = stack.target_affine.mean_spacing_a();
+    let mut warnings = Vec::new();
+
+    // Only use neural multi-volume fusion when Cryo-ET neural model is available & spacing <= 16 Å
+    if !resin_mode && mean_px <= 16.0 && mean_px >= 1.5 {
+        if let Some(mp) = model_path.filter(|p| p.is_file()) {
+            // Canonical 10 Å fusion working grid `W` aligned to target physical box!
+            let w_dims = crate::membrane::grid_at(n, mean_px);
+            let w_spacing_a = [
+                apix_a[0] * (n[0] as f32 / w_dims[0] as f32),
+                apix_a[1] * (n[1] as f32 / w_dims[1] as f32),
+                apix_a[2] * (n[2] as f32 / w_dims[2] as f32),
+            ];
+            let w_apix_mean = (w_spacing_a[0] + w_spacing_a[1] + w_spacing_a[2]) / 3.0;
+            let w_affine = super::grid::VolumeAffine::new(
+                w_dims,
+                w_spacing_a,
+                stack.target_affine.origin_a,
+                true,
+            )?;
+
+            let target_is_bin1 = stack.target_slot == Some(super::scale_stack::PhysicalSlot::Fine);
+            let coarse_pass = crate::membrane::Pass::Copies(2);
+
+            let run_res = crate::classify::on_device(|dev| {
+                let net = crate::membrane::load(mp, dev)?;
+                let tag = net.tag().to_string();
+
+                // 1. Target logits on `W` (streamed from SlabSource -> zero full-bin1 RAM spike!)
+                let (l_tgt_raw, tgt_gdims, tgt_gapix, _st_t) =
+                    crate::membrane::infer_logits_from_slab_source(
+                        dev,
+                        &net,
+                        &stack.target_source,
+                        mean_px,
+                        bright_density,
+                        pass,
+                        Some(cancel),
+                        &mut |p| progress("多尺度膜检测：目标尺度推理", p.done, p.total),
+                    )?;
+                let l_tgt_w = if tgt_gdims == w_dims {
+                    l_tgt_raw
+                } else {
+                    let g_aff = super::grid::VolumeAffine::new(
+                        tgt_gdims,
+                        [tgt_gapix; 3],
+                        stack.target_affine.origin_a,
+                        true,
+                    )?;
+                    crate::membrane::resample_logits_world(&l_tgt_raw, &g_aff, &w_affine)
+                };
+
+                // 2. External Mid (`bin2`) logits on `W` (when target is `bin1` and Mid is External!)
+                let l_mid_w: Option<Vec<f32>> = if target_is_bin1 {
+                    if let Some(mid_reg) = stack.mid.external() {
+                        let (mut sub_v, sub_aff) =
+                            mid_reg.read_target_overlap_box(&stack.target_affine, 24.0)?;
+                        if bright_density {
+                            sub_v.par_iter_mut().for_each(|v| {
+                                *v = if v.is_finite() { -*v } else { 0.0 };
+                            });
+                        }
+                        let (l_m, m_dims, _m_apix, _st_m) = crate::membrane::infer_logits_on_grid(
+                            dev,
+                            &net,
+                            &sub_v,
+                            sub_aff.dims,
+                            sub_aff.mean_spacing_a(),
+                            pass,
+                            Some(cancel),
+                            &mut |p| progress("多尺度膜检测：bin2 OctaWedge 推理", p.done, p.total),
+                        )?;
+                        drop(sub_v);
+                        let m_sp = [
+                            sub_aff.spacing_a[0] * (sub_aff.dims[0] as f32 / m_dims[0] as f32),
+                            sub_aff.spacing_a[1] * (sub_aff.dims[1] as f32 / m_dims[1] as f32),
+                            sub_aff.spacing_a[2] * (sub_aff.dims[2] as f32 / m_dims[2] as f32),
+                        ];
+                        let m_aff = super::grid::VolumeAffine::new(m_dims, m_sp, sub_aff.origin_a, true)?;
+                        Some(crate::membrane::resample_logits_world(&l_m, &m_aff, &w_affine))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                // 3. External Coarse (`bin4`) logits resampled to `W` (native 15.25 Å inference!)
+                let l_coarse_w: Option<Vec<f32>> = if let Some(c_reg) = stack.coarse.external() {
+                    let (mut sub_v, sub_aff) =
+                        c_reg.read_target_overlap_box(&stack.target_affine, 32.0)?;
+                    if bright_density {
+                        sub_v.par_iter_mut().for_each(|v| {
+                            *v = if v.is_finite() { -*v } else { 0.0 };
+                        });
+                    }
+                    let (l_c, c_dims, _c_apix, _st_c) = crate::membrane::infer_logits_on_grid(
+                        dev,
+                        &net,
+                        &sub_v,
+                        sub_aff.dims,
+                        sub_aff.mean_spacing_a(),
+                        coarse_pass,
+                        Some(cancel),
+                        &mut |p| progress("多尺度膜检测：bin4 OctaWedge 推理", p.done, p.total),
+                    )?;
+                    drop(sub_v);
+                    let c_sp = [
+                        sub_aff.spacing_a[0] * (sub_aff.dims[0] as f32 / c_dims[0] as f32),
+                        sub_aff.spacing_a[1] * (sub_aff.dims[1] as f32 / c_dims[1] as f32),
+                        sub_aff.spacing_a[2] * (sub_aff.dims[2] as f32 / c_dims[2] as f32),
+                    ];
+                    let c_aff = super::grid::VolumeAffine::new(c_dims, c_sp, sub_aff.origin_a, true)?;
+                    Some(crate::membrane::resample_logits_world(&l_c, &c_aff, &w_affine))
+                } else {
+                    None
+                };
+
+                Ok((tag, l_tgt_w, l_mid_w, l_coarse_w))
+            });
+
+            match run_res {
+                Ok(((det_tag, l_tgt_w, l_mid_w, l_coarse_w), _backend)) => {
+                    // Per-layer sanity check (`frac in [0.0003, 0.35]`): drop flooded or empty layers
+                    let sane = |v: &[f32]| -> bool {
+                        let pos = v.par_iter().filter(|&&x| x > 0.0).count();
+                        let fr = pos as f32 / v.len().max(1) as f32;
+                        (0.0003..=0.35).contains(&fr)
+                    };
+                    let l_tgt_ok = sane(&l_tgt_w);
+                    let l_mid_ok = l_mid_w.as_deref().is_some_and(sane);
+                    let l_coarse_ok = l_coarse_w.as_deref().is_some_and(sane);
+
+                    // Target-anchored Hessian sheetness check on `W` (blocks pure-noise target hallucination!)
+                    let mut w_pos_std = stack.target_source.resample_box_streamed(w_dims)?;
+                    let sign = if bright_density { 1.0f32 } else { -1.0f32 };
+                    let (t_med, t_sd) = target_med_sd;
+                    w_pos_std.par_iter_mut().for_each(|x| {
+                        *x = if x.is_finite() { sign * (*x - t_med) / t_sd.max(1e-6) } else { 0.0 };
+                    });
+                    let (sh_w, _) = compute_sheetness_field(&w_pos_std, w_dims, w_spacing_a, &[2.5, 4.0]);
+                    drop(w_pos_std);
+                    let (sh_med, _) = robust_pos(&sh_w);
+
+                    let (l1_arg, l2_arg) = if target_is_bin1 {
+                        (
+                            l_tgt_ok.then_some(l_tgt_w.as_slice()),
+                            l_mid_ok.then_some(l_mid_w.as_deref().unwrap()),
+                        )
+                    } else {
+                        (None, l_tgt_ok.then_some(l_tgt_w.as_slice()))
+                    };
+                    let l4_arg = l_coarse_ok.then_some(l_coarse_w.as_deref().unwrap());
+
+                    if l1_arg.is_some() || l2_arg.is_some() {
+                        progress("多尺度膜检测：10 Å 网格脊面融合与 Z-cap 闭合", 0, 1);
+                        let fused_grid = crate::membrane::fuse_multiscale_membrane_logits(
+                            l1_arg,
+                            l2_arg,
+                            l4_arg,
+                            w_dims,
+                            w_apix_mean,
+                        );
+                        // Verify target sheetness enrichment on verified positives (`prov in {1,2,3}`)
+                        let mut p_sum = 0.0f64;
+                        let mut p_cnt = 0usize;
+                        for i in 0..fused_grid.mask_w.len() {
+                            if fused_grid.mask_w[i]
+                                && fused_grid.prov_w[i] != crate::membrane::MEM_PROV_COARSE_ONLY
+                            {
+                                p_sum += sh_w[i] as f64;
+                                p_cnt += 1;
+                            }
+                        }
+                        let ratio = if p_cnt > 0 && sh_med > 1e-9 {
+                            ((p_sum / p_cnt as f64) as f32) / sh_med
+                        } else {
+                            0.0
+                        };
+                        let w_fg = fused_grid.mask_w.iter().filter(|&&b| b).count();
+                        let w_frac = w_fg as f32 / fused_grid.mask_w.len().max(1) as f32;
+                        if (0.0003..=0.35).contains(&w_frac) && ratio >= 1.05 {
+                            progress("多尺度膜检测：目标分辨率窄带收边", 0, 1);
+                            let (full_mask, full_prov) = crate::membrane::refine_membrane_to_target_grid(
+                                &fused_grid,
+                                &stack.target_source,
+                                apix_a,
+                                bright_density,
+                                target_med_sd,
+                            )?;
+                            let fg = full_mask.iter().filter(|&&b| b).count();
+                            let co_vox = full_prov
+                                .par_iter()
+                                .filter(|&&p| p == crate::membrane::MEM_PROV_COARSE_ONLY)
+                                .count();
+                            return Ok(SheetResult {
+                                mask: full_mask,
+                                prov: Some(full_prov),
+                                coarse_only_voxels: co_vox,
+                                detector: format!("{det_tag}-multiscale"),
+                                components: fused_grid.components,
+                                fraction: fg as f32 / (n[0] * n[1] * n[2]).max(1) as f32,
+                                sheetness_ratio: ratio,
+                                warnings,
+                            });
+                        }
+                        warnings.push(format!(
+                            "{det_tag}-multiscale target credibility gate fallback (frac={w_frac:.4}, sheetness_ratio={ratio:.2}); switched to 3D Hessian sheetness"
+                        ));
+                    }
+                }
+                Err(e) => {
+                    warnings.push(format!(
+                        "Multi-volume neural membrane inference failed ({e:#}); fell back to 3D Hessian sheetness"
+                    ));
+                }
+            }
+        }
+    }
+
+    // Fallback: pure-math 3D Hessian sheetness on target volume (streamed downsample to 14 Å!)
+    let (m, work_apix) = work_grid_dims(n, apix_a, if resin_mode { 12.0 } else { 14.0 }, 16_000_000);
+    let mut work = stack.target_source.resample_box_streamed(m)?;
+    let sign = if bright_density { 1.0f32 } else { -1.0f32 };
+    let (t_med, t_sd) = target_med_sd;
+    work.par_iter_mut().for_each(|x| {
+        *x = if x.is_finite() { sign * (*x - t_med) / t_sd.max(1e-6) } else { 0.0 };
+    });
+    let mut fb = detect_hessian_sheets(&work, m, work_apix, resin_mode, 1500.0);
+    // Upsample work mask back to target dims `n` cleanly
+    if m != n {
+        fb.mask = upsample_mask(&fb.mask, m, n);
+        let fg = fb.mask.iter().filter(|&&b| b).count();
+        fb.fraction = fg as f32 / (n[0] * n[1] * n[2]).max(1) as f32;
+    }
+    fb.warnings.extend(warnings);
+    Ok(fb)
 }

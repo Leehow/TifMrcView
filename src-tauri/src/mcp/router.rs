@@ -757,6 +757,16 @@ fn build_cli_invocation(session: &Session, name: &str, args: &Value) -> Result<(
             push_num(&mut argv, "pixel", n_arg("pixel"));
             if b_arg("bright") { argv.push("--bright".into()); }
             push_num(&mut argv, "budget-s", n_arg("budget_s"));
+            if b_arg("no_auto_pyramid_volumes") { argv.push("--no-auto-pyramid-volumes".into()); }
+            if b_arg("require_pyramid_volumes") { argv.push("--require-pyramid-volumes".into()); }
+            if let Some(arr) = args.get("pyramid_volumes").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        argv.push("--pyramid-volumes".into());
+                        argv.push(s.to_string());
+                    }
+                }
+            }
             if merge { argv.push("--merge-into-labels".into()); }
             Ok(("autoseg".into(), argv))
         }

@@ -3081,6 +3081,10 @@ pub struct TrainConfig {
     /// cooldown on statistical plateau, and rolls back to the best EMA checkpoint).
     #[serde(default)]
     pub adaptive_stop: bool,
+    /// Policy controlling whether intermediate OctaWedge pyramid scales (`x2`, `x4`) are exported
+    /// for downstream true multi-volume `autoseg` (`04_final_design.md §3.1`; default `Wiener`).
+    #[serde(default)]
+    pub emit_pyramid: crate::wedge_pyramid::EmitPyramid,
 }
 
 fn default_n_conv() -> usize { 2 }
@@ -3154,6 +3158,7 @@ impl Default for TrainConfig {
             legacy_step: false,
             dual_axis: None,
             adaptive_stop: false,
+            emit_pyramid: crate::wedge_pyramid::EmitPyramid::default(),
         }
     }
 }
@@ -6351,15 +6356,18 @@ struct CoarseHierarchy {
 }
 
 impl CoarseHierarchy {
-    /// Applies the trained coarse hierarchy to raw physical `(parent_a, parent_b)` at `parent_dims`
-    /// and returns predicted coarse halves `[out_a, out_b]` at `self.small` in physical units.
-    fn apply_physical(
+    /// Re-applies the trained hierarchy to FULL-tilt-series `(parent_a, parent_b)` and optionally
+    /// captures every `f_cut > 0` level's physical outputs via compile-time [`FullPair`] (`CR-2`, `CR-8`).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_physical_collect(
         &self,
         dev: &Device,
         parent_a: &[f32],
         parent_b: &[f32],
         parent_dims: [usize; 3],
         tilts: &[f32],
+        rel_factor: u8,
+        mut collected: Option<&mut Vec<crate::wedge_pyramid::CapturedCoarseStage>>,
     ) -> Result<[crate::bigbuf::Buf; 2]> {
         let (ba, _) = bin2_buf(parent_a, parent_dims);
         let (bb, _) = bin2_buf(parent_b, parent_dims);
@@ -6374,8 +6382,17 @@ impl CoarseHierarchy {
             }),
         };
         let (ca_in, cb_in) = if let Some(child) = &self.child {
+            let child_rel = rel_factor.saturating_mul(2);
             if child.f_cut > 0.0 {
-                let [pa, pb] = child.apply_physical(dev, &ba, &bb, self.small, tilts)?;
+                let [pa, pb] = child.apply_physical_collect(
+                    dev,
+                    &ba,
+                    &bb,
+                    self.small,
+                    tilts,
+                    child_rel,
+                    collected.as_deref_mut(),
+                )?;
                 let fill_one = |raw: crate::bigbuf::Buf, prior: crate::bigbuf::Buf| -> Vol {
                     let base = std_c(&raw);
                     drop(raw);
@@ -6389,6 +6406,13 @@ impl CoarseHierarchy {
                 };
                 (fill_one(ba, pa), fill_one(bb, pb))
             } else {
+                if let Some(col) = collected.as_deref_mut() {
+                    col.push(crate::wedge_pyramid::CapturedCoarseStage::abstained(
+                        child_rel,
+                        child.small,
+                        crate::autoseg::scale_stack::ExportLevelStatus::Abstained,
+                    ));
+                }
                 let (va, vb) = (std_c(&ba), std_c(&bb));
                 drop(ba);
                 drop(bb);
@@ -6412,13 +6436,35 @@ impl CoarseHierarchy {
             r.trim();
             Ok(r)
         };
-        Ok([run_one(ca_in)?, run_one(cb_in)?])
+        let ca_out = run_one(ca_in)?;
+        let cb_out = run_one(cb_in)?;
+        if let Some(col) = collected {
+            if self.f_cut > 0.0 {
+                let pair = crate::wedge_pyramid::FullPair::from_full_halves(&ca_out, &cb_out);
+                col.push(crate::wedge_pyramid::CapturedCoarseStage::emitted(
+                    rel_factor,
+                    self.small,
+                    self.f_cut,
+                    pair,
+                ));
+            } else {
+                col.push(crate::wedge_pyramid::CapturedCoarseStage::abstained(
+                    rel_factor,
+                    self.small,
+                    crate::autoseg::scale_stack::ExportLevelStatus::Abstained,
+                ));
+            }
+        }
+        Ok([ca_out, cb_out])
     }
 }
 
 /// Recursively trains the coarse levels of the Auto-Pyramid on `(parent_a, parent_b)` at `parent_dims`
 /// (returning the trained hierarchy, the cached physical-unit coarse outputs `[ca_out, cb_out]` at
 /// `parent_dims / 2`, and per-stage provenance records).
+///
+/// `full_collected` MUST ONLY be `Some(...)` when `(parent_a, parent_b)` are FULL-tilt-series halves
+/// (never held-out `Check` halves) (`CR-2`, `CR-8`).
 #[allow(clippy::too_many_arguments)]
 fn train_pyramid_coarse(
     dev: &Device,
@@ -6428,6 +6474,8 @@ fn train_pyramid_coarse(
     tilts: &[f32],
     cfg: &TrainConfig,
     depth_remaining: usize,
+    rel_factor: u8,
+    mut full_collected: Option<&mut Vec<crate::wedge_pyramid::CapturedCoarseStage>>,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<(CoarseHierarchy, [crate::bigbuf::Buf; 2], Vec<PyramidStage>)> {
     let (ba, small) = bin2_buf(parent_a, parent_dims);
@@ -6445,9 +6493,20 @@ fn train_pyramid_coarse(
     let next_ctf_px = if cfg.ctf_pixel_a > 0.0 { cfg.ctf_pixel_a * 2.0 } else { 0.0 };
     let mut stages = Vec::new();
     let (child_hier, child_f_cut, ca_in, cb_in) = if pyramid_should_recurse(small, cfg.cube, depth_remaining.saturating_sub(1)) {
-        eprintln!("pyramid: recursing from {small:?} (depth_remaining={})", depth_remaining - 1);
+        eprintln!("pyramid: recursing from {small:?} (depth_remaining={}, rel_factor={})", depth_remaining - 1, rel_factor.saturating_mul(2));
         let child_parent_cfg = TrainConfig { ctf_pixel_a: next_ctf_px, ..cfg.clone() };
-        let (ch, [pa, pb], ch_stages) = train_pyramid_coarse(dev, &ba, &bb, small, tilts, &child_parent_cfg, depth_remaining - 1, progress)?;
+        let (ch, [pa, pb], ch_stages) = train_pyramid_coarse(
+            dev,
+            &ba,
+            &bb,
+            small,
+            tilts,
+            &child_parent_cfg,
+            depth_remaining - 1,
+            rel_factor.saturating_mul(2),
+            full_collected.as_deref_mut(),
+            progress,
+        )?;
         stages.extend(ch_stages);
         let fc = ch.f_cut;
         let (va, vb) = if fc > 0.0 {
@@ -6524,6 +6583,21 @@ fn train_pyramid_coarse(
     let ca_out = apply_coarse(ca_in)?;
     let cb_out = apply_coarse(cb_in)?;
     let eff_known = measure_pyramid_fcut(&ca_out, &cb_out, small, tilts, cfg.cube, cfg.dual_axis);
+    // Capture coarse full-data outputs BEFORE returning to parent (`fill_one` consumes `[pa, pb]`, `CR-2`)!
+    if let Some(col) = full_collected {
+        if eff_known > 0.0 {
+            let pair = crate::wedge_pyramid::FullPair::from_full_halves(&ca_out, &cb_out);
+            col.push(crate::wedge_pyramid::CapturedCoarseStage::emitted(
+                rel_factor, small, eff_known, pair,
+            ));
+        } else {
+            col.push(crate::wedge_pyramid::CapturedCoarseStage::abstained(
+                rel_factor,
+                small,
+                crate::autoseg::scale_stack::ExportLevelStatus::Abstained,
+            ));
+        }
+    }
     let stage_depth = stages.len() + 1;
     stages.push(PyramidStage {
         depth: stage_depth,
@@ -6553,10 +6627,13 @@ fn train_pyramid_coarse(
 ///   fitted to measured half-map `FSC_out(r)` (zero Gibbs ringing on high-contrast gold beads).
 /// - `halves`: optional strictly independent predicted even/odd half volumes in physical units
 ///   (populated only when `return_halves` is true, e.g., for held-out tilt FRC / 3DFSC / STA).
+/// - `pyramid_levels`: optional zero-extra-training full-data coarse pyramid scales (`x2`/`x4`)
+///   for true multi-volume `autoseg` (`04_final_design.md §3.1`).
 pub struct HalvesDual {
     pub raw: crate::bigbuf::Buf,
     pub wiener: Option<crate::bigbuf::Buf>,
     pub halves: Option<[crate::bigbuf::Buf; 2]>,
+    pub pyramid_levels: Vec<crate::wedge_pyramid::PyramidLevelOut>,
     pub fit: HalvesFit,
 }
 
@@ -6624,13 +6701,27 @@ pub fn train_halves_and_apply_full(
     let use_pyramid = cfg.pyramid && cfg.refill && pyramid_should_recurse(dims, cfg.cube, cfg.pyramid_max_depth);
     let mut coarse_state: Option<(CoarseHierarchy, Option<[crate::bigbuf::Buf; 2]>)> = None;
     let mut pyramid_stages: Vec<PyramidStage> = Vec::new();
+    let mut captured_pyramid: Vec<crate::wedge_pyramid::CapturedCoarseStage> = Vec::new();
+    let want_emit_pyramid = cfg.emit_pyramid != crate::wedge_pyramid::EmitPyramid::Off;
     let mut fine_cfg = cfg.clone();
     if use_pyramid {
-        let (src_a, src_b, src_tilts) = match &check {
-            Some(c) => (c.even, c.odd, c.tilts),
-            None => (even, odd, tilts),
+        let (src_a, src_b, src_tilts, col_opt) = match &check {
+            // Held-out Check halves: NEVER pass a collector (compile-time & runtime isolation, `CR-8`)!
+            Some(c) => (c.even, c.odd, c.tilts, None),
+            None => (even, odd, tilts, want_emit_pyramid.then_some(&mut captured_pyramid)),
         };
-        let (hier, cached_out, stages) = train_pyramid_coarse(dev, src_a, src_b, dims, src_tilts, cfg, cfg.pyramid_max_depth, &mut progress)?;
+        let (hier, cached_out, stages) = train_pyramid_coarse(
+            dev,
+            src_a,
+            src_b,
+            dims,
+            src_tilts,
+            cfg,
+            cfg.pyramid_max_depth,
+            2,
+            col_opt,
+            &mut progress,
+        )?;
         fine_cfg.known_low = hier.f_cut;
         fine_cfg.pyramid = false;
         fine_cfg.pyramid_max_depth = 1;
@@ -6700,9 +6791,31 @@ pub fn train_halves_and_apply_full(
         let pair_opt = if f_cut > 0.0 {
             Some(match cached {
                 Some(pair) => pair,
-                None => hier.apply_physical(dev, even, odd, dims, tilts)?,
+                None => hier.apply_physical_collect(
+                    dev,
+                    even,
+                    odd,
+                    dims,
+                    tilts,
+                    2,
+                    want_emit_pyramid.then_some(&mut captured_pyramid),
+                )?,
             })
         } else {
+            if want_emit_pyramid && cached.is_none() {
+                captured_pyramid.push(crate::wedge_pyramid::CapturedCoarseStage::abstained(
+                    2,
+                    small,
+                    crate::autoseg::scale_stack::ExportLevelStatus::Abstained,
+                ));
+                if let Some(child) = &hier.child {
+                    captured_pyramid.push(crate::wedge_pyramid::CapturedCoarseStage::abstained(
+                        4,
+                        child.small,
+                        crate::autoseg::scale_stack::ExportLevelStatus::NotReplayedAncestorAbstained,
+                    ));
+                }
+            }
             drop(cached);
             None
         };
@@ -6797,7 +6910,11 @@ pub fn train_halves_and_apply_full(
             // compensation (`60-400 A`) is preserved rather than overwritten by raw uncompensated LF.
             apply_truth_anchored_display_buf(&raw, dims, spec, cfg)
         });
-        return Ok(HalvesDual { raw, wiener, halves: Some([pred_even, pred_odd]), fit });
+        let pyramid_levels: Vec<crate::wedge_pyramid::PyramidLevelOut> = captured_pyramid
+            .into_iter()
+            .map(|c| c.finalize(cfg.emit_pyramid))
+            .collect();
+        return Ok(HalvesDual { raw, wiener, halves: Some([pred_even, pred_odd]), pyramid_levels, fit });
     }
     let mut out: Option<crate::bigbuf::Buf> = None;
     let mut ta_spec: Option<TruthAnchoredSpectrum> = None;
@@ -6827,7 +6944,11 @@ pub fn train_halves_and_apply_full(
         .as_ref()
         .filter(|s| !s.w_post.is_empty())
         .map(|spec| apply_truth_anchored_display_buf(&raw, dims, spec, cfg));
-    Ok(HalvesDual { raw, wiener, halves: None, fit })
+    let pyramid_levels: Vec<crate::wedge_pyramid::PyramidLevelOut> = captured_pyramid
+        .into_iter()
+        .map(|c| c.finalize(cfg.emit_pyramid))
+        .collect();
+    Ok(HalvesDual { raw, wiener, halves: None, pyramid_levels, fit })
 }
 
 /// Half power (cycles/voxel) of the measured low frequencies taken from the

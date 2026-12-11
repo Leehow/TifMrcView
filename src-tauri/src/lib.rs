@@ -62,6 +62,8 @@ pub mod conv_grad;
 #[cfg(feature = "pro")]
 pub mod wedge;
 #[cfg(feature = "pro")]
+pub mod wedge_pyramid;
+#[cfg(feature = "pro")]
 pub mod wedge_d1;
 #[cfg(feature = "pro")]
 pub mod autoseg;

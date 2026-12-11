@@ -600,6 +600,11 @@ pub fn reconcile_parent_child_coverage(
                     length_nm: s1 - s0,
                     mean_score: parent.mean_score,
                     verified_z: parent.verified_z,
+                    verified_on_bin: parent.verified_on_bin,
+                    level_source: parent.level_source.clone(),
+                    discovery: Some("coarseInherited".into()),
+                    target_verified_z: parent.target_verified_z,
+                    trunk_replication_z: parent.trunk_replication_z,
                 });
                 next_id += 1;
             }
@@ -617,6 +622,579 @@ pub fn reconcile_parent_child_coverage(
     }
 
     (intervals, child_parent_map, unresolved_bundles)
+}
+
+// ── Multi-Volume Hardened Filament Helpers (`04_final_design.md §3.4`) ───────────────────────
+
+#[inline]
+fn sample_trilinear_f32(v: &[f32], dims: [usize; 3], x: f32, y: f32, z: f32) -> Option<f32> {
+    let [nx, ny, nz] = dims;
+    if x < 0.0 || y < 0.0 || z < 0.0 || x > (nx - 1) as f32 || y > (ny - 1) as f32 || z > (nz - 1) as f32 {
+        return None;
+    }
+    let x0 = (x.floor() as usize).min(nx - 1);
+    let y0 = (y.floor() as usize).min(ny - 1);
+    let z0 = (z.floor() as usize).min(nz - 1);
+    let x1 = (x0 + 1).min(nx - 1);
+    let y1 = (y0 + 1).min(ny - 1);
+    let z1 = (z0 + 1).min(nz - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let fz = z - z0 as f32;
+    let at = |ix: usize, iy: usize, iz: usize| v[(iz * ny + iy) * nx + ix];
+    let c00 = at(x0, y0, z0) * (1.0 - fx) + at(x1, y0, z0) * fx;
+    let c10 = at(x0, y1, z0) * (1.0 - fx) + at(x1, y1, z0) * fx;
+    let c01 = at(x0, y0, z1) * (1.0 - fx) + at(x1, y0, z1) * fx;
+    let c11 = at(x0, y1, z1) * (1.0 - fx) + at(x1, y1, z1) * fx;
+    let c0 = c00 * (1.0 - fy) + c10 * fy;
+    let c1 = c01 * (1.0 - fy) + c11 * fy;
+    Some(c0 * (1.0 - fz) + c1 * fz)
+}
+
+#[inline]
+fn ortho_basis(t: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let ref_v = if t[2].abs() < 0.8 { [0.0f32, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let u0 = [
+        ref_v[1] * t[2] - ref_v[2] * t[1],
+        ref_v[2] * t[0] - ref_v[0] * t[2],
+        ref_v[0] * t[1] - ref_v[1] * t[0],
+    ];
+    let ul = norm3(u0).max(1e-6);
+    let u = [u0[0] / ul, u0[1] / ul, u0[2] / ul];
+    let v = [
+        t[1] * u[2] - t[2] * u[1],
+        t[2] * u[0] - t[0] * u[2],
+        t[0] * u[1] - t[1] * u[0],
+    ];
+    (u, v)
+}
+
+/// Level-level coarse trunk replication defense against 16 lateral decoys on target proxy (`CR-4`).
+/// Evaluates each trunk's 6 nm tubular integral on `target_proxy_pos` (foreground-positive,
+/// low-passed to `bin4` bandwidth) vs 16 laterally shifted decoys (`±15, ±25, ±35, ±45 nm`
+/// across two orthogonal axes). Drops individual non-replicating trunks (`dropped_trunks`),
+/// and returns `level_ok = false` if overall replication collapses across the slot.
+pub fn verify_level_replication(
+    trunks: Vec<DetectedTrack>,
+    target_proxy_pos: &[f32],
+    proxy_affine: &super::grid::VolumeAffine,
+) -> (Vec<DetectedTrack>, usize, bool) {
+    if trunks.is_empty() {
+        return (trunks, 0, true);
+    }
+    let dims = proxy_affine.dims;
+    let apix_nm = [
+        proxy_affine.spacing_a[0] * 0.1,
+        proxy_affine.spacing_a[1] * 0.1,
+        proxy_affine.spacing_a[2] * 0.1,
+    ];
+    let origin_nm = [
+        proxy_affine.origin_a[0] * 0.1,
+        proxy_affine.origin_a[1] * 0.1,
+        proxy_affine.origin_a[2] * 0.1,
+    ];
+    // Lightly smooth target proxy to ~2.5 nm to match bin4 tubular support
+    let sig = [
+        (2.5 / apix_nm[0].max(0.1)).clamp(0.7, 2.5) as f64,
+        (2.5 / apix_nm[1].max(0.1)).clamp(0.7, 2.5) as f64,
+        (2.5 / apix_nm[2].max(0.1)).clamp(0.7, 2.5) as f64,
+    ];
+    let sm = super::scale_space::gauss3_aniso(target_proxy_pos, dims, sig);
+
+    let decoy_dists = [-45.0f32, -35.0, -25.0, -15.0, 15.0, 25.0, 35.0, 45.0];
+    let mut kept = Vec::new();
+    let mut dropped = 0usize;
+    let total_in = trunks.len();
+
+    for mut tr in trunks {
+        let (pts, tans, _) = resample_polyline_nm(&tr.points_nm, 5.0);
+        if pts.len() < 4 {
+            dropped += 1;
+            continue;
+        }
+        // Compute mean tangent for coherent lateral shift frame
+        let mut tsum = [0.0f32; 3];
+        for &t in &tans {
+            tsum[0] += t[0];
+            tsum[1] += t[1];
+            tsum[2] += t[2];
+        }
+        let tl = norm3(tsum).max(1e-6);
+        let t_mean = [tsum[0] / tl, tsum[1] / tl, tsum[2] / tl];
+        let (u, v) = ortho_basis(t_mean);
+
+        let eval_shifted = |shift_nm: [f32; 3]| -> Option<f32> {
+            let mut sum = 0.0f64;
+            let mut cnt = 0usize;
+            for &p in &pts {
+                let q_nm = [p[0] + shift_nm[0], p[1] + shift_nm[1], p[2] + shift_nm[2]];
+                let q_vox = nm_to_vox(q_nm, apix_nm, origin_nm);
+                if let Some(val) = sample_trilinear_f32(&sm, dims, q_vox[0], q_vox[1], q_vox[2]) {
+                    sum += val as f64;
+                    cnt += 1;
+                }
+            }
+            if cnt * 2 >= pts.len() {
+                Some((sum / cnt as f64) as f32)
+            } else {
+                None
+            }
+        };
+
+        let Some(obs) = eval_shifted([0.0, 0.0, 0.0]) else {
+            dropped += 1;
+            continue;
+        };
+        let mut decoys = Vec::with_capacity(16);
+        for &d in &decoy_dists {
+            if let Some(s) = eval_shifted([u[0] * d, u[1] * d, u[2] * d]) {
+                decoys.push(s);
+            }
+            if let Some(s) = eval_shifted([v[0] * d, v[1] * d, v[2] * d]) {
+                decoys.push(s);
+            }
+        }
+        if decoys.len() < 6 {
+            // Near boundary without enough lateral decoys -> keep conservatively with None z
+            kept.push(tr);
+            continue;
+        }
+        decoys.sort_by(f32::total_cmp);
+        let med = decoys[decoys.len() / 2];
+        let mut devs: Vec<f32> = decoys.iter().map(|&x| (x - med).abs()).collect();
+        devs.sort_by(f32::total_cmp);
+        let sd = (1.4826 * devs[devs.len() / 2]).max(0.08);
+        let z = (obs - med) / sd;
+        let beaten = decoys.iter().filter(|&&x| obs > x).count();
+        let rank = beaten as f32 / decoys.len() as f32;
+        tr.trunk_replication_z = Some(z);
+        if rank >= 0.75 && z >= 1.6 {
+            kept.push(tr);
+        } else {
+            dropped += 1;
+        }
+    }
+
+    let level_ok = if total_in >= 3 {
+        (kept.len() as f32 / total_in as f32) >= 0.35
+    } else {
+        !kept.is_empty()
+    };
+    (kept, dropped, level_ok)
+}
+
+/// Clusters guide tracks into independent bounded sub-ROI boxes (`<= max_box_vox` voxels each)
+/// on the `bin1` target grid, eliminating single-global-bbox RAM blowups (`A-T4`, `04_final_design.md §3.4`).
+pub fn cluster_guide_rois_nm(
+    tracks: &[DetectedTrack],
+    target_dims: [usize; 3],
+    target_apix_nm: [f32; 3],
+    target_origin_nm: [f32; 3],
+    pad_nm: f32,
+    max_box_vox: usize,
+) -> Vec<([usize; 3], [usize; 3])> {
+    if tracks.is_empty() {
+        return Vec::new();
+    }
+    // Build per-track padded voxel bbox `[lo, hi)`
+    let pad = [
+        (pad_nm / target_apix_nm[0]).ceil() as isize,
+        (pad_nm / target_apix_nm[1]).ceil() as isize,
+        (pad_nm / target_apix_nm[2]).ceil() as isize,
+    ];
+    let mut boxes: Vec<([usize; 3], [usize; 3])> = Vec::new();
+    for tr in tracks {
+        if tr.points_nm.is_empty() {
+            continue;
+        }
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for &p in &tr.points_nm {
+            let v = nm_to_vox(p, target_apix_nm, target_origin_nm);
+            for a in 0..3 {
+                lo[a] = lo[a].min(v[a]);
+                hi[a] = hi[a].max(v[a]);
+            }
+        }
+        let b_lo = [
+            (lo[0].floor() as isize - pad[0]).clamp(0, target_dims[0] as isize - 1) as usize,
+            (lo[1].floor() as isize - pad[1]).clamp(0, target_dims[1] as isize - 1) as usize,
+            (lo[2].floor() as isize - pad[2]).clamp(0, target_dims[2] as isize - 1) as usize,
+        ];
+        let b_hi = [
+            (hi[0].ceil() as isize + pad[0] + 1).clamp(b_lo[0] as isize + 1, target_dims[0] as isize) as usize,
+            (hi[1].ceil() as isize + pad[1] + 1).clamp(b_lo[1] as isize + 1, target_dims[1] as isize) as usize,
+            (hi[2].ceil() as isize + pad[2] + 1).clamp(b_lo[2] as isize + 1, target_dims[2] as isize) as usize,
+        ];
+        boxes.push((b_lo, b_hi));
+    }
+
+    // Greedily merge overlapping/nearby boxes ONLY while merged volume stays <= max_box_vox!
+    let mut merged: Vec<([usize; 3], [usize; 3])> = Vec::new();
+    for (lo, hi) in boxes {
+        let mut did_merge = false;
+        for (mlo, mhi) in &mut merged {
+            let overlaps = (0..3).all(|a| lo[a] <= mhi[a] && hi[a] >= mlo[a]);
+            if !overlaps {
+                continue;
+            }
+            let nlo = [mlo[0].min(lo[0]), mlo[1].min(lo[1]), mlo[2].min(lo[2])];
+            let nhi = [mhi[0].max(hi[0]), mhi[1].max(hi[1]), mhi[2].max(hi[2])];
+            let vox = (nhi[0] - nlo[0])
+                .saturating_mul(nhi[1] - nlo[1])
+                .saturating_mul(nhi[2] - nlo[2]);
+            if vox <= max_box_vox {
+                *mlo = nlo;
+                *mhi = nhi;
+                did_merge = true;
+                break;
+            }
+        }
+        if !did_merge {
+            merged.push((lo, hi));
+        }
+    }
+
+    // Split any individual box exceeding `max_box_vox` along its longest axis with 24 nm overlap
+    let overlap_vox = [
+        (24.0 / target_apix_nm[0]).ceil() as usize,
+        (24.0 / target_apix_nm[1]).ceil() as usize,
+        (24.0 / target_apix_nm[2]).ceil() as usize,
+    ];
+    let mut out = Vec::new();
+    let mut queue = merged;
+    while let Some((lo, hi)) = queue.pop() {
+        let dims = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        if dims[0] < 32 || dims[1] < 32 || dims[2] < 12 {
+            continue;
+        }
+        let vox = dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]);
+        if vox <= max_box_vox {
+            out.push((lo, dims));
+            continue;
+        }
+        let axis = if dims[0] >= dims[1] && dims[0] >= dims[2] {
+            0
+        } else if dims[1] >= dims[2] {
+            1
+        } else {
+            2
+        };
+        let mid = lo[axis] + dims[axis] / 2;
+        let ov = (overlap_vox[axis] / 2).min(dims[axis] / 4).max(4);
+        let mut hi_a = hi;
+        hi_a[axis] = (mid + ov).min(hi[axis]);
+        let mut lo_b = lo;
+        lo_b[axis] = mid.saturating_sub(ov).max(lo[axis]);
+        if hi_a[axis] - lo[axis] < dims[axis] && hi[axis] - lo_b[axis] < dims[axis] {
+            queue.push((lo, hi_a));
+            queue.push((lo_b, hi));
+        } else {
+            out.push((lo, dims));
+        }
+    }
+    out
+}
+
+/// Deduplicates `FineResidual` tracks produced across overlapping L2 sub-ROI boxes in world nm
+/// coordinates (`sep_r_nm = 5.0 nm`, keeping the higher `verified_z` track; `A-Day1 #3`).
+pub fn dedup_fine_tracks_world_nm(mut tracks: Vec<DetectedTrack>, sep_r_nm: f32) -> Vec<DetectedTrack> {
+    if tracks.len() <= 1 {
+        return tracks;
+    }
+    tracks.sort_by(|a, b| b.verified_z.total_cmp(&a.verified_z));
+    let mut kept: Vec<(DetectedTrack, Vec<[f32; 3]>, Vec<[f32; 3]>)> = Vec::new();
+    for tr in tracks {
+        let (pts, tans, _) = resample_polyline_nm(&tr.points_nm, 4.0);
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut dup = false;
+        for (_, k_pts, k_tans) in &kept {
+            let mut hit = 0usize;
+            for i in 0..pts.len() {
+                let p = pts[i];
+                let t = tans[i];
+                for j in 0..k_pts.len() {
+                    if dot3(t, k_tans[j]).abs() < 0.85 {
+                        continue;
+                    }
+                    let d = norm3(sub3(p, k_pts[j]));
+                    if d <= sep_r_nm {
+                        hit += 1;
+                        break;
+                    }
+                }
+            }
+            if hit * 2 >= pts.len() {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            kept.push((tr, pts, tans));
+        }
+    }
+    kept.into_iter().map(|(t, _, _)| t).collect()
+}
+
+/// Audits an `L1 (bin2)` `SingleFilament` directly on an overlapping `L2 (bin1)` evidence ROI
+/// (`target_verified_z` via disjoint 24 nm blocks) and applies a smooth 20 nm-windowed transverse
+/// ridge snap (`<= 1.5 nm` max shift, keeping original coordinates if ridge SNR drops; `CR-14`).
+pub fn audit_and_refine_l1_track_on_l2(
+    track: &mut DetectedTrack,
+    ev_l2: &FilamentEvidenceField,
+    roi_origin_nm: [f32; 3],
+    target_apix_nm: [f32; 3],
+    target_origin_nm: [f32; 3],
+) {
+    let n_pts = track.points_nm.len();
+    if n_pts < 4 {
+        return;
+    }
+    // Check overlap fraction inside `ev_l2`
+    let [mx, my, mz] = ev_l2.dims;
+    let in_bounds = |p_nm: [f32; 3]| -> Option<[f32; 3]> {
+        let v = nm_to_vox(p_nm, ev_l2.apix_nm, roi_origin_nm);
+        if v[0] >= 1.0 && v[0] <= (mx - 2) as f32 && v[1] >= 1.0 && v[1] <= (my - 2) as f32 && v[2] >= 1.0 && v[2] <= (mz - 2) as f32 {
+            Some(v)
+        } else {
+            None
+        }
+    };
+
+    let mut s_cum = Vec::with_capacity(n_pts);
+    let mut arc = 0.0f32;
+    let mut inside_cnt = 0usize;
+    for i in 0..n_pts {
+        if i > 0 {
+            arc += norm3(sub3(track.points_nm[i], track.points_nm[i - 1]));
+        }
+        s_cum.push(arc);
+        if in_bounds(track.points_nm[i]).is_some() {
+            inside_cnt += 1;
+        }
+    }
+    if inside_cnt * 2 < n_pts || arc < 24.0 {
+        return;
+    }
+
+    // Disjoint 24 nm block verification on `ev_l2.verify_filt`
+    let n_blocks = (arc / 24.0).floor().max(2.0) as usize;
+    let mut b_sum = vec![0.0f32; n_blocks];
+    let mut b_cnt = vec![0usize; n_blocks];
+    for i in 0..n_pts {
+        if let Some(v) = in_bounds(track.points_nm[i]) {
+            let b = (((s_cum[i] / arc.max(1e-5)) * n_blocks as f32).floor() as usize).min(n_blocks - 1);
+            if let Some(vf) = sample_trilinear_f32(&ev_l2.verify_filt, ev_l2.dims, v[0], v[1], v[2]) {
+                b_sum[b] += vf;
+                b_cnt[b] += 1;
+            }
+        }
+    }
+    let mut z_sum = 0.0f32;
+    let mut used = 0usize;
+    for b in 0..n_blocks {
+        if b_cnt[b] > 0 {
+            let bm = b_sum[b] / b_cnt[b] as f32;
+            z_sum += (bm / ev_l2.verify_block_sd.max(0.25)).clamp(-4.8, 4.8);
+            used += 1;
+        }
+    }
+    if used >= 2 {
+        let tvz = z_sum / (used as f32).sqrt();
+        // Keep highest verified_z if track spans multiple L2 sub-boxes
+        track.target_verified_z = Some(track.target_verified_z.map_or(tvz, |prev| prev.max(tvz)));
+    }
+
+    // Smooth 20 nm-windowed transverse ridge snap (`<= 1.5 nm` max shift) ONLY if `target_verified_z >= 3.0`
+    if track.target_verified_z.unwrap_or(0.0) < 3.0 {
+        return;
+    }
+    let mut raw_shifts = vec![[0.0f32; 3]; n_pts];
+    let mut orig_ridge_sum = 0.0f32;
+    for i in 0..n_pts {
+        let Some(v) = in_bounds(track.points_nm[i]) else { continue };
+        let r0 = sample_trilinear_f32(&ev_l2.ridge, ev_l2.dims, v[0], v[1], v[2]).unwrap_or(0.0);
+        orig_ridge_sum += r0;
+        let p_prev = track.points_nm[i.saturating_sub(1)];
+        let p_next = track.points_nm[(i + 1).min(n_pts - 1)];
+        let td = sub3(p_next, p_prev);
+        let tl = norm3(td).max(1e-5);
+        let (w1, w2) = ortho_basis([td[0] / tl, td[1] / tl, td[2] / tl]);
+        let mut best_r = r0;
+        let mut best_sh = [0.0f32; 3];
+        for &d1 in &[-1.4f32, -0.7, 0.0, 0.7, 1.4] {
+            for &d2 in &[-1.4f32, -0.7, 0.0, 0.7, 1.4] {
+                if d1 * d1 + d2 * d2 > 1.5 * 1.5 {
+                    continue;
+                }
+                let sh = [
+                    d1 * w1[0] + d2 * w2[0],
+                    d1 * w1[1] + d2 * w2[1],
+                    d1 * w1[2] + d2 * w2[2],
+                ];
+                let q_nm = [
+                    track.points_nm[i][0] + sh[0],
+                    track.points_nm[i][1] + sh[1],
+                    track.points_nm[i][2] + sh[2],
+                ];
+                if let Some(qv) = in_bounds(q_nm) {
+                    if let Some(rv) = sample_trilinear_f32(&ev_l2.ridge, ev_l2.dims, qv[0], qv[1], qv[2]) {
+                        if rv > best_r + 0.15 {
+                            best_r = rv;
+                            best_sh = sh;
+                        }
+                    }
+                }
+            }
+        }
+        raw_shifts[i] = best_sh;
+    }
+
+    // Smooth shift curve along arc length (±10 nm Gaussian window -> zero jagged noise chasing!)
+    let mut new_nm = Vec::with_capacity(n_pts);
+    let mut new_ridge_sum = 0.0f32;
+    for i in 0..n_pts {
+        let mut acc = [0.0f32; 3];
+        let mut wsum = 0.0f32;
+        for j in 0..n_pts {
+            let ds = (s_cum[j] - s_cum[i]).abs();
+            if ds > 16.0 {
+                continue;
+            }
+            let w = (-0.5 * (ds / 8.0) * (ds / 8.0)).exp();
+            acc[0] += w * raw_shifts[j][0];
+            acc[1] += w * raw_shifts[j][1];
+            acc[2] += w * raw_shifts[j][2];
+            wsum += w;
+        }
+        let mut sh = if wsum > 1e-6 {
+            [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum]
+        } else {
+            [0.0; 3]
+        };
+        let sl = norm3(sh);
+        if sl > 1.5 {
+            let s = 1.5 / sl;
+            sh = [sh[0] * s, sh[1] * s, sh[2] * s];
+        }
+        let q_nm = [
+            track.points_nm[i][0] + sh[0],
+            track.points_nm[i][1] + sh[1],
+            track.points_nm[i][2] + sh[2],
+        ];
+        if let Some(qv) = in_bounds(q_nm) {
+            new_ridge_sum += sample_trilinear_f32(&ev_l2.ridge, ev_l2.dims, qv[0], qv[1], qv[2]).unwrap_or(0.0);
+        }
+        new_nm.push(q_nm);
+    }
+
+    // Accept smooth shift ONLY if net bin1 ridge support strictly improves!
+    if new_ridge_sum > orig_ridge_sum + 0.05 * inside_cnt as f32 {
+        track.points_vox = new_nm
+            .iter()
+            .map(|&p| nm_to_vox(p, target_apix_nm, target_origin_nm))
+            .collect();
+        track.points_nm = new_nm;
+    }
+}
+
+/// Identifies up to `max_boxes` sparse unclaimed `L1 (bin2)` sub-threshold ridge candidate sub-ROIs
+/// (`score in [0.70*z_seed, z_seed)`) for bounded `bin1` unguided fine filament recovery (`CR-12`).
+pub fn find_l1_subthreshold_candidate_boxes(
+    ev_l1: &FilamentEvidenceField,
+    existing_l1_tracks: &[DetectedTrack],
+    l1_origin_nm: [f32; 3],
+    target_dims: [usize; 3],
+    target_apix_nm: [f32; 3],
+    target_origin_nm: [f32; 3],
+    z_seed: f32,
+    max_boxes: usize,
+    max_total_vox: usize,
+) -> Vec<([usize; 3], [usize; 3])> {
+    let [mx, my, mz] = ev_l1.dims;
+    let lo_z = 0.70 * z_seed;
+    let mut claimed = vec![false; mx * my * mz];
+    let r_nm = 10.0f32;
+    let rx = (r_nm / ev_l1.apix_nm[0]).ceil() as isize;
+    let ry = (r_nm / ev_l1.apix_nm[1]).ceil() as isize;
+    let rz = (r_nm / ev_l1.apix_nm[2]).ceil() as isize;
+    for tr in existing_l1_tracks {
+        for &p_nm in &tr.points_nm {
+            let v = nm_to_vox(p_nm, ev_l1.apix_nm, l1_origin_nm);
+            let (cx, cy, cz) = (v[0].round() as isize, v[1].round() as isize, v[2].round() as isize);
+            for dz in -rz..=rz {
+                let zz = cz + dz;
+                if zz < 0 || zz >= mz as isize { continue; }
+                for dy in -ry..=ry {
+                    let yy = cy + dy;
+                    if yy < 0 || yy >= my as isize { continue; }
+                    for dx in -rx..=rx {
+                        let xx = cx + dx;
+                        if xx < 0 || xx >= mx as isize { continue; }
+                        claimed[(zz as usize * my + yy as usize) * mx + xx as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect unclaimed strong sub-threshold peaks (strided by 4 vox for speed)
+    let mut peaks: Vec<(f32, [f32; 3])> = Vec::new();
+    for z in (2..mz.saturating_sub(2)).step_by(3) {
+        for y in (2..my.saturating_sub(2)).step_by(3) {
+            for x in (2..mx.saturating_sub(2)).step_by(3) {
+                let i = (z * my + y) * mx + x;
+                if claimed[i] || ev_l1.excl[i] {
+                    continue;
+                }
+                let s = ev_l1.score[i];
+                if s >= lo_z && s < z_seed {
+                    let p_nm = super::bridge::vox_to_nm([x as f32, y as f32, z as f32], ev_l1.apix_nm, l1_origin_nm);
+                    peaks.push((s, p_nm));
+                }
+            }
+        }
+    }
+    if peaks.is_empty() {
+        return Vec::new();
+    }
+    peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let half_xy_nm = 38.0f32;
+    let half_z_nm = 22.0f32;
+    let mut chosen_centers: Vec<[f32; 3]> = Vec::new();
+    let mut out = Vec::new();
+    let mut used_vox = 0usize;
+
+    for (_s, c_nm) in peaks {
+        if out.len() >= max_boxes || used_vox >= max_total_vox {
+            break;
+        }
+        if chosen_centers.iter().any(|&q| norm3(sub3(c_nm, q)) < 55.0) {
+            continue;
+        }
+        let cv = nm_to_vox(c_nm, target_apix_nm, target_origin_nm);
+        let hx = (half_xy_nm / target_apix_nm[0]).ceil() as isize;
+        let hy = (half_xy_nm / target_apix_nm[1]).ceil() as isize;
+        let hz = (half_z_nm / target_apix_nm[2]).ceil() as isize;
+        let x0 = (cv[0].round() as isize - hx).clamp(0, target_dims[0] as isize - 1) as usize;
+        let y0 = (cv[1].round() as isize - hy).clamp(0, target_dims[1] as isize - 1) as usize;
+        let z0 = (cv[2].round() as isize - hz).clamp(0, target_dims[2] as isize - 1) as usize;
+        let x1 = (cv[0].round() as isize + hx + 1).clamp(x0 as isize + 1, target_dims[0] as isize) as usize;
+        let y1 = (cv[1].round() as isize + hy + 1).clamp(y0 as isize + 1, target_dims[1] as isize) as usize;
+        let z1 = (cv[2].round() as isize + hz + 1).clamp(z0 as isize + 1, target_dims[2] as isize) as usize;
+        let dims = [x1 - x0, y1 - y0, z1 - z0];
+        let vox = dims[0] * dims[1] * dims[2];
+        if dims[0] < 32 || dims[1] < 32 || dims[2] < 12 || used_vox + vox > max_total_vox {
+            continue;
+        }
+        chosen_centers.push(c_nm);
+        out.push(([x0, y0, z0], dims));
+        used_vox += vox;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -675,6 +1253,11 @@ mod tests {
                 length_nm: (x1 - x0) as f32,
                 mean_score: 6.0,
                 verified_z: 7.0,
+                verified_on_bin: None,
+                level_source: None,
+                discovery: None,
+                target_verified_z: None,
+                trunk_replication_z: None,
             }
         };
         let parent = make_line(100, 0, 200, 50.0, TrackKind::UnresolvedBundle, ScaleOrigin::CoarseInherited);
@@ -755,6 +1338,11 @@ mod tests {
                 length_nm: 72.0,
                 mean_score: 6.0,
                 verified_z: 7.0,
+                verified_on_bin: None,
+                level_source: None,
+                discovery: None,
+                target_verified_z: None,
+                trunk_replication_z: None,
             });
         }
         let prior = build_coarse_prior_field(&trunks, ev.dims, ev.apix_nm, [0.0; 3], 12.0);
@@ -884,5 +1472,76 @@ mod tests {
             max_x_span > 180.0,
             "bin1 tracks must be in native bin1 voxel coordinates (expected > 180 px, got {max_x_span:.1})"
         );
+    }
+
+    #[test]
+    fn level_replication_rejects_transplanted_trunks_on_pure_noise() {
+        let dims = [64, 64, 32];
+        let aff = super::super::grid::VolumeAffine::new(dims, [15.25; 3], [0.0; 3], true).unwrap();
+        let apix_nm = [1.525f32; 3];
+        let mut st = 0xCAFE_BABEu64;
+        let mut lcg = || -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32) / (u32::MAX as f32) - 0.5
+        };
+        let noise: Vec<f32> = (0..dims[0] * dims[1] * dims[2])
+            .map(|_| (lcg() + lcg() + lcg() + lcg()) * 1.4)
+            .collect();
+        let mut trunks = Vec::new();
+        for (ti, &y_nm) in [20.0f32, 40.0, 60.0, 75.0].iter().enumerate() {
+            let pts_nm: Vec<[f32; 3]> = (10..=80).step_by(4).map(|x| [x as f32, y_nm, 24.0]).collect();
+            let pts_vox: Vec<[f32; 3]> = pts_nm.iter().map(|&p| nm_to_vox(p, apix_nm, [0.0; 3])).collect();
+            trunks.push(DetectedTrack {
+                id: 100_000 + ti as u32,
+                kind: TrackKind::UnresolvedBundle,
+                scale_origin: ScaleOrigin::CoarseInherited,
+                parent_trunk_id: None,
+                points_vox: pts_vox,
+                points_nm: pts_nm,
+                length_nm: 70.0,
+                mean_score: 6.5,
+                verified_z: 7.5,
+                verified_on_bin: Some(4),
+                level_source: Some("external".into()),
+                discovery: Some("coarseInherited".into()),
+                target_verified_z: None,
+                trunk_replication_z: None,
+            });
+        }
+        let (kept, dropped, level_ok) = verify_level_replication(trunks, &noise, &aff);
+        assert!(!level_ok || kept.is_empty(), "transplanted trunks on pure noise must fail level replication: kept={} dropped={dropped}", kept.len());
+        assert!(dropped >= 3, "expected >= 3 dropped trunks on pure noise, got {dropped}");
+    }
+
+    #[test]
+    fn cluster_guide_rois_separates_distant_bundles_and_bounds_voxel_budget() {
+        let apix_nm = [0.3813f32; 3];
+        let mk = |id, x0: f32, y0: f32| {
+            let pts_nm: Vec<[f32; 3]> = (0..10).map(|k| [x0 + k as f32 * 5.0, y0, 80.0]).collect();
+            let pts_vox: Vec<[f32; 3]> = pts_nm.iter().map(|&p| nm_to_vox(p, apix_nm, [0.0; 3])).collect();
+            DetectedTrack {
+                id,
+                kind: TrackKind::SingleFilament,
+                scale_origin: ScaleOrigin::Native,
+                parent_trunk_id: None,
+                points_vox: pts_vox,
+                points_nm: pts_nm,
+                length_nm: 45.0,
+                mean_score: 6.0,
+                verified_z: 7.0,
+                verified_on_bin: Some(2),
+                level_source: Some("external".into()),
+                discovery: Some("native".into()),
+                target_verified_z: None,
+                trunk_replication_z: None,
+            }
+        };
+        let t1 = mk(1, 30.0, 30.0);
+        let t2 = mk(2, 310.0, 310.0);
+        let boxes = cluster_guide_rois_nm(&[t1, t2], [1024, 1024, 512], apix_nm, [0.0; 3], 20.0, 32_000_000);
+        assert_eq!(boxes.len(), 2, "two distant corner tracks MUST yield 2 separate compact sub-ROIs, got {boxes:?}");
+        for (_, d) in &boxes {
+            assert!(d[0] * d[1] * d[2] <= 32_000_000);
+        }
     }
 }

@@ -318,6 +318,21 @@ pub struct DetectedTrack {
     pub length_nm: f32,
     pub mean_score: f32,
     pub verified_z: f32,
+    /// Optional physical bin level on which this track was verified (`1`, `2`, or `4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_on_bin: Option<u8>,
+    /// Optional scale source provenance (`"external"`, `"synth"`, or `"target"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_source: Option<String>,
+    /// Optional discovery channel (`"native"`, `"guidedSplit"`, `"unguided"`, `"coarseInherited"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<String>,
+    /// Optional disjoint-block verification Z measured directly on the fine target volume (`bin1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_verified_z: Option<f32>,
+    /// Optional coarse-trunk replication Z against 16 lateral decoys on target proxy (`CR-4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trunk_replication_z: Option<f32>,
 }
 
 impl DetectedTrack {
@@ -344,6 +359,11 @@ impl DetectedTrack {
             length_nm: tr.length_nm,
             mean_score: tr.mean_score,
             verified_z: tr.verified_z,
+            verified_on_bin: None,
+            level_source: None,
+            discovery: None,
+            target_verified_z: None,
+            trunk_replication_z: None,
         }
     }
 }
@@ -1574,6 +1594,11 @@ mod tests {
             length_nm: len,
             mean_score: 6.0,
             verified_z: 7.0,
+            verified_on_bin: None,
+            level_source: None,
+            discovery: None,
+            target_verified_z: None,
+            trunk_replication_z: None,
         }
     }
 
@@ -1712,6 +1737,11 @@ mod tests {
             length_nm: 30.0,
             mean_score: 6.0,
             verified_z: 7.0,
+            verified_on_bin: None,
+            level_source: None,
+            discovery: None,
+            target_verified_z: None,
+            trunk_replication_z: None,
         };
         let graph = link_filament_gaps(
             vec![mother, daughter],

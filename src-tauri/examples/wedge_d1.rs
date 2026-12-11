@@ -750,6 +750,25 @@ fn main() -> Result<()> {
             if let Some(wiener) = &dual.wiener {
                 save(&format!("prod_s{seed}_wiener"), wiener)?;
             }
+            if let Some(dir) = &out_dir {
+                if !dual.pyramid_levels.is_empty() {
+                    let raw_p = std::path::PathBuf::from(format!("{dir}/{}_prod_s{seed}.mrc", d.name));
+                    let w_p = dual
+                        .wiener
+                        .as_ref()
+                        .map(|_| std::path::PathBuf::from(format!("{dir}/{}_prod_s{seed}_wiener.mrc", d.name)));
+                    if let Some(mp) = tifmrcview_lib::wedge_pyramid::commit_pyramid_outputs(
+                        &raw_p,
+                        w_p.as_deref(),
+                        out_dims,
+                        out_px,
+                        false,
+                        &dual.pyramid_levels,
+                    )? {
+                        println!("  pyramid manifest committed: {}", mp.display());
+                    }
+                }
+            }
             if save_halves {
                 if let Some(dir) = &out_dir {
                     output::write_mrc(&format!("{dir}/{}_prod_s{seed}_even.mrc", d.name), &halves[0], out_dims, out_px, false)?;

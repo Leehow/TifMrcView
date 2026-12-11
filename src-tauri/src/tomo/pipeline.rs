@@ -172,6 +172,7 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
             z_offset: (req.params.y_slope == 0.0).then_some(req.params.z_offset),
             sloped: (req.params.y_slope != 0.0).then_some([req.params.z_offset, req.params.y_slope]),
             trust: None,
+            pyramid_manifest: None,
         });
     }
     if made.len() == 3 {
@@ -1206,19 +1207,20 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
                     ));
                 }
             }
-            (dual.raw, wiener_disp, shape, px, method, prefer_wiener)
+            let check_active = trust.as_ref().is_some_and(|t| t.checked);
+            (dual.raw, wiener_disp, dual.pyramid_levels, check_active, shape, px, method, prefer_wiener)
         }
         _ => {
             let (v, shape, px) = load(&src.path)?;
             let cfg = req.cfg.clone().unwrap_or_else(single_config);
-            (crate::wedge::train_and_apply(dev, &v, shape, range, &cfg, tick)?.into(), None, shape, px, "isonet", false)
+            (crate::wedge::train_and_apply(dev, &v, shape, range, &cfg, tick)?.into(), None, Vec::new(), false, shape, px, "isonet", false)
         }
     }) })();
     if let Some(projected_s) = *projected.lock().unwrap() {
         crate::wedge::CANCEL.store(false, Ordering::SeqCst);
         return Err(TooSlow { projected_s }.into());
     }
-    let (raw_out, wiener_opt, shape, px, method, prefer_wiener) = trained?;
+    let (raw_out, wiener_opt, pyramid_levels, check_active, shape, px, method, prefer_wiener) = trained?;
     if CANCEL.load(Ordering::SeqCst) {
         bail!("已取消");
     }
@@ -1231,6 +1233,15 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
         output::write_mrc(&wp, wiener_out, shape, px, false)?;
         wiener_path = Some(wp);
     }
+    let pyramid_manifest = crate::wedge_pyramid::commit_pyramid_outputs(
+        Path::new(&raw_path),
+        wiener_path.as_deref().map(Path::new),
+        shape,
+        px,
+        check_active,
+        &pyramid_levels,
+    )?
+    .map(|p| p.to_string_lossy().into_owned());
     if prefer_wiener {
         if let Some(wiener_out) = &wiener_opt {
             crate::live::show_section("缺失楔补偿：Self-Wiener 展示版（中间层）", wiener_out, shape, shape[2] / 2, &[]);
@@ -1258,10 +1269,19 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
             method: format!("{method}-wiener"),
             halves: None,
             trust: trust.clone(),
+            pyramid_manifest: pyramid_manifest.clone(),
             ..src.clone()
         });
     }
-    d.add_tomogram(Tomogram { path: raw_path.clone(), kind: "wedge".into(), method: method.into(), halves: None, trust, ..src });
+    d.add_tomogram(Tomogram {
+        path: raw_path.clone(),
+        kind: "wedge".into(),
+        method: method.into(),
+        halves: None,
+        trust,
+        pyramid_manifest,
+        ..src
+    });
     d.save()?;
     crate::compute::executed("缺失楔学习与补全", dev);
     let paths = match wiener_path {
@@ -1313,7 +1333,7 @@ mod layout {
         // An unlisted existing file is kept: the next gets _2; a listed one is replaced.
         std::fs::write(&full, b"x").unwrap();
         assert_eq!(output_path(&d, TOMOGRAMS, "wbp_b4"), dir.path().join("2_tomograms/ts_wbp_b4_2.mrc").to_string_lossy());
-        d.tomograms.push(Tomogram { path: full.clone(), kind: "full".into(), bin: 4, thickness: 1, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None });
+        d.tomograms.push(Tomogram { path: full.clone(), kind: "full".into(), bin: 4, thickness: 1, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None, pyramid_manifest: None });
         assert_eq!(output_path(&d, TOMOGRAMS, "wbp_b4"), full);
     }
 
@@ -1620,6 +1640,7 @@ mod wedge_acceptance {
         let mut src = Tomogram {
             path: "t.mrc".into(), kind: "full".into(), bin: 1, thickness: 480, method: "wbp+ctf3d".into(),
             phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None,
+            pyramid_manifest: None,
         };
         let mut cfg = halves_config(Some(24_000));
         apply_dataset_ctf(&mut cfg, &d, &src, 5.4);

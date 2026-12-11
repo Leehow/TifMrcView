@@ -224,7 +224,10 @@ pub fn frozen_19_tool_definitions() -> Vec<Value> {
                 "pixel": { "type": "number", "description": "Pixel size in Å." },
                 "bright": { "type": "boolean", "description": "True if biological density is bright." },
                 "budget_s": { "type": "number", "description": "Time budget in seconds." },
-                "merge_into_labels": { "type": "boolean", "description": "Explicitly allow writing default `.labels.tif` path." }
+                "merge_into_labels": { "type": "boolean", "description": "Explicitly allow writing default `.labels.tif` path." },
+                "pyramid_volumes": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit multi-scale OctaWedge companion volumes (`<path>[@ox,oy,oz][:pixelA]`). Auto-discovered by default." },
+                "no_auto_pyramid_volumes": { "type": "boolean", "description": "Disable automatic sibling OctaWedge pyramid volume discovery (single-file fallback)." },
+                "require_pyramid_volumes": { "type": "boolean", "description": "Fail loudly if explicit/discovered companion volumes fail G1-G6 registration gates." }
             },
             "required": ["input"],
             "additionalProperties": false
