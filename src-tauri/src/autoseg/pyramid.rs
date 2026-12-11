@@ -829,29 +829,35 @@ pub fn cluster_guide_rois_nm(
         boxes.push((b_lo, b_hi));
     }
 
-    // Greedily merge overlapping/nearby boxes ONLY while merged volume stays <= max_box_vox!
-    let mut merged: Vec<([usize; 3], [usize; 3])> = Vec::new();
-    for (lo, hi) in boxes {
-        let mut did_merge = false;
-        for (mlo, mhi) in &mut merged {
-            let overlaps = (0..3).all(|a| lo[a] <= mhi[a] && hi[a] >= mlo[a]);
-            if !overlaps {
-                continue;
+    // Fixed-point connected-component union of overlapping padded boxes (zero redundant duplicate tiles!).
+    // Each resulting disjoint cluster is then cleanly partitioned below into non-redundant `<= max_box_vox` tiles.
+    let mut merged: Vec<([usize; 3], [usize; 3])> = boxes;
+    loop {
+        let mut changed = false;
+        let mut next: Vec<([usize; 3], [usize; 3])> = Vec::with_capacity(merged.len());
+        for (lo, hi) in merged {
+            let mut did_merge = false;
+            for (mlo, mhi) in &mut next {
+                let overlaps = (0..3).all(|a| lo[a] <= mhi[a] && hi[a] >= mlo[a]);
+                if overlaps {
+                    mlo[0] = mlo[0].min(lo[0]);
+                    mlo[1] = mlo[1].min(lo[1]);
+                    mlo[2] = mlo[2].min(lo[2]);
+                    mhi[0] = mhi[0].max(hi[0]);
+                    mhi[1] = mhi[1].max(hi[1]);
+                    mhi[2] = mhi[2].max(hi[2]);
+                    did_merge = true;
+                    changed = true;
+                    break;
+                }
             }
-            let nlo = [mlo[0].min(lo[0]), mlo[1].min(lo[1]), mlo[2].min(lo[2])];
-            let nhi = [mhi[0].max(hi[0]), mhi[1].max(hi[1]), mhi[2].max(hi[2])];
-            let vox = (nhi[0] - nlo[0])
-                .saturating_mul(nhi[1] - nlo[1])
-                .saturating_mul(nhi[2] - nlo[2]);
-            if vox <= max_box_vox {
-                *mlo = nlo;
-                *mhi = nhi;
-                did_merge = true;
-                break;
+            if !did_merge {
+                next.push((lo, hi));
             }
         }
-        if !did_merge {
-            merged.push((lo, hi));
+        merged = next;
+        if !changed {
+            break;
         }
     }
 
@@ -1176,6 +1182,15 @@ pub fn find_l1_subthreshold_candidate_boxes(
             continue;
         }
         let cv = nm_to_vox(c_nm, target_apix_nm, target_origin_nm);
+        if cv[0] < 0.0
+            || cv[1] < 0.0
+            || cv[2] < 0.0
+            || cv[0] >= target_dims[0] as f32
+            || cv[1] >= target_dims[1] as f32
+            || cv[2] >= target_dims[2] as f32
+        {
+            continue;
+        }
         let hx = (half_xy_nm / target_apix_nm[0]).ceil() as isize;
         let hy = (half_xy_nm / target_apix_nm[1]).ceil() as isize;
         let hz = (half_z_nm / target_apix_nm[2]).ceil() as isize;
@@ -1193,6 +1208,143 @@ pub fn find_l1_subthreshold_candidate_boxes(
         chosen_centers.push(c_nm);
         out.push(([x0, y0, z0], dims));
         used_vox += vox;
+    }
+    out
+}
+
+/// 3D Liang-Barsky segment-AABB clip against `[lo, hi]`, returning `Some((q0, q1))` when intersecting.
+fn clip_segment_aabb(
+    p0: [f32; 3],
+    p1: [f32; 3],
+    lo: [f32; 3],
+    hi: [f32; 3],
+) -> Option<([f32; 3], [f32; 3])> {
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for k in 0..3 {
+        let d = p1[k] - p0[k];
+        if d.abs() < 1e-8 {
+            if p0[k] < lo[k] || p0[k] > hi[k] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut a = (lo[k] - p0[k]) * inv;
+            let mut b = (hi[k] - p0[k]) * inv;
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            t0 = t0.max(a);
+            t1 = t1.min(b);
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    let q0 = [
+        (p0[0] + t0 * (p1[0] - p0[0])).clamp(lo[0], hi[0]),
+        (p0[1] + t0 * (p1[1] - p0[1])).clamp(lo[1], hi[1]),
+        (p0[2] + t0 * (p1[2] - p0[2])).clamp(lo[2], hi[2]),
+    ];
+    let q1 = [
+        (p0[0] + t1 * (p1[0] - p0[0])).clamp(lo[0], hi[0]),
+        (p0[1] + t1 * (p1[1] - p0[1])).clamp(lo[1], hi[1]),
+        (p0[2] + t1 * (p1[2] - p0[2])).clamp(lo[2], hi[2]),
+    ];
+    Some((q0, q1))
+}
+
+/// Clips polylines traced on halo-padded external coarse/mid volumes strictly to the target volume
+/// FOV `[0, target_dims - 1]`. Tracks already completely in-bounds are returned bit-for-bit unchanged;
+/// boundary-crossing tracks are geometrically clipped at the exact box faces and retained when their
+/// in-FOV arc length is `>= min_len_nm`, while halo-only tracks outside the target ROI are discarded.
+pub fn clip_tracks_to_target_fov(
+    tracks: Vec<DetectedTrack>,
+    target_dims: [usize; 3],
+    target_apix_nm: [f32; 3],
+    target_origin_nm: [f32; 3],
+    min_len_nm: f32,
+) -> Vec<DetectedTrack> {
+    if target_dims[0] < 2 || target_dims[1] < 2 || target_dims[2] < 2 {
+        return Vec::new();
+    }
+    let lo = [0.0f32; 3];
+    let hi = [
+        (target_dims[0] - 1) as f32,
+        (target_dims[1] - 1) as f32,
+        (target_dims[2] - 1) as f32,
+    ];
+    let in_box = |p: [f32; 3]| {
+        p[0] >= lo[0]
+            && p[1] >= lo[1]
+            && p[2] >= lo[2]
+            && p[0] <= hi[0]
+            && p[1] <= hi[1]
+            && p[2] <= hi[2]
+    };
+
+    let mut next_id = tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+    let mut out = Vec::with_capacity(tracks.len());
+
+    for tr in tracks {
+        if tr.points_vox.len() < 2 {
+            continue;
+        }
+        if tr.points_vox.iter().all(|&p| in_box(p)) {
+            out.push(tr);
+            continue;
+        }
+
+        let mut chains: Vec<Vec<[f32; 3]>> = Vec::new();
+        let mut cur: Vec<[f32; 3]> = Vec::new();
+        for w in tr.points_vox.windows(2) {
+            if let Some((q0, q1)) = clip_segment_aabb(w[0], w[1], lo, hi) {
+                if let Some(&last) = cur.last() {
+                    if norm3(sub3(last, q0)) > 1e-2 {
+                        if cur.len() >= 2 {
+                            chains.push(std::mem::take(&mut cur));
+                        } else {
+                            cur.clear();
+                        }
+                        cur.push(q0);
+                    }
+                } else {
+                    cur.push(q0);
+                }
+                if cur.last().map_or(true, |&last| norm3(sub3(last, q1)) > 1e-3) {
+                    cur.push(q1);
+                }
+            } else if cur.len() >= 2 {
+                chains.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+        if cur.len() >= 2 {
+            chains.push(cur);
+        }
+
+        let mut emitted = 0usize;
+        for ch_vox in chains {
+            let ch_nm: Vec<[f32; 3]> = ch_vox
+                .iter()
+                .map(|&p| super::bridge::vox_to_nm(p, target_apix_nm, target_origin_nm))
+                .collect();
+            let len_nm: f32 = ch_nm.windows(2).map(|w| norm3(sub3(w[1], w[0]))).sum();
+            if len_nm < min_len_nm {
+                continue;
+            }
+            let mut piece = tr.clone();
+            if emitted > 0 {
+                piece.id = next_id;
+                next_id += 1;
+            }
+            emitted += 1;
+            piece.points_vox = ch_vox;
+            piece.points_nm = ch_nm;
+            piece.length_nm = len_nm;
+            out.push(piece);
+        }
     }
     out
 }
@@ -1542,6 +1694,58 @@ mod tests {
         assert_eq!(boxes.len(), 2, "two distant corner tracks MUST yield 2 separate compact sub-ROIs, got {boxes:?}");
         for (_, d) in &boxes {
             assert!(d[0] * d[1] * d[2] <= 32_000_000);
+        }
+    }
+
+    #[test]
+    fn clip_tracks_to_target_fov_clips_boundary_and_drops_halo_tracks() {
+        let dims = [100, 100, 50];
+        let apix_nm = [0.5f32; 3]; // 50 x 50 x 25 nm FOV
+        let origin_nm = [0.0f32; 3];
+        let mk = |id, pts_vox: Vec<[f32; 3]>| {
+            let pts_nm: Vec<[f32; 3]> = pts_vox
+                .iter()
+                .map(|&p| vox_to_nm(p, apix_nm, origin_nm))
+                .collect();
+            let len_nm: f32 = pts_nm.windows(2).map(|w| norm3(sub3(w[1], w[0]))).sum();
+            DetectedTrack {
+                id,
+                kind: TrackKind::SingleFilament,
+                scale_origin: ScaleOrigin::Native,
+                parent_trunk_id: None,
+                points_vox: pts_vox,
+                points_nm: pts_nm,
+                length_nm: len_nm,
+                mean_score: 6.0,
+                verified_z: 7.0,
+                verified_on_bin: Some(2),
+                level_source: Some("external".into()),
+                discovery: Some("native".into()),
+                target_verified_z: None,
+                trunk_replication_z: None,
+            }
+        };
+        // 1. Completely inside (len = 35 nm) -> unchanged
+        let inside = mk(1, vec![[10.0, 50.0, 25.0], [80.0, 50.0, 25.0]]);
+        // 2. Purely in outer halo (x = -30..-10) -> dropped
+        let halo_only = mk(2, vec![[-30.0, 50.0, 25.0], [-10.0, 50.0, 25.0]]);
+        // 3. Crosses X=0 boundary (x = -40..80 -> clipped to 0..80, len = 40 nm) -> kept & clipped
+        let cross = mk(3, vec![[-40.0, 30.0, 25.0], [80.0, 30.0, 25.0]]);
+        // 4. Short corner graze (x = -40..10 -> clipped 0..10 = 5 nm < 28 nm) -> dropped
+        let graze = mk(4, vec![[-40.0, 70.0, 25.0], [10.0, 70.0, 25.0]]);
+
+        let out = clip_tracks_to_target_fov(vec![inside, halo_only, cross, graze], dims, apix_nm, origin_nm, 28.0);
+        assert_eq!(out.len(), 2, "expected inside + clipped crossing track only, got {out:?}");
+        assert_eq!(out[0].id, 1);
+        assert!((out[0].length_nm - 35.0).abs() < 1e-3);
+        assert_eq!(out[1].id, 3);
+        assert!((out[1].points_vox[0][0] - 0.0).abs() < 1e-4);
+        assert!((out[1].points_vox[1][0] - 80.0).abs() < 1e-4);
+        assert!((out[1].length_nm - 40.0).abs() < 1e-3);
+        for tr in &out {
+            for &p in &tr.points_vox {
+                assert!(p[0] >= 0.0 && p[0] <= 99.0 && p[1] >= 0.0 && p[1] <= 99.0 && p[2] >= 0.0 && p[2] <= 49.0);
+            }
         }
     }
 }

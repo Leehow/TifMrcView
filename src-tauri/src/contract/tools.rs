@@ -566,7 +566,10 @@ fn build_standard_tools() -> Vec<Value> {
                         "classes": { "type": "string" },
                         "no_membrain": { "type": "boolean" },
                         "bright": { "type": "boolean" },
-                        "membrane_model": { "type": "string" }
+                        "membrane_model": { "type": "string" },
+                        "pyramid_volumes": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit OctaWedge companion volumes (`<path>[@ox,oy,oz][:pixelA]`). Auto-discovered by default." },
+                        "no_auto_pyramid_volumes": { "type": "boolean" },
+                        "require_pyramid_volumes": { "type": "boolean" }
                     },
                     "additionalProperties": false
                 });
@@ -717,6 +720,7 @@ fn build_l2_tools() -> Vec<Value> {
                 "pixel": { "type": "number", "description": "Pixel size in Å/px if missing from header." },
                 "tilt_min_deg": { "type": "number", "description": "Minimum tilt angle (deg, default -60)." },
                 "tilt_max_deg": { "type": "number", "description": "Maximum tilt angle (deg, default +60)." },
+                "emit_pyramid": { "type": "string", "enum": ["wiener", "raw", "off"], "description": "Persist intermediate x2/x4 OctaWedge pyramid scales for downstream true multi-volume autoseg (default `wiener`)." },
                 "iterations": { "type": "integer", "minimum": 1, "maximum": 20 },
                 "steps": { "type": "integer", "minimum": 50, "maximum": 20000 },
                 "dry_run": { "type": "boolean" },

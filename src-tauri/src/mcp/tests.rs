@@ -449,3 +449,45 @@ emit("vesicles", ves_ok); emit("tethers", profs); emit("seeds", seeds)
     let err_txt = r4["result"]["content"][0]["text"].as_str().unwrap_or("");
     assert!(err_txt.contains("E_SANDBOX_FORBIDDEN"), "got: {err_txt}");
 }
+
+#[test]
+fn mcp_standard_and_expert_profiles_expose_multiscale_pyramid_args() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = McpOptions::default();
+    opts.profile = Profile::Standard;
+    opts.roots = vec![dir.path().to_path_buf()];
+    opts.workspace = Some(dir.path().to_path_buf());
+    opts.in_process_workers = true;
+
+    let resps = run_session(
+        opts,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        ],
+    );
+    let list = resps.iter().find(|r| r["id"] == 2).unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let autoseg = tools.iter().find(|t| t["name"] == "tmv_autoseg").unwrap();
+    let tune_props = autoseg["inputSchema"]["properties"]["tune"]["properties"].as_object().unwrap();
+    assert!(tune_props.contains_key("pyramid_volumes"));
+    assert!(tune_props.contains_key("no_auto_pyramid_volumes"));
+    assert!(tune_props.contains_key("require_pyramid_volumes"));
+
+    // L2 profile exposes both autoseg pyramid args and wedge emit_pyramid!
+    let mut opts_exp = McpOptions::default();
+    opts_exp.profile = Profile::L2;
+    opts_exp.roots = vec![dir.path().to_path_buf()];
+    opts_exp.workspace = Some(dir.path().to_path_buf());
+    opts_exp.in_process_workers = true;
+    let resps_exp = run_session(
+        opts_exp,
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        ],
+    );
+    let tools_exp = resps_exp.iter().find(|r| r["id"] == 2).unwrap()["result"]["tools"].as_array().unwrap();
+    let wedge = tools_exp.iter().find(|t| t["name"] == "tmv_wedge").unwrap();
+    assert!(wedge["inputSchema"]["properties"].as_object().unwrap().contains_key("emit_pyramid"));
+}

@@ -709,6 +709,7 @@ fn build_cli_invocation(session: &Session, name: &str, args: &Value) -> Result<(
             push_num(&mut argv, "pixel", n_arg("pixel"));
             push_num(&mut argv, "tilt-min", n_arg("tilt_min_deg"));
             push_num(&mut argv, "tilt-max", n_arg("tilt_max_deg"));
+            push_opt(&mut argv, "emit-pyramid", s_arg("emit_pyramid"));
             push_u64(&mut argv, "iterations", u_arg("iterations"));
             push_u64(&mut argv, "steps", u_arg("steps"));
             Ok(("wedge".into(), argv))
@@ -759,7 +760,11 @@ fn build_cli_invocation(session: &Session, name: &str, args: &Value) -> Result<(
             push_num(&mut argv, "budget-s", n_arg("budget_s"));
             if b_arg("no_auto_pyramid_volumes") { argv.push("--no-auto-pyramid-volumes".into()); }
             if b_arg("require_pyramid_volumes") { argv.push("--require-pyramid-volumes".into()); }
-            if let Some(arr) = args.get("pyramid_volumes").and_then(|v| v.as_array()) {
+            if let Some(arr) = args
+                .get("pyramid_volumes")
+                .or_else(|| tune.and_then(|t| t.get("pyramid_volumes")))
+                .and_then(|v| v.as_array())
+            {
                 for item in arr {
                     if let Some(s) = item.as_str() {
                         argv.push("--pyramid-volumes".into());

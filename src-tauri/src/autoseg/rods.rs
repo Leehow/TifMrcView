@@ -2929,8 +2929,8 @@ pub fn detect_rods_multiscale(
     };
     use super::pyramid::{
         audit_and_refine_l1_track_on_l2, box_bin_mask_any, box_bin_volume,
-        build_coarse_prior_field, cluster_guide_rois_nm, dedup_fine_tracks_world_nm,
-        extract_coarse_prior_splits, extract_fine_residual_splits,
+        build_coarse_prior_field, clip_tracks_to_target_fov, cluster_guide_rois_nm,
+        dedup_fine_tracks_world_nm, extract_coarse_prior_splits, extract_fine_residual_splits,
         find_l1_subthreshold_candidate_boxes, reconcile_parent_child_coverage,
         verify_level_replication,
     };
@@ -3217,6 +3217,11 @@ pub fn detect_rods_multiscale(
             }
         }
 
+        // Clip halo-padded L1/L0 tracks strictly to target volume FOV `[0, n - 1]`
+        // BEFORE building L2 guide boxes, ParentCoverageLedger, or gap bridges.
+        detected_tracks = clip_tracks_to_target_fov(detected_tracks, n, apix_nm, origin_nm, 28.0);
+        coarse_trunks = clip_tracks_to_target_fov(coarse_trunks, n, apix_nm, origin_nm, 35.0);
+
         // 4. L2 (`Fine`, `bin1`): Multi-cluster bounded sub-ROIs (<= 64M/box) + L1 sub-threshold sparse candidates!
         if target_is_bin1 {
             progress("多尺度细丝检测：L2 (bin1) 分块高频劈分与居中校准", 3, 4);
@@ -3263,7 +3268,9 @@ pub fn detect_rods_multiscale(
             };
 
             // 4a. Guided sub-ROI boxes: FineResidual split + smooth L1 audit/snap
-            for (roi_orig, roi_dims) in guide_boxes {
+            let n_guide = guide_boxes.len();
+            for (bi, (roi_orig, roi_dims)) in guide_boxes.into_iter().enumerate() {
+                progress("多尺度细丝检测：L2 (bin1) 引导块精修", bi + 1, n_guide.max(1));
                 let mut roi_vol = stack.target_source.read_box_xyz(roi_orig, roi_dims)?;
                 roi_vol.par_iter_mut().for_each(|v| {
                     *v = if v.is_finite() { sign * (*v - t_med) * inv_sd } else { 0.0 };
@@ -3351,7 +3358,9 @@ pub fn detect_rods_multiscale(
                 strict_l2_cfg.z_seed = cfg.z_seed + 0.35;
                 strict_l2_cfg.min_verified_z = cfg.min_verified_z + 0.45;
                 strict_l2_cfg.claim_r_nm = 5.4;
-                for (roi_orig, roi_dims) in cand_boxes {
+                let n_cand = cand_boxes.len();
+                for (ci, (roi_orig, roi_dims)) in cand_boxes.into_iter().enumerate() {
+                    progress("多尺度细丝检测：L2 (bin1) 稀疏候选块", ci + 1, n_cand.max(1));
                     let mut roi_vol = stack.target_source.read_box_xyz(roi_orig, roi_dims)?;
                     roi_vol.par_iter_mut().for_each(|v| {
                         *v = if v.is_finite() { sign * (*v - t_med) * inv_sd } else { 0.0 };
@@ -3414,6 +3423,8 @@ pub fn detect_rods_multiscale(
             parent_coverage = intervals;
             detected_tracks.extend(unresolved);
         }
+    } else {
+        detected_tracks = clip_tracks_to_target_fov(detected_tracks, n, apix_nm, origin_nm, 28.0);
     }
 
     // 6. Pillar 1 gap bridging on `ev_l1.verify_filt` + unified rasterization on target grid `n`
@@ -3460,6 +3471,8 @@ pub fn detect_rods_multiscale(
     graph.dims = n;
     graph.apix_a = apix_a;
     graph.origin_a = stack.target_affine.origin_a;
+    graph.tracks = clip_tracks_to_target_fov(graph.tracks, n, apix_nm, origin_nm, 28.0);
+    graph.coarse_trunks = clip_tracks_to_target_fov(graph.coarse_trunks, n, apix_nm, origin_nm, 35.0);
 
     let mut mask_full = rasterize_filament_graph(&graph, None, cfg.paint_r_nm, RasterProv::AllVerified);
     for i in 0..mask_full.len() {
