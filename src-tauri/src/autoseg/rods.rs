@@ -1566,6 +1566,374 @@ fn build_classical_v5_evidence(
     })
 }
 
+/// Builds a high-frequency Level-2 (`bin1`, `<= 6.0 Å/px`) ROI `FilamentEvidenceField`
+/// strictly around guide tracks (`L0/L1`), using sharper DoG scales (`1.5 / 2.6 nm`), tighter
+/// transverse valley clearance (`±4.2 nm`), and exact analytical 64³-whitened null variance so
+/// tightly-packed 8–10 nm single strands split cleanly with zero false positives.
+fn build_bin1_fine_evidence_roi(
+    roi_vol: &[f32],
+    roi_dims: [usize; 3],
+    apix_a: [f32; 3],
+    roi_excl: &[bool],
+) -> Option<FilamentEvidenceField> {
+    let mean_px = (apix_a[0] + apix_a[1] + apix_a[2]) / 3.0;
+    let (m_grid, g_apix_a) = work_grid_dims(roi_dims, apix_a, mean_px, 28_000_000);
+    let [mx, my, mz] = m_grid;
+    if mx < 16 || my < 16 || mz < 8 {
+        return None;
+    }
+    let glen = mx * my * mz;
+    let g_apix_nm = [
+        (g_apix_a[0] * 0.1).max(0.05),
+        (g_apix_a[1] * 0.1).max(0.05),
+        (g_apix_a[2] * 0.1).max(0.05),
+    ];
+
+    let mut g_vol = if m_grid == roi_dims {
+        roi_vol.to_vec()
+    } else {
+        resample_box(roi_vol, roi_dims, m_grid)
+    };
+    let (w_med, w_sd) = robust_median_mad(&g_vol);
+    if !w_sd.is_finite() || w_sd < 1e-9 {
+        return None;
+    }
+    let inv_wsd = 1.0 / w_sd;
+    g_vol.par_iter_mut().for_each(|v| {
+        if v.is_finite() {
+            let z = (*v - w_med) * inv_wsd;
+            *v = 4.5 * (z / 4.5).tanh();
+        } else {
+            *v = 0.0;
+        }
+    });
+
+    let mut excl_raw = vec![false; glen];
+    if m_grid == roi_dims {
+        excl_raw.copy_from_slice(roi_excl);
+    } else {
+        excl_raw.par_chunks_mut(mx * my).enumerate().for_each(|(z, plane)| {
+            let nz_i = (((z as f64 + 0.5) * roi_dims[2] as f64 / mz as f64) as usize).min(roi_dims[2] - 1);
+            for y in 0..my {
+                let ny_i = (((y as f64 + 0.5) * roi_dims[1] as f64 / my as f64) as usize).min(roi_dims[1] - 1);
+                let row = y * mx;
+                for x in 0..mx {
+                    let nx_i = (((x as f64 + 0.5) * roi_dims[0] as f64 / mx as f64) as usize).min(roi_dims[0] - 1);
+                    plane[row + x] = roi_excl[(nz_i * roi_dims[1] + ny_i) * roi_dims[0] + nx_i];
+                }
+            }
+        });
+    }
+    let excl_g = dilate_box(&excl_raw, m_grid, 1, 1, 1);
+    drop(excl_raw);
+
+    // Sharp bin1 directional whitening + DoG (1.5 nm, 2.6 nm) to split 8-10 nm strands!
+    let (filt_raw, s_eff_blk, blk_dims) =
+        block_quantile_whitened_dog_3d(&g_vol, m_grid, g_apix_nm, 1.5, 2.6);
+    let filt: Vec<f32> = filt_raw
+        .par_iter()
+        .map(|&v| 3.5 * (v / 3.5).tanh())
+        .collect();
+    drop(filt_raw);
+
+    let inv_ax = 1.0 / g_apix_nm[0];
+    let inv_ay = 1.0 / g_apix_nm[1];
+    let inv_az = 1.0 / g_apix_nm[2];
+    let mut g_sphere = gauss3_aniso(
+        &g_vol,
+        m_grid,
+        [(6.0 * inv_ax).max(1.2) as f64, (6.0 * inv_ay).max(1.2) as f64, (6.0 * inv_az).max(1.2) as f64],
+    );
+    drop(g_vol);
+    let (gs_m, gs_s) = robust_median_mad(&g_sphere);
+    let inv_gss = 1.0 / gs_s.max(1e-6);
+    g_sphere.par_iter_mut().for_each(|v| *v = (*v - gs_m) * inv_gss);
+
+    // 136-direction 16-tap line scan (L = 56 nm, 4 disjoint subsegments)
+    let l_nm = 56.0f32;
+    let mut tap_s_nm = [0.0f32; 16];
+    let dt = l_nm / 16.0;
+    for k in 0..16 {
+        tap_s_nm[k] = -0.5 * l_nm + (k as f32 + 0.5) * dt;
+    }
+    let dirs = build_hemisphere_dirs();
+    let offsets: Vec<[[isize; 3]; 16]> = dirs
+        .iter()
+        .map(|u| {
+            let mut arr = [[0isize; 3]; 16];
+            for k in 0..16 {
+                arr[k] = [
+                    (tap_s_nm[k] * u[0] * inv_ax).round() as isize,
+                    (tap_s_nm[k] * u[1] * inv_ay).round() as isize,
+                    (tap_s_nm[k] * u[2] * inv_az).round() as isize,
+                ];
+            }
+            arr
+        })
+        .collect();
+    let dir_sds = analytical_dir_sds(&s_eff_blk, blk_dims, g_apix_nm, &offsets);
+    let mut sorted_sds = dir_sds.clone();
+    sorted_sds.sort_unstable_by(f32::total_cmp);
+    // 24 nm block SD is ~sqrt(56/24) = 1.53x of 56 nm line SD
+    let verify_block_sd = (sorted_sds[sorted_sds.len() / 2] * 1.53).clamp(0.45, 0.90);
+    let trans_offsets: Vec<[f32; 3]> = dirs
+        .iter()
+        .map(|&u| {
+            let (w1, _) = ortho_frame(u);
+            [4.2 * w1[0] * inv_ax, 4.2 * w1[1] * inv_ay, 4.2 * w1[2] * inv_az]
+        })
+        .collect();
+
+    let mut score = vec![0f32; glen];
+    let mut dir1 = vec![[0f32; 3]; glen];
+    let mut dir2 = vec![[0f32; 3]; glen];
+    let mut off_rms = vec![1.0f32; glen];
+    let plane = mx * my;
+    let mxi = mx as isize;
+    let myi = my as isize;
+    let mzi = mz as isize;
+    let k_dirs = dirs.len();
+
+    let slice_results: Vec<(Vec<f32>, Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<f32>)> = (0..mz)
+        .into_par_iter()
+        .map(|z| {
+            let mut sc_p = vec![0f32; plane];
+            let mut d1_p = vec![[0f32; 3]; plane];
+            let mut d2_p = vec![[0f32; 3]; plane];
+            let mut rms_p = vec![1.0f32; plane];
+            if z == 0 || z + 1 >= mz {
+                return (sc_p, d1_p, d2_p, rms_p);
+            }
+            let zi = z as isize;
+            let mut z_all = vec![0f32; k_dirs];
+            let mut z_valid = vec![false; k_dirs];
+            for y in 1..my - 1 {
+                let yi = y as isize;
+                let row = y * mx;
+                for x in 1..mx - 1 {
+                    let i = z * plane + row + x;
+                    if excl_g[i] {
+                        continue;
+                    }
+                    let c_val = filt[i];
+                    if c_val <= 0.15 {
+                        continue;
+                    }
+                    let xi = x as isize;
+                    let mut best_z = 0.0f32;
+                    let mut best_k = 0usize;
+                    let mut best_min4 = 0.0f32;
+                    let mut sec_z = 0.0f32;
+                    let mut sec_k = 0usize;
+                    let mut sec_min4 = 0.0f32;
+                    let mut mxx = 0.0f32;
+                    let mut myy = 0.0f32;
+                    let mut mxy = 0.0f32;
+
+                    for k in 0..k_dirs {
+                        let offs = &offsets[k];
+                        let mut subs = [0.0f32; 4];
+                        let mut valid_all = true;
+                        let mut pos_taps = 0usize;
+                        for s_idx in 0..4 {
+                            let mut s_sum = 0.0f32;
+                            for t in 0..4 {
+                                let o = offs[s_idx * 4 + t];
+                                let qx = xi + o[0];
+                                let qy = yi + o[1];
+                                let qz = zi + o[2];
+                                if qx < 0 || qx >= mxi || qy < 0 || qy >= myi || qz < 0 || qz >= mzi {
+                                    valid_all = false;
+                                    break;
+                                }
+                                let fv = filt[(qz as usize * my + qy as usize) * mx + qx as usize];
+                                if fv > 0.08 {
+                                    pos_taps += 1;
+                                }
+                                s_sum += fv;
+                            }
+                            if !valid_all {
+                                break;
+                            }
+                            subs[s_idx] = s_sum * 0.25;
+                        }
+                        if !valid_all {
+                            z_valid[k] = false;
+                            continue;
+                        }
+                        let inv_sd = 1.0 / dir_sds[k];
+                        let z_k = 0.25 * (subs[0] + subs[1] + subs[2] + subs[3]) * inv_sd;
+                        z_all[k] = z_k;
+                        z_valid[k] = true;
+                        if pos_taps < 12 {
+                            continue;
+                        }
+                        if z_k > 1.5 {
+                            let w = (z_k - 1.5) * (z_k - 1.5);
+                            let u = dirs[k];
+                            mxx += w * u[0] * u[0];
+                            myy += w * u[1] * u[1];
+                            mxy += w * u[0] * u[1];
+                        }
+                        if z_k > best_z {
+                            if best_z > sec_z {
+                                let u_new = dirs[k];
+                                let u_old = dirs[best_k];
+                                let dot = (u_new[0] * u_old[0] + u_new[1] * u_old[1] + u_new[2] * u_old[2]).abs();
+                                if dot < 0.85 {
+                                    sec_z = best_z;
+                                    sec_k = best_k;
+                                    sec_min4 = best_min4;
+                                }
+                            }
+                            best_z = z_k;
+                            best_k = k;
+                            best_min4 = subs[0].min(subs[1]).min(subs[2]).min(subs[3]) * inv_sd;
+                        } else if z_k > sec_z {
+                            let u_new = dirs[k];
+                            let u_best = dirs[best_k];
+                            let dot = (u_new[0] * u_best[0] + u_new[1] * u_best[1] + u_new[2] * u_best[2]).abs();
+                            if dot < 0.85 {
+                                sec_z = z_k;
+                                sec_k = k;
+                                sec_min4 = subs[0].min(subs[1]).min(subs[2]).min(subs[3]) * inv_sd;
+                            }
+                        }
+                    }
+
+                    let u_best = dirs[best_k];
+                    let has_sec = sec_z >= 3.5;
+                    let u_sec = dirs[sec_k];
+                    let mut off_sq = 0.0f32;
+                    let mut off_cnt = 0usize;
+                    for k in 0..k_dirs {
+                        if !z_valid[k] {
+                            continue;
+                        }
+                        let uk = dirs[k];
+                        if (uk[0] * u_best[0] + uk[1] * u_best[1] + uk[2] * u_best[2]).abs() >= 0.76 {
+                            continue;
+                        }
+                        if has_sec && (uk[0] * u_sec[0] + uk[1] * u_sec[1] + uk[2] * u_sec[2]).abs() >= 0.76 {
+                            continue;
+                        }
+                        off_sq += z_all[k] * z_all[k];
+                        off_cnt += 1;
+                    }
+                    let loc_rms = if off_cnt >= 12 {
+                        (off_sq / off_cnt as f32).sqrt().max(1.0)
+                    } else {
+                        1.0
+                    };
+                    rms_p[row + x] = loc_rms;
+                    let best_z_norm = best_z / loc_rms;
+                    let best_min4_norm = best_min4 / loc_rms;
+                    if best_z_norm < 1.80 || best_min4_norm <= 0.0 || best_min4_norm < 0.28 * best_z_norm {
+                        continue;
+                    }
+                    let tr = mxx + myy;
+                    let df = mxx - myy;
+                    let disc = (df * df + 4.0 * mxy * mxy).sqrt();
+                    let l1 = 0.5 * (tr + disc);
+                    let l2 = (0.5 * (tr - disc)).max(0.0);
+                    let lin2d = if l1 > 1e-6 { (l1 - l2) / l1 } else { 0.0 };
+                    if lin2d < 0.56 {
+                        continue;
+                    }
+                    let t1 = trans_offsets[best_k];
+                    let (xf, yf, zf) = (x as f32, y as f32, z as f32);
+                    let p1p = sample_trilinear_m(&filt, m_grid, xf + t1[0], yf + t1[1], zf + t1[2]).unwrap_or(c_val);
+                    let p1n = sample_trilinear_m(&filt, m_grid, xf - t1[0], yf - t1[1], zf - t1[2]).unwrap_or(c_val);
+                    if c_val <= 0.5 * (p1p + p1n) + 0.20 {
+                        continue;
+                    }
+                    let mut flank_sum = 0.0f32;
+                    let mut line_c_sum = 0.0f32;
+                    for &s_nm in &[-18.0f32, -6.0, 6.0, 18.0] {
+                        let lx = xf + s_nm * u_best[0] * inv_ax;
+                        let ly = yf + s_nm * u_best[1] * inv_ay;
+                        let lz = zf + s_nm * u_best[2] * inv_az;
+                        line_c_sum += sample_trilinear_m(&filt, m_grid, lx, ly, lz).unwrap_or(0.0);
+                        let fp = sample_trilinear_m(&filt, m_grid, lx + t1[0], ly + t1[1], lz + t1[2]).unwrap_or(0.0);
+                        let fn_ = sample_trilinear_m(&filt, m_grid, lx - t1[0], ly - t1[1], lz - t1[2]).unwrap_or(0.0);
+                        flank_sum += 0.5 * (fp + fn_);
+                    }
+                    if (line_c_sum - flank_sum) * 0.25 < 0.40 * loc_rms {
+                        continue;
+                    }
+                    let gs0 = g_sphere[i];
+                    let gsp = sample_trilinear_m(
+                        &g_sphere,
+                        m_grid,
+                        xf + 18.0 * u_best[0] * inv_ax,
+                        yf + 18.0 * u_best[1] * inv_ay,
+                        zf + 18.0 * u_best[2] * inv_az,
+                    )
+                    .unwrap_or(gs0);
+                    let gsn = sample_trilinear_m(
+                        &g_sphere,
+                        m_grid,
+                        xf - 18.0 * u_best[0] * inv_ax,
+                        yf - 18.0 * u_best[1] * inv_ay,
+                        zf - 18.0 * u_best[2] * inv_az,
+                    )
+                    .unwrap_or(gs0);
+                    let bead_bump = (gs0 - 0.5 * (gsp + gsn)).max(0.0);
+                    let sc = if bead_bump > 1.8 {
+                        (best_z_norm - 0.65 * (bead_bump - 1.8)).max(0.0)
+                    } else {
+                        best_z_norm
+                    };
+                    if sc > 0.0 {
+                        sc_p[row + x] = sc;
+                        d1_p[row + x] = dirs[best_k];
+                        let sec_z_norm = sec_z / loc_rms;
+                        let sec_min4_norm = sec_min4 / loc_rms;
+                        if sec_z_norm >= 3.5 && sec_min4_norm > 0.0 && sec_min4_norm >= 0.28 * sec_z_norm {
+                            d2_p[row + x] = dirs[sec_k];
+                        }
+                    }
+                }
+            }
+            (sc_p, d1_p, d2_p, rms_p)
+        })
+        .collect();
+
+    for (z, (sc_p, d1_p, d2_p, rms_p)) in slice_results.into_iter().enumerate() {
+        let off = z * plane;
+        score[off..off + plane].copy_from_slice(&sc_p);
+        dir1[off..off + plane].copy_from_slice(&d1_p);
+        dir2[off..off + plane].copy_from_slice(&d2_p);
+        off_rms[off..off + plane].copy_from_slice(&rms_p);
+    }
+    drop(g_sphere);
+
+    let off_rms_sm = gauss3_aniso(
+        &off_rms,
+        m_grid,
+        [(16.0 * inv_ax).max(1.5) as f64, (16.0 * inv_ay).max(1.5) as f64, (10.0 * inv_az).max(1.2) as f64],
+    );
+    drop(off_rms);
+    let verify_filt: Vec<f32> = filt
+        .par_iter()
+        .zip(off_rms_sm.par_iter())
+        .map(|(&f, &r)| f / r.max(1.0))
+        .collect();
+
+    Some(FilamentEvidenceField {
+        dims: m_grid,
+        apix_nm: g_apix_nm,
+        score,
+        ridge: verify_filt.clone(),
+        dir1,
+        dir2,
+        verify_filt,
+        verify_block_sd,
+        neural_primary: false,
+        excl: excl_g,
+    })
+}
+
 /// Evaluates a direction-locked 24 nm (7-tap) line Z-score on `verify_filt` strictly along `u`!
 /// Unlike `max_{136} z_k` (which has positive bias ~2.2 in pure noise), a direction-locked 1D line
 /// integral has exact 1-DOF null mean 0.0 and SD 1.0!
@@ -2035,23 +2403,6 @@ pub fn build_classical_evidence_public(
     build_classical_v5_evidence(pos_std_vol, n, apix_a, exclude_mask, mt_mask, false)
 }
 
-fn map_ev_track_to_native(
-    tr: &ThinFilamentTrack,
-    ev_dims: [usize; 3],
-    n: [usize; 3],
-) -> ThinFilamentTrack {
-    let sx = n[0] as f32 / ev_dims[0] as f32;
-    let sy = n[1] as f32 / ev_dims[1] as f32;
-    let sz = n[2] as f32 / ev_dims[2] as f32;
-    let mut out = tr.clone();
-    for pt in &mut out.points_vox {
-        pt[0] = (pt[0] + 0.5) * sx - 0.5;
-        pt[1] = (pt[1] + 0.5) * sy - 0.5;
-        pt[2] = (pt[2] + 0.5) * sz - 0.5;
-    }
-    out
-}
-
 pub fn detect_thin_filaments_with_opts(
     pos_std_vol: &[f32],
     n: [usize; 3],
@@ -2061,12 +2412,13 @@ pub fn detect_thin_filaments_with_opts(
     opts: &ThinFilamentOpts,
 ) -> (Vec<bool>, Vec<ThinFilamentTrack>, String, super::bridge::FilamentGraph) {
     use super::bridge::{
-        link_filament_gaps, rasterize_filament_graph, BridgeConfig, DetectedTrack,
-        EvidenceLineage, FilamentGraph, RasterProv, ScaleOrigin, TrackKind,
+        link_filament_gaps, nm_to_vox, rasterize_filament_graph, vox_to_nm, BridgeConfig,
+        DetectedTrack, EvidenceLineage, FilamentGraph, RasterProv, ScaleOrigin, TrackKind,
     };
     use super::pyramid::{
         box_bin_mask_any, box_bin_volume, build_coarse_prior_field, extract_coarse_prior_splits,
-        reconcile_parent_child_coverage, select_scale_route, ScaleRoute,
+        extract_fine_residual_splits, reconcile_parent_child_coverage, select_scale_route,
+        ScaleRoute,
     };
 
     let mean_px = (apix_a[0] + apix_a[1] + apix_a[2]) / 3.0;
@@ -2088,27 +2440,17 @@ pub fn detect_thin_filaments_with_opts(
         _ => opts.bridge_mode,
     };
 
-    let resolved = super::filament_net::resolve_filament_models();
-
-    // Try Native Rust/Burn TmvSegNet-F (Neural or Hybrid mode) when weights are configured/installed,
-    // with 100% automatic clean fallback to Phase-1 Classical v5!
-    let neural_ev = if resolved.mode != super::filament_net::FilamentMode::Classical {
-        match super::filament_net::build_neural_or_hybrid_evidence(
-            pos_std_vol,
-            n,
-            apix_a,
-            exclude_mask,
-            mt_mask,
-            &resolved,
-        ) {
-            Ok(pair) => Some(pair),
-            Err(e) => {
-                eprintln!("[autoseg::rods] TmvSegNet-F fallback to Classical v5: {e:#}");
-                None
-            }
+    let route = select_scale_route(apix_a);
+    let bin1_base_bin = match route {
+        ScaleRoute::BinToFineBaseThenCoarsePrior { base_bin }
+            if pyramid_mode == PyramidMode::Auto
+                && n[0] >= 16 * base_bin
+                && n[1] >= 16 * base_bin
+                && n[2] >= 12 * base_bin =>
+        {
+            Some(base_bin)
         }
-    } else {
-        None
+        _ => None,
     };
 
     let empty_graph = || FilamentGraph {
@@ -2126,6 +2468,52 @@ pub fn detect_thin_filaments_with_opts(
         merged_chains: Vec::new(),
     };
 
+    // For ultra-fine `bin1` (`<= 6.0 Å/px`) with default PyramidMode::Auto:
+    // build exact anti-aliased `base_bin` (L1 `bin2` ~7.6 Å/px) base volume for L1 detection +
+    // L0 (`2*base_bin` `bin4` ~15.2 Å/px) coarse prior, then follow with native `bin1` L2 ROI
+    // high-frequency residual split (`ScaleOrigin::FineResidual`)!
+    let l1_storage: Option<(Vec<f32>, [usize; 3], [f32; 3], Vec<bool>, Vec<bool>)> =
+        bin1_base_bin.map(|b| {
+            let (b_vol, b_dims, b_apix_a, _) = box_bin_volume(pos_std_vol, n, apix_a, b);
+            let (b_excl, _) = box_bin_mask_any(exclude_mask, n, b);
+            let (b_mt, _) = box_bin_mask_any(mt_mask, n, b);
+            (b_vol, b_dims, b_apix_a, b_excl, b_mt)
+        });
+    let (base_vol, base_dims, base_apix_a, base_excl, base_mt): (
+        &[f32],
+        [usize; 3],
+        [f32; 3],
+        &[bool],
+        &[bool],
+    ) = match &l1_storage {
+        Some((bv, bd, ba, be, bm)) => (bv.as_slice(), *bd, *ba, be.as_slice(), bm.as_slice()),
+        None => (pos_std_vol, n, apix_a, exclude_mask, mt_mask),
+    };
+    let base_mean_px = (base_apix_a[0] + base_apix_a[1] + base_apix_a[2]) / 3.0;
+
+    let resolved = super::filament_net::resolve_filament_models();
+
+    // Try Native Rust/Burn TmvSegNet-F (Neural or Hybrid mode) when weights are configured/installed,
+    // with 100% automatic clean fallback to Phase-1 Classical v5!
+    let neural_ev = if resolved.mode != super::filament_net::FilamentMode::Classical {
+        match super::filament_net::build_neural_or_hybrid_evidence(
+            base_vol,
+            base_dims,
+            base_apix_a,
+            base_excl,
+            base_mt,
+            &resolved,
+        ) {
+            Ok(pair) => Some(pair),
+            Err(e) => {
+                eprintln!("[autoseg::rods] TmvSegNet-F fallback to Classical v5: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let (ev, mut cfg, det_tag) = if let Some((ev_n, cfg_n)) = neural_ev {
         let tag = match resolved.mode {
             super::filament_net::FilamentMode::Hybrid => "tmvseg-f-hybrid".to_string(),
@@ -2135,10 +2523,10 @@ pub fn detect_thin_filaments_with_opts(
         (ev_n, cfg_n, tag)
     } else {
         let use_cfar = std::env::var("TMV_ROD_CFAR").ok().as_deref() == Some("1");
-        let Some(ev_c) = build_classical_v5_evidence(pos_std_vol, n, apix_a, exclude_mask, mt_mask, use_cfar) else {
+        let Some(ev_c) = build_classical_v5_evidence(base_vol, base_dims, base_apix_a, base_excl, base_mt, use_cfar) else {
             return (vec![false; n[0] * n[1] * n[2]], Vec::new(), "classical-v5".into(), empty_graph());
         };
-        (ev_c, TraceConfig::for_spacing(mean_px < 11.5), "classical-v5".into())
+        (ev_c, TraceConfig::for_spacing(base_mean_px < 11.5 || mean_px < 11.5), "classical-v5".into())
     };
 
     if let Ok(s) = std::env::var("TMV_ROD_Z_SEED") {
@@ -2152,86 +2540,213 @@ pub fn detect_thin_filaments_with_opts(
         }
     }
 
-    // 1. Native full-136° pass (ALWAYS runs on native/working grid -> zero blind spot for 70° branches!)
+    // Helper: maps an evidence-grid track (`ev_apix_nm`, `ev_origin_nm`) cleanly into physical nm
+    // and native voxel coordinates (`n`, `apix_nm`, `origin_nm`) with exact half-voxel centering!
+    let ev_track_to_detected = |tr: &ThinFilamentTrack,
+                                ev_apix_nm: [f32; 3],
+                                ev_origin_nm: [f32; 3],
+                                kind: TrackKind,
+                                origin: ScaleOrigin|
+     -> DetectedTrack {
+        let pts_nm: Vec<[f32; 3]> = tr
+            .points_vox
+            .iter()
+            .map(|&p| vox_to_nm(p, ev_apix_nm, ev_origin_nm))
+            .collect();
+        let pts_vox: Vec<[f32; 3]> = pts_nm
+            .iter()
+            .map(|&p| nm_to_vox(p, apix_nm, origin_nm))
+            .collect();
+        DetectedTrack {
+            id: tr.id,
+            kind,
+            scale_origin: origin,
+            parent_trunk_id: None,
+            points_vox: pts_vox,
+            points_nm: pts_nm,
+            length_nm: tr.length_nm,
+            mean_score: tr.mean_score,
+            verified_z: tr.verified_z,
+        }
+    };
+
+    // 1. L1 Native full-136° pass (runs on native `bin2` or exact `base_bin` L1 grid -> zero blind spot for 70° branches!)
     let (mask_w, native_ev_tracks) = trace_filament_polylines(&ev, &cfg);
-    let mut native_tracks_full: Vec<ThinFilamentTrack> = native_ev_tracks
-        .iter()
-        .map(|tr| map_ev_track_to_native(tr, ev.dims, n))
-        .collect();
-    let mut detected_tracks: Vec<DetectedTrack> = native_tracks_full
+    let mut detected_tracks: Vec<DetectedTrack> = native_ev_tracks
         .iter()
         .map(|tr| {
-            DetectedTrack::from_thin(
+            ev_track_to_detected(
                 tr,
-                apix_nm,
+                ev.apix_nm,
                 origin_nm,
                 TrackKind::SingleFilament,
                 ScaleOrigin::Native,
-                None,
             )
         })
         .collect();
 
-    // 2. Pillar 0: Physical-scale adaptive `bin4 -> bin2` cascading inheritance & guided bundle split!
+    // 2. Pillar 0: Physical-scale adaptive cascading pyramid!
+    //    - `bin2` (6.0..11.5 Å/px): 2-level `L0 (bin4) -> L1 (bin2)` guided bundle split;
+    //    - `bin1` (<= 6.0 Å/px):    3-level `L0 (bin4) -> L1 (bin2) -> L2 (native bin1 ROI)` cascading pyramid!
     let mut coarse_trunks: Vec<DetectedTrack> = Vec::new();
     let mut parent_coverage = Vec::new();
-    let route = select_scale_route(apix_a);
-    if pyramid_mode == PyramidMode::Auto
-        && matches!(route, ScaleRoute::CoarsePriorAndNativeSplit)
-        && n[0] >= 32
-        && n[1] >= 32
-        && n[2] >= 16
-    {
-        let (c_vol, c_dims, c_apix_a, _crop_end) = box_bin_volume(pos_std_vol, n, apix_a, 2);
-        let excl_union: Vec<bool> = exclude_mask
+    let run_coarse_prior = pyramid_mode == PyramidMode::Auto
+        && (matches!(route, ScaleRoute::CoarsePriorAndNativeSplit) || bin1_base_bin.is_some())
+        && base_dims[0] >= 32
+        && base_dims[1] >= 32
+        && base_dims[2] >= 16;
+
+    if run_coarse_prior {
+        // L0 (`bin4`, 2x downsample of `base_vol`)
+        let (c_vol, c_dims, c_apix_a, _crop_end) = box_bin_volume(base_vol, base_dims, base_apix_a, 2);
+        let base_excl_union: Vec<bool> = base_excl
             .iter()
-            .zip(mt_mask.iter())
+            .zip(base_mt.iter())
             .map(|(&a, &b)| a || b)
             .collect();
-        let (c_excl, _) = box_bin_mask_any(&excl_union, n, 2);
+        let (c_excl, _) = box_bin_mask_any(&base_excl_union, base_dims, 2);
         let c_empty_mt = vec![false; c_excl.len()];
         if let Some(c_ev) = build_classical_v5_evidence(&c_vol, c_dims, c_apix_a, &c_excl, &c_empty_mt, false) {
             let c_cfg = TraceConfig::for_spacing(false);
             let (_c_mask, c_tracks_ev) = trace_filament_polylines(&c_ev, &c_cfg);
-            let c_apix_nm = [c_apix_a[0] * 0.1, c_apix_a[1] * 0.1, c_apix_a[2] * 0.1];
             for (k, ctr) in c_tracks_ev.iter().enumerate() {
-                let mut mapped = map_ev_track_to_native(ctr, c_ev.dims, c_dims);
-                mapped.id = 100_000 + k as u32;
-                let mut dt = DetectedTrack::from_thin(
-                    &mapped,
-                    c_apix_nm,
+                let mut dt = ev_track_to_detected(
+                    ctr,
+                    c_ev.apix_nm,
                     origin_nm,
                     TrackKind::UnresolvedBundle,
                     ScaleOrigin::CoarseInherited,
-                    None,
                 );
-                // Convert voxel coords cleanly to native grid for uniform rendering
-                for (pv, &pnm) in dt.points_vox.iter_mut().zip(dt.points_nm.iter()) {
-                    *pv = super::bridge::nm_to_vox(pnm, apix_nm, origin_nm);
-                }
+                dt.id = 100_000 + k as u32;
                 coarse_trunks.push(dt);
             }
 
+            // L0 -> L1 Guided Bundle Split inside `Env_L0`
             if !coarse_trunks.is_empty() {
                 let prior = build_coarse_prior_field(&coarse_trunks, ev.dims, ev.apix_nm, origin_nm, 12.0);
                 let next_id = detected_tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
                 let split_ev_tracks =
                     extract_coarse_prior_splits(&ev, &native_ev_tracks, &prior, &cfg, next_id);
                 for strk in split_ev_tracks {
-                    let full_t = map_ev_track_to_native(&strk, ev.dims, n);
-                    detected_tracks.push(DetectedTrack::from_thin(
-                        &full_t,
-                        apix_nm,
+                    detected_tracks.push(ev_track_to_detected(
+                        &strk,
+                        ev.apix_nm,
                         origin_nm,
                         TrackKind::SingleFilament,
                         ScaleOrigin::CoarsePriorSplit,
-                        None,
                     ));
-                    native_tracks_full.push(full_t);
                 }
+            }
 
-                // Exact 4 nm arc-length ParentCoverageLedger (resolved -> children only; unresolved >=24 nm -> UnresolvedBundle!)
+            // L1 -> L2 Native `bin1` High-Frequency Residual Pass (`ScaleOrigin::FineResidual`)!
+            // Strictly ROI-cropped around L0/L1 guide tracks (+20 nm margin) so memory & compute stay bounded
+            // while leveraging true `bin1` high-frequency contrast to split fine parallel strands!
+            if bin1_base_bin.is_some() {
+                let mut guide_tracks: Vec<DetectedTrack> = Vec::with_capacity(coarse_trunks.len() + detected_tracks.len());
+                guide_tracks.extend(coarse_trunks.iter().cloned());
+                guide_tracks.extend(
+                    detected_tracks
+                        .iter()
+                        .filter(|t| t.kind == TrackKind::SingleFilament)
+                        .cloned(),
+                );
+                if !guide_tracks.is_empty() {
+                    let mut min_v = [f32::INFINITY; 3];
+                    let mut max_v = [f32::NEG_INFINITY; 3];
+                    for tr in &guide_tracks {
+                        for &p in &tr.points_vox {
+                            for d in 0..3 {
+                                if p[d] < min_v[d] { min_v[d] = p[d]; }
+                                if p[d] > max_v[d] { max_v[d] = p[d]; }
+                            }
+                        }
+                    }
+                    let pad = [
+                        (20.0 / apix_nm[0]).ceil() as isize,
+                        (20.0 / apix_nm[1]).ceil() as isize,
+                        (20.0 / apix_nm[2]).ceil() as isize,
+                    ];
+                    let x0 = (min_v[0].floor() as isize - pad[0]).clamp(0, n[0] as isize - 1) as usize;
+                    let y0 = (min_v[1].floor() as isize - pad[1]).clamp(0, n[1] as isize - 1) as usize;
+                    let z0 = (min_v[2].floor() as isize - pad[2]).clamp(0, n[2] as isize - 1) as usize;
+                    let x1 = (max_v[0].ceil() as isize + pad[0] + 1).clamp(x0 as isize + 1, n[0] as isize) as usize;
+                    let y1 = (max_v[1].ceil() as isize + pad[1] + 1).clamp(y0 as isize + 1, n[1] as isize) as usize;
+                    let z1 = (max_v[2].ceil() as isize + pad[2] + 1).clamp(z0 as isize + 1, n[2] as isize) as usize;
+                    let roi_dims = [x1 - x0, y1 - y0, z1 - z0];
+                    if roi_dims[0] >= 32 && roi_dims[1] >= 32 && roi_dims[2] >= 12 {
+                        let [rx, ry, rz] = roi_dims;
+                        let mut roi_vol = vec![0.0f32; rx * ry * rz];
+                        let mut roi_excl = vec![false; rx * ry * rz];
+                        roi_vol
+                            .par_chunks_mut(rx * ry)
+                            .zip(roi_excl.par_chunks_mut(rx * ry))
+                            .enumerate()
+                            .for_each(|(dz, (vp, ep))| {
+                                let sz = (z0 + dz) * n[1];
+                                for dy in 0..ry {
+                                    let src_off = (sz + y0 + dy) * n[0] + x0;
+                                    let dst_off = dy * rx;
+                                    vp[dst_off..dst_off + rx].copy_from_slice(&pos_std_vol[src_off..src_off + rx]);
+                                    for dx in 0..rx {
+                                        ep[dst_off + dx] = exclude_mask[src_off + dx] || mt_mask[src_off + dx];
+                                    }
+                                }
+                            });
+                        let roi_origin_nm = [
+                            origin_nm[0] + x0 as f32 * apix_nm[0],
+                            origin_nm[1] + y0 as f32 * apix_nm[1],
+                            origin_nm[2] + z0 as f32 * apix_nm[2],
+                        ];
+                        if let Some(ev_l2) = build_bin1_fine_evidence_roi(&roi_vol, roi_dims, apix_a, &roi_excl) {
+                            let prior_l1 = build_coarse_prior_field(
+                                &guide_tracks,
+                                ev_l2.dims,
+                                ev_l2.apix_nm,
+                                roi_origin_nm,
+                                10.0,
+                            );
+                            let existing_l1_on_l2: Vec<ThinFilamentTrack> = detected_tracks
+                                .iter()
+                                .filter(|t| t.kind == TrackKind::SingleFilament)
+                                .map(|t| ThinFilamentTrack {
+                                    id: t.id,
+                                    points_vox: t
+                                        .points_nm
+                                        .iter()
+                                        .map(|&p| nm_to_vox(p, ev_l2.apix_nm, roi_origin_nm))
+                                        .collect(),
+                                    length_nm: t.length_nm,
+                                    mean_score: t.mean_score,
+                                    verified_z: t.verified_z,
+                                })
+                                .collect();
+                            let next_l2_id = detected_tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                            let l2_tracks = extract_fine_residual_splits(
+                                &ev_l2,
+                                &existing_l1_on_l2,
+                                &prior_l1,
+                                &cfg,
+                                next_l2_id,
+                            );
+                            for l2t in l2_tracks {
+                                detected_tracks.push(ev_track_to_detected(
+                                    &l2t,
+                                    ev_l2.apix_nm,
+                                    roi_origin_nm,
+                                    TrackKind::SingleFilament,
+                                    ScaleOrigin::FineResidual,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !coarse_trunks.is_empty() {
+                // Exact 4 nm arc-length ParentCoverageLedger reconciling L0 coarse trunks against ALL
+                // L1 + L2 SingleFilament children (resolved -> children only; unresolved >=24 nm -> UnresolvedBundle!)
                 let next_ub_id = detected_tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                let c_apix_nm = [c_apix_a[0] * 0.1, c_apix_a[1] * 0.1, c_apix_a[2] * 0.1];
                 let coarse_apix_mean_nm = (c_apix_nm[0] + c_apix_nm[1] + c_apix_nm[2]) / 3.0;
                 let (intervals, child_map, unresolved) = reconcile_parent_child_coverage(
                     &coarse_trunks,
@@ -2294,11 +2809,14 @@ pub fn detect_thin_filaments_with_opts(
     };
 
     // Rasterize `SingleFilament` tracks + `VerifiedGap` bridges onto native mask (never double-counting UnresolvedBundle)
-    let has_new_geom = graph.verified_bridges().next().is_some()
-        || graph
-            .tracks
-            .iter()
-            .any(|t| t.scale_origin == ScaleOrigin::CoarsePriorSplit);
+    let has_new_geom = bin1_base_bin.is_some()
+        || graph.verified_bridges().next().is_some()
+        || graph.tracks.iter().any(|t| {
+            matches!(
+                t.scale_origin,
+                ScaleOrigin::CoarsePriorSplit | ScaleOrigin::FineResidual
+            )
+        });
     let mask_full = if has_new_geom {
         let mut m = rasterize_filament_graph(&graph, None, cfg.paint_r_nm, RasterProv::AllVerified);
         // Ensure zero exclusion overlap

@@ -334,6 +334,7 @@
           quality: "standard",
           sam: "off",
           filamentBridge: "auto",
+          filamentPyramid: "auto",
           filamentAnchor,
           pixelA: S.px && S.px.x > 0 ? (S.px.unit === "nm" ? S.px.x * 10 : S.px.x) : null,
         },

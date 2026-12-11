@@ -17,7 +17,7 @@
       <label>计算 binning<select id="ta-bin"><option value="0" selected>自动（短边约 1024）</option><option>1</option><option>2</option><option>4</option><option>8</option></select></label>
       <label class="al-check al-wide"><input id="ta-sweep" type="checkbox" checked>自动扫描轴角和图块配置</label>
       <label class="al-check al-wide"><input id="ta-groups" type="checkbox" checked>分组求解面内旋转、倾角修正、放大率</label>
-      <label class="al-check al-wide" title="叠加 1D-LOO 重投影精修、全倾角 3D 形变拟合与带安全门控的可微 3D 半集精修（Tier 3A）"><input id="ta-high-precision" type="checkbox">高精 3D 精修（自动门控防退化）</label>
+      <label class="al-check al-wide" title="叠加 1D-LOO 重投影精修、全倾角 3D 形变拟合与带安全门控的可微 3D 半集精修（Tier 3A）"><input id="ta-high-precision" type="checkbox" checked>高精 3D 精修（自动门控防退化）</label>
     </div>
     <div class="al-row"><button id="ta-run" class="small primary">对齐</button></div>
     <div id="ta-result" hidden>

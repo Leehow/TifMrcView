@@ -63,6 +63,10 @@ pub struct Stack {
     pub file_order: Vec<usize>,
 }
 
+fn default_align_high_precision() -> bool {
+    true
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlignReq {
@@ -86,8 +90,8 @@ pub struct AlignReq {
     pub groups: Option<model::Groups>,
     /// Reuse measured contours when only exclusions change.
     pub previous: Option<Alignment>,
-    /// Optional high-precision 3D refinement (1D-LOO + BA 3D B-spline + holdout-gated Tier 3A).
-    #[serde(default)]
+    /// High-precision 3D refinement (1D-LOO + BA 3D B-spline + holdout-gated Tier 3A; default: true).
+    #[serde(default = "default_align_high_precision")]
     pub high_precision: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

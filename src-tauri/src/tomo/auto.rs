@@ -160,7 +160,11 @@ impl Purpose {
     }
 }
 
-#[derive(Clone, Deserialize, Default)]
+fn default_high_precision() -> bool {
+    true
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AutoReq {
     /// Pixel size of the stack, Å, when neither the file nor the mdoc has it.
@@ -174,9 +178,22 @@ pub struct AutoReq {
     pub membranes: bool,
     /// Optional `.icosym` model path for ~2s Zero-Shot denoising in the pipeline.
     pub denoise_model: Option<String>,
-    /// Enable holdout-gated Tier-3A differentiable 3D half-set alignment refinement.
-    #[serde(default)]
+    /// Enable holdout-gated Tier-3A differentiable 3D half-set alignment refinement (default: true).
+    #[serde(default = "default_high_precision")]
     pub high_precision: bool,
+}
+
+impl Default for AutoReq {
+    fn default() -> Self {
+        Self {
+            pixel_a: None,
+            purpose: Purpose::default(),
+            fresh: false,
+            membranes: false,
+            denoise_model: None,
+            high_precision: true,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -606,8 +623,18 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         d.save()?;
     }
     let thickness = place.thickness;
-    let params = recon::Params { thickness, method: recon::Method::Sart, iterations: 3, lambda: 0.5, z_offset: place.z_offset, y_slope: place.y_slope, ..Default::default() };
-    let step = pipeline::ReconStep { bin, params, halves, phase_flip: true, ctf_3d: false, label: None };
+    let out_px_a = px * bin as f64;
+    let has_fitted_ctf = d.ctf.as_ref().is_some_and(|c| c.tilts.iter().any(|t| !t.estimated && t.score > 0.05));
+    // Default to 3D-CTF phase-flipped WBP at bin2/bin1 (<= 10.0 Å/px) or STA so high-frequency
+    // phase contrast & linear transfer are preserved without SART stripe/over-damping bias; keep
+    // fast 3-iteration SART only for coarse > 10 Å/px survey/display previews.
+    let use_wbp_3d = out_px_a <= 10.0 || req.purpose == Purpose::Sta;
+    let params = if use_wbp_3d {
+        recon::Params { thickness, method: recon::Method::Wbp, iterations: 1, lambda: 1.0, z_offset: place.z_offset, y_slope: place.y_slope, ..Default::default() }
+    } else {
+        recon::Params { thickness, method: recon::Method::Sart, iterations: 3, lambda: 0.5, z_offset: place.z_offset, y_slope: place.y_slope, ..Default::default() }
+    };
+    let step = pipeline::ReconStep { bin, params, halves, phase_flip: true, ctf_3d: use_wbp_3d && has_fitted_ctf, label: None };
     let made = pipeline::reconstruct(d, &step, &stage(4))?;
     let raw = made.paths[0].clone();
     if moved {

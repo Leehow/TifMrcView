@@ -2293,11 +2293,81 @@ async fn tomo_align(app: AppHandle, stack: String, req: crate::tomo::AlignReq, c
         // counting views from the start: number the rounds.
         let round = std::sync::atomic::AtomicUsize::new(0);
         let last = std::sync::atomic::AtomicUsize::new(usize::MAX);
-        let a = crate::tomo::align(&img, &req, &|done, total| {
+        let mut a = crate::tomo::align(&img, &req, &|done, total| {
             use std::sync::atomic::Ordering::Relaxed;
             if done < last.swap(done, Relaxed) { round.fetch_add(1, Relaxed); }
             emit(&format!("倾转对齐 · 第 {} 轮跟踪", round.load(Relaxed)), done, total)
         })?;
+        // When High-Precision 3D refinement is enabled (now default ON), run the same
+        // 1D-LOO + BA 3D deformation + holdout-gated Tier-3A refinement as `tomo::auto::run`!
+        if req.high_precision {
+            let px = d.optics.pixel_a.unwrap_or_else(|| crate::tomo::output::pixel_a(&img));
+            let info = img.info();
+            let ref_bin = crate::tomo::auto::output_bin(info.width, info.height, px, 9.0).max(4);
+            let ref_depth = 128usize;
+            let ref_zoff = 0.0f64;
+            let ctf_ref = d.ctf.as_ref().map(|c| (c, &d.optics, px));
+            let mut refined_al = a.clone();
+            if let Ok(r) = crate::tomo::refine::refine_with_ctf(
+                &img,
+                &mut refined_al,
+                ctf_ref,
+                &d.pre_exposure,
+                ref_bin,
+                ref_depth,
+                ref_zoff,
+                2,
+                true,
+                &|s, i, n| emit(&format!("高精对齐 · {s}"), i, n),
+            ) {
+                if !r.rounds.is_empty() || r.deform_accepted {
+                    a = refined_al;
+                }
+            }
+            if let Some((dev, _)) = crate::ctf_gpu::device() {
+                let mut neural_al = a.clone();
+                let ncfg = crate::tomo::neural::Config {
+                    mode: crate::tomo::neural::Mode::DiffHalfNcc,
+                    bin: ref_bin,
+                    thickness: ref_depth,
+                    z_offset: ref_zoff,
+                    cube: 32,
+                    patches: 16,
+                    lbfgs_iters: 20,
+                    fit_deform: true,
+                    iterative_anchoring: false,
+                    deform_reg: 0.002,
+                    require_holdout_gate: true,
+                    ..Default::default()
+                };
+                if let Ok(Ok(nr)) = crate::ctf_gpu::guarded(|| {
+                    crate::tomo::neural::align_neural(
+                        dev,
+                        &img,
+                        &mut neural_al,
+                        ctf_ref,
+                        &d.pre_exposure,
+                        &ncfg,
+                        &|s, i, n| emit(&format!("高精对齐 · {s}"), i, n),
+                    )
+                }) {
+                    if nr.accepted {
+                        if let Some((res, per_view)) = crate::tomo::deform::track_reprojection_residual(&neural_al) {
+                            if res < neural_al.residual && per_view.len() == neural_al.views.len() {
+                                neural_al.residual = res;
+                                neural_al.quality = crate::tomo::quality(res).into();
+                                for (v, r) in neural_al.views.iter_mut().zip(per_view) {
+                                    if !v.excluded {
+                                        v.residual = r;
+                                    }
+                                }
+                            }
+                        }
+                        a = neural_al;
+                    }
+                }
+            }
+        }
         let mut angles = vec![0.0; a.views.len()];
         for v in &a.views { angles[v.file_index] = v.angle; }
         d.angles = angles;
@@ -4791,6 +4861,8 @@ struct DesktopAutoSegReq {
     #[serde(default)]
     filament_bridge: Option<String>,
     #[serde(default)]
+    filament_pyramid: Option<String>,
+    #[serde(default)]
     filament_anchor: Option<String>,
 }
 
@@ -4843,17 +4915,21 @@ async fn autoseg_run(app: AppHandle, req: DesktopAutoSegReq) -> CmdResult<serde_
                     "full" => AutoSegQuality::Full,
                     _ => AutoSegQuality::Standard,
                 },
-                sam: match req.sam.as_deref().unwrap_or("auto") {
-                    "off" => SamPolicy::Off,
+                sam: match req.sam.as_deref().unwrap_or("off") {
+                    "auto" => SamPolicy::Auto,
                     "2.1" | "sam21" => SamPolicy::Sam21,
                     "3.1" | "sam31" => SamPolicy::Sam31,
                     "hybrid" => SamPolicy::Hybrid,
-                    _ => SamPolicy::Auto,
+                    _ => SamPolicy::Off,
                 },
                 pixel_a_override: req.pixel_a,
                 filament_bridge: match req.filament_bridge.as_deref().unwrap_or("auto") {
                     "off" => crate::autoseg::rods::BridgeMode::Off,
                     _ => crate::autoseg::rods::BridgeMode::Auto,
+                },
+                filament_pyramid: match req.filament_pyramid.as_deref().unwrap_or("auto") {
+                    "off" | "none" | "false" => crate::autoseg::rods::PyramidMode::Off,
+                    _ => crate::autoseg::rods::PyramidMode::Auto,
                 },
                 filament_anchor: req
                     .filament_anchor

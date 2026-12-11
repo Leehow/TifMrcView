@@ -829,6 +829,7 @@ pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
         pyramid: true,
         pyramid_max_depth: 3,
         self_wiener: false,
+        adaptive_stop: true,
         ..Default::default()
     };
     match card_mb {

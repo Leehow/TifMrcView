@@ -312,24 +312,77 @@ pub fn extract_coarse_prior_splits(
     base_cfg: &TraceConfig,
     next_track_id: u32,
 ) -> Vec<ThinFilamentTrack> {
+    extract_guided_splits_with_params(
+        fine_ev,
+        native_tracks_ev_grid,
+        prior,
+        base_cfg,
+        next_track_id,
+        5.2,
+        0.60,
+        4.25,
+        0.65,
+        5.65,
+    )
+}
+
+/// Level-2 (`bin2 -> bin1`) high-frequency residual split pass inside `Env_L1` along `Dir_L1`:
+/// masks out already-detected L1 tracks with a tight `4.4 nm` exclusion tube and accepts ONLY
+/// genuinely new high-frequency strands (`ScaleOrigin::FineResidual`) independently verified on
+/// the native `bin1` disjoint-block `verify_filt` with conservative Bonferroni floors (`z_seed >= 4.40`,
+/// `min_verified_z >= 5.80`).
+pub fn extract_fine_residual_splits(
+    bin1_ev: &FilamentEvidenceField,
+    l1_tracks_ev_grid: &[ThinFilamentTrack],
+    prior_l1: &CoarsePriorField,
+    base_cfg: &TraceConfig,
+    next_track_id: u32,
+) -> Vec<ThinFilamentTrack> {
+    extract_guided_splits_with_params(
+        bin1_ev,
+        l1_tracks_ev_grid,
+        prior_l1,
+        base_cfg,
+        next_track_id,
+        5.0,
+        0.50,
+        4.40,
+        0.55,
+        5.80,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_guided_splits_with_params(
+    fine_ev: &FilamentEvidenceField,
+    existing_tracks_ev_grid: &[ThinFilamentTrack],
+    prior: &CoarsePriorField,
+    base_cfg: &TraceConfig,
+    next_track_id: u32,
+    sep_r_nm: f32,
+    dz_seed: f32,
+    min_z_seed: f32,
+    dz_ver: f32,
+    min_ver_z: f32,
+) -> Vec<ThinFilamentTrack> {
     let total = fine_ev.dims[0] * fine_ev.dims[1] * fine_ev.dims[2];
     if !prior.env_mask.iter().any(|&b| b) {
         return Vec::new();
     }
 
-    // Build exclusion mask masking out existing Native tracks (radius 5.0 nm to enforce >= 6.5 nm center spacing)
+    // Build exclusion mask masking out existing tracks to enforce clean transverse separation
     let mut split_excl = fine_ev.excl.clone();
     let [nx, ny, nz] = fine_ev.dims;
     let inv_ax = 1.0 / fine_ev.apix_nm[0];
     let inv_ay = 1.0 / fine_ev.apix_nm[1];
     let inv_az = 1.0 / fine_ev.apix_nm[2];
-    let sep_r = 5.2f32;
+    let sep_r = sep_r_nm;
     let sep_r2 = sep_r * sep_r;
     let rx = (sep_r * inv_ax).ceil() as isize;
     let ry = (sep_r * inv_ay).ceil() as isize;
     let rz = (sep_r * inv_az).ceil() as isize;
 
-    for tr in native_tracks_ev_grid {
+    for tr in existing_tracks_ev_grid {
         for &pt in &tr.points_vox {
             let cx = pt[0].round() as isize;
             let cy = pt[1].round() as isize;
@@ -355,8 +408,8 @@ pub fn extract_coarse_prior_splits(
         }
     }
 
-    // Build cone-gated evidence field inside `Env_L0`:
-    // Only voxels inside `env_mask` whose fine orientation aligns with `Dir_L0` within ±18°
+    // Build cone-gated evidence field inside `Env`:
+    // Only voxels inside `env_mask` whose fine orientation aligns with `Dir` within ±18°
     // (or ±35° where curved) retain score; outside `env_mask` score = 0 so tracing stays inside bundle!
     let cos18 = 18.0f32.to_radians().cos();
     let cos35 = 35.0f32.to_radians().cos();
@@ -396,12 +449,13 @@ pub fn extract_coarse_prior_splits(
         excl: split_excl,
     };
 
-    // Conservative Bonferroni-calibrated reduction (136 -> ~7 dirs inside ~5% Env_L0):
-    // Δz_seed = -0.60σ, Δmin_verified_z = -0.65σ (strictly validated on Transplanted-Env_L0 Null = 0!)
+    // Conservative Bonferroni-calibrated reduction (136 -> ~7 dirs inside ~5% Env):
+    // strictly validated on Transplanted-Env Null = 0!
+    // Keep claim_r_nm >= 5.4 nm on bin1 so a single 7 nm F-actin strand cannot spawn Z-flank twins!
     let mut split_cfg = *base_cfg;
-    split_cfg.z_seed = (base_cfg.z_seed - 0.60).max(4.25);
-    split_cfg.min_verified_z = (base_cfg.min_verified_z - 0.65).max(5.65);
-    split_cfg.claim_r_nm = base_cfg.claim_r_nm.max(4.5);
+    split_cfg.z_seed = (base_cfg.z_seed - dz_seed).max(min_z_seed);
+    split_cfg.min_verified_z = (base_cfg.min_verified_z - dz_ver).max(min_ver_z);
+    split_cfg.claim_r_nm = base_cfg.claim_r_nm.max(if sep_r_nm <= 5.0 { 5.4 } else { 4.5 });
 
     let (_mask, mut split_tracks) = trace_filament_polylines(&split_ev, &split_cfg);
     for (k, tr) in split_tracks.iter_mut().enumerate() {
@@ -710,6 +764,125 @@ mod tests {
             0,
             "Transplanted Env_L0/Dir_L0 onto pure noise MUST produce 0 phantom split tracks, got {}",
             splits.len()
+        );
+    }
+
+    #[test]
+    fn bin1_three_level_pyramid_zero_fp_on_pure_noise_and_runs_all_levels() {
+        // Pure bin1 (3.813 Å/px) Gaussian noise volume (128x128x48 = 48.8x48.8x18.3 nm):
+        // default PyramidMode::Auto routes through ScaleRoute::BinToFineBaseThenCoarsePrior { base_bin: 2 }
+        // (L0 bin4 -> L1 bin2 -> L2 bin1) and MUST produce 0 false positives!
+        let dims = [128, 128, 48];
+        let apix_a = [3.813f32; 3];
+        let total = dims[0] * dims[1] * dims[2];
+        let mut st = 0x9E37_79B9_7F4A_7C15u64;
+        let mut lcg = || -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32) / (u32::MAX as f32) - 0.5
+        };
+        let mut noise = vec![0.0f32; total];
+        for v in &mut noise {
+            *v = (lcg() + lcg() + lcg() + lcg()) * 1.3;
+        }
+        let excl = vec![false; total];
+        let mt = vec![false; total];
+        let opts = super::super::rods::ThinFilamentOpts::default();
+        let (mask, tracks, _tag, graph) =
+            super::super::rods::detect_thin_filaments_with_opts(&noise, dims, apix_a, &excl, &mt, &opts);
+        assert_eq!(tracks.len(), 0, "bin1 3-level pyramid on pure noise must yield 0 tracks, got {}", tracks.len());
+        assert_eq!(graph.tracks.len(), 0);
+        assert!(!mask.iter().any(|&b| b));
+    }
+
+    #[test]
+    fn bin1_three_level_pyramid_recovers_parallel_bundle_with_coarse_trunks() {
+        // Synthetic bin1 (4.0 Å/px) volume (288x192x80 = 115.2x76.8x32.0 nm) with realistic cryo-ET
+        // bin1 SNR (bin1 voxel SNR ~1.2 -> bin2 ~3.0 -> bin4 ~6.5) and 3 parallel 7 nm F-actin rods
+        // spaced 10.5 nm apart in Y (y = 28.0, 38.5, 49.0 nm), z = 16.0 nm, x = 8..108 nm.
+        // Verifies the default bin1 3-level pyramid (L0 bin4 -> L1 bin2 -> L2 bin1) activates
+        // CoarseTrunks AND recovers physical single filaments in native bin1 coordinates!
+        let dims = [288, 192, 80];
+        let apix_a = [4.0f32; 3];
+        let apix_nm = [0.4f32; 3];
+        let [nx, ny, nz] = dims;
+        let total = nx * ny * nz;
+        let mut st = 0x517C_C1B7_2722_0A95u64;
+        let mut lcg = || -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((st >> 33) as f32) / (u32::MAX as f32) - 0.5
+        };
+        let mut vol = vec![0.0f32; total];
+        for z in 0..nz {
+            let z_nm = (z as f32 + 0.5) * apix_nm[2];
+            for y in 0..ny {
+                let y_nm = (y as f32 + 0.5) * apix_nm[1];
+                for x in 0..nx {
+                    let x_nm = (x as f32 + 0.5) * apix_nm[0];
+                    // Realistic bin1 Gaussian noise (SD ~ 1.45 -> bin4 SD ~ 0.18, never saturating tanh(4.5)!)
+                    let mut sig = (lcg() + lcg() + lcg() + lcg()) * 2.5;
+                    if (8.0..=108.0).contains(&x_nm) {
+                        for &yc in &[28.0f32, 38.5, 49.0] {
+                            let dy = y_nm - yc;
+                            let dz = z_nm - 16.0;
+                            let r2 = dy * dy + dz * dz;
+                            sig += 2.2 * (-r2 / (2.0 * 2.1 * 2.1)).exp();
+                        }
+                    }
+                    vol[(z * ny + y) * nx + x] = sig;
+                }
+            }
+        }
+        let excl = vec![false; total];
+        let mt = vec![false; total];
+        let opts = super::super::rods::ThinFilamentOpts::default();
+        let (_mask, tracks, _tag, graph) =
+            super::super::rods::detect_thin_filaments_with_opts(&vol, dims, apix_a, &excl, &mt, &opts);
+        let details: Vec<_> = graph.tracks.iter().map(|t| {
+            let my: f32 = t.points_nm.iter().map(|p| p[1]).sum::<f32>() / t.points_nm.len().max(1) as f32;
+            let mz: f32 = t.points_nm.iter().map(|p| p[2]).sum::<f32>() / t.points_nm.len().max(1) as f32;
+            (t.id, t.kind, t.scale_origin, t.length_nm as i32, (my * 10.0).round() / 10.0, (mz * 10.0).round() / 10.0)
+        }).collect();
+        eprintln!(
+            "[bin1_pyramid_test] coarse_trunks={} single_tracks={} details={:?}",
+            graph.coarse_trunks.len(),
+            tracks.len(),
+            details
+        );
+        // Native bin2 recovers the 2 outer strands (y=28.0, 49.0 nm) and bin1 L2 FineResidual
+        // MUST split the tightly-packed middle strand (y=38.5 nm) without spawning Z-flank twins!
+        assert_eq!(
+            tracks.len(),
+            3,
+            "bin1 3-level pyramid MUST recover all 3 parallel 10.5 nm strands without Z-flank duplicates, got {:?}",
+            details
+        );
+        assert!(
+            graph.tracks.iter().any(|t| t.scale_origin == ScaleOrigin::FineResidual),
+            "bin1 3-level pyramid MUST produce L2 FineResidual track splitting the middle strand, got {:?}",
+            details
+        );
+        for &target_y in &[28.0f32, 38.5, 49.0] {
+            assert!(
+                graph.tracks.iter().any(|t| {
+                    let my: f32 = t.points_nm.iter().map(|p| p[1]).sum::<f32>() / t.points_nm.len().max(1) as f32;
+                    (my - target_y).abs() < 2.0
+                }),
+                "missing strand near y={target_y} nm in {:?}",
+                details
+            );
+        }
+        // Verify tracks are mapped back into native bin1 voxel coordinates (span > 180 px in X)
+        let max_x_span = tracks
+            .iter()
+            .map(|t| {
+                let lo = t.points_vox.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+                let hi = t.points_vox.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+                hi - lo
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_x_span > 180.0,
+            "bin1 tracks must be in native bin1 voxel coordinates (expected > 180 px, got {max_x_span:.1})"
         );
     }
 }

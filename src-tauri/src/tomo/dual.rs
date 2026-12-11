@@ -2690,8 +2690,10 @@ pub fn run_dual_auto(
     let (z_off_a, y_slope_a) = a_tomo.sloped.map(|s| (s[0], s[1])).unwrap_or((a_tomo.z_offset.unwrap_or(0.0), 0.0));
     let (z_off_b, y_slope_b) = b_tomo.sloped.map(|s| (s[0], s[1])).unwrap_or((b_tomo.z_offset.unwrap_or(0.0), 0.0));
 
+    let out_px_a = px * bin as f64;
     let build_wbp_halves = |d: &mut Dataset, z_off: f64, y_slope: f64, tag_label: &str, prefix: &str| -> Result<(String, [String; 2], bool)> {
         let phase_flip = d.ctf.as_ref().is_some_and(|c| c.tilts.iter().any(|t| !t.estimated && t.score > 0.05));
+        let ctf_3d = phase_flip && (out_px_a <= 10.0 || req.purpose == super::auto::Purpose::Sta);
         let recon_req = super::pipeline::ReconStep {
             bin,
             params: super::recon::Params {
@@ -2709,7 +2711,7 @@ pub fn run_dual_auto(
             },
             halves: true,
             phase_flip,
-            ctf_3d: false,
+            ctf_3d,
             label: Some(tag_label.to_string()),
         };
         let made = super::pipeline::reconstruct(d, &recon_req, &|s, i, n| progress(&format!("{prefix} · {s}"), i, n))?;
