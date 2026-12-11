@@ -173,6 +173,7 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
             sloped: (req.params.y_slope != 0.0).then_some([req.params.z_offset, req.params.y_slope]),
             trust: None,
             pyramid_manifest: None,
+            raw: None,
         });
     }
     if made.len() == 3 {
@@ -342,7 +343,8 @@ pub fn deconvolve(d: &mut Dataset, source: Option<&str>, progress: Progress) -> 
     let path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_deconv", stem_suffix(&src.path, &d.stack)));
     output::write_mrc(&path, &v, shape, px, false)?;
     progress("反卷积", 1, 1);
-    d.add_tomogram(Tomogram { path: path.clone(), kind: "deconvolved".into(), method: "wiener".into(), halves: None, ..src });
+    let raw = if src.kind == "full" { Some(src.path.clone()) } else { src.raw.clone() };
+    d.add_tomogram(Tomogram { path: path.clone(), kind: "deconvolved".into(), method: "wiener".into(), halves: None, look: None, raw, ..src });
     d.save()?;
     Ok(Made { paths: vec![path], backend: "CPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note: None })
 }
@@ -678,7 +680,8 @@ pub fn denoise(dev: &burn::tensor::Device, d: &mut Dataset, req: &DenoiseStep, p
         Ok(())
     })?;
     let path = file.finish()?;
-    d.add_tomogram(Tomogram { path: path.clone(), kind: "denoised".into(), method: if mode == Mode::Frames { "n2n-halves" } else { "n2n-neighbours" }.into(), halves: None, ..full });
+    let raw = if full.kind == "full" { Some(full.path.clone()) } else { full.raw.clone() };
+    d.add_tomogram(Tomogram { path: path.clone(), kind: "denoised".into(), method: if mode == Mode::Frames { "n2n-halves" } else { "n2n-neighbours" }.into(), halves: None, look: None, raw, ..full });
     d.save()?;
     crate::compute::executed("自监督去噪", dev);
     Ok(Made { paths: vec![path], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note: None })
@@ -1259,6 +1262,7 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
         record_map(t, &m, map_path);
     }
     let note = trust.as_ref().map(|t| t.line.clone());
+    let parent_raw = if src.kind == "full" { Some(src.path.clone()) } else { src.raw.clone() };
     // Register the Self-Wiener display companion first, then the primary full-bandwidth
     // high-frequency volume so both appear in the dataset while `tomograms.last()` stays
     // the full-bandwidth quantitative output.
@@ -1268,8 +1272,10 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
             kind: "wedge".into(),
             method: format!("{method}-wiener"),
             halves: None,
+            look: None,
             trust: trust.clone(),
             pyramid_manifest: pyramid_manifest.clone(),
+            raw: parent_raw.clone(),
             ..src.clone()
         });
     }
@@ -1278,8 +1284,10 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
         kind: "wedge".into(),
         method: method.into(),
         halves: None,
+        look: None,
         trust,
         pyramid_manifest,
+        raw: parent_raw,
         ..src
     });
     d.save()?;
@@ -1333,7 +1341,7 @@ mod layout {
         // An unlisted existing file is kept: the next gets _2; a listed one is replaced.
         std::fs::write(&full, b"x").unwrap();
         assert_eq!(output_path(&d, TOMOGRAMS, "wbp_b4"), dir.path().join("2_tomograms/ts_wbp_b4_2.mrc").to_string_lossy());
-        d.tomograms.push(Tomogram { path: full.clone(), kind: "full".into(), bin: 4, thickness: 1, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None, pyramid_manifest: None });
+        d.tomograms.push(Tomogram { path: full.clone(), kind: "full".into(), bin: 4, thickness: 1, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None, pyramid_manifest: None, raw: None });
         assert_eq!(output_path(&d, TOMOGRAMS, "wbp_b4"), full);
     }
 
@@ -1640,7 +1648,7 @@ mod wedge_acceptance {
         let mut src = Tomogram {
             path: "t.mrc".into(), kind: "full".into(), bin: 1, thickness: 480, method: "wbp+ctf3d".into(),
             phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None,
-            pyramid_manifest: None,
+            pyramid_manifest: None, raw: None,
         };
         let mut cfg = halves_config(Some(24_000));
         apply_dataset_ctf(&mut cfg, &d, &src, 5.4);

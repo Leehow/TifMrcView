@@ -1555,6 +1555,71 @@ pub fn execute_operator(
             out.insert("surfels".into(), SlotValue::SurfelSet(std::sync::Arc::new(sf)));
         }
 
+        "pick.plan" | "pick.multiscale" => {
+            let inp = node
+                .input
+                .as_deref()
+                .ok_or_else(|| anyhow!("E_INVALID_ARGS: `{}` requires `input` tomogram path", node.op))?;
+            let pmap = parse_json_obj_opt(node.params.as_ref())?.unwrap_or_default();
+            let mut rcfg = crate::sta::multiscale::RunConfig::default();
+            if let Some(d) = pmap.get("diam_nm").and_then(|v| v.as_f64()) {
+                rcfg.plan.target_diam_nm = d;
+            }
+            if let Some(v) = pmap.get("band_lo_a").and_then(|v| v.as_f64()) {
+                rcfg.plan.band_lo_a = v;
+            }
+            if let Some(v) = pmap.get("band_sel_a").and_then(|v| v.as_f64()) {
+                rcfg.plan.band_sel_a = v;
+            }
+            if let Some(v) = pmap.get("band_hi_a").and_then(|v| v.as_f64()) {
+                rcfg.plan.band_hi_a = v;
+            }
+            if let Some(s) = pmap.get("ctf_flipped").and_then(|v| v.as_str()) {
+                rcfg.plan.ctf_flipped = crate::sta::multiscale::plan::CtfFlippedMode::parse(s)?;
+            }
+            if let Some(s) = pmap.get("proposal_override").and_then(|v| v.as_str()) {
+                rcfg.plan.proposal_override = Some(s.to_string());
+            }
+            if let Some(s) = pmap.get("fine_raw_override").and_then(|v| v.as_str()) {
+                rcfg.plan.fine_raw_override = Some(s.to_string());
+            }
+            if let Some(b) = pmap.get("deblend").and_then(|v| v.as_bool()) {
+                rcfg.plan.deblend = b;
+            }
+            if let Some(s) = pmap.get("supplement").and_then(|v| v.as_str()) {
+                rcfg.plan.supplement = crate::sta::multiscale::plan::SupplementMode::parse(s)?;
+            }
+            let ds = crate::sta::auto::dataset_of(inp);
+            let noop = |_: crate::sta::auto::Note| {};
+            let res = crate::sta::auto::resolve_tomogram(inp, &noop);
+            let sources = vec![res.source()];
+            let datasets = vec![ds];
+
+            if node.op == "pick.plan" {
+                let plans = crate::sta::multiscale::build_plans(&sources, &datasets, &rcfg.plan)?;
+                out.insert("json".into(), SlotValue::Json(serde_json::json!({ "ok": true, "sources": plans })));
+            } else {
+                let out_dir = node
+                    .out
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| crate::sta::auto::default_out(inp).join("multiscale_pick"));
+                let tpl_opt = if let Some(tp) = pmap.get("template").and_then(|v| v.as_str()) {
+                    let map = crate::sta::own_map::read(tp)?;
+                    Some(crate::sta::multiscale::propose::TemplateSpec {
+                        v: map.v,
+                        n: map.n,
+                        voxel_a: map.voxel_a,
+                        is_dark: None,
+                    })
+                } else {
+                    None
+                };
+                let art = crate::sta::multiscale::run_multiscale_picking(&sources, &datasets, tpl_opt.as_ref(), &out_dir, &rcfg)?;
+                out.insert("json".into(), SlotValue::Json(serde_json::to_value(&art.report)?));
+            }
+        }
+
         other => bail!("E_INVALID_ARGS: unsupported L3 operator `{other}`"),
     }
 

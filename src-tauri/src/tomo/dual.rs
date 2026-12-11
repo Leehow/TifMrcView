@@ -2985,6 +2985,7 @@ pub fn run_dual_auto(
         sloped: (y_slope_a != 0.0).then_some([z_off_a, y_slope_a]),
         trust: None,
         pyramid_manifest: None,
+        raw: None,
     });
     let key = match req.purpose {
         super::auto::Purpose::Survey => "survey",

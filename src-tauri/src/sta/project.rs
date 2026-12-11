@@ -225,6 +225,152 @@ pub struct Pattern {
     pub symmetric: bool,
 }
 
+/// Record of a particle cap that truncated candidates or kept particles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Truncation {
+    pub before: usize,
+    pub after: usize,
+    pub r#where: String,
+}
+
+pub(super) fn record_truncation(log: &mut Vec<Truncation>, before: usize, after: usize, where_: impl Into<String>) {
+    if before > after {
+        let place = where_.into();
+        eprintln!("sta: warning: truncated particles from {before} to {after} at {place}");
+        log.push(Truncation { before, after, r#where: place });
+    }
+}
+
+/// Reads and box-averages raw z-slices `[bz * bin .. (bz + 1) * bin]` into a single
+/// `w × h` plane via `movie_page` (zero mmap RSS accumulation and fast typed `PlaneData`).
+pub(super) fn read_binned_plane(img: &crate::image::OpenImage, w: usize, h: usize, bin: usize, bz: usize, out: &mut [f32]) -> Result<()> {
+    let info = img.info();
+    let in_w = info.width;
+    debug_assert_eq!(out.len(), w * h);
+    if bin == 1 {
+        check_cancel()?;
+        let (page, s) = info.locate(0, bz, 0);
+        let p = img.movie_page(page)?;
+        let p = &p[s.min(p.len() - 1)];
+        match &p.data {
+            crate::image::PlaneData::F32(d) if w == in_w => out.copy_from_slice(&d[..w * h]),
+            crate::image::PlaneData::F32(d) => {
+                out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                    row.copy_from_slice(&d[y * in_w..y * in_w + w]);
+                });
+            }
+            _ => {
+                out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                    let src = y * in_w;
+                    for (x, o) in row.iter_mut().enumerate() {
+                        *o = p.data.get_f64(src + x) as f32;
+                    }
+                });
+            }
+        }
+        return Ok(());
+    }
+    out.fill(0.0);
+    let scale = 1.0 / (bin * bin * bin) as f32;
+    for dz in 0..bin {
+        check_cancel()?;
+        let (page, s) = info.locate(0, bz * bin + dz, 0);
+        let p = img.movie_page(page)?;
+        let p = &p[s.min(p.len() - 1)];
+        match &p.data {
+            crate::image::PlaneData::F32(d) => {
+                out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                    for j in 0..bin {
+                        let src = (y * bin + j) * in_w;
+                        for (x, o) in row.iter_mut().enumerate() {
+                            let mut s_val = 0.0f32;
+                            for i in 0..bin {
+                                s_val += d[src + x * bin + i];
+                            }
+                            *o += s_val * scale;
+                        }
+                    }
+                });
+            }
+            _ => {
+                out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                    for j in 0..bin {
+                        let src = (y * bin + j) * in_w;
+                        for (x, o) in row.iter_mut().enumerate() {
+                            for i in 0..bin {
+                                *o += p.data.get_f64(src + x * bin + i) as f32 * scale;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A tomogram averaged over an explicit integer `bin`³ using `pixel_a` (Å) as
+/// the unbinned voxel size (used when header pixel size was inherited from `.tomo.json`).
+pub(crate) fn binned_by(path: &str, bin: usize, pixel_a: f64) -> Result<(Vec<f32>, [usize; 3], f64, usize)> {
+    let img = pipeline::open(path)?;
+    let info = img.info();
+    let bin = bin.max(1);
+    let (w, h, nz) = (info.width / bin, info.height / bin, info.size_z / bin);
+    if w < BOX || h < BOX || nz < 4 {
+        bail!("the tomogram is too small: {}", path);
+    }
+    let mut out = vec![0f32; w * h * nz];
+    for bz in 0..nz {
+        read_binned_plane(&img, w, h, bin, bz, &mut out[bz * w * h..(bz + 1) * w * h])?;
+    }
+    Ok((out, [w, h, nz], pixel_a * bin as f64, bin))
+}
+
+/// Extracts a single `BOX³` normalised cube from `path` by streaming only its overlapping binned z-slices.
+pub(super) fn cut_single_cube(path: &str, voxel_a: f64, c: [usize; 3]) -> Result<Option<Vec<f32>>> {
+    let img = pipeline::open(path)?;
+    let info = img.info();
+    let px = info
+        .pixel_size
+        .map(|p| (p[0] + p[1] + p[2]) / 3.0)
+        .filter(|&p| p > 0.0)
+        .context("断层图没有写像素尺寸")?;
+    let bin = ((voxel_a / px).round().max(1.0)) as usize;
+    let dims = [info.width / bin, info.height / bin, info.size_z / bin];
+    if !cube_fits(dims, c, BOX) {
+        return Ok(None);
+    }
+    let half = BOX / 2;
+    let x0 = c[0] - half;
+    let y0 = c[1] - half;
+    let mut out = vec![0f32; BOX * BOX * BOX];
+    let mut plane = vec![0f32; dims[0] * dims[1]];
+    let mut cached_z: Option<usize> = None;
+    for dz in 0..BOX {
+        let bz = (c[2] as isize + dz as isize - half as isize).clamp(0, dims[2] as isize - 1) as usize;
+        if cached_z != Some(bz) {
+            read_binned_plane(&img, dims[0], dims[1], bin, bz, &mut plane)?;
+            cached_z = Some(bz);
+        }
+        for dy in 0..BOX {
+            let src = (y0 + dy) * dims[0] + x0;
+            let dst = (dz * BOX + dy) * BOX;
+            out[dst..dst + BOX].copy_from_slice(&plane[src..src + BOX]);
+        }
+    }
+    let n = out.len() as f64;
+    let mean = out.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let var = out.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
+    let sd = var.sqrt();
+    if !sd.is_finite() || sd <= 1e-12 {
+        return Ok(None);
+    }
+    for v in &mut out {
+        *v = ((*v as f64 - mean) / sd) as f32;
+    }
+    Ok(Some(out))
+}
 /// A tomogram averaged over `bin`³ voxels: values, size, voxel size (Å).
 pub fn binned(path: &str, voxel_a: f64) -> Result<(Vec<f32>, [usize; 3], f64, usize)> {
     let img = pipeline::open(path)?;
@@ -1871,10 +2017,29 @@ pub fn run_drawn_with_cone(
     progress: Progress,
     live: Live,
 ) -> Result<(Report, Option<super::seeds::FlipAudit>)> {
+    run_drawn_with_cone_and_halves(sources, drawn, both, size_a, polar_cone_deg, None, out_dir, progress, live)
+}
+
+/// Like `run_drawn_with_cone`, also preserving pre-locked per-seed gold-standard halves
+/// (`locked_halves`, carried from `TMVSEED1` `SEED_FLAG_HALF_LOCKED | SEED_FLAG_HALF_B`)
+/// directly through `Cut.half` into `align_halves_with_cone` (`04_final_design.md` §3.1).
+#[allow(clippy::too_many_arguments)]
+pub fn run_drawn_with_cone_and_halves(
+    sources: &[Source],
+    drawn: &[Drawn],
+    both: bool,
+    size_a: f64,
+    polar_cone_deg: Option<f64>,
+    locked_halves: Option<&[Option<u8>]>,
+    out_dir: &str,
+    progress: Progress,
+    live: Live,
+) -> Result<(Report, Option<super::seeds::FlipAudit>)> {
     let started = Instant::now();
     let mut size_a = size_a;
     let mut cuts: Vec<Cut> = vec![];
     let mut axes: Vec<[f64; 3]> = vec![];
+    let mut cut_locked_halves: Vec<Option<u8>> = vec![];
     let mut voxel_a = size_a / SPAN;
     // On a surface the places are first put on the layer that is really
     // there, and a pattern that repeats in it is aligned for itself.
@@ -1908,7 +2073,7 @@ pub fn run_drawn_with_cone(
             let (v, dims, voxel, bin) = binned(&s.path, size_a / SPAN)?;
             voxel_a = voxel;
             let (median, sd) = super::pick::robust(&v);
-            for d in drawn.iter().filter(|d| d.source == i) {
+            for (di, d) in drawn.iter().enumerate().filter(|(_, d)| d.source == i) {
                 // Source voxel p lies in working voxel p / bin.
                 let c = d.pos.map(|p| (p / bin as f64).floor().max(0.0) as usize);
                 if let Some(cube) = cube(&v, dims, c) {
@@ -1916,6 +2081,7 @@ pub fn run_drawn_with_cone(
                     let darkest = darkest(&v, dims, c, 0.5 * size_a / voxel, median, sd);
                     cuts.push(Cut { source: i, at, bin, score: 0.0, strength: 0.0, darkest, half: 0, cube });
                     axes.push(d.axis);
+                    cut_locked_halves.push(locked_halves.and_then(|lh| lh.get(di).copied().flatten()));
                 }
             }
         }
@@ -1973,6 +2139,20 @@ pub fn run_drawn_with_cone(
         bail!("合并重复位置后只剩 {} 个颗粒", cuts.len());
     }
     assign_halves(&mut cuts);
+    // Preserve pre-locked Gold-Standard halves from TMVSEED1 (`B-B5`, `C-B2`) whenever every kept cut carries one
+    // and both halves remain populated.
+    if cut_locked_halves.len() == candidates {
+        let kept_lh: Vec<Option<u8>> = keep.iter().map(|&i| cut_locked_halves[i]).collect();
+        if kept_lh.iter().all(|h| h.is_some()) {
+            let n0 = kept_lh.iter().filter(|&&h| h == Some(0)).count();
+            let n1 = kept_lh.iter().filter(|&&h| h == Some(1)).count();
+            if n0 >= 2 && n1 >= 2 {
+                for (c, lh) in cuts.iter_mut().zip(&kept_lh) {
+                    c.half = lh.unwrap() & 1;
+                }
+            }
+        }
+    }
     let opts = super::options::load(Path::new(out_dir));
     let sym = super::options::symmetry_group(Path::new(out_dir));
     let halves = halves_of(&cuts);
@@ -3064,6 +3244,8 @@ pub struct Found {
     /// empty when the sizes are as drawn.
     #[serde(default)]
     pub drawn_a: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncations: Vec<Truncation>,
 }
 
 fn one() -> f64 {
@@ -3073,7 +3255,7 @@ fn one() -> f64 {
 impl Found {
     /// The search of one template: nothing of what `circled` adds.
     pub fn plain(places: Vec<Place>, limit: Option<f32>, noise: Option<f32>, voxel_a: f64, searched: &str, search_voxel_a: Option<f64>) -> Found {
-        Found { places, limit, noise, voxel_a, searched: searched.to_string(), search_voxel_a, frames: vec![], sizes_a: vec![], alike: None, wide: 1.0, drawn_a: vec![] }
+        Found { places, limit, noise, voxel_a, searched: searched.to_string(), search_voxel_a, frames: vec![], sizes_a: vec![], alike: None, wide: 1.0, drawn_a: vec![], truncations: vec![] }
     }
 
     /// The orientation of the thing at `p` in the frame of the template
@@ -3278,7 +3460,7 @@ pub(super) fn chance(
     turns: &[crate::spa::geom::Mat],
     tick: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<Vec<(f32, f64)>> {
-    use super::search::{peaks, scrambled};
+    use super::search::scrambled;
     let t = super::search_gpu::TILE;
     let [nx, ny, nz] = dims;
     let tiles = [nx.div_ceil(t), ny.div_ceil(t), nz.div_ceil(t)];
@@ -3303,8 +3485,13 @@ pub(super) fn chance(
     let all: usize = held.iter().sum();
     let here: usize = order[..take].iter().map(|k| held[*k]).sum();
     let each = all as f64 / here as f64;
-    let found = super::search_gpu::search(dev, &scrambled(v, dims, t), dims, template, n, radius, tilts, turns, Some(&part), tick)?;
-    Ok(peaks(&found, 1.8 * radius, MOST).into_iter().map(|p| (p.score, each)).collect())
+    let stats = super::search::volume_stats(v, Some(allowed));
+    let (found, _) = super::search_gpu::search_with_stats(dev, &scrambled(v, dims, t), dims, template, n, radius, tilts, turns, Some(&part), Some(stats), tick)?;
+    let (got_peaks, total_peaks) = super::search::peaks_with_total(&found, 1.8 * radius, MOST);
+    if total_peaks > got_peaks.len() {
+        eprintln!("sta: warning: truncated chance peaks from {total_peaks} to {} at chance:MOST", got_peaks.len());
+    }
+    Ok(got_peaks.into_iter().map(|p| (p.score, each)).collect())
 }
 
 /// The cubes at `places` (and the poses the search found them at), one

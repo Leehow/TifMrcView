@@ -24,6 +24,7 @@ use burn::tensor::module::conv3d;
 use burn::tensor::ops::ConvOptions;
 use burn::tensor::{Device, Tensor, TensorData};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use super::cc::{ball, rotate, wedge};
 use super::check_cancel;
@@ -44,13 +45,19 @@ const MISSED: f64 = 0.01;
 /// The basis is not grown past this.
 const MOST_BASIS: usize = 512;
 
+/// Telemetry on pivoted Gram-Schmidt template basis compression.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BasisReport {
+    pub rank: usize,
+    pub max_residual_energy: f64,
+    pub saturated: bool,
+}
+
 /// A basis for `kernels` (rows of `d` values): orthonormal rows, each
 /// kernel within `MISSED` of its own power of a weighted sum of them, and
-/// those weights. Returns the basis (r × d), the weights (kernels × r)
-/// and r. The basis is built from the kernels themselves, the one the
-/// basis so far describes worst each time (pivoted Gram–Schmidt), so the
-/// bound holds for every kernel, not on average.
-pub(super) fn basis(kernels: &[f32], d: usize) -> (Vec<f32>, Vec<f32>, usize) {
+/// those weights. Returns `(basis, weights, rank, max_residual_energy)`.
+pub(super) fn basis_with_report(kernels: &[f32], d: usize) -> (Vec<f32>, Vec<f32>, usize, f64) {
     let o = kernels.len() / d;
     let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum::<f64>();
     let own: Vec<f64> = kernels.par_chunks(d).map(|k| dot(k, k)).collect();
@@ -81,6 +88,10 @@ pub(super) fn basis(kernels: &[f32], d: usize) -> (Vec<f32>, Vec<f32>, usize) {
         rows.push(row);
         weights.push(w);
     }
+    let max_residual = (0..o)
+        .filter(|&i| own[i] > 0.0)
+        .map(|i| (left[i].max(0.0)) / own[i])
+        .fold(0.0f64, f64::max);
     if rows.is_empty() {
         // Nothing to find (a template with no power): every score is 0.
         rows.push(vec![0.0; d]);
@@ -93,7 +104,13 @@ pub(super) fn basis(kernels: &[f32], d: usize) -> (Vec<f32>, Vec<f32>, usize) {
             by_kernel[i * r + j] = w[i];
         }
     }
-    (rows.concat(), by_kernel, r)
+    (rows.concat(), by_kernel, r, max_residual)
+}
+
+#[allow(dead_code)]
+pub(super) fn basis(kernels: &[f32], d: usize) -> (Vec<f32>, Vec<f32>, usize) {
+    let (rows, weights, r, _) = basis_with_report(kernels, d);
+    (rows, weights, r)
 }
 
 /// The template at one orientation as a k³ kernel: masked, zero mean,
@@ -146,6 +163,64 @@ pub fn search(
     allowed: Option<&[bool]>,
     tick: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<Found> {
+    search_with_stats(dev, v, dims, template, n, radius, tilts, turns, allowed, None, tick).map(|(f, _)| f)
+}
+
+/// As `search`, accepting a precomputed `(mean, flat_variance)` override and
+/// returning `BasisReport` saturation telemetry.
+#[allow(clippy::too_many_arguments)]
+pub fn search_with_stats(
+    dev: &Device,
+    v: &[f32],
+    dims: [usize; 3],
+    template: &[f32],
+    n: usize,
+    radius: f64,
+    tilts: [f64; 2],
+    turns: &[Mat],
+    allowed: Option<&[bool]>,
+    stats_override: Option<(f32, f64)>,
+    tick: &(dyn Fn(usize, usize) + Sync),
+) -> Result<(Found, BasisReport)> {
+    let mut waited = 0;
+    loop {
+        match crate::ctf_gpu::guarded(|| search_once(dev, v, dims, template, n, radius, tilts, turns, allowed, stats_override, tick)) {
+            Ok(r) => return r,
+            Err(e) if waited < OOM_WAITS && out_of_memory(&format!("{e:#}")) => {
+                waited += 1;
+                eprintln!("template search: the GPU is out of memory ({e:#}); waiting a minute for it to free up ({waited}/{OOM_WAITS})");
+                for _ in 0..60 {
+                    check_cancel()?;
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// How many minutes a search waits for GPU memory before it gives up.
+const OOM_WAITS: usize = 240;
+
+pub(super) fn out_of_memory(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("out of memory") || m.contains("out of device memory") || m.contains("outofmemory")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_once(
+    dev: &Device,
+    v: &[f32],
+    dims: [usize; 3],
+    template: &[f32],
+    n: usize,
+    radius: f64,
+    tilts: [f64; 2],
+    turns: &[Mat],
+    allowed: Option<&[bool]>,
+    stats_override: Option<(f32, f64)>,
+    tick: &(dyn Fn(usize, usize) + Sync),
+) -> Result<(Found, BasisReport)> {
     assert!(n.is_power_of_two() && template.len() == n * n * n);
     let [nx, ny, nz] = dims;
     assert_eq!(v.len(), nx * ny * nz);
@@ -168,10 +243,10 @@ pub fn search(
     };
     let mask_k = cut(&mask);
     let count: f32 = mask_k.iter().sum();
-    let mean = (v.iter().map(|x| *x as f64).sum::<f64>() / v.len() as f64) as f32;
-    // Not below what a flat place has (`search::flat_variance`), summed
+    let (mean, flat_var) = stats_override.unwrap_or_else(|| super::search::volume_stats(v, allowed));
+    // Not below what a flat place has (`search::volume_stats`), summed
     // under the mask.
-    let flat = (count as f64 * super::search::flat_variance(v, mean)) as f32;
+    let flat = (count as f64 * flat_var) as f32;
     let options = ConvOptions::new([1; 3], [0; 3], [1; 3], 1);
     let mask_t = Tensor::<5>::from_data(TensorData::new(mask_k, [1, 1, k, k, k]), dev);
 
@@ -192,10 +267,13 @@ pub fn search(
         });
     }
     // A tile with a border of half a kernel, filled with the mean outside.
-    let fill = |t: [usize; 3]| -> (Vec<f32>, [usize; 3]) {
+    // Also returns the per-tile f64 mean computed strictly over in-bounds
+    // `allowed == true` voxels so masked gold/blank outliers cannot skew it.
+    let fill = |t: [usize; 3]| -> (Vec<f32>, [usize; 3], f64) {
         let s = size(t);
         let p = [s[0] + 2 * h, s[1] + 2 * h, s[2] + 2 * h];
         let mut cube = vec![mean; p[0] * p[1] * p[2]];
+        let (mut ok_sum, mut ok_cnt) = (0.0f64, 0usize);
         for z in 0..p[2] {
             let sz = (t[2] + z) as isize - h as isize;
             if sz < 0 || sz >= nz as isize {
@@ -209,12 +287,19 @@ pub fn search(
                 for x in 0..p[0] {
                     let sx = (t[0] + x) as isize - h as isize;
                     if sx >= 0 && sx < nx as isize {
-                        cube[(z * p[1] + y) * p[0] + x] = v[(sz as usize * ny + sy as usize) * nx + sx as usize];
+                        let vi = (sz as usize * ny + sy as usize) * nx + sx as usize;
+                        let val = v[vi];
+                        cube[(z * p[1] + y) * p[0] + x] = val;
+                        if allowed.is_none_or(|a| a[vi]) && val.is_finite() {
+                            ok_sum += val as f64;
+                            ok_cnt += 1;
+                        }
                     }
                 }
             }
         }
-        (cube, p)
+        let tile_mean = if ok_cnt > 0 { ok_sum / ok_cnt as f64 } else { mean as f64 };
+        (cube, p, tile_mean)
     };
     let pull = |t: Tensor<1>| -> Result<Vec<f32>> { t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| anyhow::anyhow!("{e:?}")) };
 
@@ -225,7 +310,18 @@ pub fn search(
     let d = k * k * k;
     let all: Vec<f32> = turns.par_iter().flat_map_iter(|r| kernel(template, n, &mask, &wedge, r, k)).collect();
     check_cancel()?;
-    let (rows, weights, r) = basis(&all, d);
+    let (rows, weights, r, max_residual_energy) = basis_with_report(&all, d);
+    let basis_report = BasisReport {
+        rank: r,
+        max_residual_energy,
+        saturated: r == MOST_BASIS && max_residual_energy > MISSED,
+    };
+    if basis_report.saturated {
+        eprintln!(
+            "sta: warning: W_BASIS_SATURATED: template basis hit MOST_BASIS={MOST_BASIS} with max residual energy {:.4} > {MISSED}",
+            max_residual_energy
+        );
+    }
     drop(all);
     let rows_t: Vec<Tensor<5>> = rows.chunks(BATCH * d).map(|c| Tensor::from_data(TensorData::new(c.to_vec(), [c.len() / d, 1, k, k, k]), dev)).collect();
     let weights_t: Vec<Tensor<2>> = weights.chunks(SCORED * r).map(|c| Tensor::from_data(TensorData::new(c.to_vec(), [c.len() / r, r]), dev)).collect();
@@ -235,7 +331,10 @@ pub fn search(
         check_cancel()?;
         let s = size(*t);
         let len = s[0] * s[1] * s[2];
-        let (cube, p) = fill(*t);
+        let (mut cube, p, tile_mean) = fill(*t);
+        // Subtract per-tile f64 mean before squaring to prevent f32 catastrophic
+        // cancellation in `m2 - m1^2 / count` on high-pedestal denoised tiles.
+        cube.iter_mut().for_each(|val| *val = (*val as f64 - tile_mean) as f32);
         let x = Tensor::<5>::from_data(TensorData::new(cube, [1, 1, p[2], p[1], p[0]]), dev);
         // √(Σ under the mask of (v − local mean)²).
         let m1 = conv3d(x.clone(), mask_t.clone(), None, options.clone());
@@ -280,7 +379,7 @@ pub fn search(
             }
         });
     }
-    Ok(Found { score, turn, dims })
+    Ok((Found { score, turn, dims }, basis_report))
 }
 
 #[cfg(test)]
@@ -369,5 +468,101 @@ mod tests {
         assert_eq!(gpu.turn[g] as usize, truth);
         assert_eq!(cpu.turn[p] as usize, truth);
         assert!(gpu.score[g] > 0.8 && (gpu.score[g] - cpu.score[p]).abs() < 0.15, "{} {}", gpu.score[g], cpu.score[p]);
+    }
+
+    #[test]
+    fn local_variance_matches_f64_oracle_on_pedestal_and_shared_with_chance() {
+        let n = 16;
+        let c = (n / 2) as f64;
+        let mut rng = Rng(77);
+        let template: Vec<f32> = (0..n * n * n)
+            .map(|i| {
+                let p = [(i % n) as f64 - c, (i / n % n) as f64 - c, (i / n / n) as f64 - c];
+                let ball = |q: [f64; 3], s: f64| (-(0..3).map(|a| (p[a] - q[a]).powi(2)).sum::<f64>() / (2.0 * s * s)).exp();
+                (ball([2.0, 0.0, 0.0], 1.5) + 0.8 * ball([-1.0, 2.5, 0.0], 1.2) + 0.6 * ball([0.0, -1.0, -2.5], 1.2)) as f32
+            })
+            .collect();
+        let dims = [40usize, 36, 28];
+        let turns = grid(60.0);
+        let truth = 3;
+        let copy = rotate(&template, n, &turns[truth]);
+        let at = [20usize, 18, 14];
+        // Huge DC pedestal 10^4 + tiny 0.01 fluctuations (without per-tile f64 mean subtraction,
+        // f32 squaring (10^4)^2 = 10^8 loses all bits below ~8.0 and destroys local variance).
+        let pedestal = 10_000.0f64;
+        let mut v: Vec<f32> = (0..dims[0] * dims[1] * dims[2]).map(|_| (pedestal + 0.01 * rng.gauss()) as f32).collect();
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    v[((at[2] + z - n / 2) * dims[1] + at[1] + y - n / 2) * dims[0] + at[0] + x - n / 2] += 0.05 * copy[(z * n + y) * n + x];
+                }
+            }
+        }
+        // 1) Verify `volume_stats` ignores massive outlier in a masked-out corner voxel.
+        let mut ok = super::super::search::allowed_from_seeds(dims, &vec![false; v.len()], 5.0, &[[0, 0, 0]]);
+        ok[0] = false;
+        let mut v_outlier = v.clone();
+        v_outlier[0] = -1_000_000.0;
+        let stats_out = super::super::search::volume_stats(&v_outlier, Some(&ok));
+        // Independent f64 oracle over ok == true voxels.
+        let (mut sum, mut cnt) = (0.0f64, 0usize);
+        for (&val, &b) in v_outlier.iter().zip(&ok) {
+            if b {
+                sum += val as f64;
+                cnt += 1;
+            }
+        }
+        let m_oracle = sum / cnt as f64;
+        let var_oracle = v_outlier.iter().zip(&ok).filter(|(_, &b)| b).map(|(&val, _)| (val as f64 - m_oracle).powi(2)).sum::<f64>() / cnt as f64;
+        assert!((stats_out.0 as f64 - m_oracle).abs() < 1e-2, "mean mismatch: {} vs {m_oracle}", stats_out.0);
+        // `search::FLAT = 0.05`, so `flat_var = FLAT^2 * var_oracle = 0.0025 * var_oracle`.
+        assert!((stats_out.1 / (0.0025 * var_oracle) - 1.0).abs() < 1e-4, "flat_var mismatch: {} vs {}", stats_out.1, 0.0025 * var_oracle);
+
+        // 2) Explicit two-pass f64 local-variance correlation oracle at the planted center `at`.
+        let mask = ball(n, 5.0, 2.0);
+        let w_full = wedge(n, -90.0, 90.0);
+        let k = ((2.0f64 * (5.0 + 2.0)).ceil() as usize | 1).min(n - 1);
+        let h = k / 2;
+        let o = n / 2 - h;
+        let kern = kernel(&template, n, &mask, &w_full, &turns[truth], k);
+        let mut mask_k = Vec::with_capacity(k * k * k);
+        let mut patch = Vec::with_capacity(k * k * k);
+        for z in 0..k {
+            for y in 0..k {
+                for x in 0..k {
+                    mask_k.push(mask[((z + o) * n + (y + o)) * n + (x + o)] as f64);
+                    let vx = at[0] + x - h;
+                    let vy = at[1] + y - h;
+                    let vz = at[2] + z - h;
+                    patch.push(v[(vz * dims[1] + vy) * dims[0] + vx] as f64);
+                }
+            }
+        }
+        let wsum: f64 = mask_k.iter().sum();
+        let p_mean: f64 = patch.iter().zip(&mask_k).map(|(p, m)| p * m).sum::<f64>() / wsum;
+        let p_var_sum: f64 = patch.iter().zip(&mask_k).map(|(p, m)| m * (p - p_mean).powi(2)).sum::<f64>();
+        let dot_f64: f64 = patch.iter().zip(&kern).map(|(p, &kv)| (p - p_mean) * kv as f64).sum();
+        let oracle_score = (dot_f64 / p_var_sum.max(wsum * stats_out.1).sqrt()) as f32;
+
+        // 3) GPU (both clean pedestal and masked-outlier pedestal) matches CPU and f64 oracle!
+        let dev = Device::flex();
+        let (gpu, rep) = search_with_stats(&dev, &v, dims, &template, n, 5.0, [-90.0, 90.0], &turns, Some(&ok), Some(stats_out), &|_, _| {}).unwrap();
+        let (gpu_out, _) = search_with_stats(&dev, &v_outlier, dims, &template, n, 5.0, [-90.0, 90.0], &turns, Some(&ok), Some(stats_out), &|_, _| {}).unwrap();
+        let cpu = super::super::search::search_with_stats(&v, dims, &template, n, 5.0, [-90.0, 90.0], &turns, Some(&ok), Some(stats_out), &|_, _| {}).unwrap();
+        assert!(!rep.saturated && rep.rank > 0);
+
+        let want = (at[2] * dims[1] + at[1]) * dims[0] + at[0];
+        let best = |f: &Found| (0..f.score.len()).max_by(|a, b| f.score[*a].total_cmp(&f.score[*b])).unwrap();
+        assert_eq!(best(&gpu), want, "GPU missed planted peak on 10^4 pedestal");
+        assert_eq!(best(&gpu_out), want, "GPU missed planted peak when masked corner holds -1e6 outlier");
+        assert_eq!(best(&cpu), want, "CPU missed planted peak on 10^4 pedestal");
+        assert_eq!(gpu.turn[want] as usize, truth);
+        assert!((gpu.score[want] - oracle_score).abs() < 0.03, "gpu={} oracle={oracle_score}", gpu.score[want]);
+        assert!((gpu_out.score[want] - oracle_score).abs() < 0.03, "gpu_out={} oracle={oracle_score}", gpu_out.score[want]);
+        assert!((gpu.score[want] - cpu.score[want]).abs() < 0.05, "gpu={} cpu={}", gpu.score[want], cpu.score[want]);
+
+        // 4) Verify `project::chance` runs cleanly using the shared unscrambled `volume_stats`.
+        let ctrl = super::super::project::chance(&dev, &v, dims, &ok, &template, n, 5.0, [-90.0, 90.0], &turns, &|_, _| {}).unwrap();
+        assert!(ctrl.iter().all(|(s, _)| s.is_finite() && *s < gpu.score[want]), "control scores should stay below planted peak: {ctrl:?}");
     }
 }

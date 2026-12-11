@@ -31,11 +31,16 @@
 //! What is cut out and averaged afterwards comes from the tomogram as it is.
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use super::check_cancel;
-use super::project::{binned, chance, cube, cube_fits, nearest_bin, pixel_of, rescale_cube, Found, FEWEST_CIRCLED, Place, Source, BOX, ELONGATION, MOST};
-use super::search::{allowed_but, beyond_chance, cutoff, peaks, Peak};
+use super::exclusion::{self, ExclusionCache, ExclusionReport};
+use super::input::{CcVerifyReport, ResolvedInput, StaEvidence, VolumeDomain};
+use super::options::{PickingOptions, WedgeMode};
+use super::project::{binned, binned_by, chance, cube_fits, nearest_bin, pixel_of, rescale_cube, to_raw as project_to_raw, Found, LookSource, FEWEST_CIRCLED, Place, Source, BOX, ELONGATION, MOST};
 use super::refine::Progress;
+use super::search::{beyond_chance, cutoff, flattened_with_mask, peaks, peaks_with_total, volume_stats, Peak, WhitenReport};
+use super::search_gpu::BasisReport;
 use crate::spa::geom::{distance, grid, transpose, Mat};
 
 /// One thing the user circled.
@@ -68,11 +73,86 @@ const SAME_SIZE: f64 = 1.15;
 /// A circle has to be at least this many voxels of its tomogram across.
 const SMALLEST: f64 = 6.0;
 
+/// Per-tomogram null distribution summary from phase-scrambled control peaks.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NullSummary {
+    pub n_null: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mu0_fisher_z: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sigma0_fisher_z: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_chance_cc: Option<f32>,
+}
+
+/// Per-tomogram 7-stage picking funnel report (`picks.report.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceFunnel {
+    pub source: usize,
+    pub pick_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_path: Option<String>,
+    pub domain: String,
+    pub evidence: String,
+    pub wedge_mode: String,
+    pub search_voxel_a: f64,
+    pub exclusion: ExclusionReport,
+    pub whiten: WhitenReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cc_check: Option<CcVerifyReport>,
+    pub basis: BasisReport,
+    pub raw_peaks_total: usize,
+    pub raw_peaks_kept_pre_merge: usize,
+    pub most_truncated: bool,
+    pub merged_candidates: usize,
+    pub above_limit: usize,
+    pub kept_final: usize,
+    pub null: NullSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Whole-run picking diagnostic report written to `<out>/circled/picks.report.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickingReport {
+    pub searched: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f32>,
+    pub limit_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otsu_share: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alike: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub beyond_chance: Option<f32>,
+    pub wide: f64,
+    pub total_places: usize,
+    pub sure_uncapped: usize,
+    pub keep_cap: usize,
+    pub capped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub told_ranks: Option<Vec<(f64, f64)>>,
+    pub told_would_hold: bool,
+    pub told_applied: bool,
+    pub told_bypassed_non_raw: bool,
+    pub sources: Vec<SourceFunnel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// What the search of the examples gave.
 pub struct Circled {
     pub found: Found,
-    /// The first example's cube (`BOX`³ at `found.voxel_a`, from the
-    /// tomogram itself): what the places are aligned to first.
+    /// The first example's cube (`BOX`³ at `found.voxel_a`, strictly from
+    /// verified raw tomogram when available, or neutral Gaussian blob in
+    /// `SeriesOnly`/`PickOnly` mode — never cut from an enhanced pick volume).
     pub template: Vec<f32>,
     /// The size the cubes are cut for: the largest circle's diameter, Å.
     pub diameter_a: f64,
@@ -90,6 +170,8 @@ pub struct Circled {
     /// How many times as wide as circled the pictures searched for were (1,
     /// or one of `WIDER` when the examples are told by what is around them).
     pub wide: f64,
+    /// Structured per-source diagnostic funnel (`picks.report.json`).
+    pub report: PickingReport,
 }
 
 /// The sizes circled: diameters (Å) that differ by more than `SAME_SIZE`,
@@ -182,73 +264,108 @@ struct Grid {
     dims: [usize; 3],
     /// Voxel, Å.
     voxel_a: f64,
-    /// Voxels of the file read per voxel here.
+    /// Voxels of the pick file read per voxel here.
     bin: usize,
+    /// Affine map from unbinned pick voxels to reference (`raw`) voxels.
+    look: LookSource,
     /// Where a centre may lie.
-    mask: Vec<bool>,
+    mask: std::sync::Arc<Vec<bool>>,
+    /// Deterministic `(mean, flat_variance)` computed once over `mask == true`.
+    stats: (f32, f64),
+    exclusion_report: ExclusionReport,
+    whiten_report: WhitenReport,
 }
 
 impl Grid {
-    /// The image searched for things `size_a` across: the tomogram itself,
-    /// binned so the size is about `ACROSS` voxels, its spectrum flattened.
-    /// (The clear "look" image is made to be looked at: it has lost the
-    /// detail that tells one thing from another once the slow variations
-    /// are gone.)
-    fn of(s: &Source, size_a: f64) -> Result<Grid> {
-        let raw_px = pixel_of(&s.path)?;
-        let bin = nearest_bin(raw_px, size_a / ACROSS);
-        let (v, dims, voxel_a, bin) = binned(&s.path, bin as f64 * raw_px)?;
-        // Gold is looked for where a bead stands out: in voxels much larger
-        // than a bead it is averaged away, and this grid is the coarser the
-        // wider the search looks.
-        let gold: Vec<[usize; 3]> = gold_of(&s.path, raw_px, bin)?.iter().map(|p| p.map(|x| x / bin)).collect();
-        let mask = allowed_but(&v, dims, 0.5 * size_a / voxel_a, &gold);
-        Ok(Grid { v: super::search::flattened(&v, dims), dims, voxel_a, bin, mask })
+    /// Builds the search grid for `res` at particle diameter `size_a`: reads
+    /// `res.pick.at.path`, builds Tier 0 / Tier 2 exclusion via `exclusion::build`
+    /// (never calling `gold_limit()` on enhanced pick volumes), flattens with
+    /// clean-cube Tikhonov whitening, and computes shared deterministic `ok`-only
+    /// variance stats.
+    fn of_resolved(res: &ResolvedInput, size_a: f64, opts: &PickingOptions, cache: &mut ExclusionCache) -> Result<Grid> {
+        let pick_px = res.pick.pixel_a;
+        let bin = nearest_bin(pick_px, size_a / ACROSS);
+        let (v, dims, voxel_a, bin) = binned_by(&res.pick.at.path, bin, pick_px)?;
+        let radius_vox = 0.5 * size_a / voxel_a;
+        let excl = exclusion::build(res, &v, dims, voxel_a, bin, radius_vox, &opts.gold, cache)?;
+        let (flat_v, whiten_report) = flattened_with_mask(&v, dims, Some(&excl.ok), opts.whiten);
+        let stats = volume_stats(&flat_v, Some(&excl.ok));
+        Ok(Grid {
+            v: flat_v,
+            dims,
+            voxel_a,
+            bin,
+            look: res.pick.at.clone(),
+            mask: excl.ok,
+            stats,
+            exclusion_report: excl.report,
+            whiten_report,
+        })
     }
 
-    /// A position of the source's tomogram (unbinned voxels) on this grid.
+    /// A position in the reference (`raw`) unbinned voxels mapped onto this search grid.
     fn from_raw(&self, p: [f64; 3]) -> [f64; 3] {
         let b = self.bin as f64;
-        p.map(|x| (x - (b - 1.0) / 2.0) / b)
+        std::array::from_fn(|k| {
+            let pick_vox = (p[k] - self.look.offset[k]) / self.look.scale;
+            (pick_vox - (b - 1.0) / 2.0) / b
+        })
     }
 
-    /// A voxel of this grid as a position of the source's tomogram.
+    /// A voxel of this search grid mapped back to reference (`raw`) unbinned voxels.
     fn to_raw(&self, p: [f64; 3]) -> [f64; 3] {
-        let b = self.bin as f64;
-        p.map(|x| x * b + (b - 1.0) / 2.0)
+        project_to_raw(p, self.bin, 1, &self.look)
     }
 }
 
-/// Voxel at which gold is looked for, Å (the search of `project` is at this
-/// size, where the rule for gold was measured).
-const GOLD_VOXEL: f64 = 16.0;
+fn effective_tilts(res: &ResolvedInput) -> [f64; 2] {
+    match res.pick.wedge {
+        WedgeMode::Single => res.tilts,
+        WedgeMode::Full => [-90.0, 90.0],
+    }
+}
 
-/// The gold voxels of a tomogram found at about `GOLD_VOXEL`, as positions
-/// in voxels of the file; empty when a grid of `bin` is no coarser than
-/// that (its own voxels show the gold). Kept per file as it now is: a
-/// search opens the same tomogram at several sizes.
-fn gold_of(path: &str, raw_px: f64, bin: usize) -> Result<std::sync::Arc<Vec<[usize; 3]>>> {
-    type Key = (String, u64, Option<std::time::SystemTime>);
-    static KEPT: std::sync::Mutex<Vec<(Key, std::sync::Arc<Vec<[usize; 3]>>)>> = std::sync::Mutex::new(Vec::new());
-    let fine = nearest_bin(raw_px, GOLD_VOXEL);
-    if fine >= bin {
-        return Ok(Default::default());
+fn null_summary(scores: &[(f32, f64)]) -> NullSummary {
+    if scores.is_empty() {
+        return NullSummary::default();
     }
-    let meta = std::fs::metadata(path).ok();
-    let key: Key = (path.to_string(), meta.as_ref().map_or(0, |m| m.len()), meta.and_then(|m| m.modified().ok()));
-    if let Some(found) = KEPT.lock().unwrap().iter().find(|k| k.0 == key) {
-        return Ok(found.1.clone());
+    let max_cc = scores.iter().map(|c| c.0).reduce(f32::max);
+    let mut zs: Vec<f64> = scores.iter().map(|c| (c.0.clamp(-0.999, 0.999) as f64).atanh()).collect();
+    zs.sort_by(f64::total_cmp);
+    let med = zs[zs.len() / 2];
+    let mut dev: Vec<f64> = zs.iter().map(|x| (x - med).abs()).collect();
+    dev.sort_by(f64::total_cmp);
+    let mad = 1.4826 * dev[dev.len() / 2];
+    NullSummary {
+        n_null: scores.len(),
+        mu0_fisher_z: Some(med),
+        sigma0_fisher_z: Some(mad),
+        max_chance_cc: max_cc,
     }
-    let (v, dims, _, fine) = binned(path, fine as f64 * raw_px)?;
-    let gold: Vec<[usize; 3]> = super::search::gold(&v, dims).into_iter().map(|p| p.map(|x| x * fine + fine / 2)).collect();
-    eprintln!("sta: {} voxels of gold at {:.1} Å voxels in {path}", gold.len(), fine as f64 * raw_px);
-    let gold = std::sync::Arc::new(gold);
-    let mut kept = KEPT.lock().unwrap();
-    if kept.len() >= 8 {
-        kept.remove(0);
+}
+
+fn neutral_gaussian_template(voxel_a: f64, diameter_a: f64) -> Vec<f32> {
+    let n = BOX;
+    let c = (n / 2) as f64;
+    let sigma = (0.28 * diameter_a / voxel_a).clamp(1.5, n as f64 / 4.0);
+    let mut out = vec![0f32; n * n * n];
+    let (mut sum, mut sq) = (0.0f64, 0.0f64);
+    for z in 0..n {
+        for y in 0..n {
+            for x in 0..n {
+                let r2 = (x as f64 - c).powi(2) + (y as f64 - c).powi(2) + (z as f64 - c).powi(2);
+                // Dark (negative) isotropic Gaussian sphere matching cryo-ET contrast polarity.
+                let val = -(-r2 / (2.0 * sigma * sigma)).exp();
+                out[(z * n + y) * n + x] = val as f32;
+                sum += val;
+                sq += val * val;
+            }
+        }
     }
-    kept.push((key, gold.clone()));
-    Ok(gold)
+    let m = sum / out.len() as f64;
+    let sd = (sq / out.len() as f64 - m * m).max(1e-12).sqrt();
+    out.iter_mut().for_each(|x| *x = ((*x as f64 - m) / sd) as f32);
+    out
 }
 
 /// Side of the picture of a place, pixels.
@@ -353,7 +470,14 @@ struct Seen {
 /// Of `all`, best first, those not within touching distance of a better
 /// one (or of one of `first`, which all stay).
 fn apart(first: Vec<Seen>, mut all: Vec<Seen>) -> Vec<Seen> {
-    all.sort_by(|a, b| b.score.total_cmp(&a.score));
+    all.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.at[2].total_cmp(&b.at[2]))
+            .then_with(|| a.at[1].total_cmp(&b.at[1]))
+            .then_with(|| a.at[0].total_cmp(&b.at[0]))
+    });
     let mut out = first;
     // Looked up by cells of the largest radius.
     let cell = out.iter().chain(&all).map(|s| s.radius).fold(1.0, f64::max) * 2.0;
@@ -434,6 +558,11 @@ struct Pass {
     /// The examples as places, and everything found, the examples first.
     own: Vec<Seen>,
     all: Vec<Seen>,
+    truncations: Vec<super::project::Truncation>,
+    /// Per-source funnel telemetry collected during this pass.
+    funnels: Vec<SourceFunnel>,
+    /// Worst-case unseen peaks truncated by `MOST` (for interval-aware `WIDER` check).
+    unseen_truncated: usize,
 }
 
 impl Pass {
@@ -448,12 +577,36 @@ impl Pass {
         }
         self.by_others.iter().map(|s| s.map_or(1.0, |s| rest.iter().filter(|p| p.score >= s).count() as f64 / rest.len() as f64)).fold(0.0, f64::max)
     }
+
+    /// Lower-bound worst-example rank accounting for `MOST` truncation: uses the
+    /// exact merged `apart()` denominator plus any unseen truncated peaks so
+    /// truncation cannot falsely push a borderline rank above `LOST`.
+    fn worst_lower_bound(&self) -> f64 {
+        let k = self.own.len();
+        let rest = &self.all[k..];
+        if k < 2 || rest.is_empty() {
+            return 1.0;
+        }
+        let denom = (rest.len() + self.unseen_truncated) as f64;
+        self.by_others.iter().map(|s| s.map_or(1.0, |s| rest.iter().filter(|p| p.score >= s).count() as f64 / denom)).fold(0.0, f64::max)
+    }
 }
 
 /// The search of every source with every example's picture (`probes`: those
 /// made already).
 #[allow(clippy::too_many_arguments)]
-fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example], raw_px: &[f64], turns: &[Mat], by: f64, mut probes: Vec<Probe>, progress: Progress) -> Result<Pass> {
+fn first_pass(
+    dev: &burn::tensor::Device,
+    resolved: &[ResolvedInput],
+    examples: &[Example],
+    raw_px: &[f64],
+    turns: &[Mat],
+    by: f64,
+    mut probes: Vec<Probe>,
+    opts: &PickingOptions,
+    cache: &mut ExclusionCache,
+    progress: Progress,
+) -> Result<Pass> {
     let k = examples.len();
     let diameters: Vec<f64> = examples.iter().map(|e| 2.0 * e.radius * raw_px[e.source]).collect();
     let (sizes_a, size_of) = sizes(&diameters);
@@ -468,7 +621,7 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
         check_cancel()?;
         let key = (e.source, size_of[i]);
         if home.as_ref().is_none_or(|h| h.0 != key) {
-            home = Some((key, Grid::of(&sources[e.source], sizes_a[key.1])?));
+            home = Some((key, Grid::of_resolved(&resolved[e.source], sizes_a[key.1], opts, cache)?));
         }
         let g = &home.as_ref().unwrap().1;
         let p = sampled(&g.v, g.dims, g.from_raw(e.at), KEPT, diameters[i] / SPAN / g.voxel_a);
@@ -480,7 +633,7 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
     // across: scaled so that its own circle is that size.
     let scaled = |e: usize, size: f64, voxel: f64| rescale_cube(&pictures[e], KEPT, diameters[e] / SPAN, N, voxel * diameters[e] / size);
 
-    let total = sources.len() * sizes_a.len() * (k + 1);
+    let total = resolved.len() * sizes_a.len() * (k + 1);
     let mut done = 0;
     let mut seen: Vec<Seen> = vec![];
     let mut by_chance: Vec<(f32, f64)> = vec![];
@@ -489,23 +642,64 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
     let mut searched: Vec<f64> = vec![];
     // Per place seen, the turn at which each example's picture fits there.
     let mut fits: Vec<Vec<u32>> = vec![];
-    for (i, s) in sources.iter().enumerate() {
+    let mut truncations: Vec<super::project::Truncation> = vec![];
+    let mut unseen_truncated = 0usize;
+    let mut funnels: Vec<SourceFunnel> = resolved
+        .iter()
+        .enumerate()
+        .map(|(i, res)| SourceFunnel {
+            source: i,
+            pick_path: res.pick.at.path.clone(),
+            raw_path: res.evidence.raw().map(|r| r.path().to_string()),
+            domain: res.pick.domain.as_str().to_string(),
+            evidence: res.evidence.kind_name().to_string(),
+            wedge_mode: match res.pick.wedge {
+                WedgeMode::Single => "single".into(),
+                WedgeMode::Full => "full".into(),
+            },
+            cc_check: res.cc_check.clone(),
+            warnings: res.warnings.clone(),
+            ..Default::default()
+        })
+        .collect();
+
+    for (i, res) in resolved.iter().enumerate() {
+        let tilts = effective_tilts(res);
+        let mut src_chance: Vec<(f32, f64)> = vec![];
         for (z, size) in sizes_a.iter().enumerate() {
             check_cancel()?;
-            let g = Grid::of(s, *size)?;
+            let g = Grid::of_resolved(res, *size, opts, cache)?;
+            let mut excl_for_check = exclusion::Exclusion {
+                ok: g.mask.clone(),
+                dims: g.dims,
+                tier: exclusion::GoldTier::Raw,
+                report: g.exclusion_report.clone(),
+            };
+            let ex_centers: Vec<[f64; 3]> = examples.iter().filter(|x| x.source == i).map(|x| g.from_raw(x.at)).collect();
+            let radius = (0.5 * size / g.voxel_a).min(N as f64 / 2.0 - 2.0);
+            exclusion::check_example_overlaps(&mut excl_for_check, &ex_centers, radius);
+            funnels[i].search_voxel_a = g.voxel_a;
+            funnels[i].exclusion = excl_for_check.report;
+            funnels[i].whiten = g.whiten_report.clone();
+
             let mut founds = vec![];
             searched.push(g.voxel_a);
-            let radius = (0.5 * size / g.voxel_a).min(N as f64 / 2.0 - 2.0);
             let to_raw = (g.to_raw([1.0, 0.0, 0.0])[0] - g.to_raw([0.0; 3])[0]).abs();
             for e in 0..k {
                 check_cancel()?;
                 let stage = format!("找像例子的 {}/{}", done + 1, total);
                 let picture = scaled(e, *size, g.voxel_a);
                 // Searched for already when the size was measured (`tightened`)?
-                let found = match probes.iter().position(|p| (p.source, p.size, p.example) == (i, z, e) && p.found.dims == g.dims) {
-                    Some(at) => probes.swap_remove(at).found,
-                    None => super::search_gpu::search(dev, &g.v, g.dims, &picture, N, radius, s.tilts, turns, Some(&g.mask), &|a, b| progress(&stage, a, b))?,
+                let (found, basis_rep) = match probes.iter().position(|p| (p.source, p.size, p.example) == (i, z, e) && p.found.dims == g.dims) {
+                    Some(at) => {
+                        let p = probes.swap_remove(at);
+                        (p.found, p.basis)
+                    }
+                    None => super::search_gpu::search_with_stats(dev, &g.v, g.dims, &picture, N, radius, tilts, turns, Some(&g.mask), Some(g.stats), &|a, b| progress(&stage, a, b))?,
                 };
+                if basis_rep.rank > funnels[i].basis.rank {
+                    funnels[i].basis = basis_rep;
+                }
                 done += 1;
                 // What this picture scores at each example of this tomogram:
                 // the best within half a radius of the circle's centre.
@@ -560,7 +754,15 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
             for (e, found) in founds.iter().enumerate() {
                 // Things stand as close to each other as their circles allow,
                 // however wide the picture searched for is.
-                for p in peaks(found, 1.8 * radius / by, MOST) {
+                let (got_peaks, total_peaks) = peaks_with_total(found, 1.8 * radius / by, MOST);
+                funnels[i].raw_peaks_total += total_peaks;
+                funnels[i].raw_peaks_kept_pre_merge += got_peaks.len();
+                if total_peaks > got_peaks.len() {
+                    funnels[i].most_truncated = true;
+                    unseen_truncated += total_peaks - got_peaks.len();
+                }
+                super::project::record_truncation(&mut truncations, total_peaks, got_peaks.len(), format!("circled:source_{i}:example_{e}:MOST"));
+                for p in got_peaks {
                     seen.push(Seen { source: i, at: g.to_raw(p.pos.map(|x| x as f64)), radius: radius * to_raw / by, score: p.score, turn: p.turn, like: e, size: z, key: fits.len() });
                     fits.push(founds.iter().map(|f| stands(f, p.pos)).collect());
                 }
@@ -569,11 +771,13 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
             // What chance scores on this grid, with a picture of this size.
             let stage = format!("找像例子的 {}/{}（对照）", done + 1, total);
             let e = size_of.iter().position(|x| *x == z).unwrap_or(0);
-            let control = chance(dev, &g.v, g.dims, &g.mask, &scaled(e, *size, g.voxel_a), N, radius, s.tilts, turns, &|a, b| progress(&stage, a, b))?;
+            let control = chance(dev, &g.v, g.dims, &g.mask, &scaled(e, *size, g.voxel_a), N, radius, tilts, turns, &|a, b| progress(&stage, a, b))?;
             done += 1;
             // Every picture had its chances here.
+            src_chance.extend(control.iter().map(|&(score, each)| (score, each * k as f64)));
             by_chance.extend(control.into_iter().map(|(score, each)| (score, each * k as f64)));
         }
+        funnels[i].null = null_summary(&src_chance);
     }
 
     // How alike the examples are to each other.
@@ -599,18 +803,47 @@ fn first_pass(dev: &burn::tensor::Device, sources: &[Source], examples: &[Exampl
         .map(|(e, x)| Seen { source: x.source, at: x.at, radius: x.radius / by, score: f32::MAX, turn: cross[first][e].map_or(upright, |c| c.1), like: e, size: size_of[e], key: usize::MAX })
         .collect();
     let all = apart(own.clone(), seen);
-    Ok(Pass { pictures, diameters, sizes_a, cross, first, by_others, alike, by_chance, searched, own, all })
+    for p in &all {
+        if let Some(f) = funnels.get_mut(p.source) {
+            f.merged_candidates += 1;
+        }
+    }
+    Ok(Pass { pictures, diameters, sizes_a, cross, first, by_others, alike, by_chance, searched, own, all, truncations, funnels, unseen_truncated })
 }
 
-/// Everything in `sources` that looks like one of `examples`.
+/// Everything in `sources` that looks like one of `examples` (default options).
 pub fn find(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example], progress: Progress) -> Result<Circled> {
-    find_at(dev, sources, examples, &grid(30.0), progress)
+    let inputs: Vec<String> = sources.iter().map(|s| s.path.clone()).collect();
+    let opts = PickingOptions::default();
+    let resolved = super::input::resolve_all(&inputs, sources, &opts)?;
+    find_with_resolved(dev, sources, &resolved, examples, &opts, &grid(30.0), progress)
+}
+
+/// `find` with explicit resolved provenance and picking options.
+pub fn find_with_resolved(
+    dev: &burn::tensor::Device,
+    sources: &[Source],
+    resolved: &[ResolvedInput],
+    examples: &[Example],
+    opts: &PickingOptions,
+    turns: &[Mat],
+    progress: Progress,
+) -> Result<Circled> {
+    find_at(dev, sources, resolved, examples, opts, turns, progress)
 }
 
 /// `find` with the orientations searched given (`find`: `grid(30.0)`, which
 /// `Place::turn` indexes everywhere else).
-fn find_at(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example], turns: &[Mat], progress: Progress) -> Result<Circled> {
-    if sources.is_empty() {
+fn find_at(
+    dev: &burn::tensor::Device,
+    sources: &[Source],
+    resolved: &[ResolvedInput],
+    examples: &[Example],
+    opts: &PickingOptions,
+    turns: &[Mat],
+    progress: Progress,
+) -> Result<Circled> {
+    if sources.is_empty() || resolved.len() != sources.len() {
         bail!("没有断层图");
     }
     if examples.is_empty() {
@@ -623,10 +856,12 @@ fn find_at(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example],
         bail!("有一个例子太小了，请把要找的东西整个涂满（或圈进去）");
     }
     let k = examples.len();
-    let raw_px: Vec<f64> = sources.iter().map(|s| pixel_of(&s.path)).collect::<Result<_>>()?;
+    let raw_px: Vec<f64> = resolved.iter().map(|r| r.ref_pixel_a).collect();
+    let sta_sources: Vec<Source> = sources.iter().zip(resolved).map(|(s, r)| r.sta_source(s)).collect();
+    let mut cache = ExclusionCache::new();
     // A circle drawn wide around a compact thing is drawn in to the thing.
     let as_drawn = sizes(&examples.iter().map(|e| 2.0 * e.radius * raw_px[e.source]).collect::<Vec<_>>()).0;
-    let (examples, probes) = tightened(dev, sources, examples, &raw_px, turns, progress)?;
+    let (examples, probes) = tightened(dev, &sta_sources, resolved, examples, &raw_px, turns, opts, &mut cache, progress)?;
     let examples = &examples[..];
     let diameters: Vec<f64> = examples.iter().map(|e| 2.0 * e.radius * raw_px[e.source]).collect();
     let (sizes_a, _) = sizes(&diameters);
@@ -639,19 +874,20 @@ fn find_at(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example],
     // by itself. The circles made `WIDER` are searched for as well (a small
     // share of the work: the voxels are as much larger), and a width at
     // which the examples find each other clearly better is the one used.
-    let mut pass = first_pass(dev, sources, examples, &raw_px, turns, 1.0, probes, progress)?;
+    let mut pass = first_pass(dev, resolved, examples, &raw_px, turns, 1.0, probes, opts, &mut cache, progress)?;
     let mut wide = 1.0;
     let plain = pass.worst();
-    if k >= 2 && plain <= LOST {
+    let plain_lo = pass.worst_lower_bound();
+    if k >= 2 && plain_lo <= LOST {
         eprintln!("sta: left out, the worst example ranks {plain:.3} as circled: found by what is in the circles");
     }
-    if k >= 2 && plain > LOST {
+    if k >= 2 && plain_lo > LOST {
         for by in WIDER {
             check_cancel()?;
             let wider: Vec<Example> = examples.iter().map(|e| Example { radius: e.radius * by, ..*e }).collect();
             // Said first, so the count that follows reads as the count of this second search.
             let label = |s: &str, a: usize, b: usize| progress(&format!("按圈认不出来，连周围 {by} 倍再找一遍：{s}"), a, b);
-            match first_pass(dev, sources, &wider, &raw_px, turns, by, vec![], &label) {
+            match first_pass(dev, resolved, &wider, &raw_px, turns, by, vec![], opts, &mut cache, &label) {
                 Ok(p) => {
                     eprintln!("sta: left out, the worst example ranks {:.3} as circled and {:.3} with {by} times the circle", plain, p.worst());
                     if p.worst() <= SURE && p.worst() * CLEARLY <= plain && p.worst() < pass.worst() {
@@ -666,62 +902,153 @@ fn find_at(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example],
             }
         }
     }
-    let Pass { pictures, diameters, sizes_a: sizes_searched, cross, first, by_others, alike, mut by_chance, searched, own, mut all } = pass;
+    let Pass { pictures, diameters, sizes_a: sizes_searched, cross, first, by_others, alike, mut by_chance, searched, own, mut all, truncations, mut funnels, .. } = pass;
     let frames: Vec<Mat> = vec![super::IDENTITY; k];
+    let any_non_raw = resolved.iter().any(|r| r.pick.domain != VolumeDomain::Raw);
     // What the examples have that the best of the rest have not, when they
     // have it (`contrast`): searched for once more, in place of the above.
-    let again = told(dev, sources, k, &pictures, &diameters, &sizes_searched, &cross, first, &all[k..], turns, progress)?;
-    let (alike, told) = match again {
-        Some((seen, control, ranks)) => {
+    // On non-raw (denoised/restored) volumes, P1 computes shadow LDA ranks for
+    // diagnostics but bypasses replacing the first pass to avoid learning
+    // per-tomogram denoiser texture fingerprints.
+    let told_out = told(dev, resolved, k, &pictures, &diameters, &sizes_searched, &cross, first, &all[k..], turns, opts, &mut cache, any_non_raw, progress)?;
+    let (alike, told_applied, told_ranks_opt, told_would_hold, told_bypassed_non_raw) = match told_out {
+        ToldOutcome::Applied { seen, control, ranks } => {
             all = apart(own, seen);
+            for f in &mut funnels {
+                f.merged_candidates = 0;
+            }
+            for p in &all {
+                if let Some(f) = funnels.get_mut(p.source) {
+                    f.merged_candidates += 1;
+                }
+            }
             by_chance = control;
-            (None, Some(ranks))
+            (None, Some(ranks.clone()), Some(ranks), true, false)
         }
-        None => (alike, None),
+        ToldOutcome::BypassedNonRaw { ranks, holds } => (alike, None, Some(ranks), holds, true),
+        ToldOutcome::Shadow { ranks, holds } => (alike, None, Some(ranks), holds, false),
+        ToldOutcome::None => (alike, None, None, false, false),
     };
     let rest: Vec<Peak> = all[k..].iter().map(|s| Peak { pos: [0; 3], score: s.score, turn: s.turn }).collect();
     let noise = by_chance.iter().map(|c| c.0).reduce(f32::max);
-    let limit = limit(cutoff(&rest), alike, noise, beyond_chance(&rest, &by_chance));
+    let gap = cutoff(&rest);
+    let otsu_share = if rest.len() >= 40 {
+        let z: Vec<f32> = rest.iter().map(|p| p.score.clamp(-0.999, 0.999).atanh()).collect();
+        Some(super::project::split(&z).1)
+    } else {
+        None
+    };
+    let bc = beyond_chance(&rest, &by_chance);
+    let eff_alike = alike.filter(|a| noise.is_none_or(|n| *a > n));
+    let limit = limit(gap, alike, noise, bc);
+    let limit_source = match (gap, eff_alike, bc) {
+        (Some(g), Some(a), _) => if g <= a { "otsu_gap" } else { "alike" },
+        (Some(_), None, _) => "otsu_gap",
+        (None, Some(_), _) => "alike",
+        (None, None, Some(_)) => "beyond_chance",
+        (None, None, None) => "none",
+    }
+    .to_string();
     // An example scores what the others' pictures give it; a single one
     // (or one the others cannot reach, or after `told`) leads the list.
     let top = rest.first().map_or(1.0, |p| p.score);
     for e in 0..k {
-        all[e].score = by_others[e].filter(|_| told.is_none()).unwrap_or(top).min(1.0);
+        all[e].score = by_others[e].filter(|_| told_applied.is_none()).unwrap_or(top).min(1.0);
     }
 
-    let (places, mine, voxel_a, template) = on_grids(sources, examples, &raw_px, &all, first, diameter_a)?;
+    let mut global_warnings = Vec::new();
+    let (places, mine, voxel_a, template) = on_grids(&sta_sources, resolved, examples, &raw_px, &all, first, diameter_a, &mut global_warnings)?;
+    let searched_kind = if resolved.iter().all(|r| r.pick.domain == VolumeDomain::Raw) {
+        "raw"
+    } else if resolved.iter().all(|r| r.pick.domain != VolumeDomain::Raw) {
+        "pick"
+    } else {
+        "mixed"
+    };
+    for p in &places {
+        if let Some(f) = funnels.get_mut(p.source) {
+            if limit.is_some_and(|l| p.score >= l) {
+                f.above_limit += 1;
+            }
+        }
+    }
+    let sure_uncapped = limit.map_or(0, |l| places.iter().filter(|p| p.score >= l).count());
+    let report = PickingReport {
+        searched: searched_kind.to_string(),
+        limit,
+        limit_source,
+        gap,
+        otsu_share,
+        alike,
+        noise,
+        beyond_chance: bc,
+        wide,
+        total_places: places.len(),
+        sure_uncapped,
+        keep_cap: MOST,
+        capped: sure_uncapped > MOST,
+        told_ranks: told_ranks_opt,
+        told_would_hold,
+        told_applied: told_applied.is_some(),
+        told_bypassed_non_raw,
+        sources: funnels,
+        warnings: global_warnings,
+    };
     let found = Found {
         places,
         limit,
         noise,
         voxel_a,
-        searched: "raw".to_string(),
+        searched: searched_kind.to_string(),
         search_voxel_a: searched.first().copied(),
         frames,
         sizes_a,
         alike,
         wide,
         drawn_a,
+        truncations,
     };
-    Ok(Circled { found, template, diameter_a, mine, first, by_others, told, wide })
+    Ok(Circled { found, template, diameter_a, mine, first, by_others, told: told_applied, wide, report })
 }
 
 /// The places `all` (the first ones the examples themselves) on the grids
 /// the cubes are cut on (as `project::cut_places` bins), best first: the
 /// places, which of them are the examples, the voxel of the cubes (Å) and
-/// the first example's cube.
-fn on_grids(sources: &[Source], examples: &[Example], raw_px: &[f64], all: &[Seen], first: usize, diameter_a: f64) -> Result<(Vec<Place>, Vec<usize>, f64, Vec<f32>)> {
+/// the first example's cube (strictly cut from `RawVolRef`, never from an
+/// enhanced picking volume).
+#[allow(clippy::too_many_arguments)]
+fn on_grids(
+    sta_sources: &[Source],
+    resolved: &[ResolvedInput],
+    examples: &[Example],
+    raw_px: &[f64],
+    all: &[Seen],
+    first: usize,
+    diameter_a: f64,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<Place>, Vec<usize>, f64, Vec<f32>)> {
     let k = examples.len();
     let px = raw_px[examples[first].source];
     let voxel_a = px * ((diameter_a / SPAN / px).round()).max(1.0);
     let mut places: Vec<(Place, bool)> = vec![];
     let mut template = None;
-    for (i, s) in sources.iter().enumerate() {
+    for (i, (s, res)) in sta_sources.iter().zip(resolved).enumerate() {
         check_cancel()?;
-        let img = crate::tomo::pipeline::open(&s.path)?;
-        let info = img.info();
+        let (full_dims, cut_path) = match &res.evidence {
+            StaEvidence::FullRaw { raw, .. } => {
+                let img = crate::tomo::pipeline::open(raw.path())?;
+                let info = img.info();
+                ([info.width, info.height, info.size_z], Some(raw.path()))
+            }
+            StaEvidence::SeriesOnly { dims, .. } => (*dims, None),
+            StaEvidence::PickOnly => {
+                let img = crate::tomo::pipeline::open(&s.path)?;
+                let info = img.info();
+                ([info.width, info.height, info.size_z], None)
+            }
+        };
         let bin = ((voxel_a / raw_px[i]).round() as usize).max(1);
-        let dims = [info.width / bin, info.height / bin, info.size_z / bin];
+        let dims = [full_dims[0] / bin, full_dims[1] / bin, full_dims[2] / bin];
         let on_grid = |at: [f64; 3]| at.map(|x| ((x - (bin as f64 - 1.0) / 2.0) / bin as f64).round().max(0.0) as usize);
         for (n, p) in all.iter().enumerate().filter(|(_, p)| p.source == i) {
             let c = on_grid(p.at);
@@ -730,12 +1057,29 @@ fn on_grids(sources: &[Source], examples: &[Example], raw_px: &[f64], all: &[See
             }
         }
         if examples[first].source == i {
-            let (v, dims, _, _) = binned(&s.path, voxel_a)?;
-            template = cube(&v, dims, on_grid(examples[first].at));
+            template = match cut_path {
+                Some(raw_p) => super::project::cut_single_cube(raw_p, voxel_a, on_grid(examples[first].at))?,
+                None => {
+                    let msg = format!(
+                        "W_NO_RAW_TEMPLATE_CUT: source {i} ({}) has no raw 3D volume ({}); using neutral Gaussian sphere initial reference so enhanced density never enters STA",
+                        res.pick.at.path,
+                        res.evidence.kind_name()
+                    );
+                    eprintln!("sta: warning: {msg}");
+                    warnings.push(msg);
+                    Some(neutral_gaussian_template(voxel_a, diameter_a))
+                }
+            };
         }
     }
     let template = template.context("圈的例子太靠近断层图的边了，请圈一个离边远一些的")?;
-    places.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
+    places.sort_by(|a, b| {
+        b.0.score
+            .total_cmp(&a.0.score)
+            .then_with(|| a.0.source.cmp(&b.0.source))
+            .then_with(|| a.0.c.cmp(&b.0.c))
+            .then_with(|| a.0.turn.cmp(&b.0.turn))
+    });
     let mine: Vec<usize> = (0..places.len()).filter(|i| places[*i].1).collect();
     Ok((places.into_iter().map(|p| p.0).collect(), mine, voxel_a, template))
 }
@@ -767,12 +1111,15 @@ pub fn given(sources: &[Source], examples: &[Example]) -> Result<Circled> {
     let upright = (0..turns.len()).min_by(|a, b| distance(&turns[*a], &super::IDENTITY).total_cmp(&distance(&turns[*b], &super::IDENTITY))).unwrap_or(0);
     // All of one kind, each its own example.
     let all: Vec<Seen> = examples.iter().enumerate().map(|(e, x)| Seen { source: x.source, at: x.at, radius: x.radius, score: 1.0, turn: upright, like: 0, size: size_of[e], key: usize::MAX }).collect();
-    let (places, mine, voxel_a, template) = on_grids(sources, examples, &raw_px, &all, 0, diameter_a)?;
+    let inputs: Vec<String> = sources.iter().map(|s| s.path.clone()).collect();
+    let resolved = super::input::resolve_all(&inputs, sources, &PickingOptions::default())?;
+    let mut warnings = Vec::new();
+    let (places, mine, voxel_a, template) = on_grids(sources, &resolved, examples, &raw_px, &all, 0, diameter_a, &mut warnings)?;
     if places.len() < FEWEST_CIRCLED {
         bail!("圈的东西里只有 {} 个离断层图的边够远，太少了（至少要 {FEWEST_CIRCLED} 个）", places.len());
     }
-    let found = Found { places, limit: Some(1.0), noise: None, voxel_a, searched: "raw".to_string(), search_voxel_a: None, frames: vec![super::IDENTITY], sizes_a, alike: None, wide: 1.0, drawn_a: vec![] };
-    Ok(Circled { found, template, diameter_a, mine, first: 0, by_others: vec![None; k], told: None, wide: 1.0 })
+    let found = Found { places, limit: Some(1.0), noise: None, voxel_a, searched: "raw".to_string(), search_voxel_a: None, frames: vec![super::IDENTITY], sizes_a, alike: None, wide: 1.0, drawn_a: vec![], truncations: vec![] };
+    Ok(Circled { found, template, diameter_a, mine, first: 0, by_others: vec![None; k], told: None, wide: 1.0, report: PickingReport::default() })
 }
 
 /// Places the probe of `tightened` averages.
@@ -785,20 +1132,21 @@ struct Probe {
     size: usize,
     example: usize,
     found: super::search::Found,
+    basis: BasisReport,
 }
 
-/// The examples with their circles drawn in to the thing itself, where the
-/// thing is a compact body smaller than its circle. A circle is as wide as
-/// the hand drew it, and everything follows from its size: the sampling of
-/// the search, how much of the surroundings the picture holds, the masks of
-/// the average (measured: three ribosomes circled at 347 Å give 372 places
-/// and 29.5 Å, at 260 Å 549 places and 26.8 Å). Per size circled, the first
-/// example's picture is searched for in its own tomogram, the best `PROBE`
-/// places are aligned and averaged, and the dark body in that average is
-/// measured (`project::probed`). What is no single compact body (a layer, a
-/// line, several pieces) keeps its circle. With the examples come the
-/// searches made, when no circle changed: `first_pass` need not repeat them.
-fn tightened(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example], raw_px: &[f64], turns: &[Mat], progress: Progress) -> Result<(Vec<Example>, Vec<Probe>)> {
+#[allow(clippy::too_many_arguments)]
+fn tightened(
+    dev: &burn::tensor::Device,
+    sta_sources: &[Source],
+    resolved: &[ResolvedInput],
+    examples: &[Example],
+    raw_px: &[f64],
+    turns: &[Mat],
+    opts: &PickingOptions,
+    cache: &mut ExclusionCache,
+    progress: Progress,
+) -> Result<(Vec<Example>, Vec<Probe>)> {
     let diameters: Vec<f64> = examples.iter().map(|e| 2.0 * e.radius * raw_px[e.source]).collect();
     let (sizes_a, size_of) = sizes(&diameters);
     let mut out = examples.to_vec();
@@ -808,7 +1156,11 @@ fn tightened(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example
         check_cancel()?;
         let Some(e) = (0..examples.len()).find(|i| size_of[*i] == z && !examples[*i].painted) else { continue };
         let x = examples[e];
-        let s = &sources[x.source];
+        let res = &resolved[x.source];
+        // When picking on an enhanced volume without a raw 3D volume (`SeriesOnly`/`PickOnly`),
+        // skip automatic circle tightening rather than cutting enhanced cubes for `probed`.
+        let Some(raw_ref) = res.evidence.raw() else { continue };
+        let tilts = effective_tilts(res);
         let stage = format!("量大小 {}/{}", z + 1, sizes_a.len());
         // The best places of the first example's picture in its own tomogram,
         // on the grid the cubes are cut on.
@@ -816,12 +1168,12 @@ fn tightened(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example
         let voxel_a = px * (size / SPAN / px).round().max(1.0);
         let bin = ((voxel_a / px).round() as usize).max(1);
         let places: Vec<Place> = {
-            let g = Grid::of(s, *size)?;
+            let g = Grid::of_resolved(res, *size, opts, cache)?;
             let Some(picture) = sampled(&g.v, g.dims, g.from_raw(x.at), KEPT, diameters[e] / SPAN / g.voxel_a) else { continue };
             let picture = rescale_cube(&picture, KEPT, diameters[e] / SPAN, N, g.voxel_a * diameters[e] / size);
             let radius = (0.5 * size / g.voxel_a).min(N as f64 / 2.0 - 2.0);
-            let found = super::search_gpu::search(dev, &g.v, g.dims, &picture, N, radius, s.tilts, turns, Some(&g.mask), &|a, b| progress(&stage, a, b))?;
-            let img = crate::tomo::pipeline::open(&s.path)?;
+            let (found, basis) = super::search_gpu::search_with_stats(dev, &g.v, g.dims, &picture, N, radius, tilts, turns, Some(&g.mask), Some(g.stats), &|a, b| progress(&stage, a, b))?;
+            let img = crate::tomo::pipeline::open(raw_ref.path())?;
             let info = img.info();
             let dims = [info.width / bin, info.height / bin, info.size_z / bin];
             let places = peaks(&found, 1.8 * radius, PROBE)
@@ -831,14 +1183,14 @@ fn tightened(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example
                     cube_fits(dims, c, BOX).then_some(Place { source: x.source, c, bin, turn: p.turn, score: p.score, like: 0, size: 0 })
                 })
                 .collect();
-            probes.push(Probe { source: x.source, size: z, example: e, found });
+            probes.push(Probe { source: x.source, size: z, example: e, found, basis });
             places
         };
         // Measured in their average once they are aligned: as they lie, the
         // average is as wide as the thing at its widest, and blurred.
         let count = places.len();
-        let probe = Found { places, limit: None, noise: None, voxel_a, searched: "raw".to_string(), search_voxel_a: None, frames: vec![super::IDENTITY], sizes_a: vec![*size], alike: None, wide: 1.0, drawn_a: vec![] };
-        let Some((across, blobs, elongation)) = super::project::probed(dev, sources, &probe, *size, &|_, a, b| progress(&stage, a, b))? else { continue };
+        let probe = Found { places, limit: None, noise: None, voxel_a, searched: "raw".to_string(), search_voxel_a: None, frames: vec![super::IDENTITY], sizes_a: vec![*size], alike: None, wide: 1.0, drawn_a: vec![], truncations: vec![] };
+        let Some((across, blobs, elongation)) = super::project::probed(dev, sta_sources, &probe, *size, &|_, a, b| progress(&stage, a, b))? else { continue };
         let measured = across * voxel_a;
         eprintln!("sta: circled at {size:.0} Å; the body in the aligned average of the best {count} is {measured:.0} Å across (pieces {blobs}, elongation {elongation:.2})");
         if blobs == 1 && elongation < ELONGATION && measured * SAME_SIZE < *size {
@@ -859,15 +1211,21 @@ fn tightened(dev: &burn::tensor::Device, sources: &[Source], examples: &[Example
 /// The most places of a first search taken as look-alikes.
 const ALIKE_MOST: usize = 3000;
 
+enum ToldOutcome {
+    Applied { seen: Vec<Seen>, control: Vec<(f32, f64)>, ranks: Vec<(f64, f64)> },
+    BypassedNonRaw { ranks: Vec<(f64, f64)>, holds: bool },
+    Shadow { ranks: Vec<(f64, f64)>, holds: bool },
+    None,
+}
+
 /// The search made again with the template that tells the examples from
 /// `rest`, the places a first search found (best first, each with the turn
 /// at which the first example's picture fits it): the places it finds, what
-/// chance scores with it, and how the examples ranked when left out. None
-/// when there is nothing to tell (`contrast::tell`).
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+/// chance scores with it, and how the examples ranked when left out.
+#[allow(clippy::too_many_arguments)]
 fn told(
     dev: &burn::tensor::Device,
-    sources: &[Source],
+    resolved: &[ResolvedInput],
     k: usize,
     pictures: &[Vec<f32>],
     diameters: &[f64],
@@ -876,12 +1234,15 @@ fn told(
     first: usize,
     rest: &[Seen],
     turns: &[Mat],
+    opts: &PickingOptions,
+    cache: &mut ExclusionCache,
+    bypass_non_raw: bool,
     progress: Progress,
-) -> Result<Option<(Vec<Seen>, Vec<(f32, f64)>, Vec<(f64, f64)>)>> {
+) -> Result<ToldOutcome> {
     use super::cc::rotate;
     let rest = &rest[..rest.len().min(ALIKE_MOST)];
     if k < 2 || rest.len() < super::contrast::FEWEST {
-        return Ok(None);
+        return Ok(ToldOutcome::None);
     }
     // All pictures in the first example's frame, the circle `ACROSS` voxels
     // across. Picture a fits at example b turned by `cross[a][b]`.
@@ -893,15 +1254,15 @@ fn told(
         })
         .collect();
     let mut others: Vec<(usize, Vec<f32>)> = vec![];
-    for (i, s) in sources.iter().enumerate() {
+    for (i, res) in resolved.iter().enumerate() {
         for (z, size) in sizes_a.iter().enumerate() {
             let here: Vec<usize> = (0..rest.len()).filter(|j| rest[*j].source == i && rest[*j].size == z).collect();
             if here.is_empty() {
                 continue;
             }
             check_cancel()?;
-            progress("看找到的和例子差在哪", i, sources.len());
-            let g = Grid::of(s, *size)?;
+            progress("看找到的和例子差在哪", i, resolved.len());
+            let g = Grid::of_resolved(res, *size, opts, cache)?;
             let step = size / ACROSS / g.voxel_a;
             for j in here {
                 if let Some(p) = sampled(&g.v, g.dims, g.from_raw(rest[j].at), N, step) {
@@ -912,35 +1273,42 @@ fn told(
     }
     others.sort_by_key(|o| o.0);
     let others: Vec<Vec<f32>> = others.into_iter().map(|o| o.1).collect();
-    let Some(t) = super::contrast::tell(&ours, &others, N, ACROSS / 2.0) else { return Ok(None) };
+    let Some(t) = super::contrast::tell(&ours, &others, N, ACROSS / 2.0) else { return Ok(ToldOutcome::None) };
     eprintln!("sta: left out, the examples rank {:?} among {} places found (with what tells them, with the plain mean); holds: {}", t.ranks, others.len(), t.holds);
+    if bypass_non_raw {
+        if t.holds {
+            eprintln!("sta: bypassing LDA replacement on non-raw picking volume (shadow ranks recorded in picks.report.json)");
+        }
+        return Ok(ToldOutcome::BypassedNonRaw { ranks: t.ranks, holds: t.holds });
+    }
     if !t.holds {
-        return Ok(None);
+        return Ok(ToldOutcome::Shadow { ranks: t.ranks, holds: false });
     }
     let mut seen: Vec<Seen> = vec![];
     let mut by_chance: Vec<(f32, f64)> = vec![];
-    let total = sources.len() * sizes_a.len() * 2;
+    let total = resolved.len() * sizes_a.len() * 2;
     let mut done = 0;
-    for (i, s) in sources.iter().enumerate() {
+    for (i, res) in resolved.iter().enumerate() {
+        let tilts = effective_tilts(res);
         for (z, size) in sizes_a.iter().enumerate() {
             check_cancel()?;
-            let g = Grid::of(s, *size)?;
+            let g = Grid::of_resolved(res, *size, opts, cache)?;
             let radius = (0.5 * size / g.voxel_a).min(N as f64 / 2.0 - 2.0);
             let to_raw = (g.to_raw([1.0, 0.0, 0.0])[0] - g.to_raw([0.0; 3])[0]).abs();
             let template = rescale_cube(&t.template, N, size / ACROSS, N, g.voxel_a);
             let stage = format!("按例子独有的再找 {}/{}", done + 1, total);
-            let found = super::search_gpu::search(dev, &g.v, g.dims, &template, N, radius, s.tilts, turns, Some(&g.mask), &|a, b| progress(&stage, a, b))?;
+            let (found, _) = super::search_gpu::search_with_stats(dev, &g.v, g.dims, &template, N, radius, tilts, turns, Some(&g.mask), Some(g.stats), &|a, b| progress(&stage, a, b))?;
             done += 1;
             for p in peaks(&found, 1.8 * radius, MOST) {
                 seen.push(Seen { source: i, at: g.to_raw(p.pos.map(|x| x as f64)), radius: radius * to_raw, score: p.score, turn: p.turn, like: first, size: z, key: usize::MAX });
             }
             drop(found);
             let stage = format!("按例子独有的再找 {}/{}（对照）", done + 1, total);
-            by_chance.extend(chance(dev, &g.v, g.dims, &g.mask, &template, N, radius, s.tilts, turns, &|a, b| progress(&stage, a, b))?);
+            by_chance.extend(chance(dev, &g.v, g.dims, &g.mask, &template, N, radius, tilts, turns, &|a, b| progress(&stage, a, b))?);
             done += 1;
         }
     }
-    Ok(Some((seen, by_chance, t.ranks)))
+    Ok(ToldOutcome::Applied { seen, control: by_chance, ranks: t.ranks })
 }
 
 #[cfg(test)]
@@ -1164,7 +1532,10 @@ mod tests {
             })
             .collect();
         let started = std::time::Instant::now();
-        let c = find_at(&burn::tensor::Device::flex(), &sources, &examples, &turns, &|_, _, _| {}).unwrap();
+        let inputs: Vec<String> = sources.iter().map(|s| s.path.clone()).collect();
+        let opts = PickingOptions::default();
+        let resolved = crate::sta::input::resolve_all(&inputs, &sources, &opts).unwrap();
+        let c = find_at(&burn::tensor::Device::flex(), &sources, &resolved, &examples, &opts, &turns, &|_, _, _| {}).unwrap();
         let f = &c.found;
         eprintln!("{:?}: {} places, limit {:?}, alike {:?}, noise {:?}, by others {:?}, sizes {:?}, first {}", started.elapsed(), f.places.len(), f.limit, f.alike, f.noise, c.by_others, f.sizes_a, c.first);
         assert_eq!(f.sizes_a.len(), 2);
@@ -1202,5 +1573,106 @@ mod tests {
         eprintln!("{turned} of {right} stand as planted");
         assert!(turned * 10 >= right * 9, "{turned} of {right}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_only_sta_firewall_blocks_enhanced_density() {
+        use crate::sta::input::{resolve_all, StaEvidence};
+        use crate::sta::options::PickingOptions;
+        use crate::sta::review;
+        use crate::tomo::dataset::{Dataset, Optics, Tomogram, VERSION};
+        use crate::tomo::output::write_mrc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dims = [48usize, 48, 48];
+        // Build an asymmetric denoised volume (off-center bright/dark dipole) so we can verify
+        // its voxels are NEVER copied into `card.mrc` under `SeriesOnly` or `PickOnly`.
+        let mut v = vec![0f32; dims[0] * dims[1] * dims[2]];
+        for z in 18..30 {
+            for y in 18..30 {
+                for x in 18..24 {
+                    v[(z * dims[1] + y) * dims[0] + x] = -8.0;
+                }
+                for x in 24..30 {
+                    v[(z * dims[1] + y) * dims[0] + x] = 8.0;
+                }
+            }
+        }
+        let den_p = dir.path().join("ts_denoised.mrc").to_string_lossy().into_owned();
+        let stack_p = dir.path().join("ts.mrcs").to_string_lossy().into_owned();
+        write_mrc(&den_p, &v, dims, 10.0, false).unwrap();
+        let ds_path = dir.path().join("ts.tomo.json").to_string_lossy().into_owned();
+        let ds = Dataset {
+            version: VERSION,
+            stack: stack_p.clone(),
+            even: None,
+            odd: None,
+            angles: vec![-60.0, 0.0, 60.0],
+            pre_exposure: vec![],
+            axis_hint: None,
+            optics: Optics { pixel_a: Some(2.5), ..Default::default() },
+            alignment: None,
+            ctf: None,
+            tomograms: vec![Tomogram {
+                path: den_p.clone(),
+                kind: "denoised".into(),
+                bin: 4,
+                thickness: 48,
+                method: "icosym".into(),
+                phase_flipped: false,
+                halves: None,
+                look: None,
+                z_offset: Some(0.0),
+                sloped: None,
+                trust: None,
+                raw: None,
+            }],
+            checks: vec![],
+            picks: Default::default(),
+            verdict: None,
+            take: None,
+            aligned: None,
+            made: Default::default(),
+            made_steps: Default::default(),
+            fine_aligned: None,
+            doses: vec![],
+            prior_doses: vec![],
+            dual_partner: None,
+            dual_registration: None,
+        };
+        std::fs::write(&ds_path, serde_json::to_vec_pretty(&ds).unwrap()).unwrap();
+
+        // Part A: `SeriesOnly` (has raw series, NO raw 3D volume) must NOT cut `card.mrc` from `pick`.
+        let src_series = vec![Source { path: den_p.clone(), tilts: [-60.0, 60.0], look: None, series: Some(ds_path.clone()) }];
+        let res_series = resolve_all(&[den_p.clone()], &src_series, &PickingOptions::default()).unwrap();
+        assert!(matches!(res_series[0].evidence, StaEvidence::SeriesOnly { .. }));
+        assert!(res_series[0].warnings.iter().any(|w| w.contains("W_SERIES_ONLY_NO_RAW")));
+
+        let ex = [Example { source: 0, at: [24.0, 24.0, 24.0], radius: 5.0, painted: false }];
+        let seen = [Seen { source: 0, at: [24.0, 24.0, 24.0], radius: 5.0, score: 0.9, turn: 0, like: 0, size: 0, key: 0 }];
+        let mut warns = vec![];
+        let (_, _, voxel_a, tpl) = on_grids(&src_series, &res_series, &ex, &[10.0], &seen, 0, 100.0, &mut warns).unwrap();
+        assert!(warns.iter().any(|w| w.contains("W_NO_RAW_TEMPLATE_CUT")), "{warns:?}");
+        let expected = neutral_gaussian_template(voxel_a, 100.0);
+        assert_eq!(tpl, expected, "SeriesOnly initial reference must be neutral Gaussian sphere, never cut from denoised pick");
+
+        // Part B: `PickOnly` (no raw 3D volume and no series) refuses STA averaging with `MissingRawEvidence`.
+        let src_pick_only = vec![Source { path: den_p.clone(), tilts: [-60.0, 60.0], look: None, series: None }];
+        let res_pick_only = resolve_all(&[den_p.clone()], &src_pick_only, &PickingOptions::default()).unwrap();
+        assert!(matches!(res_pick_only[0].evidence, StaEvidence::PickOnly));
+
+        let out_dir = dir.path().join("circled");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let card_p = out_dir.join("card.mrc").to_string_lossy().into_owned();
+        write_mrc(&card_p, &tpl, [BOX; 3], voxel_a, false).unwrap();
+        let found = Found::plain(vec![Place { source: 0, c: [24, 24, 24], bin: 1, turn: 0, score: 0.9, like: 0, size: 0 }], Some(0.5), None, voxel_a, "pick", None);
+        let card = super::super::project::Card { id: 0, diameter_a: 100.0, measured_a: 100.0, voxel_a, members: 1, share: 0.0, path: card_p.clone(), compact: 1.0, elongation: 1.0, blobs: 1, offset: 0.0, likely: false };
+        let mut st = review::State::new(found, card_p, 100.0, card, vec![den_p], vec![None], vec![10.0], review::Route { kind: "circled".into(), card: None, points: Some(1), only: false });
+        st.pick_only = true;
+        review::save(&out_dir, &st).unwrap();
+
+        let dev = || -> anyhow::Result<(&'static burn::tensor::Device, &'static str)> { anyhow::bail!("should never touch GPU on PickOnly") };
+        let err = review::average_found(&out_dir, &dev, &|_, _| {}, &|_| String::new()).unwrap_err();
+        assert!(format!("{err:#}").contains("MissingRawEvidence"), "{err:#}");
     }
 }

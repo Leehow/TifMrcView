@@ -1015,6 +1015,32 @@ pub const OPS: &[OpSpec] = &[
         outputs: P_SURF_OUT,
         params_hint: "objects, sigma_nm (spacing nm), threshold (flat_max)",
     },
+    OpSpec {
+        id: "pick.plan",
+        category: "pick",
+        summary: "Pure read-only multi-scale picking pyramid planner (bin2 OctaWedge proposal -> coarsest qualified Raw evidence, CTF band & degradation check).",
+        exec_class: ExecClass::Header,
+        needs_gpu: false,
+        host_bytes_per_voxel: 0,
+        host_fixed_bytes: 4 << 20,
+        gpu_peak_bytes: 0,
+        inputs: &[],
+        outputs: P_JSON_OUT,
+        params_hint: "input (tomogram.mrc), params JSON {diam_nm, band_lo_a, band_sel_a, band_hi_a, ctf_flipped, proposal_override, fine_raw_override}",
+    },
+    OpSpec {
+        id: "pick.multiscale",
+        category: "pick",
+        summary: "Run memory-bounded multi-scale particle picking (Stage 1 bin2 proposal -> Stage 2A Raw dual-band + K=8 phase-decoy verify -> 2B joint NNLS deblend -> 2C small-target supplement) emitting TMVSEED1 + decisions.ndjson + picks.report.json.",
+        exec_class: ExecClass::HaloTile,
+        needs_gpu: false,
+        host_bytes_per_voxel: 0,
+        host_fixed_bytes: 256 << 20,
+        gpu_peak_bytes: 0,
+        inputs: &[],
+        outputs: P_JSON_OUT,
+        params_hint: "input (tomogram.mrc), out (dir), params JSON {diam_nm, template, deblend, supplement, ctf_flipped, verify_band}",
+    },
 ];
 
 pub fn all_ops() -> &'static [OpSpec] {

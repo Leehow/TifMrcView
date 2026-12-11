@@ -98,6 +98,10 @@ pub struct Tomogram {
     /// Optional path to the `tmv.pyramid/1` companion manifest emitted alongside OctaWedge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pyramid_manifest: Option<String>,
+    /// For derived volumes (`denoised`, `wedge`, `deconvolved`): explicit path
+    /// of the parent raw (`full`) reconstruction this volume was produced from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<String>,
 }
 
 /// How far a wedge-filled tomogram can be trusted, measured on tilt views
@@ -397,7 +401,7 @@ mod tests {
         std::fs::create_dir_all(&old).unwrap();
         let stack = s(&old.join("ts.mrc"));
         let mut d = started(&stack);
-        d.add_tomogram(Tomogram { path: s(&old.join("2_tomograms/ts_wbp.mrc")), kind: "full".into(), bin: 4, thickness: 10, method: "wbp".into(), phase_flipped: false, halves: None, look: Some(Look { path: s(&old.join("3_clean/ts_look.mrc")), scale: 2.0, offset: [0.0; 3] }), z_offset: None, sloped: None, trust: None, pyramid_manifest: None });
+        d.add_tomogram(Tomogram { path: s(&old.join("2_tomograms/ts_wbp.mrc")), kind: "full".into(), bin: 4, thickness: 10, method: "wbp".into(), phase_flipped: false, halves: None, look: Some(Look { path: s(&old.join("3_clean/ts_look.mrc")), scale: 2.0, offset: [0.0; 3] }), z_offset: None, sloped: None, trust: None, pyramid_manifest: None, raw: None });
         d.save().unwrap();
         assert_eq!(path_for(&stack), old.join("2_tomograms/ts.tomo.json"));
         assert!(old.join("2_tomograms/ts.tomo.json").is_file());
@@ -420,7 +424,7 @@ mod tests {
         let stack = s(&old.join("1_motion/ts.mrc"));
         let mut d = started(&stack);
         d.even = Some(s(&old.join("1_motion/ts_even.mrc")));
-        d.add_tomogram(Tomogram { path: s(&old.join("2_tomograms/ts_wbp.mrc")), kind: "full".into(), bin: 4, thickness: 10, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None, pyramid_manifest: None });
+        d.add_tomogram(Tomogram { path: s(&old.join("2_tomograms/ts_wbp.mrc")), kind: "full".into(), bin: 4, thickness: 10, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None, pyramid_manifest: None, raw: None });
         d.save().unwrap();
         assert!(old.join("2_tomograms/ts.tomo.json").is_file());
         assert!(!old.join("1_motion/ts.tomo.json").exists());

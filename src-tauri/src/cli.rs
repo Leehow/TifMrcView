@@ -279,6 +279,11 @@ pub fn main(args: Vec<String>) -> i32 {
             return fail("seg", &anyhow!("tmv seg requires a subcommand: learn | apply | eval"), None);
         };
         (format!("seg-{sub}"), &args[2..])
+    } else if cmd == "pick" {
+        let Some(sub) = args.get(1).map(String::as_str) else {
+            return fail("pick", &anyhow!("tmv pick requires a subcommand: plan | run"), None);
+        };
+        (format!("pick-{sub}"), &args[2..])
     } else {
         (cmd.to_string(), &args[1..])
     };
@@ -287,7 +292,7 @@ pub fn main(args: Vec<String>) -> i32 {
         Ok(o) => o,
         Err(e) => return fail(cmd, &e, None),
     };
-    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc" | "dock" | "seeds" | "pyramid-check") {
+    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc" | "dock" | "seeds" | "pyramid-check" | "pick-plan" | "pick-run") {
         if let Some(extra) = opts.more.first() {
             return fail(cmd, &anyhow!("unexpected argument `{extra}` (one input at a time)"), result_file(cmd, &opts));
         }
@@ -340,6 +345,8 @@ fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
         "motion" => motion_cmd(opts),
         "view" => view_cmd(opts),
         "sta" => sta(opts),
+        "pick-plan" => pick_plan_cmd(opts),
+        "pick-run" => pick_run_cmd(opts),
         "seeds" => seeds_cmd(opts),
         "membranes" | "membrane" => membranes(opts),
         "autoseg" => autoseg_cmd(opts),
@@ -508,6 +515,7 @@ impl Opts {
                 | "--no-high-precision"
                 | "--no-auto-pyramid-volumes"
                 | "--require-pyramid-volumes"
+                | "--pick-only"
         )
     }
 
@@ -1231,6 +1239,17 @@ fn sta_marks(o: &Opts, file: &str, found: &[auto_sta::Resolved], out: &Path, pro
         run_marks(&inputs, &marks, size.as_deref(), o.flag("only"), Some(&out.to_string_lossy()), &dev, &emit, &|_| String::new())
     })?;
     progress.done();
+    if v["pickOnly"] == true {
+        eprintln!(
+            "tmv sta: pick-only done: {} kept / {} total candidates (report: {})",
+            v["found"]["kept"],
+            v["found"]["total"],
+            v["reportPath"].as_str().unwrap_or("")
+        );
+        v["marks"] = json!(marks.len());
+        v["tomograms"] = json!(tomograms);
+        return Ok(v);
+    }
     let r = &v["report"];
     let map = r["map"].as_str().unwrap_or("average.mrc");
     match r["resolutionA"].as_f64() {
@@ -1296,6 +1315,134 @@ fn sta_seeds(o: &Opts, seed_file: &str, found: &[auto_sta::Resolved], out: &Path
 }
 
 /// `tmv seeds dump <path.tmvseed> [--limit N]`: inspect a canonical `TMVSEED1` binary seed file.
+fn parse_multiscale_cfg(o: &Opts) -> Result<crate::sta::multiscale::RunConfig> {
+    use crate::sta::multiscale::plan::{CtfFlippedMode, MultiscaleMode, SupplementMode};
+    let mut cfg = crate::sta::multiscale::RunConfig::default();
+    if let Some(m) = o.get("multiscale") {
+        cfg.plan.mode = MultiscaleMode::parse(m)?;
+    }
+    if let Some(d) = o.get("diam") {
+        let v: f64 = d.parse().with_context(|| format!("--diam `{d}` (nm)"))?;
+        if !v.is_finite() || v < 5.0 || v > 120.0 {
+            bail!("--diam `{d}` out of range [5, 120] nm");
+        }
+        cfg.plan.target_diam_nm = v;
+    }
+    if let Some(vb) = o.get("verify-band") {
+        let parts: Vec<&str> = vb.split(':').collect();
+        match parts.as_slice() {
+            [lo, hi] => {
+                cfg.plan.band_lo_a = lo.parse()?;
+                cfg.plan.band_hi_a = hi.parse()?;
+            }
+            [lo, sel, hi] => {
+                cfg.plan.band_lo_a = lo.parse()?;
+                cfg.plan.band_sel_a = sel.parse()?;
+                cfg.plan.band_hi_a = hi.parse()?;
+            }
+            _ => bail!("--verify-band `{vb}`: expected lo:hi or lo:sel:hi in Å (e.g. 60:30:14)"),
+        }
+    }
+    if let Some(cf) = o.get("ctf-flipped") {
+        cfg.plan.ctf_flipped = CtfFlippedMode::parse(cf)?;
+    }
+    if let Some(p) = o.get("proposal-look") {
+        cfg.plan.proposal_override = Some(std::fs::canonicalize(p)?.to_string_lossy().into_owned());
+    }
+    if let Some(f) = o.get("fine-raw") {
+        cfg.plan.fine_raw_override = Some(std::fs::canonicalize(f)?.to_string_lossy().into_owned());
+    }
+    if let Some(r) = o.get("bio-roi") {
+        cfg.plan.bio_roi_path = Some(std::fs::canonicalize(r)?.to_string_lossy().into_owned());
+    }
+    if let Some(db) = o.get("deblend") {
+        cfg.plan.deblend = !matches!(db.trim().to_ascii_lowercase().as_str(), "off" | "false" | "0");
+    }
+    if let Some(sp) = o.get("supplement") {
+        cfg.plan.supplement = SupplementMode::parse(sp)?;
+    }
+    if let Some(ram) = o.get("ms-ram-gb") {
+        cfg.plan.host_ram_gb = ram.parse()?;
+    }
+    if let Some(vram) = o.get("ms-vram-gb") {
+        cfg.plan.vram_gb = vram.parse()?;
+    }
+    if let Some(sym) = o.get("symmetry") {
+        cfg.symmetry = sym.to_string();
+    }
+    if let Some(zc) = o.get("min-z-coarse") {
+        cfg.min_z_coarse = zc.parse()?;
+    }
+    if let Some(zl) = o.get("z-lo") {
+        cfg.z_lo_threshold = zl.parse()?;
+    }
+    if let Some(zh) = o.get("z-hi") {
+        cfg.z_hi_threshold = zh.parse()?;
+    }
+    if o.flag("bright") {
+        cfg.dark = false;
+    }
+    Ok(cfg)
+}
+
+fn resolve_pick_sources(o: &Opts) -> Result<(Vec<String>, Vec<crate::sta::project::Source>, Vec<Option<crate::tomo::dataset::Dataset>>)> {
+    let first = o.input.as_deref().ok_or_else(|| anyhow!("usage: tmv pick plan|run <tomogram.mrc>..."))?;
+    let mut inputs = vec![first.to_string()];
+    inputs.extend(o.more.iter().cloned());
+    let mut sources = Vec::with_capacity(inputs.len());
+    let mut datasets = Vec::with_capacity(inputs.len());
+    let noop = |_: auto_sta::Note| {};
+    for inp in &inputs {
+        let ds = auto_sta::dataset_of(inp);
+        let res = auto_sta::resolve_tomogram(inp, &noop);
+        sources.push(res.source());
+        datasets.push(ds);
+    }
+    Ok((inputs, sources, datasets))
+}
+
+fn pick_plan_cmd(o: &Opts) -> Result<Value> {
+    let cfg = parse_multiscale_cfg(o)?;
+    let (_, sources, datasets) = resolve_pick_sources(o)?;
+    let plans = crate::sta::multiscale::build_plans(&sources, &datasets, &cfg.plan)?;
+    Ok(json!({
+        "ok": true,
+        "schema": "tmv-multiscale-plan-v1",
+        "sources": plans,
+    }))
+}
+
+fn pick_run_cmd(o: &Opts) -> Result<Value> {
+    let cfg = parse_multiscale_cfg(o)?;
+    let (inputs, sources, datasets) = resolve_pick_sources(o)?;
+    let out_dir = match o.get("out") {
+        Some(p) => PathBuf::from(p),
+        None => auto_sta::default_out(&inputs[0]).join("multiscale_pick"),
+    };
+    let tpl_opt = if let Some(tp) = o.get("template") {
+        let abs = std::fs::canonicalize(tp).with_context(|| format!("--template {tp}"))?;
+        let map = crate::sta::own_map::read(&abs.to_string_lossy())?;
+        Some(crate::sta::multiscale::propose::TemplateSpec {
+            v: map.v,
+            n: map.n,
+            voxel_a: map.voxel_a,
+            is_dark: None,
+        })
+    } else {
+        None
+    };
+    let art = crate::sta::multiscale::run_multiscale_picking(&sources, &datasets, tpl_opt.as_ref(), &out_dir, &cfg)?;
+    Ok(json!({
+        "ok": true,
+        "out": out_dir,
+        "seedsPath": art.seeds_path,
+        "decisionsPath": art.decisions_path,
+        "particlesCsvPath": art.particles_csv_path,
+        "reportPath": art.report_path,
+        "report": art.report,
+    }))
+}
+
 fn seeds_cmd(o: &Opts) -> Result<Value> {
     let sub = o.input.as_deref().unwrap_or("");
     let (action, path) = if sub == "dump" {
@@ -1465,6 +1612,58 @@ fn sta(o: &Opts) -> Result<Value> {
         bail!("give at least one tilt series or tomogram: tmv sta [--pick N | --points marks.json | --marks marks.json | --seeds file.tmvseed | --template map.mrc | --auto] [--out DIR] [--pixel Å] INPUT [MORE …]");
     }
     let out = sta_out(o, &inputs[0])?;
+    // Per-invocation picking provenance, exclusion, whitening, and reporting flags.
+    {
+        use crate::sta::options::{GoldMode, PickOn, PickingOptions, WedgeMode, WhitenMode};
+        let mut picking = PickingOptions::default();
+        if let Some(po) = o.get("pick-on") {
+            match po.trim().to_ascii_lowercase().as_str() {
+                "auto" => picking.pick_on = PickOn::Auto,
+                "raw" => picking.pick_on = PickOn::Raw,
+                "look" => picking.pick_on = PickOn::Look,
+                _ => {
+                    if inputs.len() > 1 {
+                        bail!("E_PICK_SINGLE_ONLY: --pick-on <path> can only be used with a single tomogram; use --pick-on look or pass picking volumes with --raw-dir");
+                    }
+                    let abs = std::fs::canonicalize(po).with_context(|| format!("--pick-on {po}: no such file"))?;
+                    picking.pick_path = Some(abs.to_string_lossy().into_owned());
+                }
+            }
+        }
+        if let Some(raw_f) = o.get("raw") {
+            if inputs.len() > 1 {
+                bail!("E_RAW_SINGLE_ONLY: --raw <file> can only be used with a single tomogram; use --raw-dir <dir> for multi-tomogram runs");
+            }
+            let abs = std::fs::canonicalize(raw_f).with_context(|| format!("--raw {raw_f}: no such file"))?;
+            picking.raw_path = Some(abs.to_string_lossy().into_owned());
+        }
+        if let Some(raw_d) = o.get("raw-dir") {
+            let abs = std::fs::canonicalize(raw_d).with_context(|| format!("--raw-dir {raw_d}: no such directory"))?;
+            if !abs.is_dir() {
+                bail!("--raw-dir {raw_d}: not a directory");
+            }
+            picking.raw_dir = Some(abs.to_string_lossy().into_owned());
+        }
+        if let Some(g) = o.get("gold") {
+            picking.gold = GoldMode::parse(g)?;
+        }
+        if let Some(w) = o.get("wedge") {
+            picking.wedge = WedgeMode::parse(w)?;
+        }
+        if let Some(wh) = o.get("whiten") {
+            picking.whiten = WhitenMode::parse(wh)?;
+        }
+        picking.pick_only = o.flag("pick-only");
+        if let Some(rp) = o.get("report") {
+            let abs = std::path::absolute(rp).with_context(|| format!("--report {rp}"))?;
+            picking.report_path = Some(abs.to_string_lossy().into_owned());
+        }
+        let mut opts = crate::sta::options::load(&out);
+        if opts.picking != picking {
+            opts.picking = picking;
+            crate::sta::options::save(&out, &opts)?;
+        }
+    }
     let progress = Progress::new();
     let note = |n: auto_sta::Note| sta_note(&n, &progress);
 

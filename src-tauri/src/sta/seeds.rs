@@ -32,6 +32,10 @@ pub const FLAG_USER_DERIVED: u16 = 1 << 1;
 pub const FLAG_POLAR_CONE_LOCKED: u16 = 1 << 2;
 
 pub const SEED_FLAG_USER_CONFIRMED: u8 = 1 << 0;
+/// Bit 4: pre-locked Gold-Standard half assignment (zero 40-byte ABI break; `04_final_design.md` §3.1).
+pub const SEED_FLAG_HALF_LOCKED: u8 = 1 << 4;
+/// Bit 5: when `SEED_FLAG_HALF_LOCKED` is set, `0 => Half A`, `1 => Half B`.
+pub const SEED_FLAG_HALF_B: u8 = 1 << 5;
 
 /// IEEE 802.3 CRC32 (shared with `sta::pick::journal`).
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
@@ -604,6 +608,8 @@ fn same_file(a: &str, b: &str) -> bool {
 
 pub struct SeedInjection {
     pub drawn: Vec<Drawn>,
+    /// Pre-locked gold-standard half per seed (`Some(0|1)` when `SEED_FLAG_HALF_LOCKED` is set).
+    pub locked_halves: Vec<Option<u8>>,
     pub input_seeds: usize,
     pub used_seeds: usize,
     pub thinned: bool,
@@ -661,6 +667,7 @@ pub fn inject_seeds(
     };
 
     let mut drawn = Vec::with_capacity(file.seeds.len());
+    let mut locked_halves = Vec::with_capacity(file.seeds.len());
     for r in &file.seeds {
         let (target_idx, look, ss) = src_map[r.source_idx as usize];
         let vox = [
@@ -679,6 +686,12 @@ pub fn inject_seeds(
             axis[2] = -axis[2];
         }
         drawn.push(Drawn { source: target_idx, pos, axis });
+        let lh = if (r.flags & SEED_FLAG_HALF_LOCKED) != 0 {
+            Some(if (r.flags & SEED_FLAG_HALF_B) != 0 { 1u8 } else { 0u8 })
+        } else {
+            None
+        };
+        locked_halves.push(lh);
     }
 
     let input_seeds = drawn.len();
@@ -686,7 +699,9 @@ pub fn inject_seeds(
     if let Some(cap) = max_particles {
         if drawn.len() > cap && cap >= 20 {
             let n = drawn.len();
-            drawn = (0..cap).map(|k| drawn[k * n / cap].clone()).collect();
+            let idxs: Vec<usize> = (0..cap).map(|k| k * n / cap).collect();
+            drawn = idxs.iter().map(|&j| drawn[j].clone()).collect();
+            locked_halves = idxs.iter().map(|&j| locked_halves[j]).collect();
             thinned = true;
         }
     }
@@ -703,6 +718,7 @@ pub fn inject_seeds(
 
     Ok(SeedInjection {
         drawn,
+        locked_halves,
         input_seeds,
         used_seeds,
         thinned,
@@ -775,12 +791,14 @@ pub fn run_seeds(
 
     let dir = out_dir.join("seeds");
     std::fs::create_dir_all(&dir)?;
-    let (report, flip_audit) = sp::run_drawn_with_cone(
+    let has_locked = inj.locked_halves.iter().all(|h| h.is_some());
+    let (report, flip_audit) = sp::run_drawn_with_cone_and_halves(
         &sources,
         &inj.drawn,
         inj.both,
         inj.size_a,
         polar_cone,
+        has_locked.then_some(inj.locked_halves.as_slice()),
         &dir.to_string_lossy(),
         &progress,
         &live,
@@ -1019,5 +1037,75 @@ mod tests {
             plus_z_min < minus_z_min,
             "expected asymmetric ectodomain (darker/more negative) on +Z side (plus_z_min={plus_z_min:.3}, minus_z_min={minus_z_min:.3})"
         );
+    }
+
+    #[test]
+    fn tmvseed1_locked_halves_and_corner_half_roundtrip_into_inject_seeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mrc = tmp.path().join("raw.mrc");
+        let apix = 5.0f32;
+        let sf = SeedFile {
+            header: SeedHeader {
+                voxel_convention: VoxelConvention::CornerHalf,
+                size_a: 260.0,
+                ..Default::default()
+            },
+            sources: vec![SeedSource {
+                path: mrc.to_string_lossy().into_owned(),
+                sha256: String::new(),
+                dims: [64, 64, 32],
+                voxel_size_a: [apix; 3],
+                origin_a: [10.0, 20.0, 30.0],
+            }],
+            seeds: vec![
+                SeedRecord {
+                    source_idx: 0,
+                    unit_id: 1,
+                    patch_id: 1,
+                    pos_world_a: [10.0 + (12.0 + 0.5) * apix, 20.0 + (15.0 + 0.5) * apix, 30.0 + (8.0 + 0.5) * apix],
+                    normal: [0.0, 0.0, 1.0],
+                    sign: 1,
+                    flags: SEED_FLAG_USER_CONFIRMED | SEED_FLAG_HALF_LOCKED,
+                    score_q: 8000,
+                },
+                SeedRecord {
+                    source_idx: 0,
+                    unit_id: 2,
+                    patch_id: 2,
+                    pos_world_a: [10.0 + (40.0 + 0.5) * apix, 20.0 + (44.0 + 0.5) * apix, 30.0 + (16.0 + 0.5) * apix],
+                    normal: [0.0, 0.0, 1.0],
+                    sign: 1,
+                    flags: SEED_FLAG_USER_CONFIRMED | SEED_FLAG_HALF_LOCKED | SEED_FLAG_HALF_B,
+                    score_q: 8500,
+                },
+                SeedRecord {
+                    source_idx: 0,
+                    unit_id: 3,
+                    patch_id: 3,
+                    pos_world_a: [10.0 + (20.0 + 0.5) * apix, 20.0 + (22.0 + 0.5) * apix, 30.0 + (12.0 + 0.5) * apix],
+                    normal: [0.0, 0.0, 1.0],
+                    sign: 1,
+                    flags: SEED_FLAG_USER_CONFIRMED,
+                    score_q: 7000,
+                },
+            ],
+        };
+        let p = tmp.path().join("locked.tmvseed");
+        sf.write(&p).unwrap();
+        let read_back = SeedFile::read(&p).unwrap();
+        let src = Source {
+            path: mrc.to_string_lossy().into_owned(),
+            tilts: [-60.0, 60.0],
+            look: None,
+            series: None,
+        };
+        let inj = inject_seeds(&read_back, &[src.path.clone()], &[src], None, None).unwrap();
+        assert_eq!(inj.locked_halves, vec![Some(0), Some(1), None]);
+        assert!((inj.drawn[0].pos[0] - 12.0).abs() < 1e-4);
+        assert!((inj.drawn[0].pos[1] - 15.0).abs() < 1e-4);
+        assert!((inj.drawn[0].pos[2] - 8.0).abs() < 1e-4);
+        assert!((inj.drawn[1].pos[0] - 40.0).abs() < 1e-4);
+        assert!((inj.drawn[1].pos[1] - 44.0).abs() < 1e-4);
+        assert!((inj.drawn[1].pos[2] - 16.0).abs() < 1e-4);
     }
 }

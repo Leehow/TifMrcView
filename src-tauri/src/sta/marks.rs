@@ -154,10 +154,25 @@ fn to_source(mark: &Mark, inputs: &[String], sources: &[Source]) -> Option<(usiz
     }))
 }
 
-/// The source a mark was made on, and the look file's frame when the mark's
-/// voxels are the look file's (`to_raw` carries them over).
-fn frame_of<'a>(mark: &Mark, inputs: &[String], sources: &'a [Source]) -> Option<(usize, Option<&'a Look>)> {
+/// The source a mark was made on, and the look/pick file's frame when the
+/// mark's voxels are in that companion's coordinates (`to_raw` carries them over).
+fn frame_of_with_picks<'a>(mark: &Mark, inputs: &[String], sources: &'a [Source], resolved: Option<&'a [super::input::ResolvedInput]>) -> Option<(usize, Option<&'a Look>)> {
     let same = |a: &str, b: &str| a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(x, y)| x == y);
+    if let Some(res) = resolved {
+        for (i, r) in res.iter().enumerate() {
+            if let Some(raw) = r.evidence.raw() {
+                if same(&mark.tomogram, raw.path()) {
+                    return Some((i, None));
+                }
+            }
+        }
+        for (i, r) in res.iter().enumerate() {
+            if same(&mark.tomogram, &r.pick.at.path) {
+                let is_identity = (r.pick.at.scale - 1.0).abs() < 1e-9 && r.pick.at.offset.iter().all(|v| v.abs() < 1e-9);
+                return Some((i, (!is_identity).then_some(&r.pick.at)));
+            }
+        }
+    }
     for (i, s) in sources.iter().enumerate() {
         if same(&mark.tomogram, &s.path) || inputs.get(i).is_some_and(|p| same(&mark.tomogram, p) && s.look.as_ref().is_none_or(|l| l.path != *p)) {
             return Some((i, None));
@@ -169,6 +184,20 @@ fn frame_of<'a>(mark: &Mark, inputs: &[String], sources: &'a [Source]) -> Option
         }
     }
     None
+}
+
+/// The source a mark was made on, and the look file's frame when the mark's
+/// voxels are the look file's (`to_raw` carries them over).
+fn frame_of<'a>(mark: &Mark, inputs: &[String], sources: &'a [Source]) -> Option<(usize, Option<&'a Look>)> {
+    frame_of_with_picks(mark, inputs, sources, None)
+}
+
+fn to_source_with_picks(mark: &Mark, inputs: &[String], sources: &[Source], resolved: Option<&[super::input::ResolvedInput]>) -> Option<(usize, Vec<[f64; 3]>)> {
+    let (i, look) = frame_of_with_picks(mark, inputs, sources, resolved)?;
+    Some((i, match look {
+        Some(look) => mark.points.iter().map(|p| to_raw(*p, 1, 1, look)).collect(),
+        None => mark.points.clone(),
+    }))
 }
 
 fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -261,16 +290,28 @@ pub fn examples_of(marks: &[Mark], inputs: &[String], sources: &[Source]) -> Res
 /// (三维选择, cached under `out`) is given by what was found: the centre of
 /// the selection and the ball round it, not the painted section alone.
 pub fn examples_in(marks: &[Mark], inputs: &[String], sources: &[Source], out_dir: Option<&Path>) -> Result<Vec<super::circled::Example>> {
+    examples_in_resolved(marks, inputs, sources, None, out_dir)
+}
+
+/// As `examples_in`, also recognizing resolved picking-volume paths (`s.pick`)
+/// so marks drawn on a denoised/dewedged tomogram map cleanly to its raw source.
+pub fn examples_in_resolved(
+    marks: &[Mark],
+    inputs: &[String],
+    sources: &[Source],
+    resolved: Option<&[super::input::ResolvedInput]>,
+    out_dir: Option<&Path>,
+) -> Result<Vec<super::circled::Example>> {
     let mut out = vec![];
     for m in marks.iter().filter(|m| example_like(m)) {
-        // The same carrying over from the look file's voxels as a circle gets: the centre and a point of the circle.
+        // The same carrying over from the look/pick file's voxels as a circle gets: the centre and a point of the circle.
         let painted = m.kind == Kind::Paint;
         let followed = out_dir.and_then(|d| super::deep::cached(d, m)).filter(|s| s.voxels > 0);
         let m = match followed.map(|s| (s.centre, s.radius.max(1.0))).or_else(|| brush::circle_of(&m.strokes).filter(|_| painted)) {
             Some((c, r)) => Mark { points: vec![c, [c[0] + r, c[1], c[2]]], ..m.clone() },
             None => m.clone(),
         };
-        let Some((source, p)) = to_source(&m, inputs, sources) else { bail!("有标注所在的断层图没有被勾选") };
+        let Some((source, p)) = to_source_with_picks(&m, inputs, sources, resolved) else { bail!("有标注所在的断层图没有被勾选") };
         out.push(super::circled::Example { source, at: p[0], radius: dist(p[0], p[1]), painted });
     }
     Ok(out)
@@ -485,9 +526,20 @@ pub fn run_marks(inputs: &[String], marks: &[Mark], size: Option<&str>, only: bo
         // what the program would keep by itself is averaged. `only`: the
         // user circled every one, and just these are averaged.
         let found = if only { super::review::given_circled(&inputs, marks, &out.to_string_lossy(), emit, b64)? } else { super::review::find_circled(&inputs, marks, &out.to_string_lossy(), device, emit, b64)? };
+        if super::options::load(&out).picking.pick_only {
+            return Ok(json!({
+                "pickOnly": true,
+                "out": found["out"],
+                "found": { "total": found["total"], "kept": found["kept"], "limit": found["limit"], "circled": found["circled"] },
+                "reportPath": found["reportPath"],
+            }));
+        }
         let dir = PathBuf::from(found["out"].as_str().context("没有找出的结果")?);
         let mut v = super::review::average_found(&dir, device, emit, b64)?;
         v["found"] = json!({ "total": found["total"], "kept": found["kept"], "limit": found["limit"], "circled": found["circled"] });
+        if !found["reportPath"].is_null() {
+            v["reportPath"] = found["reportPath"].clone();
+        }
         return Ok(v);
     }
     let note = |n: Note| emit("sta-note", note_json(&n));
@@ -983,5 +1035,68 @@ mod tests {
         let runs = paint::section_runs(&painted, "/t/a.mrc", 12).unwrap();
         assert!(runs.iter().any(|r| r[0] == 20 && r[1] <= 30 && r[2] > 30), "the loop is filled");
         assert!(paint::section_runs(&painted, "/t/a.mrc", 11).unwrap().is_empty() && paint::section_runs(&painted, "/other.mrc", 12).unwrap().is_empty());
+    }
+
+    #[test]
+    fn marks_on_pick_volume_map_cleanly_to_raw_source() {
+        use crate::sta::input::{resolve_all, VolumeDomain};
+        use crate::sta::options::{PickOn, PickingOptions};
+        use crate::tomo::output::write_mrc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let d_raw = [64usize, 64, 48];
+        let d_pick = [32usize, 32, 24];
+        let mut raw = vec![0f32; d_raw[0] * d_raw[1] * d_raw[2]];
+        let mut pick = vec![0f32; d_pick[0] * d_pick[1] * d_pick[2]];
+        // Plant an asymmetric blob in both so `--pick-on look` and `--raw` work cleanly.
+        for z in 16..28 {
+            for y in 20..32 {
+                for x in 12..24 {
+                    raw[(z * d_raw[1] + y) * d_raw[0] + x] = -4.0;
+                }
+            }
+        }
+        for z in 8..14 {
+            for y in 10..16 {
+                for x in 6..12 {
+                    pick[(z * d_pick[1] + y) * d_pick[0] + x] = -4.0;
+                }
+            }
+        }
+        let raw_p = dir.path().join("ts_b2.mrc").to_string_lossy().into_owned();
+        let pick_p = dir.path().join("ts_b4_icosym.mrc").to_string_lossy().into_owned();
+        write_mrc(&raw_p, &raw, d_raw, 4.0, false).unwrap();
+        write_mrc(&pick_p, &pick, d_pick, 8.0, false).unwrap();
+
+        let look = Look { path: pick_p.clone(), scale: 2.0, offset: [1.0, 1.0, 0.5] };
+        let sources = vec![source(&raw_p, Some(look.clone()))];
+        let inputs = vec![raw_p.clone()];
+
+        // 1) `--pick-on look` resolves `pick` to `look` while preserving `FullRaw { raw }`.
+        let opts_look = PickingOptions { pick_on: PickOn::Look, ..Default::default() };
+        let resolved = resolve_all(&inputs, &sources, &opts_look).unwrap();
+        assert_eq!(resolved[0].pick.at.path, pick_p);
+        assert_eq!(resolved[0].evidence.raw().unwrap().path(), raw_p);
+        assert_eq!(resolved[0].pick.domain, VolumeDomain::Denoised);
+
+        // 2) Example marks drawn on `pick_p` map through `examples_in_resolved` to exact raw coords.
+        let m = mark(Kind::Example, &pick_p, &[[10.0, 12.0, 8.0], [14.0, 12.0, 8.0]]);
+        let ex = examples_in_resolved(&[m], &inputs, &sources, Some(&resolved), None).unwrap();
+        assert_eq!(ex.len(), 1);
+        assert_eq!(ex[0].source, 0);
+        assert!(close(ex[0].at, [21.0, 25.0, 16.5]), "got {:?}", ex[0].at);
+        assert!((ex[0].radius - 8.0).abs() < 1e-9, "got {}", ex[0].radius);
+
+        // 3) Same-grid (scale=1.0) `--pick-on <path>` maps 1:1 even when Source::look is None.
+        let pick_same_p = dir.path().join("ts_b2_icosym.mrc").to_string_lossy().into_owned();
+        write_mrc(&pick_same_p, &raw, d_raw, 4.0, false).unwrap();
+        let sources_nolook = vec![source(&raw_p, None)];
+        let opts_same = PickingOptions { pick_path: Some(pick_same_p.clone()), ..Default::default() };
+        let res_same = resolve_all(&inputs, &sources_nolook, &opts_same).unwrap();
+        let m_same = mark(Kind::Example, &pick_same_p, &[[20.0, 22.0, 18.0], [25.0, 22.0, 18.0]]);
+        let ex_same = examples_in_resolved(&[m_same], &inputs, &sources_nolook, Some(&res_same), None).unwrap();
+        assert_eq!(ex_same[0].source, 0);
+        assert!(close(ex_same[0].at, [20.0, 22.0, 18.0]));
+        assert!((ex_same[0].radius - 5.0).abs() < 1e-9);
     }
 }
