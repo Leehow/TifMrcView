@@ -204,7 +204,8 @@ fn class_enabled(opts: &AutoSegOpts, key: &str) -> bool {
     match &opts.classes {
         None => true,
         Some(list) => list.iter().any(|s| {
-            let norm = match s.trim().to_ascii_lowercase().as_str() {
+            let lower = s.trim().to_ascii_lowercase();
+            let norm = match lower.as_str() {
                 "membranes" | "mem" => "membrane",
                 "vesicles" | "ves" => "vesicle",
                 "microtubules" | "mt" => "microtubule",
