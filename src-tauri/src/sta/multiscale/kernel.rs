@@ -185,22 +185,22 @@ pub struct LocalMatch {
     pub clutter_at_peak: f32,
 }
 
-/// Checks 3×3×3 interior discrete Hessian negative-definiteness and computes sub-voxel offset `∈ [-0.5, 0.5]³`.
-fn subvoxel_quadratic_peak(cc: &[f32], n: usize, bx: usize, by: usize, bz: usize) -> ([f64; 3], bool) {
-    if bx == 0 || by == 0 || bz == 0 || bx + 1 >= n || by + 1 >= n || bz + 1 >= n {
-        return ([0.0; 3], false);
-    }
-    let at = |x: usize, y: usize, z: usize| cc[(z * n + y) * n + x] as f64;
-    let c = at(bx, by, bz);
-    let gx = 0.5 * (at(bx + 1, by, bz) - at(bx - 1, by, bz));
-    let gy = 0.5 * (at(bx, by + 1, bz) - at(bx, by - 1, bz));
-    let gz = 0.5 * (at(bx, by, bz + 1) - at(bx, by, bz - 1));
-    let hxx = at(bx + 1, by, bz) - 2.0 * c + at(bx - 1, by, bz);
-    let hyy = at(bx, by + 1, bz) - 2.0 * c + at(bx, by - 1, bz);
-    let hzz = at(bx, by, bz + 1) - 2.0 * c + at(bx, by, bz - 1);
-    let hxy = 0.25 * (at(bx + 1, by + 1, bz) - at(bx + 1, by - 1, bz) - at(bx - 1, by + 1, bz) + at(bx - 1, by - 1, bz));
-    let hxz = 0.25 * (at(bx + 1, by, bz + 1) - at(bx + 1, by, bz - 1) - at(bx - 1, by, bz + 1) + at(bx - 1, by, bz - 1));
-    let hyz = 0.25 * (at(bx, by + 1, bz + 1) - at(bx, by + 1, bz - 1) - at(bx, by - 1, bz + 1) + at(bx, by - 1, bz - 1));
+/// Checks 3×3×3 interior discrete Hessian negative-definiteness on a centered `3×3×3` patch
+/// (`patch[(dz+1)*9 + (dy+1)*3 + (dx+1)]`) and computes sub-voxel offset `∈ [-0.5, 0.5]³`.
+fn subvoxel_quadratic_peak_patch(patch: &[f32; 27]) -> ([f64; 3], bool) {
+    let at = |dx: isize, dy: isize, dz: isize| {
+        patch[((dz + 1) as usize * 3 + (dy + 1) as usize) * 3 + (dx + 1) as usize] as f64
+    };
+    let c = at(0, 0, 0);
+    let gx = 0.5 * (at(1, 0, 0) - at(-1, 0, 0));
+    let gy = 0.5 * (at(0, 1, 0) - at(0, -1, 0));
+    let gz = 0.5 * (at(0, 0, 1) - at(0, 0, -1));
+    let hxx = at(1, 0, 0) - 2.0 * c + at(-1, 0, 0);
+    let hyy = at(0, 1, 0) - 2.0 * c + at(0, -1, 0);
+    let hzz = at(0, 0, 1) - 2.0 * c + at(0, 0, -1);
+    let hxy = 0.25 * (at(1, 1, 0) - at(1, -1, 0) - at(-1, 1, 0) + at(-1, -1, 0));
+    let hxz = 0.25 * (at(1, 0, 1) - at(1, 0, -1) - at(-1, 0, 1) + at(-1, 0, -1));
+    let hyz = 0.25 * (at(0, 1, 1) - at(0, 1, -1) - at(0, -1, 1) + at(0, -1, -1));
 
     // Sylvester's criterion for negative-definite 3×3 Hessian: hxx < 0, det2 > 0, det3 < 0
     let det2 = hxx * hyy - hxy * hxy;
@@ -289,13 +289,22 @@ pub fn match_roi_over_rotations(
             let cc_raw = ift3(n, &prod_re, &prod_im);
             let scale = 1.0 / (t_norm * (inv_norm_scale / (len as f64)));
 
+            let eval_glrt = |c_idx: usize| -> (f32, f32) {
+                // Exact residual-clutter GLRT denominator: subtract variance explained by the
+                // matched template itself so strong true particles NEVER self-penalize, while
+                // orthogonal clutter (membranes, gold, carbon) keeps its full penalty!
+                let snr_raw = (cc_raw[c_idx] as f64) * scale;
+                let tot_ratio_sq = (clutter_denom[c_idx].max(1.0) as f64).powi(2);
+                let sig_ratio_sq = (snr_raw.max(0.0).powi(2)) / templates.mask_sum;
+                let clut = (tot_ratio_sq - sig_ratio_sq).max(1.0).sqrt() as f32;
+                ((snr_raw / (clut as f64)) as f32, clut)
+            };
+
             let mut best_score = f32::NEG_INFINITY;
             let mut best_shift = [0isize; 3];
             let mut best_flat = usize::MAX;
             let mut best_clutter = 1.0f32;
 
-            // Build local shifted grid for sub-voxel fit (only inside search window)
-            let mut cc_norm_win = vec![0.0f32; len];
             for dz in -r_int..=r_int {
                 for dy in -r_int..=r_int {
                     for dx in -r_int..=r_int {
@@ -310,15 +319,7 @@ pub fn match_roi_over_rotations(
                         let cy = ((half as isize + dy).clamp(0, n as isize - 1)) as usize;
                         let cz = ((half as isize + dz).clamp(0, n as isize - 1)) as usize;
                         let c_idx = (cz * n + cy) * n + cx;
-                        // Exact residual-clutter GLRT denominator: subtract variance explained by the
-                        // matched template itself so strong true particles NEVER self-penalize, while
-                        // orthogonal clutter (membranes, gold, carbon) keeps its full penalty!
-                        let snr_raw = (cc_raw[c_idx] as f64) * scale;
-                        let tot_ratio_sq = (clutter_denom[c_idx].max(1.0) as f64).powi(2);
-                        let sig_ratio_sq = (snr_raw.max(0.0).powi(2)) / templates.mask_sum;
-                        let clut = (tot_ratio_sq - sig_ratio_sq).max(1.0).sqrt() as f32;
-                        let sc = (snr_raw / (clut as f64)) as f32;
-                        cc_norm_win[c_idx] = sc;
+                        let (sc, clut) = eval_glrt(c_idx);
                         if sc > best_score || (sc == best_score && c_idx < best_flat) {
                             best_score = sc;
                             best_shift = [dx, dy, dz];
@@ -335,8 +336,18 @@ pub fn match_roi_over_rotations(
             // Only accept sub-voxel fit when strictly away from search boundary (`C-B3`)
             let interior_search = ((best_shift[0].pow(2) + best_shift[1].pow(2) + best_shift[2].pow(2)) as f64).sqrt()
                 <= (r_lim - 1.0).max(0.0);
-            let (sub, ok_sub) = if interior_search {
-                subvoxel_quadratic_peak(&cc_norm_win, n, bx, by, bz)
+            let (sub, ok_sub) = if interior_search && bx > 0 && by > 0 && bz > 0 && bx + 1 < n && by + 1 < n && bz + 1 < n {
+                let mut patch = [0.0f32; 27];
+                for pz in -1isize..=1 {
+                    for py in -1isize..=1 {
+                        for px in -1isize..=1 {
+                            let idx = (((bz as isize + pz) as usize) * n + ((by as isize + py) as usize)) * n
+                                + ((bx as isize + px) as usize);
+                            patch[((pz + 1) as usize * 3 + (py + 1) as usize) * 3 + (px + 1) as usize] = eval_glrt(idx).0;
+                        }
+                    }
+                }
+                subvoxel_quadratic_peak_patch(&patch)
             } else {
                 ([0.0; 3], false)
             };

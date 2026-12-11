@@ -18,7 +18,7 @@ use super::propose::{NullSite, Proposal};
 use super::roi_stream::RoiStream;
 use super::weights::{analytic_wedge_mask, make_highres_phase_decoys, SlabPsd};
 use crate::spa::fourier::{freq, ft3, ift3, index};
-use crate::spa::geom::{angles, Mat};
+use crate::spa::geom::{angles, euler, Mat};
 use crate::sta::cc::rotate;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,11 +360,20 @@ impl Stage2Calib {
             sigs[sigs.len() / 2].max(1e-9)
         };
 
-        let step_deg = (57.3 * pyr.band_hi_a / (diam_nm * 10.0)).clamp(4.0, 8.0);
+        // Crowther-matched BandLo angular step (`Δθ ≈ 90° * band_sel_a / D_Å`, `~9.6°` for 28 nm @ 30 Å):
+        // keeps `half_angle = step_lo` (`steps = 1`, `3³ = 27` deltas per hint × top-2 hints <= 54 rotations),
+        // covering 100% of the Stage 1 Voronoi cell at BandLo Nyquist resolution (`~20×` faster than 1000-rot cones!).
+        let step_deg = (90.0 * pyr.band_sel_a / (diam_nm * 10.0)).clamp(8.0, 12.5);
+        let has_tpl = params.template_cube.is_some();
         let (tpl_lo, base_pre_lo) = if let Some(tpl) = params.template_cube {
             assert_eq!(tpl.len(), n * n * n);
             let t_lo = if use_lo_half { fourier_downsample_2x(tpl, n) } else { tpl.to_vec() };
-            let base_cone = frozen_local_so3_cone(&[], 15.0, step_deg.max(6.0), params.symmetry_ops);
+            // Match NullSet extreme-value DOF to the 2-hint Stage 2A local cone (identity + 90° orthogonal hint)
+            let base_hints = [
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]],
+            ];
+            let base_cone = frozen_local_so3_cone(&base_hints, step_deg, step_deg, params.symmetry_ops);
             let pre = PrecomputedTemplates::build(&t_lo, &mask_lo, lo_n, base_cone);
             (Some(t_lo), pre)
         } else {
@@ -385,9 +394,19 @@ impl Stage2Calib {
         // preserves the tomogram's EXACT empirical 3D PSD, CTF modulation, and missing wedge M(k)
         // while mathematically destroying any unproposed real particle or carbon edge that accidentally
         // sits inside a random null site (zero circularity, zero top-10% clip, invariant null baseline!).
-        let k_rep = (64usize / cal_indices.len().max(1)).clamp(1, 4);
+        let cal_sample: Vec<usize> = if has_tpl && cal_indices.len() > 32 {
+            let stride = (cal_indices.len() / 32).max(1);
+            cal_indices.iter().step_by(stride).take(32).copied().collect()
+        } else {
+            cal_indices.clone()
+        };
+        let k_rep = if has_tpl {
+            (32usize / cal_sample.len().max(1)).clamp(1, 2)
+        } else {
+            (64usize / cal_sample.len().max(1)).clamp(1, 4)
+        };
         let lo_apix_a = apix_eff_a * lo_scale;
-        let null_scores_lo: Vec<f32> = cal_indices
+        let null_scores_lo: Vec<f32> = cal_sample
             .par_iter()
             .flat_map(|&idx| {
                 let ft_lo = &null_fts_lo[idx];
@@ -554,10 +573,12 @@ impl Stage2Calib {
                     self.slab_sigma_lo,
                 );
 
-                // Local SO(3) search in `BandLo` (`lo_n` = 64³ when lossless crop active!)
+                // Local SO(3) search in `BandLo` (`lo_n` = 64³ when lossless crop active!):
+                // top-2 distinct hints × `steps = 1` (`±step_deg`, <= 54 rotations covering full Stage 1 Voronoi cell).
                 let local_pre_opt = if let Some(ref t_lo) = self.tpl_lo {
                     if !prop.rot_hints.is_empty() {
-                        let cone = frozen_local_so3_cone(&prop.rot_hints, 15.0, self.step_deg.max(6.0), params.symmetry_ops);
+                        let hints = &prop.rot_hints[..prop.rot_hints.len().min(2)];
+                        let cone = frozen_local_so3_cone(hints, self.step_deg, self.step_deg, params.symmetry_ops);
                         Some(PrecomputedTemplates::build(t_lo, &self.mask_lo, lo_n, cone))
                     } else {
                         None
@@ -767,13 +788,30 @@ fn compute_chiral_diag(
             }
         }
     }
-    let m_ft = prepare_masked_template_ft(&mirror_tpl, &calib.mask, n);
     let mut deltas = Vec::with_capacity(top_ids.len());
     let mut wins = 0usize;
     for &idx in &top_ids {
+        let dec = &decisions[idx];
+        let rot = dec
+            .euler_deg
+            .map(|[r, t, p]| euler(r, t, p))
+            .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let m_rot = rotate(&mirror_tpl, n, &rot);
+        let m_ft = prepare_masked_template_ft(&m_rot, &calib.mask, n);
         let y_ft = ft3(n, &prop_rois[idx]);
-        let s_m = eval_band_score_at_shift(&y_ft, &m_ft, &calib.filter_hi, n, [0.0; 3], 1.0, calib.slab_sigma_hi);
-        let d = decisions[idx].s_hi.unwrap_or(0.0) - s_m;
+        let (_, denom_hi, _) =
+            whitened_field_and_clutter_denom(&y_ft, &calib.filter_hi, &calib.mask, n, calib.slab_sigma_hi);
+        let sh = [
+            (dec.center_nm.0[0] - dec.coarse_center_nm.0[0]) / calib.apix_eff_nm,
+            (dec.center_nm.0[1] - dec.coarse_center_nm.0[1]) / calib.apix_eff_nm,
+            (dec.center_nm.0[2] - dec.coarse_center_nm.0[2]) / calib.apix_eff_nm,
+        ];
+        let cx = ((n as isize / 2) + sh[0].round() as isize).clamp(0, n as isize - 1) as usize;
+        let cy = ((n as isize / 2) + sh[1].round() as isize).clamp(0, n as isize - 1) as usize;
+        let cz = ((n as isize / 2) + sh[2].round() as isize).clamp(0, n as isize - 1) as usize;
+        let clut_hi = denom_hi[(cz * n + cy) * n + cx];
+        let s_m = eval_band_score_at_shift(&y_ft, &m_ft, &calib.filter_hi, n, sh, clut_hi, calib.slab_sigma_hi);
+        let d = dec.s_hi.unwrap_or(0.0) - s_m;
         if d > 0.0 {
             wins += 1;
         }

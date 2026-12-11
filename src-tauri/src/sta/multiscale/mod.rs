@@ -56,7 +56,7 @@ impl Default for RunConfig {
             symmetry: "C1".into(),
             dark: true,
             min_z_coarse: 2.8,
-            z_lo_threshold: 3.0,
+            z_lo_threshold: 2.0,
             z_hi_threshold: 2.2,
             k_decoys: 8,
             force_blob_stage1: false,

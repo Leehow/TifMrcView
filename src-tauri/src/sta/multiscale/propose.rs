@@ -462,8 +462,8 @@ pub fn propose_template_on_volume(
 ) -> Result<Vec<Proposal>> {
     let apix_a = geom.mean_apix_a();
     let d_lo_p = (4.5 * apix_a).max(50.0);
-    // Stage 1 coarse orientation step `18–22°` (Stage 2A refines in a `±15°` fine cone around top-3 hints)
-    let step_deg = (57.3 * d_lo_p / (diam_nm * 10.0)).clamp(16.0, 22.0);
+    // Stage 1 coarse orientation step `18–22°` (Stage 2A refines in a matched `±step_lo` Voronoi cone around top-2 hints)
+    let step_deg = (75.0 * d_lo_p / (diam_nm * 10.0)).clamp(18.0, 22.0);
     let turns = grid_for(step_deg, symmetry);
     let radius_vox = (0.5 * diam_nm / geom.mean_apix_nm()).max(2.0);
 
