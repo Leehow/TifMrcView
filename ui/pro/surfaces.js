@@ -1614,6 +1614,7 @@ void main() {
       this.molVao = gl.createVertexArray();
       this.molBuffers = [];
       this.molData = null; // v1 or TMVM v2 molecule
+      this.molInstances = null; // optional multi-instance array [{ molToPixel, molNormalMat, score, status, pickId }]
       this.molVersion = 0;
 
       // Instanced icospheres for SPH molecules (beauty: 80/320 tri; shadow: 20 tri inscribed cos 37.38°)
@@ -1744,8 +1745,53 @@ void main() {
       if (!this.molData || !this.molData.isTmvm) return;
       this.molData.molToPixel = new Float32Array(molToPixel);
       this.molData.molNormalMat = new Float32Array(molNormalMat);
+      this.molInstances = null;
       this.molVersion++;
       this.shadowAtlas.invalidate();
+    }
+
+    /// Sets multi-instance docked poses for the active TMVM v2 molecule (shared VBOs, zero re-meshing!).
+    /// Pass `null` or `[]` to fall back to single-copy `molData.molToPixel`.
+    setMoleculeInstances(instances) {
+      if (!instances || !instances.length) {
+        this.molInstances = null;
+      } else {
+        this.molInstances = instances.map((inst, idx) => ({
+          id: inst.id ?? idx,
+          molToPixel: inst.molToPixel instanceof Float32Array ? inst.molToPixel : new Float32Array(inst.molToPixel),
+          molNormalMat: inst.molNormalMat instanceof Float32Array ? inst.molNormalMat : new Float32Array(inst.molNormalMat),
+          score: Number.isFinite(inst.score) ? inst.score : 0.0,
+          status: inst.status || "exploratory_candidate",
+          pickId: (inst.pickId ?? (idx + 1)) & 0x7fffff,
+        }));
+      }
+      this.molVersion++;
+      this.shadowAtlas.invalidate();
+    }
+
+    /// Resolves visible molecule instances (applying optional zero-latency score/tier filters).
+    activeMolInstances(o) {
+      const mol = this.molData;
+      if (!mol) return [];
+      if (this.molInstances && this.molInstances.length > 0 && mol.isTmvm) {
+        const minScore = Number.isFinite(o.molMinScore) ? o.molMinScore : -Infinity;
+        const hideSchem = o.molShowSchematic === false;
+        const out = [];
+        for (const inst of this.molInstances) {
+          if (inst.score < minScore) continue;
+          if (hideSchem && inst.status === "schematic_placement_only") continue;
+          out.push(inst);
+        }
+        return out;
+      }
+      return [{
+        id: 0,
+        molToPixel: mol.isTmvm ? mol.molToPixel : IDENTITY_MAT4,
+        molNormalMat: mol.isTmvm ? mol.molNormalMat : IDENTITY_MAT3,
+        score: 1.0,
+        status: "single",
+        pickId: 1,
+      }];
     }
 
     /// Molecular mesh from `parseMolecules` (v1 or TMVM v2 Cartoon / Tube / Spheres), or null.
@@ -1756,6 +1802,7 @@ void main() {
       this.sphereBuffers.forEach((b) => gl.deleteBuffer(b));
       this.sphereBuffers = [];
       this.molData = m;
+      this.molInstances = null;
       this.molVersion++;
       this.shadowAtlas.invalidate();
       if (!m) return;
@@ -2016,34 +2063,39 @@ void main() {
         }
       }
 
-      // 3. Molecule triangles (Cartoon / Tube / v1)
+      // 3. Molecule triangles & spheres (single OR multi-instance docked copies — identical depth/shadow pass!)
       const mol = this.molData;
       if (mol && o.showMolecules !== false) {
-        if (mol.pos && mol.pos.length && mol.tri && mol.tri.length) {
+        const insts = this.activeMolInstances(o);
+        if (insts.length && mol.pos && mol.pos.length && mol.tri && mol.tri.length) {
           gl.useProgram(this.meshDepth);
           gl.bindVertexArray(this.molVao);
           gl.uniformMatrix4fv(this.umDepth.viewProj, false, vp);
           gl.uniform3fv(this.umDepth.dims, mol.dims);
           gl.uniform3fv(this.umDepth.extent, o.extent);
           gl.uniform1i(this.umDepth.isMol, mol.isTmvm ? 1 : 0);
-          gl.uniformMatrix4fv(this.umDepth.molToPixel, false, mol.isTmvm ? mol.molToPixel : IDENTITY_MAT4);
           gl.uniform3fv(this.umDepth.clipMin, molClipMin);
           gl.uniform3fv(this.umDepth.clipMax, molClipMax);
-          gl.drawElements(gl.TRIANGLES, mol.tri.length, gl.UNSIGNED_INT, 0);
+          for (const inst of insts) {
+            gl.uniformMatrix4fv(this.umDepth.molToPixel, false, mol.isTmvm ? inst.molToPixel : IDENTITY_MAT4);
+            gl.drawElements(gl.TRIANGLES, mol.tri.length, gl.UNSIGNED_INT, 0);
+          }
         }
         // 4. Instanced icospheres (`SPH`): inscribed 20-tri caster for shadows, exact beauty geometry for camera depth prepass!
-        if (mol.isTmvm && mol.sph && mol.sph.count > 0) {
+        if (insts.length && mol.isTmvm && mol.sph && mol.sph.count > 0) {
           gl.useProgram(this.sphereDepth);
           gl.bindVertexArray(forShadow ? this.sphereShadowVao : this.sphereBeautyVao);
           gl.uniformMatrix4fv(this.uspDepth.viewProj, false, vp);
           gl.uniform3fv(this.uspDepth.dims, mol.dims);
           gl.uniform3fv(this.uspDepth.extent, o.extent);
-          gl.uniformMatrix4fv(this.uspDepth.molToPixel, false, mol.molToPixel);
           gl.uniform3fv(this.uspDepth.apix, mol.apix || [1, 1, 1]);
           gl.uniform3fv(this.uspDepth.clipMin, molClipMin);
           gl.uniform3fv(this.uspDepth.clipMax, molClipMax);
           const nTris = forShadow ? this.icoShadow.nTris : this.sphereBeautyTriCount;
-          gl.drawElementsInstanced(gl.TRIANGLES, nTris * 3, gl.UNSIGNED_SHORT, 0, mol.sph.count);
+          for (const inst of insts) {
+            gl.uniformMatrix4fv(this.uspDepth.molToPixel, false, inst.molToPixel);
+            gl.drawElementsInstanced(gl.TRIANGLES, nTris * 3, gl.UNSIGNED_SHORT, 0, mol.sph.count);
+          }
         }
       }
       gl.bindVertexArray(null);
@@ -2314,26 +2366,39 @@ void main() {
         }
       }
 
-      // 4. Atomic molecules (v1 tubes OR TMVM v2 Cartoon Ribbons / Molecular Surface / Tube / Goodsell Spheres!)
+      // 4. Atomic molecules (single OR multi-instance docked copies; beauty, MRT & disjoint RGB24 picking!)
       const mol = this.molData;
-      if (!pick && mol && o.showMolecules !== false) {
-        if (mol.pos && mol.pos.length && mol.tri && mol.tri.length) {
+      if (mol && o.showMolecules !== false) {
+        const insts = this.activeMolInstances(o);
+        if (insts.length && mol.pos && mol.pos.length && mol.tri && mol.tri.length) {
           bindCommon(prog, u, true);
           gl.uniform3fv(u.clipMin, molClipMin);
           gl.uniform3fv(u.clipMax, molClipMax);
           gl.bindVertexArray(this.molVao);
           gl.uniform3fv(u.dims, mol.dims);
           gl.uniform1i(u.isMol, mol.isTmvm ? 1 : 0);
-          gl.uniformMatrix4fv(u.molToPixel, false, mol.isTmvm ? mol.molToPixel : IDENTITY_MAT4);
-          gl.uniformMatrix3fv(u.molNormalMat, false, mol.isTmvm ? mol.molNormalMat : IDENTITY_MAT3);
-          gl.uniform1f(u.gloss, Math.max(0.32, o.gloss ?? 0.30));
           if (u.regionKind) gl.uniform1ui(u.regionKind, 3);
           if (mol.isTmvm) {
             gl.uniform1i(u.colorMode, 1);
             gl.uniform1i(u.useVertCol, 1);
-            if (u.regionBase) gl.uniform1ui(u.regionBase, 1000);
-            gl.drawElements(gl.TRIANGLES, mol.tri.length, gl.UNSIGNED_INT, 0);
-          } else {
+            for (let idx = 0; idx < insts.length; idx++) {
+              const inst = insts[idx];
+              gl.uniformMatrix4fv(u.molToPixel, false, inst.molToPixel);
+              gl.uniformMatrix3fv(u.molNormalMat, false, inst.molNormalMat);
+              if (pick) {
+                const pid = 0x800000 | (inst.pickId & 0x7fffff);
+                gl.uniform3f(u.pickColor, (pid & 255) / 255, ((pid >> 8) & 255) / 255, ((pid >> 16) & 255) / 255);
+              } else {
+                const isSchem = inst.status === "schematic_placement_only";
+                gl.uniform1f(u.gloss, isSchem ? 0.08 : Math.max(0.32, o.gloss ?? 0.30));
+                if (u.regionBase) gl.uniform1ui(u.regionBase, 1000 + idx);
+              }
+              gl.drawElements(gl.TRIANGLES, mol.tri.length, gl.UNSIGNED_INT, 0);
+            }
+          } else if (!pick) {
+            gl.uniformMatrix4fv(u.molToPixel, false, IDENTITY_MAT4);
+            gl.uniformMatrix3fv(u.molNormalMat, false, IDENTITY_MAT3);
+            gl.uniform1f(u.gloss, Math.max(0.32, o.gloss ?? 0.30));
             gl.uniform1i(u.colorMode, 0);
             gl.uniform1i(u.useVertCol, 0);
             mol.chains.forEach((ch, i) => {
@@ -2346,7 +2411,7 @@ void main() {
           }
         }
         // Instanced Goodsell / vdW Spheres (`SPH`) & HETATM ligand spheres
-        if (mol.isTmvm && mol.sph && mol.sph.count > 0) {
+        if (!pick && insts.length && mol.isTmvm && mol.sph && mol.sph.count > 0) {
           const spProg = mrt ? this.sphereMrt : this.sphereDirect;
           const usp = mrt ? this.uspMrt : this.uspDirect;
           bindCommon(spProg, usp, true);
@@ -2354,13 +2419,16 @@ void main() {
           gl.uniform3fv(usp.clipMax, molClipMax);
           gl.bindVertexArray(this.sphereBeautyVao);
           gl.uniform3fv(usp.dims, mol.dims);
-          gl.uniformMatrix4fv(usp.molToPixel, false, mol.molToPixel);
           gl.uniform3fv(usp.apix, mol.apix || [1, 1, 1]);
           gl.uniform1i(usp.colorMode, 1);
           gl.uniform1i(usp.useVertCol, 1);
           if (usp.regionKind) gl.uniform1ui(usp.regionKind, 3);
-          if (usp.regionBase) gl.uniform1ui(usp.regionBase, 2000);
-          gl.drawElementsInstanced(gl.TRIANGLES, this.sphereBeautyTriCount * 3, gl.UNSIGNED_SHORT, 0, mol.sph.count);
+          for (let idx = 0; idx < insts.length; idx++) {
+            const inst = insts[idx];
+            gl.uniformMatrix4fv(usp.molToPixel, false, inst.molToPixel);
+            if (usp.regionBase) gl.uniform1ui(usp.regionBase, 2000 + idx);
+            gl.drawElementsInstanced(gl.TRIANGLES, this.sphereBeautyTriCount * 3, gl.UNSIGNED_SHORT, 0, mol.sph.count);
+          }
         }
       }
 

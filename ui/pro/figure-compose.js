@@ -33,7 +33,7 @@
 
   /// Builds a deterministic publication LegendModel from active resolved scene metadata.
   /// Respects visible zone IDs after dust filtering / component hiding!
-  function buildLegendSpec({ isoMesh, dustFilter, segMesh, labelsApi, molecules, colorMode, colormap, scalarLabel, scalarUnit, lockedOrder }) {
+  function buildLegendSpec({ isoMesh, dustFilter, segMesh, labelsApi, molecules, dockSpec, colorMode, colormap, scalarLabel, scalarUnit, lockedOrder }) {
     const mode = colorMode || (isoMesh && isoMesh.meta && isoMesh.meta.colorMode) || "uniform";
     const otherRgb = (isoMesh && isoMesh.meta && isoMesh.meta.otherRgb) || [214, 210, 202];
 
@@ -95,6 +95,18 @@
         if (labelsApi.hidden && labelsApi.hidden(k)) continue;
         items.push({ id: k, name: labelsApi.nameOf(k), rgb: labelsApi.colorOf(k) });
       }
+    }
+
+    // Append honest docked molecule provenance entry (distinguishing exploratory vs schematic!)
+    if (dockSpec && Array.isArray(dockSpec.instances) && dockSpec.instances.length > 0) {
+      const isSchem = dockSpec.outcome === "schematic_placement_only";
+      const tag = isSchem ? "示意摆放 (schematic)" : "探索对接 (exploratory)";
+      const name = `${dockSpec.modelName || "Docked"} (${dockSpec.instances.length}× · ${tag})`;
+      items.push({
+        id: 20000,
+        name,
+        rgb: isSchem ? [168, 172, 180] : [235, 168, 84],
+      });
     }
 
     // Append molecular chains if PDB is overlaid alongside uniform/other density

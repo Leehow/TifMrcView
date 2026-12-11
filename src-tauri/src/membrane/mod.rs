@@ -747,10 +747,26 @@ pub struct Segmentation {
     pub stats: Stats,
 }
 
-/// Mean and spread of every voxel (sums in f64).
+/// Mean and spread of every finite voxel (sums in f64; NaN/Inf-safe).
 fn exact_stats(v: &[f32]) -> (f32, f32) {
-    let (s, s2) = v.par_iter().fold(|| (0f64, 0f64), |(a, b), &x| (a + x as f64, b + x as f64 * x as f64)).reduce(|| (0.0, 0.0), |p, q| (p.0 + q.0, p.1 + q.1));
-    let k = v.len().max(1) as f64;
+    let (s, s2, cnt) = v
+        .par_iter()
+        .fold(
+            || (0f64, 0f64, 0usize),
+            |(a, b, c), &x| {
+                if x.is_finite() {
+                    let xf = x as f64;
+                    (a + xf, b + xf * xf, c + 1)
+                } else {
+                    (a, b, c)
+                }
+            },
+        )
+        .reduce(|| (0.0, 0.0, 0), |p, q| (p.0 + q.0, p.1 + q.1, p.2 + q.2));
+    if cnt == 0 {
+        return (0.0, 1.0);
+    }
+    let k = cnt as f64;
     let mean = s / k;
     let sd = (s2 / k - mean * mean).max(0.0).sqrt();
     (mean as f32, if sd > 1e-12 { sd as f32 } else { 1.0 })
@@ -816,12 +832,16 @@ pub fn segment_with_cancel(
     // cleared the native-grid parity gate (Nav34: 2.03x speedup, +0.0024 SD@2nm, zero YZ
     // cleft bridges; TS_041_B raw WBP: +0.131 SD@2nm). Default ON for 9-16.5 Å/px unless
     // explicitly disabled via TMV_SEG_NATIVE=0.
-    let use_native_tmv = matches!(net, Model::TmvSegM(_))
+    let is_tmv_seg = matches!(net, Model::TmvSegM(_));
+    let use_native_tmv = is_tmv_seg
         && pixel_a >= 9.0
         && pixel_a <= 16.5
         && std::env::var("TMV_SEG_NATIVE").ok().as_deref() != Some("0");
-    let use_hyst = matches!(net, Model::TmvSegM(_))
+    let use_hyst = is_tmv_seg
         && std::env::var("TMV_SEG_HYST").ok().as_deref() != Some("0");
+    let use_pyramid = is_tmv_seg
+        && pixel_a < 11.5
+        && std::env::var("TMV_SEG_PYRAMID").ok().as_deref() != Some("0");
     if use_native_tmv {
         let (mean, std) = exact_stats(values);
         let norm: Vec<f32> = values.par_iter().map(|&x| if x.is_finite() { (x - mean) / std } else { 0.0 }).collect();
@@ -833,37 +853,77 @@ pub fn segment_with_cancel(
             }
         });
         check_cancel_with(cancel)?;
-        let (score, stats) = score_patches_with_cancel(dev, net, &norm, n, pass, net.window(), cancel, progress)?;
-        let raw_mask = if use_hyst {
-            hysteresis_bounded(&score, n, 0.0, -0.65, 3)
+        let (mut score, mut stats) = score_patches_with_cancel(dev, net, &norm, n, pass, net.window(), cancel, progress)?;
+        let coarse_promoted = if use_pyramid {
+            let (l_c, c_stats) = run_coarse_pyramid_level(dev, net, &norm, n, pixel_a, cancel, progress)?;
+            stats.windows += c_stats.windows;
+            stats.ms += c_stats.ms;
+            let (fused, prom) = fuse_coarse_pyramid_ridge(&score, &l_c, n, pixel_a);
+            score = fused;
+            Some(prom)
+        } else {
+            None
+        };
+        let mut raw_mask = if use_hyst {
+            recover_sheet_geodesic(&score, n, pixel_a, 0.0, -0.75, 6.0, 1.5)
         } else {
             score.iter().map(|&s| s > 0.0).collect()
         };
+        if let Some(prom) = coarse_promoted {
+            for (dst, p) in raw_mask.iter_mut().zip(prom.into_iter()) {
+                *dst |= p;
+            }
+        }
         let min = (MIN_NM3 / (pixel_a / 10.0).powi(3)).round().max(1.0) as usize;
         let (mask, components) = clean(&raw_mask, n, min);
         return Ok(Segmentation { score, mask, components, stats });
     }
-    let (mean, std) = crate::wedge::stats(values);
+    let (mean, std) = exact_stats(values);
     let norm: Vec<f32> = values.par_iter().map(|&x| if x.is_finite() { (x - mean) / std } else { 0.0 }).collect();
     let small = resample(&norm, n, m);
-    drop(norm);
     // Standardise again at the network's scale (the low-pass narrows it),
     // over every voxel: a sample (every 16th of 512² × 128) shifted the
     // scores enough to cost 0.01 Dice against MemBrain-seg.
     let (m2, s2) = exact_stats(&small);
     let small: Vec<f32> = small.into_par_iter().map(|x| (x - m2) / s2).collect();
     check_cancel_with(cancel)?;
-    let (logits, stats) = score_patches_with_cancel(dev, net, &small, m, pass, net.window(), cancel, progress)?;
+    let (logits, mut stats) = score_patches_with_cancel(dev, net, &small, m, pass, net.window(), cancel, progress)?;
+    // M1 fix for TmvSegNet-M: interpolate logits ONCE to native coordinates, optionally fuse
+    // fine-guarded ridge-only coarse pyramid proposals, and run ONE unified physical-space recovery
+    // + native cleanup (no double-decision -0.25 return chop!).
+    if is_tmv_seg {
+        let l_fine = resample_linear(&logits, m, n, false);
+        drop(logits);
+        let (score, coarse_promoted) = if use_pyramid {
+            let (l_c, c_stats) = run_coarse_pyramid_level(dev, net, &norm, n, pixel_a, cancel, progress)?;
+            stats.windows += c_stats.windows;
+            stats.ms += c_stats.ms;
+            let (fused, prom) = fuse_coarse_pyramid_ridge(&l_fine, &l_c, n, pixel_a);
+            (fused, Some(prom))
+        } else {
+            (l_fine, None)
+        };
+        drop(norm);
+        let mut raw_mask = if use_hyst {
+            recover_sheet_geodesic(&score, n, pixel_a, 0.0, -0.75, 6.0, 1.5)
+        } else {
+            score.iter().map(|&s| s > 0.0).collect()
+        };
+        if let Some(prom) = coarse_promoted {
+            for (dst, p) in raw_mask.iter_mut().zip(prom.into_iter()) {
+                *dst |= p;
+            }
+        }
+        let min = (MIN_NM3 / (pixel_a / 10.0).powi(3)).round().max(1.0) as usize;
+        let (mask, components) = clean(&raw_mask, n, min);
+        return Ok(Segmentation { score, mask, components, stats });
+    }
+    drop(norm);
     let min = (MIN_NM3 / (PIXEL_A / 10.0).powi(3)).round() as usize;
-    let raw_mask = if use_hyst {
-        hysteresis_bounded(&logits, m, 0.0, -0.65, 3)
-    } else {
-        logits.iter().map(|&s| s > 0.0).collect()
-    };
+    let raw_mask: Vec<bool> = logits.iter().map(|&s| s > 0.0).collect();
     let (kept, components) = clean(&raw_mask, m, min);
     // Return logits without destructive Gaussian pre-blur so thin tilted walls survive on coarse grids.
     let score = resample_linear(&logits, m, n, false);
-    let ret_thr = if use_hyst { -0.25f32 } else { 0.0f32 };
     // Keep a voxel when its returned score survives and the nearest network voxel
     // belongs to a kept component.
     let near: [Vec<usize>; 3] = std::array::from_fn(|a| (0..n[a]).map(|i| (((i as f32 + 0.5) * m[a] as f32 / n[a] as f32) as usize).min(m[a] - 1)).collect());
@@ -872,59 +932,526 @@ pub fn segment_with_cancel(
         for (y, row) in plane.chunks_mut(n[0]).enumerate() {
             for (x, o) in row.iter_mut().enumerate() {
                 let i = (z * n[1] + y) * n[0] + x;
-                *o = score[i] > ret_thr && kept[(near[2][z] * m[1] + near[1][y]) * m[0] + near[0][x]];
+                *o = score[i] > 0.0 && kept[(near[2][z] * m[1] + near[1][y]) * m[0] + near[0][x]];
             }
         }
     });
     Ok(Segmentation { score, mask, components, stats })
 }
 
-/// Seeded 26-connected hysteresis bounded to `max_hops` geodesic steps from high-confidence
-/// (`> hi`) seeds through weak (`> lo`) voxels. Closes narrow faint/oblique microvillus shaft
-/// gaps (2–4 nm) while physically preventing bridging across wider (15–25 nm) inter-microvillar clefts.
-fn hysteresis_bounded(logits: &[f32], n: [usize; 3], hi: f32, lo: f32, max_hops: u8) -> Vec<bool> {
+/// Runs the coarse (~15 Å/px) pyramid level of TmvSegNet-M v2 for fine-spacing inputs (`<11.5 Å/px`)
+/// using complete-block 2x binning when `pixel_a ∈ [6.5, 8.2]` Å (e.g. 7.63 -> 15.25 Å/px) or
+/// anti-aliased downsampling to 15.0 Å/px, returning coarse logits upsampled linearly to `n`.
+fn run_coarse_pyramid_level(
+    dev: &Device,
+    net: &Model,
+    norm_native: &[f32],
+    n: [usize; 3],
+    pixel_a: f32,
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<(Vec<f32>, Stats)> {
+    const COARSE_TARGET_A: f32 = 15.0;
+    let use_exact_bin2 = pixel_a >= 6.5 && pixel_a <= 8.2 && n[0] >= 16 && n[1] >= 16 && n[2] >= 16;
+    let mc: [usize; 3] = if use_exact_bin2 {
+        [n[0] / 2, n[1] / 2, n[2] / 2]
+    } else {
+        std::array::from_fn(|a| ((n[a] as f32 * pixel_a / COARSE_TARGET_A).round() as usize).clamp(8, n[a]))
+    };
+    let coarse_raw: Vec<f32> = if use_exact_bin2 {
+        let [nx, ny, _nz] = n;
+        let [cx, cy, cz] = mc;
+        let mut out = vec![0.0f32; cx * cy * cz];
+        out.par_chunks_mut(cx * cy).enumerate().for_each(|(z, plane)| {
+            let z0 = z * 2;
+            let z1 = z0 + 1;
+            for y in 0..cy {
+                let y0 = y * 2;
+                let y1 = y0 + 1;
+                for x in 0..cx {
+                    let x0 = x * 2;
+                    let x1 = x0 + 1;
+                    let mut sum = 0.0f32;
+                    for zz in [z0, z1] {
+                        let zo = zz * ny * nx;
+                        for yy in [y0, y1] {
+                            let yo = zo + yy * nx;
+                            sum += norm_native[yo + x0] + norm_native[yo + x1];
+                        }
+                    }
+                    plane[y * cx + x] = sum * 0.125;
+                }
+            }
+        });
+        out
+    } else {
+        resample(norm_native, n, mc)
+    };
+    let (m_c, s_c) = exact_stats(&coarse_raw);
+    let coarse_norm: Vec<f32> = coarse_raw.into_par_iter().map(|x| (x - m_c) / s_c).collect();
+    check_cancel_with(cancel)?;
+    // Cap coarse pyramid at 2 TTA copies (~1/8 voxels -> ~3-5s on Apple Silicon!)
+    let (logits_c, stats_c) = score_patches_with_cancel(dev, net, &coarse_norm, mc, Pass::Copies(2), net.window(), cancel, progress)?;
+    let up_c = resample_linear(&logits_c, mc, n, false);
+    Ok((up_c, stats_c))
+}
+
+#[inline]
+fn sample_trilinear_opt(v: &[f32], n: [usize; 3], x: f32, y: f32, z: f32) -> Option<f32> {
     let [nx, ny, nz] = n;
-    let total = nx * ny * nz;
-    let mut mask = vec![false; total];
-    let mut queue: std::collections::VecDeque<(usize, u8)> = std::collections::VecDeque::new();
-    for (i, &v) in logits.iter().enumerate() {
-        if v > hi {
-            mask[i] = true;
-            queue.push_back((i, 0));
+    if x < 0.0 || y < 0.0 || z < 0.0 || x > (nx - 1) as f32 || y > (ny - 1) as f32 || z > (nz - 1) as f32 {
+        return None;
+    }
+    let x0 = (x.floor() as usize).min(nx - 1);
+    let y0 = (y.floor() as usize).min(ny - 1);
+    let z0 = (z.floor() as usize).min(nz - 1);
+    let x1 = (x0 + 1).min(nx - 1);
+    let y1 = (y0 + 1).min(ny - 1);
+    let z1 = (z0 + 1).min(nz - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let fz = z - z0 as f32;
+    let at = |ix: usize, iy: usize, iz: usize| v[(iz * ny + iy) * nx + ix];
+    let c00 = at(x0, y0, z0) * (1.0 - fx) + at(x1, y0, z0) * fx;
+    let c10 = at(x0, y1, z0) * (1.0 - fx) + at(x1, y1, z0) * fx;
+    let c01 = at(x0, y0, z1) * (1.0 - fx) + at(x1, y0, z1) * fx;
+    let c11 = at(x0, y1, z1) * (1.0 - fx) + at(x1, y1, z1) * fx;
+    let c0 = c00 * (1.0 - fy) + c10 * fy;
+    let c1 = c01 * (1.0 - fy) + c11 * fy;
+    Some(c0 * (1.0 - fz) + c1 * fz)
+}
+
+/// Computes local unit sheet normal at `(x, y, z)` from the most-negative Hessian curvature of `field`.
+#[inline]
+fn sheet_normal_from_hessian(field: &[f32], n: [usize; 3], x: usize, y: usize, z: usize, apix_nm: f32) -> Option<[f32; 3]> {
+    let [nx, ny, nz] = n;
+    if x == 0 || y == 0 || z == 0 || x + 1 >= nx || y + 1 >= ny || z + 1 >= nz {
+        return None;
+    }
+    let h = crate::autoseg::scale_space::hessian_at(field, n, [apix_nm; 3], apix_nm.max(1.0), x, y, z);
+    let (evals, _v_small, v_major) = crate::autoseg::scale_space::eigen3_sorted(h);
+    // Require genuine negative ridge curvature (not a valley or flat floor)
+    if evals[2] >= -1e-4 {
+        return None;
+    }
+    let len = (v_major[0] * v_major[0] + v_major[1] * v_major[1] + v_major[2] * v_major[2]).sqrt();
+    if len < 1e-6 {
+        return None;
+    }
+    Some([v_major[0] / len, v_major[1] / len, v_major[2] / len])
+}
+
+/// Checks the protected cleft sandwich veto (Astra + Fable R2): returns `true` if voxel `(x, y, z)`
+/// has `l_fine <= 0` AND along ANY opposing direction pair (coarse normal `nc`, its two tangent axes,
+/// or the 3 principal axes) within `(2.0, 9.0] nm` BOTH `+d` and `-d` hit positive fine-level walls
+/// (`l_fine > 0`). Defeats 1-voxel perpendicular cleft bridges whose coarse normal aligns parallel to
+/// the walls (Astra R2 attack vector) while leaving genuinely missed sheets untouched!
+#[inline]
+fn is_cleft_sandwiched(l_fine: &[f32], n: [usize; 3], x: f32, y: f32, z: f32, n_dir: [f32; 3], apix_nm: f32) -> bool {
+    let Some(v0) = sample_trilinear_opt(l_fine, n, x, y, z) else { return false };
+    if v0 > 0.0 {
+        return false;
+    }
+    let inv_a = 1.0 / apix_nm.max(0.05);
+    // Build orthonormal basis around `n_dir` + Cartesian axes (covers oblique & orthogonal clefts alike!)
+    let ref_v = if n_dir[2].abs() < 0.8 { [0.0f32, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let u0 = [
+        ref_v[1] * n_dir[2] - ref_v[2] * n_dir[1],
+        ref_v[2] * n_dir[0] - ref_v[0] * n_dir[2],
+        ref_v[0] * n_dir[1] - ref_v[1] * n_dir[0],
+    ];
+    let ul = (u0[0] * u0[0] + u0[1] * u0[1] + u0[2] * u0[2]).sqrt().max(1e-6);
+    let u = [u0[0] / ul, u0[1] / ul, u0[2] / ul];
+    let v = [
+        n_dir[1] * u[2] - n_dir[2] * u[1],
+        n_dir[2] * u[0] - n_dir[0] * u[2],
+        n_dir[0] * u[1] - n_dir[1] * u[0],
+    ];
+    let dirs = [n_dir, u, v, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for dir in dirs {
+        let mut pos_hit = false;
+        let mut neg_hit = false;
+        for &s_nm in &[2.2f32, 3.6, 5.0, 6.4, 7.8, 9.0] {
+            let d = s_nm * inv_a;
+            if !pos_hit {
+                if let Some(vp) = sample_trilinear_opt(l_fine, n, x + d * dir[0], y + d * dir[1], z + d * dir[2]) {
+                    if vp > 0.0 {
+                        pos_hit = true;
+                    }
+                }
+            }
+            if !neg_hit {
+                if let Some(vn) = sample_trilinear_opt(l_fine, n, x - d * dir[0], y - d * dir[1], z - d * dir[2]) {
+                    if vn > 0.0 {
+                        neg_hit = true;
+                    }
+                }
+            }
+            if pos_hit && neg_hit {
+                return true;
+            }
         }
     }
-    while let Some((i, hops)) = queue.pop_front() {
-        if hops >= max_hops {
-            continue;
-        }
-        let z = i / (nx * ny);
-        let rem = i % (nx * ny);
-        let y = rem / nx;
-        let x = rem % nx;
-        let next_hops = hops + 1;
-        for dz in -1isize..=1 {
-            let zz = z as isize + dz;
-            if zz < 0 || zz >= nz as isize {
-                continue;
-            }
-            for dy in -1isize..=1 {
-                let yy = y as isize + dy;
-                if yy < 0 || yy >= ny as isize {
-                    continue;
-                }
-                for dx in -1isize..=1 {
-                    if dx == 0 && dy == 0 && dz == 0 {
+    false
+}
+
+/// Fine-guarded, ridge-only coarse-to-fine membrane pyramid fusion (tri-party Round-2 reconciled).
+///
+/// Coarse logits `l_coarse` NEVER blindly merge into `l_fine`:
+/// 1. Only strict coarse ridge crests (`l_coarse(c) > tau_c` AND local maximum along `±n_c` at 1.5 & 3.0 nm)
+///    can propose additions.
+/// 2. Any voxel sandwiched between two positive fine walls within 2–9 nm along `±n_c` is HARD-VETOED.
+/// 3. Promoted voxels occupy ONLY a thin `±2.0 nm` terminal bilayer band around non-vetoed crests
+///    (and NEVER re-seed geodesic recovery, keeping 12–15 nm clefts cleanly separated).
+fn fuse_coarse_pyramid_ridge(
+    l_fine: &[f32],
+    l_coarse: &[f32],
+    n: [usize; 3],
+    pixel_a: f32,
+) -> (Vec<f32>, Vec<bool>) {
+    let [nx, ny, nz] = n;
+    let total = nx * ny * nz;
+    let apix_nm = (pixel_a * 0.1).max(0.05);
+    let inv_a = 1.0 / apix_nm;
+    let mut fused = l_fine.to_vec();
+    let mut promoted = vec![false; total];
+    if !l_coarse.par_iter().any(|&v| v > 0.15) {
+        return (fused, promoted);
+    }
+
+    // Smooth coarse logits lightly (sigma = 1.8 nm) for noise-free sheet normals
+    let sig = [(1.8 * inv_a).clamp(0.8, 4.0) as f64; 3];
+    let c_clamped: Vec<f32> = l_coarse.par_iter().map(|&v| v.clamp(-4.0, 4.0)).collect();
+    let c_smooth = crate::autoseg::scale_space::gauss3_aniso(&c_clamped, n, sig);
+    drop(c_clamped);
+
+    // Phase 1 (parallel): find non-vetoed coarse ridge crests `(idx, normal, tau_c)`
+    let crests: Vec<(usize, [f32; 3], f32)> = (1..nz.saturating_sub(1))
+        .into_par_iter()
+        .flat_map_iter(|z| {
+            let mut local = Vec::new();
+            for y in 1..ny.saturating_sub(1) {
+                let row = (z * ny + y) * nx;
+                for x in 1..nx.saturating_sub(1) {
+                    let i = row + x;
+                    let lc = l_coarse[i];
+                    if lc <= 0.15 {
                         continue;
                     }
-                    let xx = x as isize + dx;
-                    if xx < 0 || xx >= nx as isize {
+                    let lf = l_fine[i];
+                    let tau_c = 0.35 * (-lf / 1.5).clamp(0.0, 1.0) + 0.10;
+                    if lc <= tau_c {
+                        continue;
+                    }
+                    let Some(nc) = sheet_normal_from_hessian(&c_smooth, n, x, y, z, apix_nm) else {
+                        continue;
+                    };
+                    let xf = x as f32;
+                    let yf = y as f32;
+                    let zf = z as f32;
+                    // Strict ridge crest test along coarse normal at 1.5 nm and 3.0 nm
+                    let mut is_ridge = true;
+                    for &s_nm in &[1.5f32, 3.0] {
+                        let d = s_nm * inv_a;
+                        let vp = sample_trilinear_opt(&c_smooth, n, xf + d * nc[0], yf + d * nc[1], zf + d * nc[2])
+                            .unwrap_or(f32::NEG_INFINITY);
+                        let vn = sample_trilinear_opt(&c_smooth, n, xf - d * nc[0], yf - d * nc[1], zf - d * nc[2])
+                            .unwrap_or(f32::NEG_INFINITY);
+                        if c_smooth[i] + 1e-4 < vp || c_smooth[i] + 1e-4 < vn {
+                            is_ridge = false;
+                            break;
+                        }
+                    }
+                    if !is_ridge {
+                        continue;
+                    }
+                    if is_cleft_sandwiched(l_fine, n, xf, yf, zf, nc, apix_nm) {
+                        continue;
+                    }
+                    local.push((i, nc, tau_c));
+                }
+            }
+            local
+        })
+        .collect();
+
+    // Phase 2: paint thin terminal +/- 2.0 nm bilayer band around each verified coarse ridge crest
+    let half_w_nm = 2.0f32;
+    let r_vox = (half_w_nm * inv_a).ceil().clamp(1.0, 4.0) as isize;
+    for (ci, nc, tau_c) in crests {
+        let cz = ci / (nx * ny);
+        let rem = ci % (nx * ny);
+        let cy = rem / nx;
+        let cx = rem % nx;
+        for dz in -r_vox..=r_vox {
+            let zz = cz as isize + dz;
+            if zz < 0 || zz >= nz as isize { continue; }
+            for dy in -r_vox..=r_vox {
+                let yy = cy as isize + dy;
+                if yy < 0 || yy >= ny as isize { continue; }
+                for dx in -r_vox..=r_vox {
+                    let xx = cx as isize + dx;
+                    if xx < 0 || xx >= nx as isize { continue; }
+                    let d_nm = [dx as f32 * apix_nm, dy as f32 * apix_nm, dz as f32 * apix_nm];
+                    let dn = (d_nm[0] * nc[0] + d_nm[1] * nc[1] + d_nm[2] * nc[2]).abs();
+                    let d2 = d_nm[0] * d_nm[0] + d_nm[1] * d_nm[1] + d_nm[2] * d_nm[2];
+                    let dt2 = (d2 - dn * dn).max(0.0);
+                    if dn > half_w_nm || dt2 > (1.5 * apix_nm).powi(2) {
                         continue;
                     }
                     let j = (zz as usize * ny + yy as usize) * nx + xx as usize;
-                    if !mask[j] && logits[j] > lo {
-                        mask[j] = true;
-                        queue.push_back((j, next_hops));
+                    if l_coarse[j] <= 0.0 || promoted[j] {
+                        continue;
                     }
+                    if is_cleft_sandwiched(l_fine, n, xx as f32, yy as f32, zz as f32, nc, apix_nm) {
+                        continue;
+                    }
+                    promoted[j] = true;
+                    fused[j] = fused[j].max(l_coarse[j] - tau_c);
+                }
+            }
+        }
+    }
+    (fused, promoted)
+}
+
+/// Physical-space sheet-constrained geodesic recovery (tri-party Round-2 reconciled).
+///
+/// Grows from confident anchors (`logits > hi`) along the local membrane tangent plane ONLY:
+/// - `max_tan_nm = 6.0 nm`, frozen-plane cumulative normal departure `max_norm_nm = 1.5 nm`
+///   (Fable's theorem: worst-case single-wall drift <= 2.39 nm, two-sided <= 4.78 nm < 7 nm inner
+///    clearance of a 12 nm cleft!).
+/// - Physical ±2.5 nm normal-ridge crest guard + distinct-anchor-component coplanarity check (<= 2.5 nm).
+fn recover_sheet_geodesic(
+    logits: &[f32],
+    n: [usize; 3],
+    pixel_a: f32,
+    hi: f32,
+    lo: f32,
+    max_tan_nm: f32,
+    max_norm_nm: f32,
+) -> Vec<bool> {
+    let [nx, ny, nz] = n;
+    let total = nx * ny * nz;
+    let apix_nm = (pixel_a * 0.1).max(0.05);
+    let inv_a = 1.0 / apix_nm;
+
+    let mut mask = vec![false; total];
+    let mut comp_id = vec![0u32; total];
+    let mut n_anchors = 0usize;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > hi {
+            mask[i] = true;
+            n_anchors += 1;
+        }
+    }
+    if n_anchors == 0 {
+        return mask;
+    }
+
+    // Label 26-connected anchor components so distinct opposing walls cannot bridge across a cleft!
+    let mut next_comp = 1u32;
+    let mut stack = Vec::new();
+    for start in 0..total {
+        if !mask[start] || comp_id[start] != 0 {
+            continue;
+        }
+        let cid = next_comp;
+        next_comp = next_comp.saturating_add(1);
+        comp_id[start] = cid;
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            let z = i / (nx * ny);
+            let rem = i % (nx * ny);
+            let y = rem / nx;
+            let x = rem % nx;
+            for dz in -1isize..=1 {
+                let zz = z as isize + dz;
+                if zz < 0 || zz >= nz as isize { continue; }
+                for dy in -1isize..=1 {
+                    let yy = y as isize + dy;
+                    if yy < 0 || yy >= ny as isize { continue; }
+                    for dx in -1isize..=1 {
+                        if dx == 0 && dy == 0 && dz == 0 { continue; }
+                        let xx = x as isize + dx;
+                        if xx < 0 || xx >= nx as isize { continue; }
+                        let j = (zz as usize * ny + yy as usize) * nx + xx as usize;
+                        if mask[j] && comp_id[j] == 0 {
+                            comp_id[j] = cid;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Smooth probability field at sigma = 2.2 nm for stable sheet normals
+    let prob: Vec<f32> = logits.par_iter().map(|&v| 1.0 / (1.0 + (-v.clamp(-8.0, 8.0)).exp())).collect();
+    let sig = [(2.2 * inv_a).clamp(0.8, 4.0) as f64; 3];
+    let p_smooth = crate::autoseg::scale_space::gauss3_aniso(&prob, n, sig);
+    drop(prob);
+
+    #[derive(Clone, Copy)]
+    struct FrontNode {
+        idx: usize,
+        comp: u32,
+        tan_dist_nm: f32,
+        seed_pos_nm: [f32; 3],
+        seed_norm: [f32; 3],
+        cur_norm: [f32; 3],
+    }
+
+    let mut queue: std::collections::VecDeque<FrontNode> = std::collections::VecDeque::new();
+    let mut seed_plane: Vec<([f32; 3], [f32; 3])> = Vec::new();
+    let mut plane_idx = vec![u32::MAX; total];
+
+    // Enqueue only boundary anchor voxels that touch at least one candidate weak voxel (`logits > lo`)
+    for z in 1..nz.saturating_sub(1) {
+        for y in 1..ny.saturating_sub(1) {
+            let row = (z * ny + y) * nx;
+            for x in 1..nx.saturating_sub(1) {
+                let i = row + x;
+                if !mask[i] {
+                    continue;
+                }
+                let mut touches_weak = false;
+                'nbr: for dz in -1isize..=1 {
+                    for dy in -1isize..=1 {
+                        for dx in -1isize..=1 {
+                            if dx == 0 && dy == 0 && dz == 0 { continue; }
+                            let j = ((z as isize + dz) as usize * ny + (y as isize + dy) as usize) * nx + (x as isize + dx) as usize;
+                            if !mask[j] && logits[j] > lo {
+                                touches_weak = true;
+                                break 'nbr;
+                            }
+                        }
+                    }
+                }
+                if !touches_weak {
+                    continue;
+                }
+                let Some(nrm) = sheet_normal_from_hessian(&p_smooth, n, x, y, z, apix_nm) else {
+                    continue;
+                };
+                let pos_nm = [x as f32 * apix_nm, y as f32 * apix_nm, z as f32 * apix_nm];
+                let pid = seed_plane.len() as u32;
+                seed_plane.push((pos_nm, nrm));
+                plane_idx[i] = pid;
+                queue.push_back(FrontNode {
+                    idx: i,
+                    comp: comp_id[i],
+                    tan_dist_nm: 0.0,
+                    seed_pos_nm: pos_nm,
+                    seed_norm: nrm,
+                    cur_norm: nrm,
+                });
+            }
+        }
+    }
+
+    // Physical-space tangential BFS with strict cleft-prevention invariants
+    let ridge_s_vox = 2.5 * inv_a;
+    while let Some(cur) = queue.pop_front() {
+        let z = cur.idx / (nx * ny);
+        let rem = cur.idx % (nx * ny);
+        let y = rem / nx;
+        let x = rem % nx;
+        for dz in -1isize..=1 {
+            let zz = z as isize + dz;
+            if zz < 1 || zz + 1 >= nz as isize { continue; }
+            for dy in -1isize..=1 {
+                let yy = y as isize + dy;
+                if yy < 1 || yy + 1 >= ny as isize { continue; }
+                for dx in -1isize..=1 {
+                    if dx == 0 && dy == 0 && dz == 0 { continue; }
+                    let xx = x as isize + dx;
+                    if xx < 1 || xx + 1 >= nx as isize { continue; }
+                    let j = (zz as usize * ny + yy as usize) * nx + xx as usize;
+                    if mask[j] || logits[j] <= lo {
+                        continue;
+                    }
+                    let step_nm = [dx as f32 * apix_nm, dy as f32 * apix_nm, dz as f32 * apix_nm];
+                    let step_len = (step_nm[0] * step_nm[0] + step_nm[1] * step_nm[1] + step_nm[2] * step_nm[2]).sqrt();
+                    let next_tan = cur.tan_dist_nm + step_len;
+                    if next_tan > max_tan_nm {
+                        continue;
+                    }
+                    // Guard 2: tangential step within 27° of local sheet tangent plane
+                    let d_dot_n = (step_nm[0] * cur.cur_norm[0] + step_nm[1] * cur.cur_norm[1] + step_nm[2] * cur.cur_norm[2]).abs();
+                    if d_dot_n > 0.45 * step_len {
+                        continue;
+                    }
+                    // Guard 3: cumulative displacement from frozen seed tangent plane <= 1.5 nm
+                    let pos_j = [xx as f32 * apix_nm, yy as f32 * apix_nm, zz as f32 * apix_nm];
+                    let rel = [
+                        pos_j[0] - cur.seed_pos_nm[0],
+                        pos_j[1] - cur.seed_pos_nm[1],
+                        pos_j[2] - cur.seed_pos_nm[2],
+                    ];
+                    let cum_dn = (rel[0] * cur.seed_norm[0] + rel[1] * cur.seed_norm[1] + rel[2] * cur.seed_norm[2]).abs();
+                    if cum_dn > max_norm_nm {
+                        continue;
+                    }
+                    // Guard 4: physical ±2.5 nm normal-ridge check (forbids entering a cleft valley!)
+                    let mut n_j = sheet_normal_from_hessian(&p_smooth, n, xx as usize, yy as usize, zz as usize, apix_nm)
+                        .unwrap_or(cur.cur_norm);
+                    let align = n_j[0] * cur.cur_norm[0] + n_j[1] * cur.cur_norm[1] + n_j[2] * cur.cur_norm[2];
+                    if align < 0.0 {
+                        n_j = [-n_j[0], -n_j[1], -n_j[2]];
+                    }
+                    // Normal turning rate limit (<= 1/20 nm^-1 -> cos >= cos(step/20))
+                    if align.abs() < (step_len / 20.0).cos().min(0.85) {
+                        n_j = cur.cur_norm;
+                    }
+                    let vp = sample_trilinear_opt(logits, n, xx as f32 + ridge_s_vox * n_j[0], yy as f32 + ridge_s_vox * n_j[1], zz as f32 + ridge_s_vox * n_j[2])
+                        .unwrap_or(logits[j] - 1.0);
+                    let vn = sample_trilinear_opt(logits, n, xx as f32 - ridge_s_vox * n_j[0], yy as f32 - ridge_s_vox * n_j[1], zz as f32 - ridge_s_vox * n_j[2])
+                        .unwrap_or(logits[j] - 1.0);
+                    if logits[j] < 0.5 * (vp + vn) {
+                        continue;
+                    }
+                    // Guard 5: never bridge two non-coplanar anchor components across a cleft!
+                    let mut bad_bridge = false;
+                    'chk: for cz in -1isize..=1 {
+                        for cy in -1isize..=1 {
+                            for cx in -1isize..=1 {
+                                let k = ((zz + cz) as usize * ny + (yy + cy) as usize) * nx + (xx + cx) as usize;
+                                let other_c = comp_id[k];
+                                if other_c != 0 && other_c != cur.comp {
+                                    let pid = plane_idx[k];
+                                    if pid != u32::MAX {
+                                        let (p_b, n_b) = seed_plane[pid as usize];
+                                        let off = ((pos_j[0] - p_b[0]) * n_b[0]
+                                            + (pos_j[1] - p_b[1]) * n_b[1]
+                                            + (pos_j[2] - p_b[2]) * n_b[2])
+                                            .abs();
+                                        if off > 2.5 {
+                                            bad_bridge = true;
+                                            break 'chk;
+                                        }
+                                    } else {
+                                        bad_bridge = true;
+                                        break 'chk;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if bad_bridge {
+                        continue;
+                    }
+                    mask[j] = true;
+                    comp_id[j] = cur.comp;
+                    plane_idx[j] = plane_idx[cur.idx];
+                    queue.push_back(FrontNode {
+                        idx: j,
+                        comp: cur.comp,
+                        tan_dist_nm: next_tan,
+                        seed_pos_nm: cur.seed_pos_nm,
+                        seed_norm: cur.seed_norm,
+                        cur_norm: n_j,
+                    });
                 }
             }
         }
@@ -1335,5 +1862,67 @@ mod tests {
         let y_got = loaded.forward(x);
         let max_diff = (y_ref - y_got).abs().max().into_scalar::<f32>();
         assert!(max_diff.is_finite() && max_diff < 2e-2, "fp16 roundtrip max_diff={max_diff}");
+    }
+
+    #[test]
+    fn geodesic_sheet_recovery_closes_in_sheet_gap_and_never_bridges_12nm_cleft() {
+        // 1.0 nm/px grid (10 Å/px), 48x48x32:
+        // Two parallel sheets at y=16 and y=28 (12 nm center-to-center cleft!).
+        // Sheet A (y=16) has a 4 nm faint in-sheet hole (x=22..26, logit=-0.50).
+        // Cleft corridor (y=19..25) has adversarial weak positive-ish bridge logit=-0.40 AND
+        // coarse logit=+0.60 (Astra R2 attack vector!).
+        let n = [48, 48, 32];
+        let len = n[0] * n[1] * n[2];
+        let mut l_fine = vec![-3.0f32; len];
+        let mut l_coarse = vec![-3.0f32; len];
+        for z in 4..28 {
+            for y in 0..n[1] {
+                for x in 6..42 {
+                    let i = (z * n[1] + y) * n[0] + x;
+                    let dy_a = (y as f32 - 16.0).abs();
+                    let dy_b = (y as f32 - 28.0).abs();
+                    if dy_a <= 1.5 {
+                        let base = 2.0 * (-0.5 * (dy_a / 1.2).powi(2)).exp() - 0.3;
+                        l_fine[i] = if x >= 22 && x <= 25 { -0.50 } else { base };
+                        l_coarse[i] = 1.5;
+                    }
+                    if dy_b <= 1.5 {
+                        l_fine[i] = 2.0 * (-0.5 * (dy_b / 1.2).powi(2)).exp() - 0.3;
+                        l_coarse[i] = 1.5;
+                    }
+                    // Astra R2 attack: 1-vox cleft bridge at x=15, y=18..26 with L_f=-0.7, L_c=+0.6!
+                    if x == 15 && y >= 18 && y <= 26 {
+                        l_fine[i] = -0.7;
+                        l_coarse[i] = 0.6;
+                    }
+                    // Missed third oblique/isolated sheet at y=40 (L_f=-1.0, L_c=+1.2 ridge!)
+                    let dy_c = (y as f32 - 40.0).abs();
+                    if dy_c <= 2.5 && x >= 10 && x <= 38 {
+                        l_fine[i] = -1.0;
+                        l_coarse[i] = 1.2 * (-0.5 * (dy_c / 1.4).powi(2)).exp() - 0.1;
+                    }
+                }
+            }
+        }
+        // Test 1: Coarse pyramid fusion MUST recover missed sheet at y=40 AND VETO cleft bridge at y=22!
+        let (fused, prom) = fuse_coarse_pyramid_ridge(&l_fine, &l_coarse, n, 10.0);
+        let idx_bridge = (16 * n[1] + 22) * n[0] + 15;
+        assert!(!prom[idx_bridge], "Astra R2 cleft bridge at y=22 MUST be vetoed!");
+        assert!(fused[idx_bridge] <= 0.0, "Fused cleft logit MUST stay <= 0!");
+        let idx_missed = (16 * n[1] + 40) * n[0] + 24;
+        assert!(prom[idx_missed], "Missed sheet crest at y=40 MUST be recovered by coarse pyramid!");
+
+        // Test 2: Geodesic recovery closes in-sheet 4 nm hole at (x=23, y=16) with ZERO cleft crossing!
+        let rec = recover_sheet_geodesic(&l_fine, n, 10.0, 0.0, -0.75, 6.0, 1.5);
+        let idx_hole = (16 * n[1] + 16) * n[0] + 23;
+        assert!(rec[idx_hole], "In-sheet faint gap at y=16 MUST be closed!");
+        for z in 4..28 {
+            for x in 6..42 {
+                assert!(!rec[(z * n[1] + 22) * n[0] + x], "12 nm cleft midline y=22 MUST remain 100% empty!");
+            }
+        }
+        // Test 3: Finite-safe exact_stats ignores NaN/Inf cleanly
+        let (m, s) = exact_stats(&[1.0, 3.0, f32::NAN, f32::INFINITY]);
+        assert!((m - 2.0).abs() < 1e-5 && (s - 1.0).abs() < 1e-5);
     }
 }

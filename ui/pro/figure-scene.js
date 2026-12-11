@@ -222,6 +222,9 @@
       const molMesh = molBuf ? S.parseMolecules(molBuf) : null;
       scene.setIsoMesh(isoMesh);
       scene.setMolecules(molMesh);
+      if (spec.dock && Array.isArray(spec.dock.instances) && spec.dock.instances.length > 0) {
+        scene.setMoleculeInstances(spec.dock.instances);
+      }
       if (spec.color && spec.color.colormap) scene.setColormap(spec.color.colormap);
       uploadSliceTexture(sliceData);
 
@@ -245,6 +248,7 @@
         isoMesh,
         dustFilter,
         molecules: molMesh,
+        dockSpec: spec.dock,
         colorMode: (spec.color && spec.color.mode) || (isoMesh && isoMesh.meta && isoMesh.meta.colorMode),
         colormap: (spec.color && spec.color.colormap) || "viridis",
         scalarLabel: spec.color && spec.color.scalarLabel,

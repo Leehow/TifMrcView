@@ -225,6 +225,7 @@ fn handle_view_tool(session: &Arc<Session>, args: &Value) -> Value {
                 roi,
                 labels: str_arg(args, "labels").map(str::to_string),
                 compare: str_arg(args, "compare").map(str::to_string),
+                dock: str_arg(args, "dock").map(str::to_string),
                 pixel_override: num_arg(args, "pixel"),
                 max_size: u64_arg(args, "size").unwrap_or(768) as u32,
                 inline,
@@ -515,6 +516,33 @@ fn plan_dry_run(session: &Session, name: &str, args: &Value) -> Result<Value> {
         let inp = str_arg(args, "input").map(Path::new);
         let allow_merge = bool_arg(args, "merge_into_labels");
         let _ = guard_output(Some(&pol), Path::new(out), inp, allow_merge)?;
+    }
+    if name == "tmv_dock" {
+        let mut req = crate::dock::DockRequest::default();
+        req.input = str_arg(args, "input").unwrap_or("").to_string();
+        req.model = str_arg(args, "model").unwrap_or("").to_string();
+        req.labels = str_arg(args, "labels").map(str::to_string);
+        req.proposal_map = str_arg(args, "proposal_map").map(str::to_string);
+        if let Some(t) = str_arg(args, "target") {
+            req.domain.kind = t.to_string();
+        }
+        if let Some(d) = args.get("domain") {
+            if let Some(k) = str_arg(d, "kind") { req.domain.kind = k.to_string(); }
+            if let Some(l) = str_arg(d, "layer") { req.domain.layer = Some(l.to_string()); }
+            if let Some(af) = str_arg(d, "anchors_file") { req.domain.anchors_file = Some(af.to_string()); }
+        }
+        req.pixel_override = num_arg(args, "pixel");
+        req.resolution_a = num_arg(args, "resolution_a");
+        if let Some(p) = crate::dock::plan(&req).ok() {
+            return Ok(json!({
+                "ok": true,
+                "dryRun": true,
+                "tool": name,
+                "profile": session.profile().as_str(),
+                "plan": p,
+                "sideEffects": "none",
+            }));
+        }
     }
     let input = str_arg(args, "input").or_else(|| str_arg(args, "folder"));
     let mut header_info = Value::Null;
@@ -877,6 +905,87 @@ fn build_cli_invocation(session: &Session, name: &str, args: &Value) -> Result<(
             push_num(&mut argv, "pixel", n_arg("pixel"));
             Ok(("mol".into(), argv))
         }
+        "tmv_dock" => {
+            let input = s_arg("input").ok_or_else(|| anyhow!("missing required `input`"))?;
+            let model = s_arg("model").ok_or_else(|| anyhow!("missing required `model`"))?;
+            check_out(s_arg("out"), Some(input), false)?;
+            check_out(s_arg("out_cif"), Some(model), false)?;
+            check_out(s_arg("out_sta_csv"), Some(input), false)?;
+            let mut argv = vec![input.to_string(), model.to_string()];
+            push_opt(&mut argv, "labels", s_arg("labels"));
+            push_opt(&mut argv, "proposal-map", s_arg("proposal_map"));
+            push_opt(&mut argv, "preset", s_arg("preset"));
+            push_opt(&mut argv, "multiplicity", s_arg("multiplicity"));
+            push_opt(&mut argv, "symmetry", s_arg("symmetry"));
+            push_u64(&mut argv, "top", u_arg("top_k"));
+            push_num(&mut argv, "pixel", n_arg("pixel"));
+            push_num(&mut argv, "res", n_arg("resolution_a"));
+            push_num(&mut argv, "tilt-axis", n_arg("tilt_axis_deg"));
+            push_opt(&mut argv, "polarity", s_arg("polarity"));
+            push_num(&mut argv, "min-plddt", n_arg("min_plddt"));
+            if let Some(arr) = args.get("tilts_deg").and_then(Value::as_array) {
+                if arr.len() == 2 {
+                    if let (Some(a), Some(b)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                        argv.push("--tilts".into());
+                        argv.push(format!("{a},{b}"));
+                    }
+                }
+            }
+            // Domain args (from L1 flat `target`/`at_a`, Standard `tune`, or L2 nested `domain`)
+            let dom = args.get("domain");
+            let d_str = |k: &str| dom.and_then(|d| str_arg(d, k)).or_else(|| s_arg(k));
+            let d_num = |k: &str| dom.and_then(|d| num_arg(d, k)).or_else(|| n_arg(k));
+            push_opt(&mut argv, "target", d_str("kind").or_else(|| s_arg("target")));
+            push_opt(&mut argv, "layer", d_str("layer"));
+            push_opt(&mut argv, "reference-layer", d_str("reference_layer"));
+            push_opt(&mut argv, "side", d_str("side"));
+            push_num(&mut argv, "radius-a", d_num("radius_a"));
+            push_opt(&mut argv, "anchors-file", d_str("anchors_file"));
+            push_num(&mut argv, "k1-min", d_num("k1_min_inv_nm"));
+            push_num(&mut argv, "k1-max", d_num("k1_max_inv_nm"));
+            push_num(&mut argv, "k2-min", d_num("k2_min_inv_nm"));
+            push_num(&mut argv, "k2-max", d_num("k2_max_inv_nm"));
+            push_num(&mut argv, "tilt-max", d_num("tilt_max_deg"));
+            push_num(&mut argv, "spin-step", d_num("spin_step_deg"));
+            let at_arr = dom.and_then(|d| d.get("at_a")).or_else(|| args.get("at_a")).and_then(Value::as_array);
+            if let Some(arr) = at_arr {
+                if arr.len() == 3 {
+                    if let (Some(x), Some(y), Some(z)) = (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64()) {
+                        argv.push("--at-a".into());
+                        argv.push(format!("{x},{y},{z}"));
+                    }
+                }
+            }
+            if let Some(arr) = dom.and_then(|d| d.get("height_a")).and_then(Value::as_array) {
+                if arr.len() == 2 {
+                    if let (Some(a), Some(b)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                        argv.push("--height-a".into());
+                        argv.push(format!("{a},{b}"));
+                    }
+                }
+            }
+            if let Some(arr) = dom.and_then(|d| d.get("distance_range_a")).and_then(Value::as_array) {
+                if arr.len() == 2 {
+                    if let (Some(a), Some(b)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                        argv.push("--distance-a".into());
+                        argv.push(format!("{a},{b}"));
+                    }
+                }
+            }
+            if let Some(arr) = dom.and_then(|d| d.get("roi_vox")).and_then(Value::as_array) {
+                if arr.len() == 6 {
+                    let s: Vec<String> = arr.iter().filter_map(|v| v.as_u64().map(|n| n.to_string())).collect();
+                    if s.len() == 6 {
+                        argv.push("--roi".into());
+                        argv.push(s.join(","));
+                    }
+                }
+            }
+            push_opt(&mut argv, "out", s_arg("out"));
+            push_opt(&mut argv, "out-cif", s_arg("out_cif"));
+            push_opt(&mut argv, "out-sta", s_arg("out_sta_csv"));
+            Ok(("dock".into(), argv))
+        }
         "tmv_fitmap" => {
             let vol = s_arg("volume").ok_or_else(|| anyhow!("missing required `volume`"))?;
             let pdb = s_arg("pdb").ok_or_else(|| anyhow!("missing required `pdb`"))?;
@@ -921,6 +1030,7 @@ fn build_cli_invocation(session: &Session, name: &str, args: &Value) -> Result<(
             push_opt(&mut argv, "scalar-label", s_arg("scalar_label"));
             push_opt(&mut argv, "scalar-unit", s_arg("scalar_unit"));
             push_opt(&mut argv, "pdb", s_arg("pdb"));
+            push_opt(&mut argv, "dock", s_arg("dock"));
             if b_arg("fitmap") { argv.push("--fitmap".into()); }
             push_opt(&mut argv, "transform", s_arg("transform"));
             push_opt(&mut argv, "repr", s_arg("repr"));

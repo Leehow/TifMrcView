@@ -10,7 +10,7 @@ use super::{all_ops, find_op, tool_definitions_for_profile, ErrorCode, Profile};
 
 const CONVENTIONS_DOC: &str = r#"# TifMrcView Physical & Coordinate Conventions
 - Voxel index order: X fastest (`idx = (z * ny + y) * nx + x`), right-handed `(x, y, z)`.
-- Physical center of voxel `(i, j, k)`: `(origin_a + (roi_origin + [i, j, k] + 0.5) * voxel_size_a)` in Å.
+- Physical center of voxel `(i, j, k)`: `origin_a + (roi_origin + [i, j, k]) * voxel_size_a` in Å (WebGL display pixels add `+0.5` only in display space; block-binned voxel `j` centers at `b + f*j + (f-1)/2`).
 - ROI boxes: half-open 0-based `[x0, y0, z0, x1, y1, z1]` (`0 <= x0 < x1 <= nx`).
 - Contrast polarity: Cryo-EM biological density is DARK (more negative) by default; pass `bright: true` for inverted/positive density.
 - Tilt angle sign: IMOD convention (positive tilt rotates +X toward -Z around Y tilt axis).
@@ -21,22 +21,22 @@ const CONVENTIONS_DOC: &str = r#"# TifMrcView Physical & Coordinate Conventions
 
 const PROFILES_DOC: &str = r#"# MCP Startup Profiles (`tmv mcp --profile <name>` or `TMV_MCP_PROFILE`)
 Tool list is constant per session (`listChanged: false`) to preserve LLM prompt KV-cache.
-- `l1` (11 tools, <=2.0k tok): Autopilot one-click workflows for fast/small models; zero overrides.
-- `standard` (14 tools, <=2.8k tok, default): L1 + small closed `tune` knobs + EXPERT L3 gateway (`tmv_ops`, `tmv_op`, `tmv_pipeline`).
-- `l2` (27 tools, <=12.5k tok): Full closed typed DTOs across all domain workflows (`tmv_tomo`, `tmv_wedge`, `tmv_motion`, `tmv_autoseg`, `tmv_seg_*`, `tmv_figure`, etc.) + L3.
+- `l1` (12 tools, <=2.0k tok): Autopilot one-click workflows (`tmv_tomo`, `tmv_denoise`, `tmv_autoseg`, `tmv_dock`, `tmv_sta`, `tmv_spa`, `tmv_figure`); zero overrides.
+- `standard` (15 tools, <=2.8k tok, default): L1 + small closed `tune` knobs + EXPERT L3 gateway (`tmv_ops`, `tmv_op`, `tmv_pipeline`).
+- `l2` (28 tools, <=12.5k tok): Full closed typed DTOs across all domain workflows (incl. `tmv_dock` manifold/curvature filters) + L3.
 - `legacy` (21 tools): Frozen 19 historical tool schemas + `tmv_view` + `tmv_job`.
-- `l3-native` (~65 tools, <=24k tok): `l2` + statically projected `tmv_op_*` tools.
+- `l3-native` (~66 tools, <=24k tok): `l2` + statically projected `tmv_op_*` tools.
 Security flags: `--root <dir>` (repeatable write ceiling), `--workspace <dir>` (`.tmv/jobs` & `.tmv/scratch`)."#;
 
 const INDEX_DOC: &str = r#"# TifMrcView Pro MCP Help Index
 Call `tmv_help({ topic })` or read `tmv://docs/<topic>`:
 - `conventions`: Coordinate frames, half-open ROI, dark polarity, `y_slope`, 5-decade FFT, FSC rules.
 - `profiles`: L1 / standard / L2 / legacy / l3-native selection & `--root`/`--workspace` flags.
-- `tool/<name>`: Compact schema & usage for any tool (e.g. `tool/tmv_tomo`, `tool/tmv_pipeline`).
+- `tool/<name>`: Compact schema & usage for any tool (e.g. `tool/tmv_dock`, `tool/tmv_tomo`).
 - `op/<id>`: Full port types, execution class & memory formula for any L3 op (e.g. `op/seg.sheetness`).
 - `flag/<code>`: Meaning & remediation for diagnostic flags (`F_LAMELLA_TILT`, `F_Z_CLIPPED`, `F_OOD_MEMBRANE`, `F_DUAL_REG_WEAK`, `F_PSEUDO_HALVES`).
 - `error/<code>`: Recovery guide for error codes (`E_TYPE_MISMATCH`, `E_FRAME_MISMATCH`, `E_OVERWRITE_PROTECTED`, `E_MEMORY_BUDGET`, `E_PSEUDO_HALVES`).
-- `recipe/<name>`: End-to-end patterns (`lamella_audit`, `resin_seg_dag`, `dual_axis_repair`, `halfmap_fsc`, `domain_training`)."#;
+- `recipe/<name>`: End-to-end patterns (`lamella_audit`, `resin_seg_dag`, `dual_axis_repair`, `halfmap_fsc`, `domain_training`, `docking`, `docking_custom_dag`)."#;
 
 pub fn help_page(topic: Option<&str>, profile: Profile) -> Result<Value> {
     let t = topic.unwrap_or("index").trim();
@@ -153,7 +153,9 @@ pub fn render_topic(topic: &str, profile: Profile) -> Result<(String, String)> {
             "dual_axis_repair" => "# Recipe `dual_axis_repair`\n1. `tmv_op({ op: \"dual.detect\", input })`.\n2. `tmv_view({ input: axis_a, compare: axis_b, preset: \"compare\" })`.\n3. `tmv_pipeline`: `dual.register` -> `dual.warp` -> `dual.combine` -> `vol.save_mrc` -> `view.sheet(audit)`.",
             "halfmap_fsc" => "# Recipe `halfmap_fsc`\n1. Verify halves come from `true_tilt_split` or `true_movie_frame_split`.\n2. Run `tmv_op({ op: \"qc.fsc_radial\", input: even, input_b: odd, pixel, half_origin: \"true_tilt_split\" })`.\n3. Run `tmv_op({ op: \"qc.fsc_conical\", input: even, input_b: odd, pixel, cone_deg: 20, mode: \"conical_z\", half_origin: \"true_tilt_split\" })` to check Z missing-wedge closure.",
             "domain_training" => "# Recipe `domain_training` (Specimen-Matched Model Adaptation)\nWhen default `TmvSegNet-M` under-recalls a user's specimen, match open `CC0`/`CC-BY-4.0` corpora to the specimen before fine-tuning (never ship Apache-2.0 weights trained on non-commercial `MitoEM`/`CREMI`):\n1. Audit specimen via `tmv_inspect` + `tmv_view(preset=\"audit\")`: check pixel size, Cryo-ET vs resin contrast, raw-WBP vs denoised SNR, and target geometry.\n2. Match permissive datasets:\n   - General Cryo-ET organelles: Zenodo `15089686` (CC-BY-4.0) + CZI CryoET Data Portal `DS 10010` (organellar GT, CC0) + `DS 10301/10302` (*Chlamydomonas* lamellae).\n   - Tubular / densely packed plasma membranes (intestinal microvilli, axons, filopodia): CZI `DS 10512`/`DS 10515` (neuronal axons, 10.8 A/px, CC0) + `DS 10155`/`10226`/`10281` (high-curvature bacterial GT).\n   - Actin / cytoskeletal bundles: CZI `DS 10002` (manual actin GT, CC0) + user-tomogram bootstrapping via `tmv_seg_learn`.\n   - Room-temp heavy-metal resin sections: HHMI Janelia OpenOrganelle (CC-BY-4.0).\n3. Data hygiene: on partial CZI masks set `1=membrane surface`, `0=2-6 vox outer halo + annotated non-membranes`, `2=IGNORE` elsewhere so unlabeled organelles never become false negatives. Lock held-out specimen groups (`--val-names`), warm-start `segnet_train --v2`, and verify overlays via `tmv_view(preset=\"overlay\")`.",
-            _ => bail!("E_INVALID_ARGS: unknown recipe `{rec}` (available: lamella_audit, resin_seg_dag, dual_axis_repair, halfmap_fsc, domain_training)"),
+            "docking" => "# Recipe `docking` (Universal Cryo-EM/ET Docking & Back-Mapping)\n1. Audit volume via `tmv_inspect`: confirm calibrated pixel size (Å/px) and separate linear `input` (raw WBP / SPA / STA) from optional dewedged `proposal_map`.\n2. Obtain atomic PDB/mmCIF externally (RCSB / AlphaFold); `tmv_dock` auto-detects AlphaFold pLDDT and trims `<50` (never treats pLDDT as B-factor).\n3. Segment geometry via `tmv_autoseg` when docking to membranes/filaments, then map ANY specimen to 4 universal domains:\n   - `surface` (+ `side: inside|outside|toward_layer|away_from_layer|both`, numeric `k1_min_inv_nm` for cristae ridges / vesicles, `distance_range_a` for lateral bridges).\n   - `track` (F-actin, microtubules, fibrils; detects `is_bundle` on coarse tomograms).\n   - `anchor` (`at_a: [x,y,z]` or `anchors_file` JSON for NPC pores, clefts, custom landmarks).\n   - `free` (whole volume / ROI ribosomes, proteasomes, SPA/STA maps).\n4. Run `tmv_dock` (`dry_run: true` first to inspect pre-data `feasibility` & `N_eff`), then audit with `tmv_view(input, preset=\"dock\", dock=out_json)`.\n5. Self-correct using BOTH `dockQc` numbers (`sideScoreDelta`, `topWallLeakage`, `topMembranePenetration`) and PNG. If `outcome == schematic_placement_only` (e.g. <200 kDa @ 25-35 Å), export `out_sta_csv` and escalate to `tmv_sta` (respecting `needs_choice`), then dock into STA average and render via `tmv_figure(dock=...)`.",
+            "docking_custom_dag" => "# Recipe `docking_custom_dag` (Bespoke Long-Tail Specimen Workflows)\nWhen the minimalist UI lacks a custom biological filter, compose L2 `tmv_dock` + `tmv_view(preset=\"dock\")`:\n- **Cristae-ridge ATP synthase**: `domain.kind=\"surface\"`, `k1_min_inv_nm=0.04`, `symmetry=\"C2\"`, `multiplicity=\"many\"`; check `sideScoreDelta` to verify matrix vs intermembrane side.\n- **Nuclear pore (NPC) or cleft bridges**: compute pore/cleft centers externally -> save `anchors.json` (`[{id, posA, axis, radiusA}]`) -> pass `domain.kind=\"anchor\", anchors_file=\"anchors.json\"`.\n- **Microvillus lateral bridges (Myosin-1a)**: `domain.kind=\"surface\", side=\"toward_layer\", reference_layer=\"filament\", distance_range_a=[0,150]`, export `out_sta_csv` for STA.\n- **Epistemic rule**: After inspecting `tmv_view(dock)` and editing parameters on the SAME map, report the rerun as exploratory until confirmed on a held-out half-map or independent tomogram.",
+            _ => bail!("E_INVALID_ARGS: unknown recipe `{rec}` (available: lamella_audit, resin_seg_dag, dual_axis_repair, halfmap_fsc, domain_training, docking, docking_custom_dag)"),
         };
         return Ok((format!("recipe/{rec}"), body.into()));
     }
@@ -172,6 +174,8 @@ pub fn list_doc_resources() -> Vec<Value> {
         json!({ "uri": "tmv://docs/recipe/dual_axis_repair", "name": "Recipe: Dual-Axis Repair", "mimeType": "text/markdown" }),
         json!({ "uri": "tmv://docs/recipe/halfmap_fsc", "name": "Recipe: Half-Map Conical FSC", "mimeType": "text/markdown" }),
         json!({ "uri": "tmv://docs/recipe/domain_training", "name": "Recipe: Specimen-Matched Domain Training", "mimeType": "text/markdown" }),
+        json!({ "uri": "tmv://docs/recipe/docking", "name": "Recipe: Universal Automated Docking", "mimeType": "text/markdown" }),
+        json!({ "uri": "tmv://docs/recipe/docking_custom_dag", "name": "Recipe: Bespoke Docking & Custom Anchors", "mimeType": "text/markdown" }),
     ]
 }
 
@@ -244,6 +248,8 @@ mod tests {
             "error/E_TYPE_MISMATCH",
             "recipe/resin_seg_dag",
             "recipe/domain_training",
+            "recipe/docking",
+            "recipe/docking_custom_dag",
         ] {
             let (_, body) = render_topic(topic, Profile::Standard).unwrap();
             let toks = estimate_tokens(&body);

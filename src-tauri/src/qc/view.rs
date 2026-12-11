@@ -30,6 +30,7 @@ pub enum ViewPreset {
     Overlay,
     Compare,
     Ctf,
+    Dock,
 }
 
 impl ViewPreset {
@@ -41,7 +42,8 @@ impl ViewPreset {
             "overlay" | "labels" => Ok(Self::Overlay),
             "compare" | "diff" => Ok(Self::Compare),
             "ctf" => Ok(Self::Ctf),
-            other => bail!("E_INVALID_ARGS: unknown view preset `{other}` (use audit|slices|fft|overlay|compare|ctf)"),
+            "dock" | "docking" => Ok(Self::Dock),
+            other => bail!("E_INVALID_ARGS: unknown view preset `{other}` (use audit|slices|fft|overlay|compare|ctf|dock)"),
         }
     }
 
@@ -53,6 +55,7 @@ impl ViewPreset {
             Self::Overlay => "overlay",
             Self::Compare => "compare",
             Self::Ctf => "ctf",
+            Self::Dock => "dock",
         }
     }
 }
@@ -66,6 +69,7 @@ pub struct ViewRequest {
     pub roi: Option<[usize; 6]>,
     pub labels: Option<String>,
     pub compare: Option<String>,
+    pub dock: Option<String>,
     pub pixel_override: Option<f64>,
     pub max_size: u32,
     pub inline: bool,
@@ -98,6 +102,8 @@ pub struct ViewMetrics {
     pub label_coverage_fraction: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compare_pearson_r: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dock_qc: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,6 +178,7 @@ pub fn render_view_sheet(req: &ViewRequest, policy: Option<&WritePolicy>) -> Res
     let mut power_ratio_in_wedge: Option<f64> = None;
     let mut label_coverage_fraction: Option<f64> = None;
     let mut compare_pearson_r: Option<f64> = None;
+    let mut dock_qc: Option<serde_json::Value> = None;
 
     let canvas: RgbImage = match req.preset {
         ViewPreset::Audit => {
@@ -255,6 +262,62 @@ pub fn render_view_sheet(req: &ViewRequest, policy: Option<&WritePolicy>) -> Res
             let pb_xz = render_gray_panel(&xz_b, w, d, shared_lo, shared_hi, panel_sz, &format!("B XZ y={}", at[1]), None);
             compose_grid_2x2(&pa_xy, &pb_xy, &pa_xz, &pb_xz)
         }
+        ViewPreset::Dock => {
+            let dock_path = req
+                .dock
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("E_INVALID_ARGS: preset `dock` requires `dock` manifest path (*.dock.json)"))?;
+            let manifest = crate::dock::io::read_dock_json(Path::new(dock_path))?;
+            let top = manifest.instances.first();
+            dock_qc = Some(serde_json::json!({
+                "outcome": manifest.outcome,
+                "domainKind": manifest.domain_kind,
+                "instanceCount": manifest.instances.len(),
+                "certificationLockedP0": manifest.certification_locked_p0,
+                "recommendedNext": manifest.recommended_next,
+                "sidePosBest": manifest.diagnostics.side_pos_best,
+                "sideNegBest": manifest.diagnostics.side_neg_best,
+                "sideScoreDelta": manifest.diagnostics.side_score_delta,
+                "topWallLeakage": manifest.diagnostics.top_wall_leakage,
+                "topScore": top.map(|c| c.score),
+                "topRawCc": top.map(|c| c.raw_cc),
+                "topDecoyScore": top.map(|c| c.decoy_score),
+                "topDecoyDelta": top.map(|c| c.decoy_delta),
+                "topRunnerUpGap": top.map(|c| c.same_site_runner_up_gap),
+                "topMembranePenetration": top.map(|c| c.membrane_penetration),
+                "topAtomInclusion": top.map(|c| c.atom_inclusion),
+                "topDofAttribution": top.map(|c| &c.dof_attribution),
+            }));
+            if let Some(inst) = top {
+                if let Some(ref patch) = inst.qc_patch {
+                    let s = patch.size;
+                    let (rp1, rp99) = robust_percentiles(&patch.raw_slice, 0.02, 0.98);
+                    let (ep1, ep99) = robust_percentiles(&patch.residual_slice, 0.02, 0.98);
+                    let (tp1, tp99) = robust_percentiles(&patch.template_slice, 0.01, 0.99);
+                    let p_raw = render_gray_panel(&patch.raw_slice, s, s, rp1, rp99, panel_sz, &format!("RAW CC={:.2}", inst.raw_cc), Some(patch.step_a));
+                    let p_wall = render_gray_panel(&patch.wall_slice, s, s, rp1, rp99, panel_sz, "WALL MODEL", None);
+                    let p_res = render_gray_panel(&patch.residual_slice, s, s, ep1, ep99, panel_sz, &format!("RESIDUAL R={:.2}", inst.score), None);
+                    let p_tmpl = render_gray_panel(&patch.template_slice, s, s, tp1, tp99, panel_sz, &format!("TMPL D={:.2}", inst.decoy_delta), None);
+                    compose_grid_2x2(&p_raw, &p_wall, &p_res, &p_tmpl)
+                } else {
+                    let c_w = inst.pose.transform_point(manifest.model_ref_point_a);
+                    let v = manifest.frame.world_a_to_voxel(c_w);
+                    let cz = (v[2].round() as isize).clamp(0, d as isize - 1) as usize;
+                    let cy = (v[1].round() as isize).clamp(0, h as isize - 1) as usize;
+                    let xy = extract_xy_slab(&vol, dims, cz, slab_slices);
+                    let xz = extract_xz_slab(&vol, dims, cy, slab_slices);
+                    let p_xy = render_gray_panel(&xy, w, h, p1, p99, panel_sz, &format!("DOCK XY z={cz} R={:.2}", inst.score), calibrated.then_some(px));
+                    let p_xz = render_gray_panel(&xz, w, d, p1, p99, panel_sz, &format!("DOCK XZ y={cy}"), None);
+                    compose_row(&[&p_xy, &p_xz])
+                }
+            } else {
+                let xy = extract_xy_slab(&vol, dims, at[2], slab_slices);
+                let xz = extract_xz_slab(&vol, dims, at[1], slab_slices);
+                let p_xy = render_gray_panel(&xy, w, h, p1, p99, panel_sz, &format!("NO DOCK ({})", manifest.outcome.to_uppercase()), calibrated.then_some(px));
+                let p_xz = render_gray_panel(&xz, w, d, p1, p99, panel_sz, &format!("XZ y={}", at[1]), None);
+                compose_row(&[&p_xy, &p_xz])
+            }
+        }
     };
 
     // Enforce <= MAX_SHEET_DIM and <= MAX_INLINE_BYTES PNG payload.
@@ -299,6 +362,7 @@ pub fn render_view_sheet(req: &ViewRequest, policy: Option<&WritePolicy>) -> Res
             power_ratio_in_wedge,
             label_coverage_fraction,
             compare_pearson_r,
+            dock_qc,
         },
     })
 }
@@ -928,6 +992,7 @@ mod tests {
                 roi: None,
                 labels: None,
                 compare: None,
+                dock: None,
                 pixel_override: None,
                 max_size: 640,
                 inline: true,

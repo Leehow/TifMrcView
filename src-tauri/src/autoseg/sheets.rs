@@ -275,7 +275,10 @@ pub fn detect_membranes(
                 Ok(((seg, det_tag), _backend)) => {
                     let fg = seg.mask.iter().filter(|&&b| b).count();
                     let frac = fg as f32 / (n[0] * n[1] * n[2]).max(1) as f32;
-                    // Out-of-domain credibility check: compare sheetness on neural membrane positives vs background
+                    // Out-of-domain credibility check (Fable M10 fix): evaluate sheetness on
+                    // high-confidence neural seeds (`score > 0`) when available so recovering faint
+                    // weak-wall voxels cannot dilute mean sheetness and trip an accidental fallback!
+                    let has_seeds = seg.score.par_iter().any(|&v| v > 0.0);
                     let (m, work_apix) = work_grid_dims(n, apix_a, 16.0, 8_000_000);
                     let work = resample_box(pos_std_vol, n, m);
                     let (sh, _) = compute_sheetness_field(&work, m, work_apix, &[2.5, 4.0]);
@@ -290,7 +293,8 @@ pub fn detect_membranes(
                             for x in 0..mx {
                                 let nx_i = ((x as f64 + 0.5) * n[0] as f64 / mx as f64) as usize;
                                 let orig_i = (nz_i.min(n[2] - 1) * n[1] + ny_i.min(n[1] - 1)) * n[0] + nx_i.min(n[0] - 1);
-                                if seg.mask[orig_i] {
+                                let take = if has_seeds { seg.score[orig_i] > 0.0 } else { seg.mask[orig_i] };
+                                if take {
                                     p_sum += sh[(z * my + y) * mx + x] as f64;
                                     p_cnt += 1;
                                 }

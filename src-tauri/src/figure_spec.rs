@@ -246,6 +246,45 @@ pub struct LocksSpec {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct DockInstanceSpec {
+    pub id: usize,
+    pub mol_to_pixel: [f32; 16],
+    pub mol_normal_mat: [f32; 9],
+    pub score: f64,
+    pub status: String,
+    pub pick_id: u32,
+}
+
+impl Default for DockInstanceSpec {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            mol_to_pixel: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+            mol_normal_mat: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            score: 0.0,
+            status: "exploratory_candidate".into(),
+            pick_id: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DockSceneSpec {
+    pub manifest_path: String,
+    pub model_name: String,
+    pub outcome: String,
+    pub certification_locked_p0: bool,
+    pub instances: Vec<DockInstanceSpec>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct FigureSpecV2 {
     pub schema: String,
     pub rev: u32,
@@ -253,6 +292,8 @@ pub struct FigureSpecV2 {
     pub surface: SurfaceSpec,
     pub color: ColorSpec,
     pub molecule: Option<MoleculeSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dock: Option<DockSceneSpec>,
     pub camera: CameraSpec,
     pub clip: ClipSpec,
     pub slice: SliceSpec,
@@ -272,6 +313,7 @@ impl Default for FigureSpecV2 {
             surface: SurfaceSpec::default(),
             color: ColorSpec::default(),
             molecule: None,
+            dock: None,
             camera: CameraSpec::default(),
             clip: ClipSpec::default(),
             slice: SliceSpec::default(),

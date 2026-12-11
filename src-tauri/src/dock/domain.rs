@@ -1,0 +1,1005 @@
+//! Universal 4-domain geometric search manifolds (`Free`, `Anchor` incl. imported framed anchors,
+//! `Surface` with `Patch.bend` signed principal curvatures `(k1, k2)` & optional `pair` clefts,
+//! and `Track` centerlines with parallel-transport frames).
+//!
+//! Zero specimen-specific hardcoding: microvilli, mitochondrial cristae ridges, viral vesicles,
+//! nuclear pores, microtubules, desmosomes, and SPA boxes all resolve through the same 4 primitives!
+
+use std::collections::VecDeque;
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::labels::{Labels, Material};
+
+use super::frame::{basis_from_z, GridFrame};
+
+/// Strictly geometric surface-side selector (no ambiguous biology names in the core engine!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceSide {
+    Inside,
+    Outside,
+    TowardLayer,
+    AwayFromLayer,
+    Both,
+}
+
+impl Default for SurfaceSide {
+    fn default() -> Self {
+        Self::Both
+    }
+}
+
+/// Imported custom framed anchor (lets humans & Agents inject arbitrary geometry like nuclear pore
+/// rings, folded-membrane clefts, or external particle coordinates directly into P0!).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedAnchor {
+    pub id: String,
+    /// Anchor position in world Ångströms.
+    pub pos_a: [f64; 3],
+    /// Optional unit normal / axis vector in world coordinates.
+    #[serde(default)]
+    pub axis: Option<[f64; 3]>,
+    /// Optional local translation search radius (Å).
+    #[serde(default)]
+    pub radius_a: Option<f64>,
+}
+
+/// Core 4-variant search domain configuration.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomainSpec {
+    /// `"free"` | `"anchor"` | `"surface"` | `"track"`
+    pub kind: String,
+    /// Optional pairing flag (`surface + pair=true` => opposing-membrane cleft; `track + pair=true` => track pair).
+    #[serde(default)]
+    pub pair: bool,
+    /// Optional half-open voxel ROI `[x0, y0, z0, x1, y1, z1]` (applies to any domain).
+    #[serde(default)]
+    pub roi_vox: Option<[usize; 6]>,
+    /// Label ID or layer structure/name for `surface` / `track` (None = auto-select by kind metadata).
+    #[serde(default)]
+    pub layer: Option<String>,
+    /// Reference layer for `toward_layer` / `away_from_layer` normal orientation or distance filtering.
+    #[serde(default)]
+    pub reference_layer: Option<String>,
+    /// Strictly geometric normal side selector for `surface`.
+    #[serde(default)]
+    pub side: SurfaceSide,
+    /// Clicked single-point anchor in world Å (`kind == "anchor"`).
+    #[serde(default)]
+    pub at_a: Option<[f64; 3]>,
+    /// Local search radius in Å around `at_a` (default `max(35 Å, 0.75 * R_max)`).
+    #[serde(default)]
+    pub radius_a: Option<f64>,
+    /// Path to JSON file containing `Vec<ImportedAnchor>` (`kind == "anchor"`).
+    #[serde(default)]
+    pub anchors_file: Option<String>,
+    /// Normal offset range `[h_min, h_max]` in Å from surface (default `[0, 120]`).
+    #[serde(default)]
+    pub height_a: Option<[f64; 2]>,
+    /// Optional signed principal curvature filters `(k1 >= k2)` in `nm^-1`!
+    #[serde(default)]
+    pub k1_min_inv_nm: Option<f64>,
+    #[serde(default)]
+    pub k1_max_inv_nm: Option<f64>,
+    #[serde(default)]
+    pub k2_min_inv_nm: Option<f64>,
+    #[serde(default)]
+    pub k2_max_inv_nm: Option<f64>,
+    /// Optional distance range `[d_min, d_max]` in Å to `reference_layer`.
+    #[serde(default)]
+    pub distance_range_a: Option<[f64; 2]>,
+    /// Maximum cone tilt from surface normal or track tangent (degrees, default 15°).
+    #[serde(default)]
+    pub tilt_max_deg: Option<f64>,
+    /// In-plane spin / axial twist step (degrees, default 20°).
+    #[serde(default)]
+    pub spin_step_deg: Option<f64>,
+    /// Seed sampling spacing along surface or track in Å (default auto ~ 25–35 Å).
+    #[serde(default)]
+    pub seed_step_a: Option<f64>,
+    /// Maximum seeds evaluated in P0 sparse scan (default 320, protecting runtime budget).
+    #[serde(default)]
+    pub max_seeds: Option<usize>,
+}
+
+impl Default for DomainSpec {
+    fn default() -> Self {
+        Self {
+            kind: "auto".into(),
+            pair: false,
+            roi_vox: None,
+            layer: None,
+            reference_layer: None,
+            side: SurfaceSide::Both,
+            at_a: None,
+            radius_a: None,
+            anchors_file: None,
+            height_a: None,
+            k1_min_inv_nm: None,
+            k1_max_inv_nm: None,
+            k2_min_inv_nm: None,
+            k2_max_inv_nm: None,
+            distance_range_a: None,
+            tilt_max_deg: None,
+            spin_step_deg: None,
+            seed_step_a: None,
+            max_seeds: None,
+        }
+    }
+}
+
+/// One physical-space candidate seed generated by a `SearchDomain`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifoldSeed {
+    pub id: usize,
+    /// Seed origin in world Ångströms.
+    pub pos_a: [f64; 3],
+    /// Local orthonormal right-handed frame `[u, v, axis]` (for Surface: `axis = normal`; for Track: `axis = tangent`).
+    pub frame: [[f64; 3]; 3],
+    /// Fitted local paraboloid quadratic coefficients `[a, b, c]` in physical `Å^-1` (`z = a u² + 2 b u v + c v²`).
+    pub bend_inv_a: [f64; 3],
+    /// Signed principal curvatures `(k1 >= k2)` in `nm^-1` (from `2 * [[a,b],[b,c]] * 10`).
+    pub curvatures_inv_nm: [f64; 2],
+    /// Signed side tag (`+1`, `-1`, or `0` for non-surface seeds).
+    pub side_sign: i8,
+    /// Component / filament track ID.
+    pub group_id: u32,
+    /// Local cross-sectional width in Å (for tracks: distinguishes single filament vs bundle!).
+    pub local_width_a: f64,
+    /// Whether this seed lies on a coarse filament bundle (`thin_is_bundle`) rather than a resolved single filament.
+    pub is_bundle: bool,
+    /// Provenance tag describing which geometry supplied this seed.
+    pub source_tag: String,
+}
+
+/// Complete extracted geometric manifold ready for sparse/dense scanning.
+#[derive(Clone, Debug)]
+pub struct ExtractedManifold {
+    pub resolved_kind: String,
+    pub selected_label_id: Option<u16>,
+    pub selected_layer_name: Option<String>,
+    pub seeds: Vec<ManifoldSeed>,
+    pub has_bundle_tracks: bool,
+    pub notes: Vec<String>,
+}
+
+/// Classifies a `Labels` `Material` into canonical geometric category using its `structure` & `source`
+/// metadata (NEVER relying solely on localized display names!).
+pub fn classify_material_kind(m: &Material) -> &'static str {
+    let st = m.structure.trim().to_ascii_lowercase();
+    let src = m.source.trim().to_ascii_lowercase();
+    if matches!(st.as_str(), "membrane" | "membrane2" | "shell")
+        || src.contains("membrain")
+        || src.contains("sheet")
+        || src.contains("vesicle")
+    {
+        return "surface";
+    }
+    if matches!(st.as_str(), "fibre" | "fiber" | "filament" | "rod" | "microtubule" | "bundle")
+        || src.contains("filament")
+        || src.contains("rod")
+    {
+        return "track";
+    }
+    if matches!(st.as_str(), "particle" | "ball") || src.contains("blob") || src.contains("particle") {
+        return "particle";
+    }
+    // Fallback heuristic if manual layer has empty metadata
+    let nm = m.name.to_ascii_lowercase();
+    if nm.contains("mem") || nm.contains("膜") || nm.contains("vesicle") || nm.contains("囊泡") {
+        "surface"
+    } else if nm.contains("actin") || nm.contains("fil") || nm.contains("rod") || nm.contains("tube") || nm.contains("丝") || nm.contains("管") {
+        "track"
+    } else {
+        "free"
+    }
+}
+
+/// Resolves a requested layer specifier (label ID number, structure kind, or exact name) against `Labels`.
+pub fn resolve_label_id(labels: &Labels, spec: Option<&str>, desired_kind: &str) -> Option<(u16, String)> {
+    let mats = &labels.materials;
+    if let Some(q) = spec.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(id) = q.parse::<u16>() {
+            let name = mats.iter().find(|m| m.label == id).map(|m| m.name.clone()).unwrap_or_else(|| format!("label_{id}"));
+            return Some((id, name));
+        }
+        let ql = q.to_ascii_lowercase();
+        if let Some(m) = mats.iter().find(|m| m.name.to_ascii_lowercase() == ql || m.structure.to_ascii_lowercase() == ql) {
+            return Some((m.label, m.name.clone()));
+        }
+        if let Some(m) = mats.iter().find(|m| m.name.to_ascii_lowercase().contains(&ql) || classify_material_kind(m) == ql) {
+            return Some((m.label, m.name.clone()));
+        }
+    }
+    // Match by canonical metadata kind first
+    for m in mats {
+        if !m.hidden && classify_material_kind(m) == desired_kind {
+            return Some((m.label, m.name.clone()));
+        }
+    }
+    // If label stack has no materials table, check present raw label IDs (1=membrane, 4/5=rod by autoseg convention)
+    let present = collect_present_labels(labels);
+    if desired_kind == "surface" && present.contains(&1) {
+        return Some((1, "membrane".into()));
+    }
+    if desired_kind == "track" {
+        for cand in [5u16, 4, 3, 2, 1] {
+            if present.contains(&cand) {
+                return Some((cand, format!("label_{cand}")));
+            }
+        }
+    }
+    present.first().copied().map(|id| (id, format!("label_{id}")))
+}
+
+fn collect_present_labels(labels: &Labels) -> Vec<u16> {
+    let mut seen = std::collections::BTreeSet::new();
+    let d = labels.d;
+    for z in 0..d {
+        if let Some(sl) = labels.slice(z) {
+            for &v in sl {
+                if v != 0 {
+                    seen.insert(v);
+                }
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// Extracts physical-space manifold seeds for `Free`, `Anchor`, `Surface`, or `Track`.
+pub fn extract_manifold(
+    spec: &DomainSpec,
+    frame: &GridFrame,
+    labels: Option<&Labels>,
+    model_aspect_ratio: f64,
+    model_radius_a: f64,
+) -> Result<ExtractedManifold> {
+    let mut notes = Vec::new();
+    let kind_norm = spec.kind.trim().to_ascii_lowercase();
+
+    // Auto-resolve domain kind cleanly from explicit anchors or available label metadata
+    let resolved_kind = if kind_norm == "auto" || kind_norm.is_empty() {
+        if spec.at_a.is_some() || spec.anchors_file.is_some() {
+            "anchor".to_string()
+        } else if let Some(lbl) = labels {
+            let has_track = resolve_label_id(lbl, spec.layer.as_deref(), "track").is_some();
+            let has_surf = resolve_label_id(lbl, spec.layer.as_deref(), "surface").is_some();
+            if model_aspect_ratio >= 2.8 && has_track {
+                notes.push(format!(
+                    "Auto-selected `track` domain (elongated model aspect={model_aspect_ratio:.1} + filament layer present)"
+                ));
+                "track".to_string()
+            } else if has_surf {
+                notes.push("Auto-selected `surface` domain (membrane/vesicle layer present)".into());
+                "surface".to_string()
+            } else if has_track {
+                notes.push("Auto-selected `track` domain (filament layer present)".into());
+                "track".to_string()
+            } else {
+                "free".to_string()
+            }
+        } else {
+            "free".to_string()
+        }
+    } else {
+        kind_norm
+    };
+
+    match resolved_kind.as_str() {
+        "anchor" | "here" => extract_anchor_manifold(spec, frame, notes),
+        "surface" => {
+            let lbl = labels.ok_or_else(|| anyhow::anyhow!("E_INVALID_ARGS: `surface` domain requires `--labels <seg.tif>`"))?;
+            extract_surface_manifold(spec, frame, lbl, model_radius_a, notes)
+        }
+        "track" => {
+            let lbl = labels.ok_or_else(|| anyhow::anyhow!("E_INVALID_ARGS: `track` domain requires `--labels <seg.tif>`"))?;
+            extract_track_manifold(spec, frame, lbl, model_radius_a, notes)
+        }
+        "free" => extract_free_manifold(spec, frame, model_radius_a, notes),
+        other => bail!("E_INVALID_ARGS: unknown domain kind `{other}` (use auto|free|anchor|surface|track)"),
+    }
+}
+
+fn extract_anchor_manifold(spec: &DomainSpec, frame: &GridFrame, mut notes: Vec<String>) -> Result<ExtractedManifold> {
+    let mut seeds = Vec::new();
+    if let Some(af) = &spec.anchors_file {
+        let text = std::fs::read_to_string(Path::new(af))
+            .with_context(|| format!("failed to read imported anchors file `{af}`"))?;
+        let imported: Vec<ImportedAnchor> = serde_json::from_str(&text)
+            .with_context(|| format!("invalid imported anchors JSON in `{af}`"))?;
+        for (i, a) in imported.into_iter().enumerate() {
+            let z = a.axis.unwrap_or([0.0, 0.0, 1.0]);
+            seeds.push(ManifoldSeed {
+                id: i,
+                pos_a: a.pos_a,
+                frame: basis_from_z(z),
+                bend_inv_a: [0.0; 3],
+                curvatures_inv_nm: [0.0, 0.0],
+                side_sign: 0,
+                group_id: i as u32,
+                local_width_a: a.radius_a.unwrap_or(0.0),
+                is_bundle: false,
+                source_tag: format!("imported_anchor:{}", a.id),
+            });
+        }
+        notes.push(format!("Loaded {} externally framed anchors from `{af}`", seeds.len()));
+    } else {
+        let center_a = spec.at_a.unwrap_or_else(|| {
+            frame.voxel_to_world_a([
+                (frame.dims[0] as f64 - 1.0) * 0.5,
+                (frame.dims[1] as f64 - 1.0) * 0.5,
+                (frame.dims[2] as f64 - 1.0) * 0.5,
+            ])
+        });
+        seeds.push(ManifoldSeed {
+            id: 0,
+            pos_a: center_a,
+            frame: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            bend_inv_a: [0.0; 3],
+            curvatures_inv_nm: [0.0, 0.0],
+            side_sign: 0,
+            group_id: 0,
+            local_width_a: spec.radius_a.unwrap_or(0.0),
+            is_bundle: false,
+            source_tag: "clicked_anchor".into(),
+        });
+    }
+    Ok(ExtractedManifold {
+        resolved_kind: "anchor".into(),
+        selected_label_id: None,
+        selected_layer_name: None,
+        seeds,
+        has_bundle_tracks: false,
+        notes,
+    })
+}
+
+fn extract_free_manifold(
+    spec: &DomainSpec,
+    frame: &GridFrame,
+    model_radius_a: f64,
+    mut notes: Vec<String>,
+) -> Result<ExtractedManifold> {
+    let [nx, ny, nz] = frame.dims;
+    let [x0, y0, z0, x1, y1, z1] = spec.roi_vox.unwrap_or([0, 0, 0, nx, ny, nz]);
+    let margin_x = ((model_radius_a * 0.5) / frame.apix_a[0]).ceil() as usize;
+    let margin_y = ((model_radius_a * 0.5) / frame.apix_a[1]).ceil() as usize;
+    let margin_z = ((model_radius_a * 0.5) / frame.apix_a[2]).ceil() as usize;
+    let sx0 = (x0 + margin_x).min(x1.saturating_sub(1));
+    let sy0 = (y0 + margin_y).min(y1.saturating_sub(1));
+    let sz0 = (z0 + margin_z).min(z1.saturating_sub(1));
+    let sx1 = x1.saturating_sub(margin_x).max(sx0 + 1).min(nx);
+    let sy1 = y1.saturating_sub(margin_y).max(sy0 + 1).min(ny);
+    let sz1 = z1.saturating_sub(margin_z).max(sz0 + 1).min(nz);
+
+    let max_seeds = spec.max_seeds.unwrap_or(192).max(1);
+    let vol_a3 = ((sx1 - sx0) as f64 * frame.apix_a[0])
+        * ((sy1 - sy0) as f64 * frame.apix_a[1])
+        * ((sz1 - sz0) as f64 * frame.apix_a[2]);
+    let auto_step_a = (vol_a3 / max_seeds as f64).cbrt().max(model_radius_a * 0.6).max(frame.mean_apix_a() * 2.0);
+    let step_a = spec.seed_step_a.unwrap_or(auto_step_a).max(frame.mean_apix_a());
+    let step_x = ((step_a / frame.apix_a[0]).round() as usize).max(1);
+    let step_y = ((step_a / frame.apix_a[1]).round() as usize).max(1);
+    let step_z = ((step_a / frame.apix_a[2]).round() as usize).max(1);
+
+    let mut seeds = Vec::new();
+    // Always include exact ROI center first so centered SPA/STA reconstructions hit the particle center!
+    let mid = [
+        0.5 * (x0 + x1) as f64,
+        0.5 * (y0 + y1) as f64,
+        0.5 * (z0 + z1) as f64,
+    ];
+    seeds.push(ManifoldSeed {
+        id: 0,
+        pos_a: frame.voxel_to_world_a(mid),
+        frame: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        bend_inv_a: [0.0; 3],
+        curvatures_inv_nm: [0.0, 0.0],
+        side_sign: 0,
+        group_id: 0,
+        local_width_a: step_a,
+        is_bundle: false,
+        source_tag: "free_center".into(),
+    });
+    'outer: for z in (sz0..sz1).step_by(step_z) {
+        for y in (sy0..sy1).step_by(step_y) {
+            for x in (sx0..sx1).step_by(step_x) {
+                if seeds.len() >= max_seeds {
+                    break 'outer;
+                }
+                seeds.push(ManifoldSeed {
+                    id: seeds.len(),
+                    pos_a: frame.voxel_to_world_a([x as f64, y as f64, z as f64]),
+                    frame: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    bend_inv_a: [0.0; 3],
+                    curvatures_inv_nm: [0.0, 0.0],
+                    side_sign: 0,
+                    group_id: 0,
+                    local_width_a: step_a,
+                    is_bundle: false,
+                    source_tag: "free_grid".into(),
+                });
+            }
+        }
+    }
+    notes.push(format!("Free/ROI domain sampled {} lattice seeds (step≈{step_a:.1} Å)", seeds.len()));
+    Ok(ExtractedManifold {
+        resolved_kind: "free".into(),
+        selected_label_id: None,
+        selected_layer_name: None,
+        seeds,
+        has_bundle_tracks: false,
+        notes,
+    })
+}
+
+fn label_mask_points_world(
+    labels: &Labels,
+    label_id: u16,
+    frame: &GridFrame,
+    roi: [usize; 6],
+    stride: usize,
+) -> Vec<[f64; 3]> {
+    let [nx, ny, nz] = frame.dims;
+    let [x0, y0, z0, x1, y1, z1] = [
+        roi[0].min(nx),
+        roi[1].min(ny),
+        roi[2].min(nz),
+        roi[3].min(nx),
+        roi[4].min(ny),
+        roi[5].min(nz),
+    ];
+    let mut pts = Vec::new();
+    for z in (z0..z1).step_by(stride.max(1)) {
+        let Some(sl) = labels.slice(z) else { continue };
+        for y in (y0..y1).step_by(stride.max(1)) {
+            let row = y * nx;
+            for x in (x0..x1).step_by(stride.max(1)) {
+                if sl[row + x] == label_id {
+                    pts.push(frame.voxel_to_world_a([x as f64, y as f64, z as f64]));
+                }
+            }
+        }
+    }
+    pts
+}
+
+/// Extracts oriented surface seeds with fitted physical-space paraboloid (`Patch.bend`) and signed
+/// principal curvatures `(k1, k2)` in `nm^-1`, honoring numeric curvature & layer-distance filters!
+fn extract_surface_manifold(
+    spec: &DomainSpec,
+    frame: &GridFrame,
+    labels: &Labels,
+    model_radius_a: f64,
+    mut notes: Vec<String>,
+) -> Result<ExtractedManifold> {
+    let (label_id, layer_name) = resolve_label_id(labels, spec.layer.as_deref(), "surface")
+        .ok_or_else(|| anyhow::anyhow!("E_DOMAIN_EMPTY: no surface/membrane layer found in labels"))?;
+
+    let [nx, ny, nz] = frame.dims;
+    let roi = spec.roi_vox.unwrap_or([0, 0, 0, nx, ny, nz]);
+    let apix = frame.mean_apix_a();
+    let step_a = spec.seed_step_a.unwrap_or_else(|| (model_radius_a * 0.65).clamp(14.0, 60.0));
+    let min_sep2 = step_a * step_a;
+    let max_seeds = spec.max_seeds.unwrap_or(280).max(8);
+
+    // Collect dense surface voxels (boundary of mask or thin sheet voxels), capped deterministically
+    // to ~24k samples so local paraboloid fitting stays <0.1s even on 1M+ voxel membrane masks!
+    let raw_stride = ((step_a / (3.0 * apix)).floor() as usize).max(1);
+    let mut dense_pts = label_mask_points_world(labels, label_id, frame, roi, raw_stride);
+    if dense_pts.len() > 24_000 {
+        let keep_step = (dense_pts.len() / 24_000).max(2);
+        dense_pts = dense_pts.into_iter().step_by(keep_step).collect();
+    }
+    if dense_pts.len() < 8 {
+        bail!("E_DOMAIN_EMPTY: surface layer `{layer_name}` (id={label_id}) has too few voxels ({})", dense_pts.len());
+    }
+
+    // Optional reference layer points (e.g., filament core for cytoplasmic side orientation or distance filter)
+    let mut ref_pts = if let Some(ref_q) = spec.reference_layer.as_deref() {
+        resolve_label_id(labels, Some(ref_q), "track")
+            .or_else(|| resolve_label_id(labels, Some(ref_q), "surface"))
+            .map(|(rid, _)| label_mask_points_world(labels, rid, frame, roi, (raw_stride * 2).max(2)))
+            .unwrap_or_default()
+    } else if matches!(spec.side, SurfaceSide::TowardLayer | SurfaceSide::AwayFromLayer) {
+        resolve_label_id(labels, None, "track")
+            .map(|(rid, _)| label_mask_points_world(labels, rid, frame, roi, (raw_stride * 2).max(2)))
+            .unwrap_or_default()
+    } else {
+        vec![]
+    };
+    if ref_pts.len() > 8_000 {
+        let keep_step = (ref_pts.len() / 8_000).max(2);
+        ref_pts = ref_pts.into_iter().step_by(keep_step).collect();
+    }
+
+    // Uniform physical-distance thinning (deterministic order)
+    let mut picked: Vec<[f64; 3]> = Vec::new();
+    for &p in &dense_pts {
+        let too_close = picked.iter().any(|q| dist2(p, *q) < min_sep2);
+        if !too_close {
+            picked.push(p);
+            if picked.len() >= max_seeds * 4 {
+                break;
+            }
+        }
+    }
+
+    // Fit local PCA normal + paraboloid Weingarten operator `z = a u² + 2 b u v + c v²` in physical Å!
+    let nbr_r_a = (step_a * 2.2).max(50.0);
+    let nbr_r2 = nbr_r_a * nbr_r_a;
+    let mut seeds = Vec::new();
+
+    for &p in &picked {
+        // Gather nearby dense surface points
+        let mut nbrs: Vec<[f64; 3]> = Vec::new();
+        for &q in &dense_pts {
+            let d2 = dist2(p, q);
+            if d2 > 1e-6 && d2 <= nbr_r2 {
+                nbrs.push([q[0] - p[0], q[1] - p[1], q[2] - p[2]]);
+            }
+        }
+        if nbrs.len() < 6 {
+            continue;
+        }
+        // Local covariance -> smallest eigenvector = sheet normal!
+        let mut cov = [[0.0f64; 3]; 3];
+        for v in &nbrs {
+            for a in 0..3 {
+                for b in 0..3 {
+                    cov[a][b] += v[a] * v[b];
+                }
+            }
+        }
+        let (_, eigvecs) = super::template::jacobi_sym3(cov);
+        let mut nrm = eigvecs[2]; // smallest variance direction = surface normal!
+        // Normalize & orient deterministically
+        let nl = norm3d(nrm).max(1e-12);
+        nrm = [nrm[0] / nl, nrm[1] / nl, nrm[2] / nl];
+
+        // Fit paraboloid `z = a u^2 + 2 b u v + c v^2` in local physical tangent basis `[e1, e2, nrm]`
+        let f0 = basis_from_z(nrm);
+        let e1 = [f0[0][0], f0[1][0], f0[2][0]];
+        let e2 = [f0[0][1], f0[1][1], f0[2][1]];
+        let mut bend = fit_paraboloid_abc(&nbrs, e1, e2, nrm);
+
+        // Compute principal curvatures of `2 * [[a, b], [b, c]]` in Å^-1 -> multiply by 10 for nm^-1
+        let (mut k1, mut k2) = sym2_eigvals(2.0 * bend[0], 2.0 * bend[1], 2.0 * bend[2]);
+        k1 *= 10.0;
+        k2 *= 10.0;
+        let mean_curv = 0.5 * (k1 + k2);
+
+        // Orient normal according to strictly geometric side rule:
+        // Positive mean curvature => surface bends TOWARD +nrm (i.e. +nrm points INSIDE convex tube/vesicle!).
+        let mut side_sign: i8 = 1;
+        match spec.side {
+            SurfaceSide::Inside => {
+                if mean_curv < 0.0 {
+                    nrm = [-nrm[0], -nrm[1], -nrm[2]];
+                    bend = [-bend[0], -bend[1], -bend[2]];
+                    let (nk1, nk2) = (-k2, -k1);
+                    k1 = nk1;
+                    k2 = nk2;
+                }
+            }
+            SurfaceSide::Outside => {
+                if mean_curv > 0.0 {
+                    nrm = [-nrm[0], -nrm[1], -nrm[2]];
+                    bend = [-bend[0], -bend[1], -bend[2]];
+                    let (nk1, nk2) = (-k2, -k1);
+                    k1 = nk1;
+                    k2 = nk2;
+                }
+            }
+            SurfaceSide::TowardLayer | SurfaceSide::AwayFromLayer => {
+                if let Some(nearest_ref) = nearest_point(&ref_pts, p) {
+                    let to_ref = [nearest_ref[0] - p[0], nearest_ref[1] - p[1], nearest_ref[2] - p[2]];
+                    let dot = dot3d(nrm, to_ref);
+                    let want_toward = spec.side == SurfaceSide::TowardLayer;
+                    if (want_toward && dot < 0.0) || (!want_toward && dot > 0.0) {
+                        nrm = [-nrm[0], -nrm[1], -nrm[2]];
+                        bend = [-bend[0], -bend[1], -bend[2]];
+                        let (nk1, nk2) = (-k2, -k1);
+                        k1 = nk1;
+                        k2 = nk2;
+                    }
+                }
+            }
+            SurfaceSide::Both => {
+                // Canonical deterministic sign before emitting +/- pair
+                if nrm[2] < 0.0 || (nrm[2].abs() < 1e-6 && nrm[1] < 0.0) {
+                    nrm = [-nrm[0], -nrm[1], -nrm[2]];
+                    bend = [-bend[0], -bend[1], -bend[2]];
+                    let (nk1, nk2) = (-k2, -k1);
+                    k1 = nk1;
+                    k2 = nk2;
+                }
+            }
+        }
+
+        // Numeric curvature predicate filter (enables cristae ridge / vesicle / saddle pore selection!)
+        if let Some(lo) = spec.k1_min_inv_nm {
+            if k1 < lo {
+                continue;
+            }
+        }
+        if let Some(hi) = spec.k1_max_inv_nm {
+            if k1 > hi {
+                continue;
+            }
+        }
+        if let Some(lo) = spec.k2_min_inv_nm {
+            if k2 < lo {
+                continue;
+            }
+        }
+        if let Some(hi) = spec.k2_max_inv_nm {
+            if k2 > hi {
+                continue;
+            }
+        }
+
+        // Optional reference-layer distance filter
+        if let Some([dmin, dmax]) = spec.distance_range_a {
+            if !ref_pts.is_empty() {
+                if let Some(nr) = nearest_point(&ref_pts, p) {
+                    let d = dist2(p, nr).sqrt();
+                    if d < dmin || d > dmax {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let fr = basis_from_z(nrm);
+        seeds.push(ManifoldSeed {
+            id: seeds.len(),
+            pos_a: p,
+            frame: fr,
+            bend_inv_a: bend,
+            curvatures_inv_nm: [k1, k2],
+            side_sign,
+            group_id: 0,
+            local_width_a: 45.0,
+            is_bundle: false,
+            source_tag: format!("surface:{layer_name}"),
+        });
+
+        if spec.side == SurfaceSide::Both && seeds.len() < max_seeds {
+            side_sign = -1;
+            let n_neg = [-nrm[0], -nrm[1], -nrm[2]];
+            seeds.push(ManifoldSeed {
+                id: seeds.len(),
+                pos_a: p,
+                frame: basis_from_z(n_neg),
+                bend_inv_a: [-bend[0], -bend[1], -bend[2]],
+                curvatures_inv_nm: [-k2, -k1],
+                side_sign,
+                group_id: 0,
+                local_width_a: 45.0,
+                is_bundle: false,
+                source_tag: format!("surface:{layer_name}:opposite"),
+            });
+        }
+        if seeds.len() >= max_seeds {
+            break;
+        }
+    }
+
+    notes.push(format!(
+        "Extracted {} oriented surface seeds from layer `{layer_name}` (id={label_id}, step≈{step_a:.1} Å)",
+        seeds.len()
+    ));
+    Ok(ExtractedManifold {
+        resolved_kind: "surface".into(),
+        selected_label_id: Some(label_id),
+        selected_layer_name: Some(layer_name),
+        seeds,
+        has_bundle_tracks: false,
+        notes,
+    })
+}
+
+/// Extracts 1D centerline tracks from a filament/rod label layer via 3D connected components +
+/// local medial-axis centerline stepping, measuring local bundle width (`is_bundle`)!
+fn extract_track_manifold(
+    spec: &DomainSpec,
+    frame: &GridFrame,
+    labels: &Labels,
+    model_radius_a: f64,
+    mut notes: Vec<String>,
+) -> Result<ExtractedManifold> {
+    let (label_id, layer_name) = resolve_label_id(labels, spec.layer.as_deref(), "track")
+        .ok_or_else(|| anyhow::anyhow!("E_DOMAIN_EMPTY: no filament/track layer found in labels"))?;
+
+    let [nx, ny, nz] = frame.dims;
+    let roi = spec.roi_vox.unwrap_or([0, 0, 0, nx, ny, nz]);
+    let apix = frame.mean_apix_a();
+    let step_a = spec.seed_step_a.unwrap_or_else(|| (model_radius_a * 0.5).clamp(25.0, 90.0));
+    let max_seeds = spec.max_seeds.unwrap_or(280).max(8);
+
+    // Connected components on a stride-1 or stride-2 subgrid of the track mask
+    let stride = if nx * ny * nz > 16_000_000 { 2usize } else { 1usize };
+    let [x0, y0, z0, x1, y1, z1] = [
+        roi[0].min(nx),
+        roi[1].min(ny),
+        roi[2].min(nz),
+        roi[3].min(nx),
+        roi[4].min(ny),
+        roi[5].min(nz),
+    ];
+    let sx = ((x1 - x0) + stride - 1) / stride;
+    let sy = ((y1 - y0) + stride - 1) / stride;
+    let sz = ((z1 - z0) + stride - 1) / stride;
+    let mut occ = vec![false; sx * sy * sz];
+    for gz in 0..sz {
+        let z = z0 + gz * stride;
+        let Some(sl) = labels.slice(z) else { continue };
+        for gy in 0..sy {
+            let y = y0 + gy * stride;
+            let row = y * nx;
+            for gx in 0..sx {
+                let x = x0 + gx * stride;
+                if sl[row + x] == label_id {
+                    occ[(gz * sy + gy) * sx + gx] = true;
+                }
+            }
+        }
+    }
+
+    // Extract 6-connected components
+    let mut visited = vec![false; occ.len()];
+    let mut components: Vec<Vec<[f64; 3]>> = Vec::new();
+    let mut q = VecDeque::new();
+    for idx in 0..occ.len() {
+        if !occ[idx] || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        q.push_back(idx);
+        let mut pts = Vec::new();
+        while let Some(cur) = q.pop_front() {
+            let gz = cur / (sx * sy);
+            let rem = cur % (sx * sy);
+            let gy = rem / sx;
+            let gx = rem % sx;
+            pts.push(frame.voxel_to_world_a([
+                (x0 + gx * stride) as f64,
+                (y0 + gy * stride) as f64,
+                (z0 + gz * stride) as f64,
+            ]));
+            for &(dx, dy, dz) in &[(-1isize, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+                let nx_i = gx as isize + dx;
+                let ny_i = gy as isize + dy;
+                let nz_i = gz as isize + dz;
+                if nx_i >= 0 && ny_i >= 0 && nz_i >= 0 && (nx_i as usize) < sx && (ny_i as usize) < sy && (nz_i as usize) < sz {
+                    let ni = ((nz_i as usize) * sy + ny_i as usize) * sx + nx_i as usize;
+                    if occ[ni] && !visited[ni] {
+                        visited[ni] = true;
+                        q.push_back(ni);
+                    }
+                }
+            }
+        }
+        if pts.len() >= 8 {
+            components.push(pts);
+        }
+    }
+    components.sort_by_key(|c| std::cmp::Reverse(c.len()));
+
+    let mut seeds = Vec::new();
+    let mut has_bundle_tracks = false;
+
+    for (comp_idx, pts) in components.iter().enumerate() {
+        if seeds.len() >= max_seeds {
+            break;
+        }
+        // Global component centroid + PCA major axis -> slice along major coordinate to build curved centerline!
+        let mut mean = [0.0f64; 3];
+        for &p in pts {
+            for k in 0..3 { mean[k] += p[k]; }
+        }
+        for k in 0..3 { mean[k] /= pts.len() as f64; }
+        let mut cov = [[0.0f64; 3]; 3];
+        for &p in pts {
+            let d = [p[0] - mean[0], p[1] - mean[1], p[2] - mean[2]];
+            for a in 0..3 {
+                for b in 0..3 { cov[a][b] += d[a] * d[b] / pts.len() as f64; }
+            }
+        }
+        let (eigvals, eigvecs) = super::template::jacobi_sym3(cov);
+        let major = eigvecs[0];
+        let trans_diam_a = 2.0 * (2.0 * (eigvals[1] + eigvals[2]).max(1e-6)).sqrt();
+        // Matches `autoseg::rods.rs`: coarse spacing >= 11 Å/px or thick cross-section > 180 Å => bundle axis!
+        let is_bundle = apix >= 11.0 || trans_diam_a > 180.0;
+        if is_bundle {
+            has_bundle_tracks = true;
+        }
+
+        // Bin points along major axis in slabs of width `step_a` to trace gentle curves cleanly
+        let mut s_min = f64::INFINITY;
+        let mut s_max = f64::NEG_INFINITY;
+        for &p in pts {
+            let s = dot3d([p[0] - mean[0], p[1] - mean[1], p[2] - mean[2]], major);
+            if s < s_min { s_min = s; }
+            if s > s_max { s_max = s; }
+        }
+        let span = (s_max - s_min).max(step_a);
+        let n_bins = ((span / step_a).round() as usize).clamp(1, 64);
+        let bin_w = span / n_bins as f64;
+        let mut c_pts: Vec<[f64; 3]> = Vec::new();
+        for b in 0..n_bins {
+            let lo = s_min + b as f64 * bin_w;
+            let hi = lo + bin_w;
+            let mut acc = [0.0f64; 3];
+            let mut cnt = 0usize;
+            for &p in pts {
+                let s = dot3d([p[0] - mean[0], p[1] - mean[1], p[2] - mean[2]], major);
+                if s >= lo && (s < hi || b + 1 == n_bins) {
+                    for k in 0..3 { acc[k] += p[k]; }
+                    cnt += 1;
+                }
+            }
+            if cnt >= 2 {
+                c_pts.push([acc[0] / cnt as f64, acc[1] / cnt as f64, acc[2] / cnt as f64]);
+            }
+        }
+        if c_pts.is_empty() {
+            c_pts.push(mean);
+        }
+
+        // Build parallel-transport tangent frames along centerline polyline
+        for i in 0..c_pts.len() {
+            if seeds.len() >= max_seeds {
+                break;
+            }
+            let tan = if c_pts.len() == 1 {
+                major
+            } else if i == 0 {
+                sub3d(c_pts[1], c_pts[0])
+            } else if i + 1 == c_pts.len() {
+                sub3d(c_pts[i], c_pts[i - 1])
+            } else {
+                sub3d(c_pts[i + 1], c_pts[i - 1])
+            };
+            let t_norm = if norm3d(tan) > 1e-6 {
+                let l = norm3d(tan);
+                [tan[0] / l, tan[1] / l, tan[2] / l]
+            } else {
+                major
+            };
+            seeds.push(ManifoldSeed {
+                id: seeds.len(),
+                pos_a: c_pts[i],
+                frame: basis_from_z(t_norm),
+                bend_inv_a: [0.0; 3],
+                curvatures_inv_nm: [0.0, 0.0],
+                side_sign: 0,
+                group_id: comp_idx as u32,
+                local_width_a: trans_diam_a,
+                is_bundle,
+                source_tag: if is_bundle {
+                    format!("track_bundle:{layer_name}")
+                } else {
+                    format!("track_filament:{layer_name}")
+                },
+            });
+        }
+    }
+
+    if seeds.is_empty() {
+        bail!("E_DOMAIN_EMPTY: no valid filament tracks extracted from `{layer_name}` (id={label_id})");
+    }
+    if has_bundle_tracks {
+        notes.push(format!(
+            "Detected coarse filament bundle(s) at {apix:.2} Å/px (thin_is_bundle): track axes represent bundle envelopes rather than resolved single-filament registers"
+        ));
+    }
+    notes.push(format!(
+        "Extracted {} centerline seeds across {} component(s) from `{layer_name}` (id={label_id})",
+        seeds.len(),
+        components.len()
+    ));
+    Ok(ExtractedManifold {
+        resolved_kind: "track".into(),
+        selected_label_id: Some(label_id),
+        selected_layer_name: Some(layer_name),
+        seeds,
+        has_bundle_tracks,
+        notes,
+    })
+}
+
+fn fit_paraboloid_abc(nbrs: &[[f64; 3]], e1: [f64; 3], e2: [f64; 3], nrm: [f64; 3]) -> [f64; 3] {
+    let mut m = [[0.0f64; 3]; 3];
+    let mut r = [0.0f64; 3];
+    for &d in nbrs {
+        let x = dot3d(d, e1);
+        let y = dot3d(d, e2);
+        let z = dot3d(d, nrm);
+        let row = [x * x, 2.0 * x * y, y * y];
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] += row[i] * row[j];
+            }
+            r[i] += row[i] * z;
+        }
+    }
+    // Small ridge regularization for numerical stability on sparse patches
+    for k in 0..3 {
+        m[k][k] += 1e-9;
+    }
+    solve_3x3(m, r).unwrap_or([0.0; 3])
+}
+
+fn solve_3x3(a: [[f64; 3]; 3], b: [f64; 3]) -> Option<[f64; 3]> {
+    let det = |m: &[[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let d = det(&a);
+    let scale = a[0][0].abs().max(a[1][1].abs()).max(a[2][2].abs());
+    if d.abs() < 1e-10 * scale.powi(3).max(1e-30) {
+        return None;
+    }
+    let mut out = [0.0; 3];
+    for k in 0..3 {
+        let mut m = a;
+        for row in 0..3 {
+            m[row][k] = b[row];
+        }
+        out[k] = det(&m) / d;
+    }
+    Some(out)
+}
+
+fn sym2_eigvals(a: f64, b: f64, c: f64) -> (f64, f64) {
+    let tr = a + c;
+    let diff = a - c;
+    let disc = (diff * diff + 4.0 * b * b).sqrt();
+    (0.5 * (tr + disc), 0.5 * (tr - disc))
+}
+
+fn nearest_point(pts: &[[f64; 3]], q: [f64; 3]) -> Option<[f64; 3]> {
+    let mut best = None;
+    let mut best_d2 = f64::INFINITY;
+    for &p in pts {
+        let d2 = dist2(p, q);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best = Some(p);
+        }
+    }
+    best
+}
+
+#[inline]
+fn dist2(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+#[inline]
+fn dot3d(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn sub3d(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn norm3d(a: [f64; 3]) -> f64 {
+    dot3d(a, a).sqrt()
+}

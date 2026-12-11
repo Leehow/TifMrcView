@@ -122,11 +122,8 @@ fn validate_object_against_schema(val: &Value, schema: &Value, ctx: &str) -> Res
         }
     }
 
-    // Check unknown keys (additionalProperties: false) & field types/enums
+    // Check unknown keys BEFORE skipping nulls (`additionalProperties: false` must catch bogus null keys!)
     for (k, v) in obj {
-        if v.is_null() {
-            continue;
-        }
         let Some(pschema) = props.and_then(|p| p.get(k)) else {
             return Err(TmvError::new(
                 ErrorCode::EInvalidArgs,
@@ -134,6 +131,9 @@ fn validate_object_against_schema(val: &Value, schema: &Value, ctx: &str) -> Res
             )
             .with_valid_keys(valid_keys));
         };
+        if v.is_null() {
+            continue;
+        }
         validate_value_type(v, pschema, &format!("{ctx}.{k}"))?;
     }
     Ok(())
@@ -190,9 +190,27 @@ fn validate_value_type(v: &Value, schema: &Value, ctx: &str) -> Result<(), TmvEr
         validate_object_against_schema(v, schema, ctx)?;
     }
     if schema.get("type").and_then(Value::as_str) == Some("array") {
-        if let (Some(arr), Some(item_schema)) = (v.as_array(), schema.get("items")) {
-            for (idx, item) in arr.iter().enumerate() {
-                validate_value_type(item, item_schema, &format!("{ctx}[{idx}]"))?;
+        if let Some(arr) = v.as_array() {
+            if let Some(min_i) = schema.get("minItems").and_then(Value::as_u64) {
+                if (arr.len() as u64) < min_i {
+                    return Err(TmvError::new(
+                        ErrorCode::EInvalidArgs,
+                        format!("{ctx}: array length {} < minItems {min_i}", arr.len()),
+                    ));
+                }
+            }
+            if let Some(max_i) = schema.get("maxItems").and_then(Value::as_u64) {
+                if (arr.len() as u64) > max_i {
+                    return Err(TmvError::new(
+                        ErrorCode::EInvalidArgs,
+                        format!("{ctx}: array length {} > maxItems {max_i}", arr.len()),
+                    ));
+                }
+            }
+            if let Some(item_schema) = schema.get("items") {
+                for (idx, item) in arr.iter().enumerate() {
+                    validate_value_type(item, item_schema, &format!("{ctx}[{idx}]"))?;
+                }
             }
         }
     }
@@ -239,14 +257,15 @@ fn tmv_help_schema_compact() -> Value {
 fn tmv_view_schema_l1() -> Value {
     json!({
         "name": "tmv_view",
-        "description": "Pure-Rust QC sheet (XY/XZ/YZ + 5-dec log10 XZ FFT) & geometry metrics.",
+        "description": "Pure-Rust QC sheet (`audit|slices|fft|overlay|compare|ctf|dock`) & metrics.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "input": { "type": "string" },
-                "preset": { "type": "string", "enum": ["audit", "slices", "fft", "overlay", "compare", "ctf"] },
+                "preset": { "type": "string", "enum": ["audit", "slices", "fft", "overlay", "compare", "ctf", "dock"] },
                 "labels": { "type": "string" },
                 "compare": { "type": "string" },
+                "dock": { "type": "string" },
                 "save": { "type": "string" }
             },
             "required": ["input"],
@@ -327,6 +346,24 @@ fn build_l1_tools() -> Vec<Value> {
                     "dry_run": { "type": "boolean" }
                 },
                 "required": ["input"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "tmv_dock",
+            "description": "Auto-dock PDB/mmCIF into volume with geometry constraints, wall residualization & honest P0 tiers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "model": { "type": "string" },
+                    "labels": { "type": "string" },
+                    "target": { "type": "string", "enum": ["auto", "free", "here", "anchor", "surface", "track"] },
+                    "at_a": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "out": { "type": "string" },
+                    "dry_run": { "type": "boolean" }
+                },
+                "required": ["input", "model"],
                 "additionalProperties": false
             }
         }),
@@ -540,12 +577,27 @@ fn build_standard_tools() -> Vec<Value> {
                     "properties": {
                         "labels": { "type": "string" },
                         "pdb": { "type": "string" },
+                        "dock": { "type": "string" },
                         "panorama": { "type": "boolean" },
                         "sigma": { "type": "number" },
                         "size": { "type": "integer" }
                     },
                     "additionalProperties": false
                 });
+            }
+            "tmv_dock" => {
+                t["inputSchema"]["properties"]["tune"] = json!({
+                    "type": "object",
+                    "properties": {
+                        "layer": { "type": "string" },
+                        "side": { "type": "string", "enum": ["inside", "outside", "toward_layer", "away_from_layer", "both"] },
+                        "multiplicity": { "type": "string", "enum": ["single", "many"] },
+                        "symmetry": { "type": "string" },
+                        "top_k": { "type": "integer", "minimum": 1, "maximum": 64 }
+                    },
+                    "additionalProperties": false
+                });
+                t["inputSchema"]["properties"]["wait_s"] = json!({ "type": "integer", "minimum": 0, "maximum": 45 });
             }
             _ => {}
         }
@@ -694,19 +746,76 @@ fn build_l2_tools() -> Vec<Value> {
         }
     }));
 
+    let dock_domain_schema = json!({
+        "type": "object",
+        "properties": {
+            "kind": { "type": "string", "enum": ["auto", "free", "anchor", "surface", "track"] },
+            "layer": { "type": "string" },
+            "reference_layer": { "type": "string" },
+            "side": { "type": "string", "enum": ["inside", "outside", "toward_layer", "away_from_layer", "both"] },
+            "at_a": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+            "radius_a": { "type": "number", "minimum": 0 },
+            "anchors_file": { "type": "string" },
+            "roi_vox": { "type": "array", "items": { "type": "integer" }, "minItems": 6, "maxItems": 6 },
+            "height_a": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+            "distance_range_a": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+            "k1_min_inv_nm": { "type": "number" },
+            "k1_max_inv_nm": { "type": "number" },
+            "k2_min_inv_nm": { "type": "number" },
+            "k2_max_inv_nm": { "type": "number" },
+            "tilt_max_deg": { "type": "number", "minimum": 0, "maximum": 90 },
+            "spin_step_deg": { "type": "number", "minimum": 5, "maximum": 90 }
+        },
+        "additionalProperties": false
+    });
+
     tools.push(json!({
-        "name": "tmv_view",
-        "description": "Pure-Rust visual QC sheet (`audit|slices|fft|overlay|compare|ctf`) returning annotated PNG (<=1024px, <=256 KiB) + exact geometry/FFT metrics.",
+        "name": "tmv_dock",
+        "description": "Domain Pro cryo-EM/ET docking & back-mapping (closed typed DTO, zero oneOf; see `tmv_help(topic=\"recipe/docking\")`).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "input": { "type": "string" },
-                "preset": { "type": "string", "enum": ["audit", "slices", "fft", "overlay", "compare", "ctf"] },
-                "at": { "type": "array", "items": { "type": "integer" }, "description": "Center slice [x, y, z]." },
+                "model": { "type": "string" },
+                "labels": { "type": "string" },
+                "proposal_map": { "type": "string" },
+                "preset": { "type": "string", "enum": ["auto", "et_in_situ", "et_membrane", "spa_highres", "sta_medium"] },
+                "multiplicity": { "type": "string", "enum": ["single", "many"] },
+                "symmetry": { "type": "string" },
+                "top_k": { "type": "integer", "minimum": 1, "maximum": 128 },
+                "pixel": { "type": "number" },
+                "resolution_a": { "type": "number" },
+                "tilts_deg": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                "tilt_axis_deg": { "type": "number" },
+                "polarity": { "type": "string", "enum": ["auto", "dark", "bright"] },
+                "min_plddt": { "type": "number", "minimum": 0, "maximum": 100 },
+                "domain": dock_domain_schema,
+                "out": { "type": "string" },
+                "out_cif": { "type": "string" },
+                "out_sta_csv": { "type": "string" },
+                "dry_run": { "type": "boolean" },
+                "wait_s": { "type": "integer", "minimum": 0, "maximum": 45 },
+                "idempotency_key": { "type": "string" }
+            },
+            "required": ["input", "model"],
+            "additionalProperties": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "tmv_view",
+        "description": "Pure-Rust visual QC sheet (`audit|slices|fft|overlay|compare|ctf|dock`) returning annotated PNG (<=1024px, <=256 KiB) + exact geometry/FFT/docking metrics.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "input": { "type": "string" },
+                "preset": { "type": "string", "enum": ["audit", "slices", "fft", "overlay", "compare", "ctf", "dock"] },
+                "at": { "type": "array", "items": { "type": "integer" }, "minItems": 3, "maxItems": 3, "description": "Center slice [x, y, z]." },
                 "slab_nm": { "type": "number", "description": "Thick-slab averaging depth in nm." },
-                "roi": { "type": "array", "items": { "type": "integer" }, "description": "Half-open [x0,y0,z0,x1,y1,z1]." },
+                "roi": { "type": "array", "items": { "type": "integer" }, "minItems": 6, "maxItems": 6, "description": "Half-open [x0,y0,z0,x1,y1,z1]." },
                 "labels": { "type": "string", "description": "16-bit `.labels.tif` for `overlay`." },
                 "compare": { "type": "string", "description": "Second `.mrc` for shared-contrast `compare`." },
+                "dock": { "type": "string", "description": "Authoritative `.dock.json` manifest for `dock` QC." },
                 "pixel": { "type": "number" },
                 "size": { "type": "integer", "minimum": 256, "maximum": 1024 },
                 "inline": { "type": "boolean", "description": "Return inline MCP image block (default true)." },
@@ -785,8 +894,8 @@ mod tests {
                 instr_toks
             );
         }
-        assert_eq!(tool_definitions_for_profile(Profile::L1).len(), 11);
-        assert_eq!(tool_definitions_for_profile(Profile::Standard).len(), 14);
-        assert_eq!(tool_definitions_for_profile(Profile::L2).len(), 27);
+        assert_eq!(tool_definitions_for_profile(Profile::L1).len(), 12);
+        assert_eq!(tool_definitions_for_profile(Profile::Standard).len(), 15);
+        assert_eq!(tool_definitions_for_profile(Profile::L2).len(), 28);
     }
 }

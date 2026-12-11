@@ -1051,8 +1051,20 @@ void main() { outColor = vec4(1.0); }`;
         <div class="vp-mol-name" id="vp-pdb-name"></div>
         <div class="vp-row">
           <label class="vp-check"><input type="checkbox" id="vp-pdb-show" checked> 显示分子</label>
+          <button id="vp-pdb-dock" class="small" title="自动分子对接（按分割膜/细丝/全图约束搜索并抗膜壁残差评分）">自动对接</button>
           <button id="vp-pdb-fit" class="small" title="局部刚体相关性精修（ChimeraX Fit in Map）：自动优化分子在密度中的刚体位置与旋转，不重建网格">贴合密度</button>
         </div>
+        <div class="vp-row" id="vp-pdb-dock-opts">
+          <select id="vp-pdb-dock-target" title="对接几何目标">
+            <option value="auto">目标：自动</option>
+            <option value="track">沿细丝</option>
+            <option value="surface">贴合到膜</option>
+            <option value="free">整图/选区</option>
+          </select>
+          <button id="vp-pdb-prev" class="small" hidden title="上一个候选位姿">←</button>
+          <button id="vp-pdb-next" class="small" hidden title="下一个候选位姿">→</button>
+        </div>
+        <div id="vp-pdb-dock-badge" hidden style="font-size:11px;padding:4px 6px;border-radius:4px;margin:4px 0;background:rgba(140,145,155,0.18);color:inherit;"></div>
         <label>分子形态
           <select id="vp-pdb-repr">
             <option value="cartoon">卡通飘带 (Cartoon)</option>
@@ -1394,6 +1406,8 @@ void main() { outColor = vec4(1.0); }`;
   let molColorMode = "chain";
   let molRadius = 2.5;
   let molTransform = null; // 4x4 row-major Mat4d from last fitmap
+  let dockInstances = []; // multi-instance candidates from molecule_dock
+  let dockActiveIdx = -1; // -1 = show all instances, >= 0 = inspect single candidate
   let lastFitResult = null;
   let suspended = false;
 
@@ -1659,15 +1673,76 @@ void main() { outColor = vec4(1.0); }`;
     }
   }
 
+  /// Minimalist 1-click Auto-Dock (`molecule_dock`) with honest epistemic badge & top-K switcher!
+  async function runMoleculeDock() {
+    if (!view || !molPath || !molecules || molToken !== S.token) return;
+    const token = S.token;
+    const target = ($("vp-pdb-dock-target") && $("vp-pdb-dock-target").value) || "auto";
+    const labelsMod = window.TifMrcViewPro.labels;
+    const labelsPath = (labelsMod && labelsMod.token() === S.token && labelsMod.any() && labelsMod.path) ? labelsMod.path() : null;
+    status("正在自动分子对接（抗膜磁铁残差评估）…");
+    try {
+      const reply = await invoke("molecule_dock", {
+        token, path: molPath, target, labelsPath,
+        multiplicity: target === "surface" || target === "track" ? "many" : "single",
+        topK: 8,
+        apixOverride: currentPixelSizeA(),
+      });
+      if (token !== S.token || !view || !view.scene) return;
+      dockInstances = reply.instances || [];
+      dockActiveIdx = dockInstances.length > 1 ? -1 : 0;
+      const badge = $("vp-pdb-dock-badge");
+      if (badge) {
+        badge.hidden = false;
+        const isSchem = reply.outcome === "schematic_placement_only";
+        badge.style.background = isSchem ? "rgba(140,145,155,0.22)" : "rgba(64,148,220,0.22)";
+        const tag = isSchem ? "仅示意摆放 (建议 STA)" : (reply.outcome === "exploratory_candidate" ? "探索候选 (P0 未锁绿牌)" : reply.outcome);
+        badge.textContent = `${tag} · ${dockInstances.length} 位姿 · ${reply.summary}`;
+      }
+      if ($("vp-pdb-prev")) $("vp-pdb-prev").hidden = dockInstances.length <= 1;
+      if ($("vp-pdb-next")) $("vp-pdb-next").hidden = dockInstances.length <= 1;
+      if (dockInstances.length > 0) {
+        view.scene.setMoleculeInstances(dockInstances);
+        view.draw();
+        status(`对接完成（${reply.domainKind}）：${dockInstances.length} 个位姿，最高残差 r=${dockInstances[0].score.toFixed(3)}`);
+      } else {
+        status(`未检出支持位点：${reply.summary}`);
+      }
+    } catch (e) {
+      status(String(e));
+    }
+  }
+
+  function stepDockCandidate(delta) {
+    if (!dockInstances.length || !view || !view.scene) return;
+    // Cycle: -1 (all) -> 0 -> 1 -> ... -> N-1 -> -1
+    const n = dockInstances.length;
+    dockActiveIdx = ((dockActiveIdx + 1 + delta) % (n + 1) + (n + 1)) % (n + 1) - 1;
+    if (dockActiveIdx < 0) {
+      view.scene.setMoleculeInstances(dockInstances);
+      status(`显示全部 ${n} 个对接位姿`);
+    } else {
+      const c = dockInstances[dockActiveIdx];
+      view.scene.setMoleculeInstances([c]);
+      status(`候选 ${dockActiveIdx + 1}/${n} · r=${c.score.toFixed(3)} · rawCC=${c.rawCc.toFixed(3)} · ${c.status}`);
+    }
+    view.draw();
+  }
+
   function clearMolecules() {
     molecules = null;
     molToken = 0;
     molPath = "";
     molTransform = null;
     lastFitResult = null;
+    dockInstances = [];
+    dockActiveIdx = -1;
     $("vp-pdb-clear").hidden = true;
     $("vp-pdb-ctrl").hidden = true;
     $("vp-pdb-name").textContent = "";
+    if ($("vp-pdb-dock-badge")) $("vp-pdb-dock-badge").hidden = true;
+    if ($("vp-pdb-prev")) $("vp-pdb-prev").hidden = true;
+    if ($("vp-pdb-next")) $("vp-pdb-next").hidden = true;
     if (view) view.setMolecules(null);
     syncRows();
   }
@@ -2123,6 +2198,9 @@ void main() { outColor = vec4(1.0); }`;
     view.draw();
   });
   $("vp-pdb-fit").addEventListener("click", runMoleculeFit);
+  if ($("vp-pdb-dock")) $("vp-pdb-dock").addEventListener("click", runMoleculeDock);
+  if ($("vp-pdb-prev")) $("vp-pdb-prev").addEventListener("click", () => stepDockCandidate(-1));
+  if ($("vp-pdb-next")) $("vp-pdb-next").addEventListener("click", () => stepDockCandidate(1));
   $("vp-pdb-repr").addEventListener("change", (e) => {
     molRepr = e.target.value;
     syncRows();

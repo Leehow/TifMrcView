@@ -4576,6 +4576,101 @@ async fn molecule_fit(
     Ok(reply)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DockInstanceGpu {
+    id: usize,
+    mol_to_pixel: [f32; 16],
+    mol_normal_mat: [f32; 9],
+    score: f64,
+    raw_cc: f64,
+    decoy_delta: f64,
+    status: String,
+    pick_id: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MoleculeDockReply {
+    outcome: String,
+    summary: String,
+    domain_kind: String,
+    recommended_next: Option<String>,
+    certification_locked_p0: bool,
+    instances: Vec<DockInstanceGpu>,
+}
+
+/// Runs automated geometry-constrained molecular docking (`crate::dock::run`) on the open volume,
+/// returning multi-instance GPU matrices & honest epistemic status without re-meshing.
+#[tauri::command]
+async fn molecule_dock(
+    state: State<'_, AppState>,
+    token: u64,
+    path: String,
+    target: Option<String>,
+    labels_path: Option<String>,
+    multiplicity: Option<String>,
+    top_k: Option<usize>,
+    apix_override: Option<[f32; 3]>,
+) -> CmdResult<MoleculeDockReply> {
+    #[cfg(not(feature = "pro"))]
+    {
+        let _ = (state, token, path, target, labels_path, multiplicity, top_k, apix_override);
+        pro_only()
+    }
+    #[cfg(feature = "pro")]
+    {
+        let img = current(&state, token)?;
+        let vol_path = img.info().path.clone();
+        let (apix_a, origin_a) = crate::iso_pipeline::image_physical_frame(&img, apix_override);
+        let reply = blocking(move || {
+            let mut req = crate::dock::DockRequest::default();
+            req.input = vol_path;
+            req.model = path;
+            req.labels = labels_path;
+            if let Some(t) = target {
+                req.domain.kind = t;
+            }
+            if let Some(m) = multiplicity {
+                req.multiplicity = m;
+            }
+            if let Some(k) = top_k {
+                req.top_k = k.clamp(1, 64);
+            }
+            req.pixel_override = apix_override.map(|a| a[0] as f64);
+            let manifest = crate::dock::run(&req, None)?;
+            let instances = manifest
+                .instances
+                .iter()
+                .enumerate()
+                .map(|(i, inst)| {
+                    let m4 = inst.pose.to_mat4();
+                    DockInstanceGpu {
+                        id: inst.id,
+                        mol_to_pixel: crate::iso_pipeline::mol_to_pixel_mat4(apix_a, origin_a, &m4),
+                        mol_normal_mat: crate::iso_pipeline::mol_normal_mat3(apix_a, &m4),
+                        score: inst.score,
+                        raw_cc: inst.raw_cc,
+                        decoy_delta: inst.decoy_delta,
+                        status: inst.status.clone(),
+                        pick_id: (i as u32) + 1,
+                    }
+                })
+                .collect();
+            Ok(MoleculeDockReply {
+                outcome: manifest.outcome,
+                summary: manifest.summary,
+                domain_kind: manifest.domain_kind,
+                recommended_next: manifest.recommended_next,
+                certification_locked_p0: manifest.certification_locked_p0,
+                instances,
+            })
+        })
+        .await?;
+        Ok(reply)
+    }
+}
+
 #[tauri::command]
 async fn pick_pdb(app: AppHandle, dir: String) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;
@@ -5213,6 +5308,7 @@ pub fn run() {
             density_iso_export,
             molecule_mesh,
             molecule_fit,
+            molecule_dock,
         ])
         .build(tauri::generate_context!())
         .expect("error while building TifMrcView")

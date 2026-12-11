@@ -127,6 +127,10 @@ pub mod spa;
 #[cfg(feature = "pro")]
 pub mod sta;
 
+/// Automated Cryo-EM / Cryo-ET molecular docking & in-situ back-mapping (Pro).
+#[cfg(feature = "pro")]
+pub mod dock;
+
 /// The headless command-line tool `tmv` (Pro processing on servers).
 #[cfg(feature = "pro")]
 pub mod cli;

@@ -4,16 +4,16 @@
 
 # MCP Startup Profiles (`tmv mcp --profile <name>` or `TMV_MCP_PROFILE`)
 Tool list is constant per session (`listChanged: false`) to preserve LLM prompt KV-cache.
-- `l1` (11 tools, <=2.0k tok): Autopilot one-click workflows for fast/small models; zero overrides.
-- `standard` (14 tools, <=2.8k tok, default): L1 + small closed `tune` knobs + EXPERT L3 gateway (`tmv_ops`, `tmv_op`, `tmv_pipeline`).
-- `l2` (27 tools, <=12.5k tok): Full closed typed DTOs across all domain workflows (`tmv_tomo`, `tmv_wedge`, `tmv_motion`, `tmv_autoseg`, `tmv_seg_*`, `tmv_figure`, etc.) + L3.
+- `l1` (12 tools, <=2.0k tok): Autopilot one-click workflows (`tmv_tomo`, `tmv_denoise`, `tmv_autoseg`, `tmv_dock`, `tmv_sta`, `tmv_spa`, `tmv_figure`); zero overrides.
+- `standard` (15 tools, <=2.8k tok, default): L1 + small closed `tune` knobs + EXPERT L3 gateway (`tmv_ops`, `tmv_op`, `tmv_pipeline`).
+- `l2` (28 tools, <=12.5k tok): Full closed typed DTOs across all domain workflows (incl. `tmv_dock` manifold/curvature filters) + L3.
 - `legacy` (21 tools): Frozen 19 historical tool schemas + `tmv_view` + `tmv_job`.
-- `l3-native` (~65 tools, <=24k tok): `l2` + statically projected `tmv_op_*` tools.
+- `l3-native` (~66 tools, <=24k tok): `l2` + statically projected `tmv_op_*` tools.
 Security flags: `--root <dir>` (repeatable write ceiling), `--workspace <dir>` (`.tmv/jobs` & `.tmv/scratch`).
 
 # TifMrcView Physical & Coordinate Conventions
 - Voxel index order: X fastest (`idx = (z * ny + y) * nx + x`), right-handed `(x, y, z)`.
-- Physical center of voxel `(i, j, k)`: `(origin_a + (roi_origin + [i, j, k] + 0.5) * voxel_size_a)` in Å.
+- Physical center of voxel `(i, j, k)`: `origin_a + (roi_origin + [i, j, k]) * voxel_size_a` in Å (WebGL display pixels add `+0.5` only in display space; block-binned voxel `j` centers at `b + f*j + (f-1)/2`).
 - ROI boxes: half-open 0-based `[x0, y0, z0, x1, y1, z1]` (`0 <= x0 < x1 <= nx`).
 - Contrast polarity: Cryo-EM biological density is DARK (more negative) by default; pass `bright: true` for inverted/positive density.
 - Tilt angle sign: IMOD convention (positive tilt rotates +X toward -Z around Y tilt axis).
@@ -34,32 +34,34 @@ When default `TmvSegNet-M` under-recalls a user's specimen, match open `CC0`/`CC
 
 ## Tools by Profile
 
-### Profile `l1` (11 tools)
+### Profile `l1` (12 tools)
 
 | Tool | Description |
 |---|---|
 | `tmv_inspect` | Inspect MRC/TIFF dims, pixel size (Å), tilts, halves, and recommended pipeline. |
-| `tmv_view` | Pure-Rust QC sheet (XY/XZ/YZ + 5-dec log10 XZ FFT) & geometry metrics. |
+| `tmv_view` | Pure-Rust QC sheet (`audit\|slices\|fft\|overlay\|compare\|ctf\|dock`) & metrics. |
 | `tmv_run` | Auto-detect input type and run matching pipeline (non-destructive). |
 | `tmv_tomo` | One-click cryo-ET reconstruction (single or auto dual-axis) from tilt series/.mdoc/folder. |
 | `tmv_denoise` | Denoise 3D tomogram (IcoSym-3D) or 2D micrograph (auto halves). |
 | `tmv_autoseg` | Zero-click 3D segmentation (membranes, vesicles, microtubules, filaments, particles) into isolated .labels.tif. |
+| `tmv_dock` | Auto-dock PDB/mmCIF into volume with geometry constraints, wall residualization & honest P0 tiers. |
 | `tmv_sta` | Subtomogram averaging (returns `needsChoice` cards for human selection). |
 | `tmv_spa` | One-click SPA reconstruction on micrographs/movies folder. |
 | `tmv_figure` | Publication 3D figure PNG + `.figure.json` (single or 3-panel Goodsell panorama). |
 | `tmv_job` | Manage async background jobs (`status`\|`wait`\|`cancel`\|`list`\|`log`). |
 | `tmv_help` | Concise docs (<=600 tok): `index`, `conventions`, `profiles`, `tool/<name>`, `op/<id>`, `flag/<code>`, `error/<code>`, `recipe/<name>`. |
 
-### Profile `standard` (14 tools)
+### Profile `standard` (15 tools)
 
 | Tool | Description |
 |---|---|
 | `tmv_inspect` | Inspect MRC/TIFF dims, pixel size (Å), tilts, halves, and recommended pipeline. |
-| `tmv_view` | Pure-Rust QC sheet (XY/XZ/YZ + 5-dec log10 XZ FFT) & geometry metrics. |
+| `tmv_view` | Pure-Rust QC sheet (`audit\|slices\|fft\|overlay\|compare\|ctf\|dock`) & metrics. |
 | `tmv_run` | Auto-detect input type and run matching pipeline (non-destructive). |
 | `tmv_tomo` | One-click cryo-ET reconstruction (single or auto dual-axis) from tilt series/.mdoc/folder. |
 | `tmv_denoise` | Denoise 3D tomogram (IcoSym-3D) or 2D micrograph (auto halves). |
 | `tmv_autoseg` | Zero-click 3D segmentation (membranes, vesicles, microtubules, filaments, particles) into isolated .labels.tif. |
+| `tmv_dock` | Auto-dock PDB/mmCIF into volume with geometry constraints, wall residualization & honest P0 tiers. |
 | `tmv_sta` | Subtomogram averaging (returns `needsChoice` cards for human selection). |
 | `tmv_spa` | One-click SPA reconstruction on micrographs/movies folder. |
 | `tmv_figure` | Publication 3D figure PNG + `.figure.json` (single or 3-panel Goodsell panorama). |
@@ -69,7 +71,7 @@ When default `TmvSegNet-M` under-recalls a user's specimen, match open `CC0`/`CC
 | `tmv_op` | EXPERT: Run one typed L3 operator (`tmv_ops` lists IDs). Prefer L1/L2 tools unless you need custom low-level control. |
 | `tmv_pipeline` | EXPERT: Execute a strongly-typed zero-I/O L3 DAG (<=32 nodes, <=64 edges) with static port/frame/memory validation. |
 
-### Profile `l2` (27 tools)
+### Profile `l2` (28 tools)
 
 | Tool | Description |
 |---|---|
@@ -94,7 +96,8 @@ When default `TmvSegNet-M` under-recalls a user's specimen, match open `CC0`/`CC
 | `tmv_figure` | Headless WebGL2 publication 3D figure renderer (PNG + `.figure.json` v2, single or 3-panel Goodsell panorama, `dry_run`, and portable `bundle`/`render_bundle`). |
 | `tmv_wedge` | Production missing-wedge compensation (`tomo::pipeline::wedge`, never `wedge_d1`). Always resolves dataset CTF before applying whitelisted overrides; non-default params are tagged `NON_DEFAULT_CONFIG`. |
 | `tmv_motion` | Movie frame motion correction & dose weighting (`motion::series`) for `.mdoc` tilt series or movie folders, with optional even/odd frame half splitting. |
-| `tmv_view` | Pure-Rust visual QC sheet (`audit\|slices\|fft\|overlay\|compare\|ctf`) returning annotated PNG (<=1024px, <=256 KiB) + exact geometry/FFT metrics. |
+| `tmv_dock` | Domain Pro cryo-EM/ET docking & back-mapping (closed typed DTO, zero oneOf; see `tmv_help(topic="recipe/docking")`). |
+| `tmv_view` | Pure-Rust visual QC sheet (`audit\|slices\|fft\|overlay\|compare\|ctf\|dock`) returning annotated PNG (<=1024px, <=256 KiB) + exact geometry/FFT/docking metrics. |
 | `tmv_job` | Manage async background jobs (`status`\|`wait`\|`cancel`\|`list`\|`log`). |
 | `tmv_help` | Concise docs (<=600 tok): `index`, `conventions`, `profiles`, `tool/<name>`, `op/<id>`, `flag/<code>`, `error/<code>`, `recipe/<name>`. |
 | `tmv_ops` | EXPERT: Search L3 operator catalog (<=8 rows) or describe one `op`. Prefer L1/L2 tools for routine tasks. |
@@ -124,7 +127,7 @@ When default `TmvSegNet-M` under-recalls a user's specimen, match open `CC0`/`CC
 | `tmv_mol` | Generate atomic molecular mesh (`.tmvm`) in Cartoon, Surface, Tube, or Goodsell Spheres representation. |
 | `tmv_fitmap` | Bounded local rigid-body correlation fitting of an atomic PDB/mmCIF model into a 3D density map. |
 | `tmv_figure` | Headless WebGL2 publication 3D figure renderer (PNG + `.figure.json` v2, single or 3-panel Goodsell panorama, `dry_run`, and portable `bundle`/`render_bundle`). |
-| `tmv_view` | Pure-Rust QC sheet (XY/XZ/YZ + 5-dec log10 XZ FFT) & geometry metrics. |
+| `tmv_view` | Pure-Rust QC sheet (`audit\|slices\|fft\|overlay\|compare\|ctf\|dock`) & metrics. |
 | `tmv_job` | Manage async background jobs (`status`\|`wait`\|`cancel`\|`list`\|`log`). |
 
 ## L3 Operator Catalog

@@ -20,13 +20,18 @@ use crate::qc::{compute_fsc_3d, render_view_sheet, FscKind, ViewPreset, ViewRequ
 pub type PortMap = HashMap<String, SlotValue>;
 
 fn load_volume_from_path(path: &str, pixel_override: Option<f64>, half_origin: HalfOrigin) -> Result<(Vec<f32>, VolumeFrame)> {
+    let img = crate::tomo::pipeline::open(path)
+        .with_context(|| format!("failed to open volume `{path}`"))?;
+    let px_known = crate::tomo::output::pixel_known(&img).is_some();
     let (v, dims, px_file) = crate::tomo::pipeline::load(path)
         .with_context(|| format!("failed to load volume `{path}`"))?;
-    let px = pixel_override
-        .filter(|p| p.is_finite() && *p > 0.0)
-        .unwrap_or(px_file);
-    let cal = px.is_finite() && px > 0.0 && (px - 1.0).abs() > 1e-6;
+    let (px, cal) = match pixel_override.filter(|p| p.is_finite() && *p > 0.0) {
+        Some(p) => (p, true),
+        None => (px_file, px_known && px_file.is_finite() && px_file > 0.0),
+    };
     let mut frame = VolumeFrame::isotropic(dims, px, cal);
+    let orig = crate::formats::mrc::read_mrc_origin(Path::new(path));
+    frame.origin_a = [orig[0] as f64, orig[1] as f64, orig[2] as f64];
     frame.half_origin = half_origin;
     Ok((v, frame))
 }
@@ -444,6 +449,7 @@ pub fn execute_operator(
                     roi: None,
                     labels: lbl_path,
                     compare: node.input_b.clone(),
+                    dock: None,
                     pixel_override: node.pixel,
                     max_size: 768,
                     inline: true,

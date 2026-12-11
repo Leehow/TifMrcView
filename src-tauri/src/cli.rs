@@ -84,18 +84,26 @@ USAGE
                                  Bounded local rigid-body correlation fit into density map
         [--start transform.json] [--res Å] [--smooth S] [--bright] [--atoms]
         [--max-shift Å] [--max-angle DEG] [--pixel Å] [--out fit.json] [--out-pdb fitted.pdb]
+  tmv dock <vol.mrc> <model.pdb|cif>
+                                 Automated geometry-constrained Cryo-EM/ET docking & back-mapping
+        [--target auto|free|anchor|here|surface|track] [--labels seg.tif] [--layer NAME]
+        [--side inside|outside|toward_layer|away_from_layer|both] [--at-a x,y,z] [--anchors-file FILE]
+        [--k1-min V] [--k1-max V] [--height-a lo,hi] [--distance-a lo,hi] [--roi x0,y0,z0,x1,y1,z1]
+        [--multiplicity single|many] [--symmetry C1|C2|...] [--res Å] [--tilts lo,hi] [--tilt-axis DEG]
+        [--polarity auto|dark|bright] [--min-plddt N] [--top K] [--pixel Å] [--dry-run]
+        [--out fit.dock.json] [--out-cif fitted.cif] [--out-sta particles.csv]
   tmv figure [vol.mrc]           End-to-end publication 3D figure PNG / 3-panel panorama renderer
         --out <fig.png> [--from ref.figure.json [--threshold sigma|volume|level] [--force-level]]
         [--autoseg [--profile auto|cell|complex|resin] [--sam auto|2.1|3.1|hybrid|off]]
         [--labels seg.tif | --scalar height|radial | --scalar-volume map.mrc [--scalar-label TEXT]]
-        [--pdb model.pdb [--fitmap | --transform fit.json] [--repr cartoon|surface|tube|spheres] [--mol-color ...]]
+        [--dock fit.dock.json] [--pdb model.pdb [--fitmap | --transform fit.json] [--repr cartoon|surface|tube|spheres] [--mol-color ...]]
         [--preset soft|goodsell|studio|glass|classic] [--view front|oblique|side|panorama] [--panorama]
         [--yaw R --pitch R] [--sigma S | --level L | --volume-frac F] [--smooth S] [--cap]
         [--dust-size Å] [--glass A] [--slice Z] [--colormap NAME] [--range lo,hi] [--roi ...]
         [--pixel Å] [--size PX] [--no-legend] [--no-bar] [--transparent]
         [--bundle DIR | --render-bundle DIR] [--dry-run] [--glb out.glb]
   tmv view <vol.mrc>             Pure-Rust visual QC sheet (XY/XZ/YZ + 5-decade log10 XZ FFT)
-        [--preset audit|slices|fft|overlay|compare|ctf] [--labels seg.tif] [--compare other.mrc]
+        [--preset audit|slices|fft|overlay|compare|ctf|dock] [--labels seg.tif] [--compare other.mrc] [--dock fit.dock.json]
         [--slab-nm N] [--pixel Å] [--size PX] [--inline] [--out audit.png]
   tmv wedge <vol.mrc>            Production missing-wedge compensation (never wedge_d1)
         [--even e.mrc --odd o.mrc | --single] [--self-wiener] [--bfactor Å²] [--pixel Å]
@@ -277,7 +285,7 @@ pub fn main(args: Vec<String>) -> i32 {
         Ok(o) => o,
         Err(e) => return fail(cmd, &e, None),
     };
-    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc") {
+    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc" | "dock") {
         if let Some(extra) = opts.more.first() {
             return fail(cmd, &anyhow!("unexpected argument `{extra}` (one input at a time)"), result_file(cmd, &opts));
         }
@@ -342,6 +350,7 @@ fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
         "iso" => iso_cmd(opts),
         "mol" => mol_cmd(opts),
         "fitmap" => fitmap_cmd(opts),
+        "dock" => dock_cmd(opts),
         "figure" => figure_cmd(opts),
         "inspect" => inspect(opts),
         "info" => info(opts),
@@ -354,7 +363,7 @@ fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
 pub(crate) fn exec_for_mcp(cmd: &str, args: &[String]) -> Result<Value> {
     init_runtime();
     let opts = Opts::parse_for(cmd, args)?;
-    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc") {
+    if !matches!(cmd, "sta" | "denoise" | "fitmap" | "ncc" | "dock") {
         if let Some(extra) = opts.more.first() {
             bail!("unexpected argument `{extra}` (one input at a time)");
         }
@@ -415,7 +424,7 @@ fn hint(msg: &str) -> Option<&'static str> {
 /// `INPUT.survey.tmv.json`), so the results for one stack do not overwrite
 /// each other.
 fn result_file(cmd: &str, o: &Opts) -> Option<PathBuf> {
-    if matches!(cmd, "iso" | "mol" | "fitmap" | "autoseg" | "seg-learn" | "seg-apply" | "seg-eval" | "ncc" | "figure" | "info" | "inspect" | "setup" | "view" | "wedge" | "motion") {
+    if matches!(cmd, "iso" | "mol" | "fitmap" | "dock" | "autoseg" | "seg-learn" | "seg-apply" | "seg-eval" | "ncc" | "figure" | "info" | "inspect" | "setup" | "view" | "wedge" | "motion") {
         return None;
     }
     let input = o.input.as_deref()?;
@@ -2920,6 +2929,134 @@ fn fitmap_cmd(o: &Opts) -> Result<Value> {
     Ok(res)
 }
 
+fn parse_csv_f64(s: &str, expect: usize, name: &str) -> Result<Vec<f64>> {
+    let vals: Vec<f64> = s
+        .split(',')
+        .map(|p| p.trim().parse::<f64>())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("invalid numeric list for --{name}: `{s}`"))?;
+    if vals.len() != expect {
+        bail!("E_INVALID_ARGS: --{name} expects {expect} comma-separated numbers, got {}", vals.len());
+    }
+    Ok(vals)
+}
+
+fn dock_cmd(o: &Opts) -> Result<Value> {
+    let vol_path = o.input()?;
+    let model_path = o
+        .more
+        .first()
+        .map(String::as_str)
+        .or_else(|| o.get("model"))
+        .or_else(|| o.get("pdb"))
+        .ok_or_else(|| anyhow!("tmv dock requires <vol.mrc> <model.pdb|cif>"))?;
+
+    let mut req = crate::dock::DockRequest::default();
+    req.input = vol_path.to_string();
+    req.model = model_path.to_string();
+    req.labels = o.get("labels").map(str::to_string);
+    req.proposal_map = o.get("proposal-map").map(str::to_string);
+    if let Some(p) = o.get("preset") {
+        req.preset = p.to_string();
+    }
+    if let Some(t) = o.get("target") {
+        req.domain.kind = t.to_string();
+    }
+    req.domain.layer = o.get("layer").map(str::to_string);
+    req.domain.reference_layer = o.get("reference-layer").map(str::to_string);
+    if let Some(s) = o.get("side") {
+        req.domain.side = match s.trim().to_ascii_lowercase().as_str() {
+            "inside" => crate::dock::domain::SurfaceSide::Inside,
+            "outside" => crate::dock::domain::SurfaceSide::Outside,
+            "toward_layer" | "toward-layer" => crate::dock::domain::SurfaceSide::TowardLayer,
+            "away_from_layer" | "away-from-layer" => crate::dock::domain::SurfaceSide::AwayFromLayer,
+            "both" => crate::dock::domain::SurfaceSide::Both,
+            other => bail!("E_INVALID_ARGS: unknown --side `{other}` (use inside|outside|toward_layer|away_from_layer|both)"),
+        };
+    }
+    if let Some(s) = o.get("at-a") {
+        let v = parse_csv_f64(s, 3, "at-a")?;
+        req.domain.at_a = Some([v[0], v[1], v[2]]);
+    }
+    req.domain.radius_a = o.number("radius-a")?;
+    req.domain.anchors_file = o.get("anchors-file").map(str::to_string);
+    if let Some(s) = o.get("roi") {
+        let v = parse_csv_f64(s, 6, "roi")?;
+        req.domain.roi_vox = Some([v[0] as usize, v[1] as usize, v[2] as usize, v[3] as usize, v[4] as usize, v[5] as usize]);
+    }
+    if let Some(s) = o.get("height-a") {
+        let v = parse_csv_f64(s, 2, "height-a")?;
+        req.domain.height_a = Some([v[0], v[1]]);
+    }
+    if let Some(s) = o.get("distance-a") {
+        let v = parse_csv_f64(s, 2, "distance-a")?;
+        req.domain.distance_range_a = Some([v[0], v[1]]);
+    }
+    req.domain.k1_min_inv_nm = o.signed_f32("k1-min")?.map(|v| v as f64);
+    req.domain.k1_max_inv_nm = o.signed_f32("k1-max")?.map(|v| v as f64);
+    req.domain.k2_min_inv_nm = o.signed_f32("k2-min")?.map(|v| v as f64);
+    req.domain.k2_max_inv_nm = o.signed_f32("k2-max")?.map(|v| v as f64);
+    req.domain.tilt_max_deg = o.number("tilt-max")?;
+    req.domain.spin_step_deg = o.number("spin-step")?;
+    if let Some(m) = o.get("multiplicity") {
+        req.multiplicity = m.to_string();
+    }
+    if let Some(sym) = o.get("symmetry") {
+        req.symmetry = sym.to_string();
+    }
+    if let Some(k) = o.number("top")? {
+        req.top_k = (k.round() as usize).clamp(1, 256);
+    }
+    req.pixel_override = o.number("pixel")?;
+    req.resolution_a = o.number("res")?;
+    if let Some(s) = o.get("tilts") {
+        let v = parse_csv_f64(s, 2, "tilts")?;
+        req.tilts_deg = Some([v[0], v[1]]);
+    }
+    if let Some(a) = o.signed_f32("tilt-axis")? {
+        req.tilt_axis_deg = a as f64;
+    }
+    if let Some(pol) = o.get("polarity") {
+        req.polarity = match pol.trim().to_ascii_lowercase().as_str() {
+            "dark" => crate::dock::evidence::Polarity::Dark,
+            "bright" => crate::dock::evidence::Polarity::Bright,
+            "auto" => crate::dock::evidence::Polarity::Auto,
+            other => bail!("E_INVALID_ARGS: unknown --polarity `{other}` (use auto|dark|bright)"),
+        };
+    } else if o.flag("bright") {
+        req.polarity = crate::dock::evidence::Polarity::Bright;
+    }
+    if let Some(pl) = o.number("min-plddt")? {
+        req.prep.min_plddt = pl;
+    }
+    req.out_json = o.get("out").map(str::to_string);
+    req.out_cif = o.get("out-cif").map(str::to_string);
+    req.out_sta_csv = o.get("out-sta").map(str::to_string);
+
+    if o.flag("dry-run") {
+        let p = crate::dock::plan(&req)?;
+        return Ok(json!({ "command": "dock", "dryRun": true, "plan": p }));
+    }
+
+    let manifest = crate::dock::run(&req, None)?;
+    // Strip heavy qcPatch float arrays from stdout summary while keeping them intact in `.dock.json`!
+    let mut val = serde_json::to_value(&manifest)?;
+    if let Some(insts) = val.get_mut("instances").and_then(Value::as_array_mut) {
+        for inst in insts {
+            if let Some(obj) = inst.as_object_mut() {
+                obj.remove("qcPatch");
+            }
+        }
+    }
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("command".into(), json!("dock"));
+        obj.insert("outJson".into(), json!(req.out_json));
+        obj.insert("outCif".into(), json!(req.out_cif));
+        obj.insert("outStaCsv".into(), json!(req.out_sta_csv));
+    }
+    Ok(val)
+}
+
 fn figure_cmd(o: &Opts) -> Result<Value> {
     use sha2::{Digest, Sha256};
     use std::sync::Arc;
@@ -2997,7 +3134,7 @@ fn figure_cmd(o: &Opts) -> Result<Value> {
         .input
         .clone()
         .or_else(|| (!spec.source.path.is_empty()).then(|| spec.source.path.clone()));
-    let pdb_path: Option<String> = o
+    let mut pdb_path: Option<String> = o
         .get("pdb")
         .map(str::to_string)
         .or_else(|| spec.molecule.as_ref().map(|m| m.path.clone()).filter(|p| !p.is_empty()));
@@ -3195,10 +3332,19 @@ fn figure_cmd(o: &Opts) -> Result<Value> {
         autoseg_report = Some(serde_json::to_value(&rep)?);
     }
 
-    // Step 2: Load density volume (if present), optionally fit PDB, extract raw-density isosurface
+    // Step 2: Load density volume (if present), optionally fit PDB or load multi-instance `--dock` manifest
     let mut vol_dims: Option<[u32; 3]> = None;
     let mut vol_apix: Option<[f32; 3]> = None;
     let mut vol_origin: Option<[f32; 3]> = None;
+    let dock_manifest = match o.get("dock") {
+        Some(dp) => Some((dp.to_string(), crate::dock::io::read_dock_json(Path::new(dp))?)),
+        None => None,
+    };
+    if pdb_path.is_none() {
+        if let Some((_, ref dm)) = dock_manifest {
+            pdb_path = Some(dm.model_path.clone());
+        }
+    }
     let mut pdb_struct = match pdb_path {
         Some(ref pp) => Some(crate::pdb_mesh::parse_structure(Path::new(pp))?),
         None => None,
@@ -3376,7 +3522,11 @@ fn figure_cmd(o: &Opts) -> Result<Value> {
     // Step 3: Optional atomic molecule overlay (with volume's exact physical frame, or standalone bounds)
     if let Some(st) = pdb_struct.take() {
         let pp = pdb_path.clone().unwrap_or_default();
-        let tf = pdb_transform.unwrap_or(crate::geom3::MAT4_IDENTITY);
+        let tf = if dock_manifest.is_some() {
+            crate::geom3::MAT4_IDENTITY
+        } else {
+            pdb_transform.unwrap_or(crate::geom3::MAT4_IDENTITY)
+        };
         let (dims, apix_a, origin_a) = if let (Some(d), Some(a), Some(org)) = (vol_dims, vol_apix, vol_origin) {
             (d, a, org)
         } else {
@@ -3435,6 +3585,33 @@ fn figure_cmd(o: &Opts) -> Result<Value> {
         };
         let bytes = crate::pdb_mesh::encode_structure_tmvm_in_frame(&st, dims, apix_a, origin_a, &tf, 2, &repr, cm)?;
         mol_tmvm = Some(bytes);
+        if let Some((ref dpath, ref dm)) = dock_manifest {
+            let show_n = if dm.multiplicity.eq_ignore_ascii_case("single") { 1 } else { dm.instances.len() };
+            let inst_specs: Vec<crate::figure_spec::DockInstanceSpec> = dm
+                .instances
+                .iter()
+                .take(show_n)
+                .enumerate()
+                .map(|(i, inst)| {
+                    let m4 = inst.pose.to_mat4();
+                    crate::figure_spec::DockInstanceSpec {
+                        id: inst.id,
+                        mol_to_pixel: crate::iso_pipeline::mol_to_pixel_mat4(apix_a, origin_a, &m4),
+                        mol_normal_mat: crate::iso_pipeline::mol_normal_mat3(apix_a, &m4),
+                        score: inst.score,
+                        status: inst.status.clone(),
+                        pick_id: (i as u32) + 1,
+                    }
+                })
+                .collect();
+            spec.dock = Some(crate::figure_spec::DockSceneSpec {
+                manifest_path: dpath.clone(),
+                model_name: dm.model_name.clone(),
+                outcome: dm.outcome.clone(),
+                certification_locked_p0: dm.certification_locked_p0,
+                instances: inst_specs,
+            });
+        }
         spec.molecule = Some(MoleculeSpec {
             path: pp,
             repr: repr_str,
@@ -3546,6 +3723,7 @@ fn view_cmd(o: &Opts) -> Result<Value> {
             roi: None,
             labels: o.get("labels").map(str::to_string),
             compare: o.get("compare").map(str::to_string),
+            dock: o.get("dock").map(str::to_string),
             pixel_override: o.number("pixel")?,
             max_size: o.number("size")?.map(|v| v.round() as u32).unwrap_or(768),
             inline: o.flag("inline"),
