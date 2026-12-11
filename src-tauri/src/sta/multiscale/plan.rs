@@ -456,15 +456,19 @@ pub fn resolve_pyramid(
         }
     }
 
-    // Apply explicit CLI overrides
+    // Apply explicit CLI overrides (reusing `.tomo.json` metadata if already registered!)
     if let Some(fine_p) = &cfg.fine_raw_override {
-        let cand = load_level_candidate(fine_p, Some(1), VolumeDomain::Raw, None, false, false, None)?;
-        raw_siblings.insert(0, cand);
+        if !raw_siblings.iter().any(|c| &c.path == fine_p) {
+            let cand = load_level_candidate(fine_p, Some(1), VolumeDomain::Raw, None, false, false, None)?;
+            raw_siblings.insert(0, cand);
+        }
     }
     if let Some(prop_p) = &cfg.proposal_override {
-        let dom = infer_domain_from_filename(prop_p);
-        let cand = load_level_candidate(prop_p, Some(2), dom, None, false, false, None)?;
-        enhanced_siblings.insert(0, cand);
+        if !enhanced_siblings.iter().any(|c| &c.path == prop_p) && !raw_siblings.iter().any(|c| &c.path == prop_p) {
+            let dom = infer_domain_from_filename(prop_p);
+            let cand = load_level_candidate(prop_p, Some(2), dom, None, false, false, None)?;
+            enhanced_siblings.insert(0, cand);
+        }
     }
 
     // Bare single MRC fallback when dataset is absent or had no matching entries
@@ -510,8 +514,9 @@ pub fn resolve_pyramid(
         all_prop.extend(raw_siblings.clone());
     }
     let proposal = if let Some(prop_p) = &cfg.proposal_override {
-        all_prop
+        enhanced_siblings
             .iter()
+            .chain(raw_siblings.iter())
             .find(|c| &c.path == prop_p)
             .cloned()
             .context("proposal override disappeared")?
@@ -554,11 +559,27 @@ pub fn resolve_pyramid(
     if let Some(ev) = &evidence_opt {
         if proposal.path != ev.path {
             let scale = proposal.geom.mean_apix_a() / ev.geom.mean_apix_a();
-            let look = proposal.look_to_parent.clone().unwrap_or(LookSource {
-                path: proposal.path.clone(),
-                scale,
-                offset: [0.5 * (scale - 1.0); 3],
-            });
+            let look = proposal
+                .look_to_parent
+                .clone()
+                .or_else(|| {
+                    ev.look_to_parent.as_ref().and_then(|l| {
+                        if (l.scale - scale).abs() < 0.05 {
+                            Some(LookSource {
+                                path: proposal.path.clone(),
+                                scale: l.scale,
+                                offset: l.offset,
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or(LookSource {
+                    path: proposal.path.clone(),
+                    scale,
+                    offset: [0.5 * (scale - 1.0); 3],
+                });
             proposal_aligned.geom = LevelGeom::from_look_aligned_to_raw(proposal.geom.dims, &ev.geom, &look)?;
             let cc = verify_alignment_3d_cc(&ev.path, &proposal.path, &look)?;
             let shift_ok = cc.shift_coarse.iter().all(|&s| s.abs() <= 1);
@@ -608,7 +629,8 @@ pub fn resolve_pyramid(
 
     let band_sel_a = cfg.band_sel_a.max(band_hi_a);
     let band_lo_a = cfg.band_lo_a.max(band_sel_a + 10.0);
-    let proposal_work_apix_a = (cfg.target_diam_nm * 10.0 / 20.0).clamp(proposal_aligned.geom.mean_apix_a(), 12.0);
+    let prop_apix = proposal_aligned.geom.mean_apix_a();
+    let proposal_work_apix_a = (cfg.target_diam_nm * 10.0 / 20.0).clamp(prop_apix, prop_apix.max(12.0));
     let (n_eff, apix_eff_a, search_r_nm) = compute_fft_box(cfg.target_diam_nm, ev_apix_a, band_hi_a);
 
     Ok(PickPyramid {

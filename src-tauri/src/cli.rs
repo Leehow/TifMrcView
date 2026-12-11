@@ -1322,7 +1322,15 @@ fn parse_multiscale_cfg(o: &Opts) -> Result<crate::sta::multiscale::RunConfig> {
         cfg.plan.mode = MultiscaleMode::parse(m)?;
     }
     if let Some(d) = o.get("diam") {
-        let v: f64 = d.parse().with_context(|| format!("--diam `{d}` (nm)"))?;
+        let s = d.trim();
+        let low = s.to_ascii_lowercase();
+        let v: f64 = if let Some(num) = low.strip_suffix("nm") {
+            num.trim().parse().with_context(|| format!("--diam `{d}` (nm)"))?
+        } else if let Some(num) = low.strip_suffix('a').or_else(|| s.strip_suffix('Å')) {
+            num.trim().parse::<f64>().with_context(|| format!("--diam `{d}` (Å)"))? * 0.1
+        } else {
+            s.parse().with_context(|| format!("--diam `{d}` (nm)"))?
+        };
         if !v.is_finite() || v < 5.0 || v > 120.0 {
             bail!("--diam `{d}` out of range [5, 120] nm");
         }
@@ -1381,6 +1389,9 @@ fn parse_multiscale_cfg(o: &Opts) -> Result<crate::sta::multiscale::RunConfig> {
     }
     if o.flag("bright") {
         cfg.dark = false;
+    }
+    if o.flag("force-blob") {
+        cfg.force_blob_stage1 = true;
     }
     Ok(cfg)
 }
