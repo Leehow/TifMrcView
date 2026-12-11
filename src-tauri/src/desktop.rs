@@ -1770,6 +1770,20 @@ async fn pixel_values(
 }
 
 #[derive(Serialize)]
+struct FigureEntry {
+    /// Path to the sibling `.figure.json` sidecar describing this render.
+    spec: String,
+    /// Style preset name when recorded (`goodsell`, `studio`, `glass`, `clean`, `flat`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
+    /// Whether this figure is a 3-panel Goodsell orthogonal panorama.
+    panorama: bool,
+    /// Source volume path recorded in `.figure.json`, if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+}
+
+#[derive(Serialize)]
 struct Folder {
     files: Vec<String>,
     sizes: Vec<u64>,
@@ -1787,6 +1801,46 @@ struct Folder {
     /// positions…), so the side panel lists each one.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     series: HashMap<String, Vec<SeriesEntry>>,
+    /// Rendered 3D publication figures (`*.png` paired with `*.png.figure.json`)
+    /// so the side panel promotes them into a dedicated preview list at the top.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    figures: HashMap<String, FigureEntry>,
+}
+
+/// Detects rendered 3D figures in `files` by checking for a sibling `<path>.figure.json` sidecar.
+fn folder_figures(files: &[String]) -> HashMap<String, FigureEntry> {
+    let mut out = HashMap::new();
+    for f in files {
+        let ext = Path::new(f).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff") {
+            continue;
+        }
+        let spec_path = format!("{f}.figure.json");
+        let sp = Path::new(&spec_path);
+        if !sp.is_file() {
+            continue;
+        }
+        let mut preset = None;
+        let mut panorama = f.to_ascii_lowercase().contains("panorama");
+        let mut source = None;
+        if let Ok(meta) = std::fs::metadata(sp) {
+            if meta.len() <= 2 * 1024 * 1024 {
+                if let Ok(text) = std::fs::read_to_string(sp) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        preset = v.pointer("/style/preset").and_then(|x| x.as_str()).map(|s| s.to_string());
+                        if let Some(m) = v.pointer("/layout/mode").and_then(|x| x.as_str()) {
+                            panorama = m.eq_ignore_ascii_case("panorama");
+                        } else if let Some(b) = v.get("panorama").and_then(|x| x.as_bool()) {
+                            panorama = b;
+                        }
+                        source = v.pointer("/source/path").and_then(|x| x.as_str()).map(|s| s.to_string());
+                    }
+                }
+            }
+        }
+        out.insert(f.clone(), FigureEntry { spec: spec_path, preset, panorama, source });
+    }
+    out
 }
 
 /// Files of the folder that hold several images, with their images. Only
@@ -1950,9 +2004,10 @@ async fn list_folder(path: String) -> CmdResult<Folder> {
                 let index = listed.iter().position(|(f, _)| Path::new(f) == p);
                 let sizes = listed.iter().map(|(f, _)| std::fs::metadata(f).map(|m| m.len()).unwrap_or(0)).collect();
                 let steps = listed.iter().map(|(_, g)| g.to_string()).collect();
-                let files = listed.into_iter().map(|(f, _)| f).collect();
+                let files: Vec<String> = listed.into_iter().map(|(f, _)| f).collect();
+                let figures = folder_figures(&files);
                 let root: PathBuf = root.components().collect();
-                return Ok(Folder { files, sizes, index, stacks: vec![], steps: Some(steps), root: Some(root.to_string_lossy().into_owned()), series: HashMap::new() });
+                return Ok(Folder { files, sizes, index, stacks: vec![], steps: Some(steps), root: Some(root.to_string_lossy().into_owned()), series: HashMap::new(), figures });
             }
         }
         let mut files: Vec<String> = std::fs::read_dir(&dir)?
@@ -1967,7 +2022,8 @@ async fn list_folder(path: String) -> CmdResult<Folder> {
         let sizes = files.iter().map(|f| std::fs::metadata(f).map(|m| m.len()).unwrap_or(0)).collect();
         let dir: PathBuf = dir.components().collect();
         let series = folder_series(&files);
-        Ok(Folder { files, sizes, index, stacks: folder_stacks(&dir), steps: None, root: None, series })
+        let figures = folder_figures(&files);
+        Ok(Folder { files, sizes, index, stacks: folder_stacks(&dir), steps: None, root: None, series, figures })
     })
     .await
 }

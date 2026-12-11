@@ -580,11 +580,8 @@
 
   // ---------- .figure.json v2 Import & Replay ----------
 
-  async function importSpec() {
-    if (F.busy || !usable()) return;
-    const dir = S.info ? dirname(S.info.path) : saveDir();
-    const path = await invoke("pick_figure_json", { dir }).catch(() => null);
-    if (!path) return;
+  async function importSpecPath(path) {
+    if (!path || F.busy || !usable()) return;
     try {
       const rawBytes = await invoke("read_file_bytes", { path }).catch(() => null);
       let text;
@@ -620,6 +617,29 @@
     } catch (e) {
       status(`套用参数档失败：${e.message || e}`);
     }
+  }
+
+  async function importSpec() {
+    if (F.busy || !usable()) return;
+    const dir = S.info ? dirname(S.info.path) : saveDir();
+    const path = await invoke("pick_figure_json", { dir }).catch(() => null);
+    if (path) await importSpecPath(path);
+  }
+
+  async function openFromSpec(specPath, sourcePath) {
+    if (!specPath) return;
+    let src = sourcePath || "";
+    if (!usable() && src) {
+      try {
+        await openPath(src);
+      } catch {
+        const sib = `${dirname(specPath)}/${basename(src)}`;
+        if (sib !== src) await openPath(sib).catch(() => {});
+      }
+    }
+    if (!usable()) return;
+    if (!F.open) await open();
+    await importSpecPath(specPath);
   }
 
   // ---------- Export (PNG, Panorama, MP4, Mesh + visible sidecar provenance errors!) ----------
@@ -1011,6 +1031,8 @@
   window.TifMrcViewPro.figure = {
     open,
     close,
+    importSpecPath,
+    openFromSpec,
     inset: () => (panel.hidden ? 0 : panel.offsetWidth + 20),
     closed3d: () => {
       volume().release();

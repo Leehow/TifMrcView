@@ -429,6 +429,9 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 3px; }
 .thumb.stack canvas { box-shadow: 4px -4px 0 -1px var(--line-strong), 8px -8px 0 -2px var(--line); }
 .thumb.stack.cur canvas { box-shadow: 0 0 0 2px var(--accent), 5px -5px 0 0 var(--line-strong); }
 .thumb.stack .meta { color: var(--accent); }
+.thumb.figure-thumb canvas { background: #10141a; box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.25), var(--shadow-sm); }
+.thumb.figure-thumb.cur canvas { box-shadow: 0 0 0 2px var(--accent), var(--shadow-sm); }
+.thumb.figure-thumb .meta { color: var(--accent); font-weight: 500; }
 
 /* ---------- bottom bars ---------- */
 

@@ -555,10 +555,11 @@ async function refreshFolder(path, keepScroll = false, forceReload = false) {
     const steps = !stackDir && f.steps && f.root ? f.steps : null;
     // List the files group by group, in the order the side panel shows them.
     const series = f.series || {};
+    const figures = f.figures || {};
     const all = [
       ...stacks.map((s) => ({ path: s.path, size: 0, group: STACK_GROUP })),
       ...f.files.flatMap((p, i) => {
-        const group = steps ? STEP_GROUPS[steps[i]] || STEP_GROUPS.raw : fileGroup(p);
+        const group = steps ? STEP_GROUPS[steps[i]] || STEP_GROUPS.raw : (figures[p] ? FIGURE_GROUP : fileGroup(p));
         // Each image of a multi-image file (a LIF project) is an entry.
         if (series[p]) return series[p].map((s, k) => ({ path: seriesKey(p, k), size: f.sizes[i], group, series: s }));
         return [{ path: p, size: f.sizes[i], group }];
@@ -568,19 +569,20 @@ async function refreshFolder(path, keepScroll = false, forceReload = false) {
     // exported from: their groups come first, and open.
     const vendor = (g) => g.light && !steps;
     const hasTiff = all.some((e) => e.group.id === "tiff");
-    const rank = (g) => (hasTiff && vendor(g) ? -1 : g.order);
+    const rank = (g) => (g === FIGURE_GROUP ? -2 : (hasTiff && vendor(g) ? -1 : g.order));
     all.sort((a, b) => rank(a.group) - rank(b.group));
     if (hasTiff) for (const e of all) if (vendor(e.group) && !(e.group.id in stripFold)) stripOpened.add(e.group.id);
     const nextDir = steps ? f.root : dir;
     const nextFiles = all.map((e) => e.path);
     const nextSizes = all.map((e) => e.size);
+    const nextGroups = all.map((e) => e.group);
     const sameList =
       forceReload &&
       nextDir === S.folder.dir &&
       !!steps === !!S.folder.steps &&
       !S.folder.entries &&
       nextFiles.length === S.folder.files.length &&
-      nextFiles.every((p, i) => p === S.folder.files[i] && nextSizes[i] === S.folder.sizes[i]);
+      nextFiles.every((p, i) => p === S.folder.files[i] && nextSizes[i] === S.folder.sizes[i] && nextGroups[i] === (S.folder.groups && S.folder.groups[i]));
     if (sameList) {
       S.folder.index = folderIndex(path);
       markStrip(keepScroll);
@@ -592,9 +594,10 @@ async function refreshFolder(path, keepScroll = false, forceReload = false) {
       steps: !!steps,
       files: nextFiles,
       sizes: nextSizes,
-      groups: all.map((e) => e.group),
+      groups: nextGroups,
       stacks: Object.fromEntries(stacks.map((s) => [s.path, s])),
       series: Object.fromEntries(all.filter((e) => e.series).map((e) => [e.path, e.series])),
+      figures,
       index: -1,
     };
     $("folder-name").textContent = basename(S.folder.dir) || S.folder.dir;
@@ -4209,8 +4212,10 @@ let thumbObserver = null;
 
 // The side panel groups a folder's files by format; groups of formats that
 // are not electron microscopy start folded.
+const FIGURE_GROUP = { id: "figure", name: "3D 渲染图", em: true, figure: true };
 const STACK_GROUP = { id: "stack", name: "Z 堆叠", em: true };
 const FILE_GROUPS = [
+  FIGURE_GROUP,
   STACK_GROUP,
   { id: "mrc", name: "MRC", em: true, ext: ["mrc", "mrcs", "rec", "st", "map", "ali", "preali"] },
   { id: "tiff", name: "TIFF", em: true, ext: ["tif", "tiff"] },
@@ -4317,6 +4322,7 @@ function buildStrip() {
     el.innerHTML = `<div class="box"></div><div class="nm"></div><div class="meta"></div>`;
     const stack = S.folder.stacks[f];
     const one = S.folder.series && S.folder.series[f];
+    const fig = S.folder.figures && S.folder.figures[f];
     if (one) {
       const [file] = splitSeriesKey(f);
       el.title = `${one.name}（${one.detail}）\n${file}`;
@@ -4333,6 +4339,13 @@ function buildStrip() {
       el.title = `${stack.name}：${stack.slices} 张切片组成的 Z 堆叠\n${f}`;
       el.querySelector(".nm").textContent = stack.name;
       el.querySelector(".meta").textContent = `堆叠 · ${stack.slices} 层`;
+    } else if (fig) {
+      el.classList.add("figure-thumb");
+      el.querySelector(".nm").textContent = basename(f);
+      const kind = fig.panorama ? "三视图" : "论文图";
+      const preset = fig.preset ? ` · ${fig.preset}` : "";
+      el.querySelector(".meta").textContent = `3D 渲染 · ${kind} · ${fmtBytes(S.folder.sizes[i] || 0)}`;
+      el.title = `${basename(f)}\n3D 渲染图（${kind}${preset}）${fig.source ? `\n源体数据：${basename(fig.source)}` : ""}\n${f}`;
     } else {
       el.querySelector(".nm").textContent = basename(f);
       const ext = (f.match(/\.([^.\\/]+)$/) || [, ""])[1].toUpperCase();
@@ -4349,7 +4362,17 @@ function buildStrip() {
     el.addEventListener("contextmenu", (e) => {
       if (!window.TifMrcViewPro?.documents) return;
       e.preventDefault();
-      openMenu(el, [{ value: "tab", label: "在新标签页打开" }], () => openPath(f));
+      const items = [{ value: "tab", label: "在新标签页打开" }];
+      if (fig && window.TifMrcViewPro?.figure?.openFromSpec) {
+        items.push({ value: "edit-fig", label: "在 3D 出图中编辑此场景" });
+      }
+      openMenu(el, items, (val) => {
+        if (val === "edit-fig" && fig) {
+          window.TifMrcViewPro.figure.openFromSpec(fig.spec, fig.source || null);
+        } else {
+          openPath(f);
+        }
+      });
       const m = $("dropmenu");
       m.style.left = `${Math.max(8, Math.min(e.clientX, window.innerWidth - m.offsetWidth - 8))}px`;
       m.style.top = `${Math.max(8, Math.min(e.clientY, window.innerHeight - m.offsetHeight - 8))}px`;
