@@ -1625,6 +1625,7 @@ mod tests {
                 z_offset: Some(0.0),
                 sloped: None,
                 trust: None,
+                pyramid_manifest: None,
                 raw: None,
             }],
             checks: vec![],

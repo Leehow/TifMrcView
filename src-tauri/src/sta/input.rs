@@ -972,12 +972,13 @@ mod tests {
             z_offset: Some(8.0),
             sloped: None,
             trust: None,
+            pyramid_manifest: None,
             raw: None,
         };
-        let t_b4_other = Tomogram { path: p_b4_other.clone(), kind: "full".into(), bin: 4, thickness: 32, method: "sart".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None, raw: None };
-        let t_b4_look = Tomogram { path: p_b4_look.clone(), kind: "full".into(), bin: 4, thickness: 32, method: "sart".into(), phase_flipped: false, halves: None, look: None, z_offset: Some(4.0), sloped: None, trust: None, raw: None };
-        let t_deconv = Tomogram { path: p_deconv.clone(), kind: "deconvolved".into(), bin: 4, thickness: 32, method: "wiener".into(), phase_flipped: false, halves: None, look: None, z_offset: Some(4.0), sloped: None, trust: None, raw: None };
-        let t_ico = Tomogram { path: p_ico.clone(), kind: "denoised".into(), bin: 4, thickness: 32, method: "icosym".into(), phase_flipped: false, halves: None, look: None, z_offset: Some(4.0), sloped: None, trust: None, raw: None };
+        let t_b4_other = Tomogram { path: p_b4_other.clone(), kind: "full".into(), bin: 4, thickness: 32, method: "sart".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None, pyramid_manifest: None, raw: None };
+        let t_b4_look = Tomogram { path: p_b4_look.clone(), kind: "full".into(), bin: 4, thickness: 32, method: "sart".into(), phase_flipped: false, halves: None, look: None, z_offset: Some(4.0), sloped: None, trust: None, pyramid_manifest: None, raw: None };
+        let t_deconv = Tomogram { path: p_deconv.clone(), kind: "deconvolved".into(), bin: 4, thickness: 32, method: "wiener".into(), phase_flipped: false, halves: None, look: None, z_offset: Some(4.0), sloped: None, trust: None, pyramid_manifest: None, raw: None };
+        let t_ico = Tomogram { path: p_ico.clone(), kind: "denoised".into(), bin: 4, thickness: 32, method: "icosym".into(), phase_flipped: false, halves: None, look: None, z_offset: Some(4.0), sloped: None, trust: None, pyramid_manifest: None, raw: None };
 
         // 1) Multi-full dataset: resolves to exact same-(bin, thickness, z_offset) raw `b4_look` and inherits 8.0 Å pixel size.
         write_ds(dir.path(), vec![t_b4_other.clone(), t_b2.clone(), t_b4_look.clone(), t_deconv.clone(), t_ico.clone()]);

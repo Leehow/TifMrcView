@@ -411,6 +411,7 @@ mod tests {
                     z_offset: None,
                     sloped: None,
                     trust: None,
+                    pyramid_manifest: None,
                     raw: None,
                 },
                 Tomogram {
@@ -425,6 +426,7 @@ mod tests {
                     z_offset: None,
                     sloped: None,
                     trust: None,
+                    pyramid_manifest: None,
                     raw: Some(raw_p.clone()),
                 },
             ],

@@ -425,8 +425,8 @@ mod tests {
         write_min_dataset(
             dir.path(),
             vec![
-                Tomogram { path: raw_p.clone(), kind: "full".into(), bin: 4, thickness: 32, method: "sart".into(), phase_flipped: false, halves: None, look: None, z_offset: Some(0.0), sloped: None, trust: None, raw: None },
-                Tomogram { path: den_p.clone(), kind: "denoised".into(), bin: 4, thickness: 32, method: "icosym".into(), phase_flipped: false, halves: None, look: None, z_offset: Some(0.0), sloped: None, trust: None, raw: Some(raw_p.clone()) },
+                Tomogram { path: raw_p.clone(), kind: "full".into(), bin: 4, thickness: 32, method: "sart".into(), phase_flipped: false, halves: None, look: None, z_offset: Some(0.0), sloped: None, trust: None, pyramid_manifest: None, raw: None },
+                Tomogram { path: den_p.clone(), kind: "denoised".into(), bin: 4, thickness: 32, method: "icosym".into(), phase_flipped: false, halves: None, look: None, z_offset: Some(0.0), sloped: None, trust: None, pyramid_manifest: None, raw: Some(raw_p.clone()) },
             ],
         );
 
@@ -483,6 +483,7 @@ mod tests {
                 z_offset: Some(0.0),
                 sloped: None,
                 trust: None,
+                pyramid_manifest: None,
                 raw: None,
             }],
         );
