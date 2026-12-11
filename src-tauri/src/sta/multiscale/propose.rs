@@ -323,7 +323,9 @@ pub fn propose_blobs_on_volume(
 
         let (_, global_mad) = robust(&dog);
         let floor_sd = (0.25 * global_mad).max(1e-6);
-        let win_r = ((1.25 * d_vox).round() as usize).clamp(3, 12);
+        // Window diameter `~2 D` (`win_r ≈ d_vox`) guarantees the local window is always wider than
+        // the particle itself (preventing self-subtraction!) while remaining compartment-local.
+        let win_r = ((1.05 * d_vox).round() as usize).clamp(4, 32);
         let (loc_mean, loc_sd) = separable_local_mean_std_f64(&dog, dims, win_r);
         let zmap: Vec<f32> = dog
             .iter()
@@ -380,7 +382,7 @@ pub fn propose_blobs_on_volume(
                         if !is_max {
                             continue;
                         }
-                        if hessian_blob_isotropy(&zmap, dims, x, y, z) < 0.22 {
+                        if hessian_blob_isotropy(&zmap, dims, x, y, z) < 0.12 {
                             continue;
                         }
                         let fwhm_nm = estimate_fwhm_extent_vox(&zmap, dims, x, y, z, max_r) * apix_nm;
@@ -691,10 +693,11 @@ pub fn run_stage1_streaming_template(
     budget: &mut MemBudget,
 ) -> Result<(Vec<Proposal>, LevelGeom)> {
     let stream = RoiStream::open(&pyr.proposal.path)?;
-    // Ensure working voxel size fits `diam_nm` comfortably inside `tpl_n = 32` (`<= TILE/2 = 32`)
-    let min_apix_for_32 = (diam_nm * 10.0) / 22.0;
-    let target_apix = pyr.proposal_work_apix_a.max(min_apix_for_32);
-    let bin_k = ((target_apix / pyr.proposal.geom.mean_apix_a()).floor().max(1.0)) as usize;
+    // Choose integer bin factor so particle spans `~15–22` voxels (fits `tpl_n = 32` without rim
+    // clipping and avoids wasting 8x compute on oversampled Stage 1 volumes!).
+    let prop_a = pyr.proposal.geom.mean_apix_a();
+    let max_work_a = (diam_nm * 10.0 / 15.0).max(prop_a);
+    let bin_k = ((max_work_a / prop_a).floor() as usize).clamp(1, 4);
     let work_geom = pyr.proposal.geom.box_binned(bin_k);
     let (vol, _) = stream.stream_box_bin(bin_k, budget)?;
     let vol_bytes = vol.len() * 4;
@@ -739,7 +742,10 @@ pub fn run_stage1_streaming_blobs(
     budget: &mut MemBudget,
 ) -> Result<(Vec<Proposal>, LevelGeom)> {
     let stream = RoiStream::open(&pyr.proposal.path)?;
-    let bin_k = ((pyr.proposal_work_apix_a / pyr.proposal.geom.mean_apix_a()).floor().max(1.0)) as usize;
+    let prop_a = pyr.proposal.geom.mean_apix_a();
+    let min_d_nm = diameters_nm.iter().copied().fold(f64::INFINITY, f64::min).max(14.0);
+    let max_work_a = (min_d_nm * 10.0 / 15.0).max(prop_a);
+    let bin_k = ((max_work_a / prop_a).floor() as usize).clamp(1, 4);
     let work_geom = pyr.proposal.geom.box_binned(bin_k);
     let (vol, _) = stream.stream_box_bin(bin_k, budget)?;
     let vol_bytes = vol.len() * 4;

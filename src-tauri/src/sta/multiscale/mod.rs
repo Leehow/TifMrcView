@@ -54,7 +54,7 @@ impl Default for RunConfig {
             plan: PlanConfig::default(),
             symmetry: "C1".into(),
             dark: true,
-            min_z_coarse: 3.5,
+            min_z_coarse: 2.8,
             z_lo_threshold: 3.0,
             z_hi_threshold: 2.2,
             k_decoys: 8,
