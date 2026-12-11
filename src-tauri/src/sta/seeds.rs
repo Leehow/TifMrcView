@@ -792,17 +792,33 @@ pub fn run_seeds(
     let dir = out_dir.join("seeds");
     std::fs::create_dir_all(&dir)?;
     let has_locked = inj.locked_halves.iter().all(|h| h.is_some());
-    let (report, flip_audit) = sp::run_drawn_with_cone_and_halves(
-        &sources,
-        &inj.drawn,
-        inj.both,
-        inj.size_a,
-        polar_cone,
-        has_locked.then_some(inj.locked_halves.as_slice()),
-        &dir.to_string_lossy(),
-        &progress,
-        &live,
-    )?;
+    let (report, flip_audit) = if inj.both && polar_cone.is_none() {
+        // Unoriented globular particles (e.g. multi-scale `tmv pick run` ribosome/complex seeds):
+        // full GPU 3D SO(3) de novo initial model + Pass::Fine 64³ refinement + raw-tilt bin1 reconstruction
+        // with strict `TMVSEED1` locked-half Gold-Standard independence!
+        let rep = sp::run_unoriented_seeds(
+            &sources,
+            &inj.drawn,
+            has_locked.then_some(inj.locked_halves.as_slice()),
+            inj.size_a,
+            &dir.to_string_lossy(),
+            &progress,
+            &live,
+        )?;
+        (rep, None)
+    } else {
+        sp::run_drawn_with_cone_and_halves(
+            &sources,
+            &inj.drawn,
+            inj.both,
+            inj.size_a,
+            polar_cone,
+            has_locked.then_some(inj.locked_halves.as_slice()),
+            &dir.to_string_lossy(),
+            &progress,
+            &live,
+        )?
+    };
 
     if let Some(audit) = &flip_audit {
         let _ = crate::artifacts::atomic_write_json(&dir.join("flip_audit.json"), audit, true);

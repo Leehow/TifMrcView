@@ -2265,6 +2265,239 @@ pub fn run_drawn_with_cone_and_halves(
     Ok((report, flip_audit))
 }
 
+/// Full 3D SO(3) de novo + `Pass::Fine` (64³) GPU refinement + raw 2D tilt-series high-resolution
+/// reconstruction for **unoriented globular particle seeds** (`TMVSEED1` with `!header.oriented()`,
+/// such as `tmv pick run` ribosome/complex picks), strictly preserving pre-locked Gold-Standard
+/// half assignments (`SEED_FLAG_HALF_LOCKED | SEED_FLAG_HALF_B`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_unoriented_seeds(
+    sources: &[Source],
+    drawn: &[Drawn],
+    locked_halves: Option<&[Option<u8>]>,
+    size_a: f64,
+    out_dir: &str,
+    progress: Progress,
+    live: Live,
+) -> Result<Report> {
+    let started = Instant::now();
+    let opts = super::options::load(Path::new(out_dir));
+    let sym = super::options::symmetry_group(Path::new(out_dir));
+    let dev = crate::ctf_gpu::device().map(|(d, _)| d);
+
+    let mut cuts: Vec<Cut> = vec![];
+    let mut cut_locked_halves: Vec<Option<u8>> = vec![];
+    let mut voxel_a = size_a / 18.0;
+    for (i, s) in sources.iter().enumerate() {
+        progress("裁出颗粒", i, sources.len());
+        if !drawn.iter().any(|d| d.source == i) {
+            continue;
+        }
+        // Match `circled::SPAN = 18.0` so coarse 32³ boxes step cleanly into 64³ Pass::Fine and 256³ raw-tilt!
+        let (v, dims, voxel, bin) = binned(&s.path, size_a / 18.0)?;
+        voxel_a = voxel;
+        let (median, sd) = super::pick::robust(&v);
+        for (di, d) in drawn.iter().enumerate().filter(|(_, d)| d.source == i) {
+            let c = d.pos.map(|p| (p / bin as f64).floor().max(0.0) as usize);
+            if let Some(cube) = cube(&v, dims, c) {
+                let at = c.map(|v| v as f64 * bin as f64 + (bin as f64 - 1.0) / 2.0);
+                let darkest = darkest(&v, dims, c, 0.5 * size_a / voxel, median, sd);
+                cuts.push(Cut { source: i, at, bin, score: 0.0, strength: 0.0, darkest, half: 0, cube });
+                cut_locked_halves.push(locked_halves.and_then(|lh| lh.get(di).copied().flatten()));
+            }
+        }
+    }
+    progress("裁出颗粒", sources.len(), sources.len());
+    let candidates = cuts.len();
+    if candidates < 20 {
+        bail!("种子里只取到 {candidates} 个有效颗粒，太少了");
+    }
+
+    // Preserve pre-locked Gold-Standard halves from TMVSEED1 (`B-B5`, `C-B2`)
+    assign_halves(&mut cuts);
+    if cut_locked_halves.len() == candidates && cut_locked_halves.iter().all(|h| h.is_some()) {
+        let n0 = cut_locked_halves.iter().filter(|&&h| h == Some(0)).count();
+        let n1 = cut_locked_halves.iter().filter(|&&h| h == Some(1)).count();
+        if n0 >= 4 && n1 >= 4 {
+            for (c, lh) in cuts.iter_mut().zip(&cut_locked_halves) {
+                c.half = lh.unwrap() & 1;
+            }
+        }
+    }
+
+    let wedges: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(BOX, s.tilts[0], s.tilts[1])).collect();
+    let radius = (0.5 * size_a / voxel_a + 2.0).min(BOX as f64 / 2.0 - 3.0);
+    let particles: Vec<Vec<f32>> = cuts.iter().map(|c| c.cube.clone()).collect();
+    let wedge_of: Vec<usize> = cuts.iter().map(|c| c.source).collect();
+    let set = Set { n: BOX, particles: &particles, wedges: &wedges, wedge_of: &wedge_of, radius };
+
+    // 1. 100% de novo 3D SO(3) initial model on an evenly strided subset (<= 240 particles)
+    let head_n = cuts.len().min(240);
+    let head_idx: Vec<usize> = (0..head_n).map(|k| k * cuts.len() / head_n).collect();
+    let head_p: Vec<Vec<f32>> = head_idx.iter().map(|&i| particles[i].clone()).collect();
+    let head_w: Vec<usize> = head_idx.iter().map(|&i| wedge_of[i]).collect();
+    let head_set = Set { n: BOX, particles: &head_p, wedges: &wedges, wedge_of: &head_w, radius };
+    let (init_model, _) = super::refine::first_model_on(dev, &head_set, 1, progress, live)?;
+
+    // 2. Global 3D SO(3) alignment of all particles against the de novo model, then Gold-Standard half refinement
+    let (settled_model, settled_poses) = super::refine::settled_on(dev, &set, &init_model, 1, progress, live)?;
+    let halves_id = halves_of(&cuts);
+    let mut out = super::refine::align_halves_on(
+        dev,
+        &set,
+        [&settled_model, &settled_model],
+        &settled_poses,
+        &halves_id,
+        &sym,
+        &|s, a, b| progress(&s.replacen("对齐", "粗对齐", 1), a, b),
+        live,
+    )?;
+
+    // 3. Pass::Fine (2 * BOX = 64³ at half voxel) with strictly independent half-map resampling!
+    let n_fine = 2 * BOX;
+    let coarse = voxel_a;
+    let want = voxel_a / 2.0;
+    let mut big: Vec<Vec<f32>> = vec![];
+    let mut start_fine: Vec<Pose> = vec![];
+    let mut kept: Vec<bool> = vec![];
+    for (i, s) in sources.iter().enumerate() {
+        if !cuts.iter().any(|c| c.source == i) {
+            continue;
+        }
+        check_cancel()?;
+        progress("裁出更细的颗粒", i, sources.len());
+        let (v, dims, got, bin) = binned(&s.path, want)?;
+        for (c, p) in cuts.iter_mut().zip(&out.poses).filter(|(c, _)| c.source == i) {
+            let centre: [f64; 3] = std::array::from_fn(|k| c.at[k] + p.t[k] * c.bin as f64);
+            let at = centre.map(|x| ((x - (bin as f64 - 1.0) / 2.0) / bin as f64).round().max(0.0) as usize);
+            match cube_n(&v, dims, at, n_fine) {
+                Some(cube) => {
+                    big.push(cube);
+                    start_fine.push(Pose { r: p.r, t: [0.0; 3], score: p.score });
+                    c.at = at.map(|x| x as f64 * bin as f64 + (bin as f64 - 1.0) / 2.0);
+                    c.bin = bin;
+                    kept.push(true);
+                }
+                None => kept.push(false),
+            }
+        }
+        voxel_a = got;
+    }
+    if big.len() >= 20 {
+        let mut order: Vec<usize> = (0..cuts.len()).collect();
+        order.sort_by_key(|i| cuts[*i].source);
+        let mut it = kept.iter();
+        let mut stays = vec![false; cuts.len()];
+        for i in &order {
+            stays[*i] = *it.next().unwrap();
+        }
+        let mut sorted: Vec<Cut> = vec![];
+        let mut taken: Vec<Option<Cut>> = cuts.drain(..).map(Some).collect();
+        for i in &order {
+            if stays[*i] {
+                sorted.push(taken[*i].take().unwrap());
+            }
+        }
+        cuts = sorted;
+        let wedges_f: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(n_fine, s.tilts[0], s.tilts[1])).collect();
+        let wedge_of_f: Vec<usize> = cuts.iter().map(|c| c.source).collect();
+        let fine_halves = halves_of(&cuts);
+        let radius_f = (0.5 * size_a / voxel_a + 2.0).min(n_fine as f64 / 2.0 - 3.0);
+        let resample_half = |m: &[f32]| {
+            if (coarse / voxel_a - 2.0).abs() < 1e-3 {
+                crate::spa::fourier::resample3(m, BOX, n_fine)
+            } else {
+                rescale_cube(m, BOX, coarse, n_fine, voxel_a)
+            }
+        };
+        let half_refs = [resample_half(&out.halves[0]), resample_half(&out.halves[1])];
+        let set_f = Set { n: n_fine, particles: &big, wedges: &wedges_f, wedge_of: &wedge_of_f, radius: radius_f };
+        out = super::refine::align_halves_on(
+            dev,
+            &set_f,
+            [&half_refs[0], &half_refs[1]],
+            &start_fine,
+            &fine_halves,
+            &sym,
+            &|s, a, b| progress(&s.replacen("对齐", "精细对齐", 1), a, b),
+            live,
+        )?;
+    }
+
+    let mut report = Report {
+        kinds: vec![],
+        diameter_a: None,
+        particles: 0,
+        candidates,
+        distinct: None,
+        voxel_a: 0.0,
+        searched: Some("multiscale_seeds".into()),
+        search_voxel_a: None,
+        resolution_a: None,
+        signal_a: None,
+        sharpen_b: None,
+        ctf_limited: false,
+        fsc: vec![],
+        averaged_from: None,
+        fsc_other: None,
+        views_refined: None,
+        pattern: None,
+        map: None,
+        halves: None,
+        table: None,
+        ms: 0,
+    };
+
+    // 4. Raw 2D tilt-series high-resolution reconstruction (stepping up to bin1 256³ when halves agree!)
+    let mut final_voxel = voxel_a;
+    let mut tilted_kept = false;
+    if sources.iter().all(|s| s.series.is_some()) {
+        let n = (out.map.len() as f64).cbrt().round() as usize;
+        if let Ok(tilted) = from_tilts(sources, &cuts, &out.poses, n, final_voxel, size_a, &sym, None, false, progress) {
+            let area = |f: &[f64]| f.iter().skip(1).map(|v| v.max(0.0)).sum::<f64>();
+            let better = area(&tilted.fsc) >= area(&out.fsc);
+            report.averaged_from = Some(if better { "tilt images" } else { "tomogram" }.into());
+            report.fsc_other = Some(if better { out.fsc.clone() } else { tilted.fsc.clone() });
+            if better {
+                out = tilted;
+                tilted_kept = true;
+                live(&out.map);
+                for _step in 0..2 {
+                    let n_cur = (out.map.len() as f64).cbrt().round() as usize;
+                    if n_cur >= 256 || super::refine::extent(&out.fsc) < 0.8 * (n_cur / 2) as f64 {
+                        break;
+                    }
+                    if let Ok(finer_t) = from_tilts(sources, &cuts, &out.poses, 2 * n_cur, final_voxel / 2.0, size_a, &sym, None, false, progress) {
+                        if strength(&finer_t.fsc, final_voxel / 2.0) >= strength(&out.fsc, final_voxel) {
+                            out = finer_t;
+                            final_voxel /= 2.0;
+                            live(&out.map);
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if tilted_kept && opts.refine_2d_poses {
+        let n_cur = (out.map.len() as f64).cbrt().round() as usize;
+        let weight = shell_weight(&out.fsc);
+        if let Ok(ref_t) = from_tilts(sources, &cuts, &out.poses, n_cur, final_voxel, size_a, &sym, Some((&out.halves, &weight)), true, progress) {
+            let better_r = strength(&ref_t.fsc, final_voxel) > strength(&out.fsc, final_voxel) * 1.01;
+            report.views_refined = Some(better_r);
+            if better_r {
+                out = ref_t;
+                live(&out.map);
+            }
+        }
+    }
+
+    save(&mut report, sources, &cuts, &out, out_dir, size_a, final_voxel, started)?;
+    Ok(report)
+}
+
 /// One row of a saved `particles.csv`.
 struct Row {
     source: usize,
