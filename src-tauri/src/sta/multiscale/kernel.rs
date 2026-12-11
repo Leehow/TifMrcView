@@ -61,6 +61,7 @@ pub fn prepare_masked_template_ft(template: &[f32], mask: &[f32], n: usize) -> (
 #[derive(Clone)]
 pub struct PrecomputedTemplates {
     pub n: usize,
+    pub mask_sum: f64,
     pub rotations: Vec<Mat>,
     /// Unfiltered Fourier transforms of masked rotated templates.
     pub fts: Vec<(Vec<f32>, Vec<f32>)>,
@@ -68,6 +69,7 @@ pub struct PrecomputedTemplates {
 
 impl PrecomputedTemplates {
     pub fn build(base_template: &[f32], mask: &[f32], n: usize, rotations: Vec<Mat>) -> Self {
+        let mask_sum = mask.iter().map(|&v| v as f64).sum::<f64>().max(1.0);
         let fts: Vec<(Vec<f32>, Vec<f32>)> = rotations
             .par_iter()
             .map(|rot| {
@@ -75,7 +77,7 @@ impl PrecomputedTemplates {
                 prepare_masked_template_ft(&rot_t, mask, n)
             })
             .collect();
-        Self { n, rotations, fts }
+        Self { n, mask_sum, rotations, fts }
     }
 }
 
@@ -308,8 +310,14 @@ pub fn match_roi_over_rotations(
                         let cy = ((half as isize + dy).clamp(0, n as isize - 1)) as usize;
                         let cz = ((half as isize + dz).clamp(0, n as isize - 1)) as usize;
                         let c_idx = (cz * n + cy) * n + cx;
-                        let clut = clutter_denom[c_idx].max(1.0);
-                        let sc = ((cc_raw[c_idx] as f64) * scale / (clut as f64)) as f32;
+                        // Exact residual-clutter GLRT denominator: subtract variance explained by the
+                        // matched template itself so strong true particles NEVER self-penalize, while
+                        // orthogonal clutter (membranes, gold, carbon) keeps its full penalty!
+                        let snr_raw = (cc_raw[c_idx] as f64) * scale;
+                        let tot_ratio_sq = (clutter_denom[c_idx].max(1.0) as f64).powi(2);
+                        let sig_ratio_sq = (snr_raw.max(0.0).powi(2)) / templates.mask_sum;
+                        let clut = (tot_ratio_sq - sig_ratio_sq).max(1.0).sqrt() as f32;
+                        let sc = (snr_raw / (clut as f64)) as f32;
                         cc_norm_win[c_idx] = sc;
                         if sc > best_score || (sc == best_score && c_idx < best_flat) {
                             best_score = sc;
@@ -447,6 +455,7 @@ mod tests {
         let (_, denom, _) = whitened_field_and_clutter_denom(&y_ft, &w, &mask, n, 1.0);
         let pre = PrecomputedTemplates {
             n,
+            mask_sum: mask.iter().map(|&v| v as f64).sum::<f64>().max(1.0),
             rotations: vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]],
             fts: vec![t_ft.clone()],
         };

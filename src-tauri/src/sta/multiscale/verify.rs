@@ -324,9 +324,11 @@ impl Stage2Calib {
         }
         let (raw_bg_med, raw_bg_mad) = median_mad(&bg_sample);
 
-        let radius_vox = (0.5 * diam_nm / apix_eff_nm).clamp(3.0, n as f64 * 0.35);
+        // Use an outer collar mask (`r = 0.64 D`) so `prepare_masked_template_ft` preserves BOTH
+        // internal structural detail AND the full dark-particle-vs-ice mass contrast!
+        let radius_vox = (0.64 * diam_nm / apix_eff_nm).clamp(3.5, n as f64 * 0.38);
         let mask = soft_sphere_mask(n, radius_vox, 2.0);
-        let mask_lo = soft_sphere_mask(lo_n, (radius_vox / lo_scale).clamp(2.5, lo_n as f64 * 0.35), 1.5);
+        let mask_lo = soft_sphere_mask(lo_n, (radius_vox / lo_scale).clamp(3.0, lo_n as f64 * 0.38), 1.5);
         let search_r_vox = (pyr.search_r_nm / apix_eff_nm).clamp(2.0, n as f64 * 0.25);
         let search_r_lo = (search_r_vox / lo_scale).clamp(1.5, lo_n as f64 * 0.25);
 
@@ -366,11 +368,14 @@ impl Stage2Calib {
             let pre = PrecomputedTemplates::build(&t_lo, &mask_lo, lo_n, base_cone);
             (Some(t_lo), pre)
         } else {
-            // Template-free Path 2: signed band-limited isotropic sphere matched filter (30-60× higher
-            // raw SNR than unsigned energy, strictly zeroing missing wedge + refining sub-voxel XYZ!)
+            // Template-free Path 2: solid dark (or bright) core (`r = 0.44 D`) surrounded by a
+            // zero-valued ice collar inside `mask_lo` (`r = 0.64 D`). When `prepare_masked_template_ft`
+            // subtracts the mask-weighted mean, it produces a balanced 3D solid-core-minus-ice-collar
+            // matched filter (NEVER zeroed out to a hollow 1-voxel rim!) strictly inside M(k)!
             let sign = if params.dark { -1.0f32 } else { 1.0f32 };
-            let mean_m = mask_lo.iter().map(|&v| v as f64).sum::<f64>() / (mask_lo.len() as f64);
-            let sph: Vec<f32> = mask_lo.iter().map(|&v| sign * (v - mean_m as f32)).collect();
+            let core_r = (0.44 * diam_nm / (apix_eff_nm * lo_scale)).clamp(2.0, lo_n as f64 * 0.28);
+            let core_mask = soft_sphere_mask(lo_n, core_r, 1.5);
+            let sph: Vec<f32> = core_mask.iter().map(|&v| sign * v).collect();
             let id_rot = [[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]];
             let pre = PrecomputedTemplates::build(&sph, &mask_lo, lo_n, id_rot.to_vec());
             (None, pre)
