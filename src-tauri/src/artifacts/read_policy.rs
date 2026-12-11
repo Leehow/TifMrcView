@@ -342,7 +342,7 @@ fn is_sensitive_system_path(p: &Path) -> bool {
 pub fn apply_worker_sandbox_limits(cpu_secs: u64, max_fsize_bytes: u64, max_nofile: u64) -> SandboxLevel {
     #[cfg(unix)]
     unsafe {
-        let set_lim = |res: libc::c_int, soft: u64| {
+        let set_lim = |res, soft: u64| {
             let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
             if libc::getrlimit(res, &mut cur) == 0 {
                 let target = soft.min(cur.rlim_max as u64) as libc::rlim_t;
@@ -353,9 +353,9 @@ pub fn apply_worker_sandbox_limits(cpu_secs: u64, max_fsize_bytes: u64, max_nofi
                 let _ = libc::setrlimit(res, &lim);
             }
         };
-        set_lim(libc::RLIMIT_CPU as libc::c_int, cpu_secs.max(10));
-        set_lim(libc::RLIMIT_FSIZE as libc::c_int, max_fsize_bytes.max(64 << 20));
-        set_lim(libc::RLIMIT_NOFILE as libc::c_int, max_nofile.max(128));
+        set_lim(libc::RLIMIT_CPU, cpu_secs.max(10));
+        set_lim(libc::RLIMIT_FSIZE, max_fsize_bytes.max(64 << 20));
+        set_lim(libc::RLIMIT_NOFILE, max_nofile.max(128));
         #[cfg(target_os = "linux")]
         {
             let _ = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
