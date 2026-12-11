@@ -17,7 +17,7 @@ use super::plan::{MemBudget, PickPyramid};
 use super::propose::{NullSite, Proposal};
 use super::roi_stream::RoiStream;
 use super::weights::{analytic_wedge_mask, make_highres_phase_decoys, SlabPsd};
-use crate::spa::fourier::{freq, ft3, index};
+use crate::spa::fourier::{freq, ft3, ift3, index};
 use crate::spa::geom::{angles, Mat};
 use crate::sta::cc::rotate;
 
@@ -188,25 +188,10 @@ fn crop_filter_half(filt: &[f32], n: usize) -> Vec<f32> {
     out
 }
 
-fn box_bin_cube_2x(vol: &[f32], n: usize) -> Vec<f32> {
-    let m = n / 2;
-    let mut out = vec![0.0f32; m * m * m];
-    for z in 0..m {
-        for y in 0..m {
-            for x in 0..m {
-                let mut acc = 0.0f32;
-                for dz in 0..2 {
-                    for dy in 0..2 {
-                        for dx in 0..2 {
-                            acc += vol[((2 * z + dz) * n + (2 * y + dy)) * n + (2 * x + dx)];
-                        }
-                    }
-                }
-                out[(z * m + y) * m + x] = acc * 0.125;
-            }
-        }
-    }
-    out
+fn fourier_downsample_2x(vol: &[f32], n: usize) -> Vec<f32> {
+    let ft = ft3(n, vol);
+    let (re, im) = crop_ft_half(&ft, n);
+    ift3(n / 2, &re, &im)
 }
 
 fn median_mad(vals: &[f32]) -> (f32, f32) {
@@ -376,7 +361,7 @@ impl Stage2Calib {
         let step_deg = (57.3 * pyr.band_hi_a / (diam_nm * 10.0)).clamp(4.0, 8.0);
         let (tpl_lo, base_pre_lo) = if let Some(tpl) = params.template_cube {
             assert_eq!(tpl.len(), n * n * n);
-            let t_lo = if use_lo_half { box_bin_cube_2x(tpl, n) } else { tpl.to_vec() };
+            let t_lo = if use_lo_half { fourier_downsample_2x(tpl, n) } else { tpl.to_vec() };
             let base_cone = frozen_local_so3_cone(&[], 15.0, step_deg.max(6.0), params.symmetry_ops);
             let pre = PrecomputedTemplates::build(&t_lo, &mask_lo, lo_n, base_cone);
             (Some(t_lo), pre)
@@ -527,19 +512,15 @@ impl Stage2Calib {
                     };
                 }
 
-                // If `use_lo_half` and no high-res band is needed, skip full `ft3(128)` completely!
-                let (y_ft_full_opt, y_ft_lo) = if self.use_lo_half && !self.allow_identity {
-                    let roi_lo = box_bin_cube_2x(roi, n);
-                    (None, ft3(lo_n, &roi_lo))
+                // Zero-phase-shift central Fourier crop (`crop_ft_half`) guarantees exact 0.000 nm
+                // coordinate alignment between `n` (`128³`) and `lo_n` (`64³`)!
+                let full = ft3(n, roi);
+                let y_ft_lo = if self.use_lo_half {
+                    crop_ft_half(&full, n)
                 } else {
-                    let full = ft3(n, roi);
-                    let lo = if self.use_lo_half {
-                        crop_ft_half(&full, n)
-                    } else {
-                        full.clone()
-                    };
-                    (Some(full), lo)
+                    full.clone()
                 };
+                let y_ft_full_opt = if self.allow_identity { Some(full) } else { None };
 
                 let (_, denom_lo, _) = whitened_field_and_clutter_denom(
                     &y_ft_lo,
@@ -824,7 +805,7 @@ pub fn run_stage2a_and_2b_streaming(
         null_rois
             .iter()
             .take(32)
-            .map(|r| if calib.use_lo_half { box_bin_cube_2x(r, n) } else { r.clone() })
+            .map(|r| if calib.use_lo_half { fourier_downsample_2x(r, n) } else { r.clone() })
             .collect()
     } else {
         Vec::new()
@@ -888,7 +869,7 @@ pub fn run_stage2a_and_2b_streaming(
                 if p_slice.iter().any(|p| p.deblend_trigger) {
                     let rois_lo: Vec<Vec<f32>> = prop_rois
                         .par_iter()
-                        .map(|r| if calib.use_lo_half { box_bin_cube_2x(r, n) } else { r.clone() })
+                        .map(|r| if calib.use_lo_half { fourier_downsample_2x(r, n) } else { r.clone() })
                         .collect();
                     let extra = run_stage2b_deblend(
                         p_slice,

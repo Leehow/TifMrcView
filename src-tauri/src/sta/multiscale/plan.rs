@@ -221,7 +221,9 @@ impl Default for PlanConfig {
         Self {
             mode: MultiscaleMode::Auto,
             target_diam_nm: 28.0,
-            band_lo_a: 60.0,
+            // `0.0` = auto physical low-frequency cutoff `max(120 Å, 1.5 * D_Å)` so the full
+            // particle mass envelope is preserved while removing DC / ice thickness ramps!
+            band_lo_a: 0.0,
             band_sel_a: 30.0,
             band_hi_a: 14.0,
             ctf_flipped: CtfFlippedMode::Auto,
@@ -628,7 +630,8 @@ pub fn resolve_pyramid(
     }
 
     let band_sel_a = cfg.band_sel_a.max(band_hi_a);
-    let band_lo_a = cfg.band_lo_a.max(band_sel_a + 10.0);
+    let auto_band_lo = (1.5 * cfg.target_diam_nm * 10.0).max(120.0);
+    let band_lo_a = (if cfg.band_lo_a > 0.0 { cfg.band_lo_a } else { auto_band_lo }).max(band_sel_a + 10.0);
     let prop_apix = proposal_aligned.geom.mean_apix_a();
     let proposal_work_apix_a = (cfg.target_diam_nm * 10.0 / 20.0).clamp(prop_apix, prop_apix.max(12.0));
     let (n_eff, apix_eff_a, search_r_nm) = compute_fft_box(cfg.target_diam_nm, ev_apix_a, band_hi_a);
