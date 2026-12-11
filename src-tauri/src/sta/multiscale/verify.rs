@@ -376,15 +376,34 @@ impl Stage2Calib {
             (None, pre)
         };
 
-        // Calibrate BandLo null distribution on fold-1 nulls using EXACT same search
+        // Calibrate BandLo null distribution on **conjugate-symmetric phase-randomized** fold-1 nulls:
+        // preserves the tomogram's EXACT empirical 3D PSD, CTF modulation, and missing wedge M(k)
+        // while mathematically destroying any unproposed real particle or carbon edge that accidentally
+        // sits inside a random null site (zero circularity, zero top-10% clip, invariant null baseline!).
+        let k_rep = (64usize / cal_indices.len().max(1)).clamp(1, 4);
+        let lo_apix_a = apix_eff_a * lo_scale;
         let null_scores_lo: Vec<f32> = cal_indices
             .par_iter()
-            .map(|&idx| {
+            .flat_map(|&idx| {
                 let ft_lo = &null_fts_lo[idx];
-                let (_, denom_lo, _) =
-                    whitened_field_and_clutter_denom(ft_lo, &filter_lo_work, &mask_lo, lo_n, slab_sigma_lo);
-                match_roi_over_rotations(ft_lo, &filter_lo_work, &denom_lo, &base_pre_lo, search_r_lo, slab_sigma_lo)
-                    .score
+                let pr_seed = params.seed ^ 0xA5A5_5A5A_1357_2468u64 ^ ((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let pr_list = make_highres_phase_decoys(&ft_lo.0, &ft_lo.1, lo_n, lo_apix_a, 1e9, k_rep, pr_seed);
+                pr_list
+                    .into_iter()
+                    .map(|pr_ft| {
+                        let (_, denom_lo, _) =
+                            whitened_field_and_clutter_denom(&pr_ft, &filter_lo_work, &mask_lo, lo_n, slab_sigma_lo);
+                        match_roi_over_rotations(
+                            &pr_ft,
+                            &filter_lo_work,
+                            &denom_lo,
+                            &base_pre_lo,
+                            search_r_lo,
+                            slab_sigma_lo,
+                        )
+                        .score
+                    })
+                    .collect::<Vec<f32>>()
             })
             .collect();
         let (null_lo_med, raw_null_mad) = if null_scores_lo.len() >= 4 {
