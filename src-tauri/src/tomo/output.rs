@@ -114,6 +114,24 @@ pub fn flip_views(stack: &mut [f32], w: usize, h: usize, a: &Alignment, bin: usi
     });
 }
 
+/// Memory budget for the in-RAM aligned float32 tilt stack before reconstruction.
+/// Defaults to `clamp(available_ram / 3, 2 GiB, 16 GiB)` so low-RAM laptops still
+/// guard against OOM while 32 GiB+ workstations and servers can reconstruct `bin=1`
+/// K2/K3 tilt series (typically 2.2–4.0 GiB). Override with `TMV_MAX_STACK_GIB`.
+pub(crate) fn max_aligned_stack_bytes() -> u64 {
+    const MIN_BYTES: u64 = 2 << 30;
+    const MAX_BYTES: u64 = 16 << 30;
+    if let Ok(raw) = std::env::var("TMV_MAX_STACK_GIB") {
+        if let Ok(gib) = raw.trim().parse::<f64>() {
+            if gib.is_finite() && gib >= 0.5 && gib <= 128.0 {
+                return (gib * (1u64 << 30) as f64) as u64;
+            }
+        }
+    }
+    let avail = crate::resources::memory_available_bytes();
+    (avail / 3).clamp(MIN_BYTES, MAX_BYTES)
+}
+
 /// Aligned views, phase flipped when `ctf` is given.
 pub fn aligned_flipped(
     img: &Arc<OpenImage>,
@@ -130,8 +148,18 @@ pub fn aligned_flipped(
         bail!("通道或时间点无效");
     }
     let (w, h) = (info.width / bin, info.height / bin);
-    if w.saturating_mul(h).saturating_mul(info.size_z) > 1 << 29 {
-        bail!("对齐叠层超过 2 GiB，请提高 binning");
+    let kept_views = a.views.iter().filter(|v| !v.excluded).count();
+    let need_bytes = (w as u64)
+        .saturating_mul(h as u64)
+        .saturating_mul(kept_views as u64)
+        .saturating_mul(4);
+    let budget_bytes = max_aligned_stack_bytes();
+    if need_bytes > budget_bytes {
+        bail!(
+            "对齐叠层需要 {:.2} GiB，超过当前内存预算 {:.2} GiB（可提高 binning 或设置 TMV_MAX_STACK_GIB）",
+            need_bytes as f64 / (1u64 << 30) as f64,
+            budget_bytes as f64 / (1u64 << 30) as f64
+        );
     }
     let mut stack = Vec::new();
     let mut angles = Vec::new();
@@ -516,5 +544,11 @@ mod pixel_tests {
         set_pixel(&path, None);
         assert_eq!(pixel_a(&img), 1.0);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn aligned_stack_budget_stays_within_bounds() {
+        let b = max_aligned_stack_bytes();
+        assert!(b >= (2u64 << 30) && b <= (16u64 << 30), "unexpected budget {b}");
     }
 }
