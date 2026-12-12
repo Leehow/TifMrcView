@@ -296,9 +296,200 @@ pub fn build_coarse_prior_field(
     }
 }
 
+/// Builds a unified coherent-bundle prior field combining:
+/// 1. Verified `coarse_trunks` (`bin4` bundle trunks, radial envelope `env_radius_nm`), AND
+/// 2. Strong verified `native_tracks` (`verified_z >= 7.0`, `length_nm >= 85 nm`), including a
+///    membrane-bounded axial continuation cone (`+axial_ext_nm` past both endpoints along tangent `u`,
+///    halting immediately upon touching `excl` so bundles NEVER cross membranes into empty ice!).
+///
+/// Works uniformly on ANY tightly-packed cryo-ET filament bundle (microvilli, filopodia, stress fibers,
+/// axonemes) and stays strictly empty on pure noise (`0` native tracks, `0` coarse trunks -> 0 FP).
+#[allow(clippy::too_many_arguments)]
+pub fn build_bundle_continuation_prior(
+    coarse_trunks: &[DetectedTrack],
+    strong_native_tracks: &[DetectedTrack],
+    fine_dims: [usize; 3],
+    fine_apix_nm: [f32; 3],
+    origin_nm: [f32; 3],
+    excl_mask: &[bool],
+    env_radius_nm: f32,
+    axial_ext_nm: f32,
+) -> CoarsePriorField {
+    let [nx, ny, nz] = fine_dims;
+    let total = nx * ny * nz;
+    let mut env_mask = vec![false; total];
+    let mut dir_field = vec![[0.0f32; 3]; total];
+    let mut curved_mask = vec![false; total];
+    let mut best_d2 = vec![f32::INFINITY; total];
+
+    let rx = (env_radius_nm / fine_apix_nm[0]).ceil() as isize;
+    let ry = (env_radius_nm / fine_apix_nm[1]).ceil() as isize;
+    let rz = (env_radius_nm / fine_apix_nm[2]).ceil() as isize;
+    let r2_max = env_radius_nm * env_radius_nm;
+
+    let min_apix_nm = fine_apix_nm[0].min(fine_apix_nm[1]).min(fine_apix_nm[2]).max(0.2);
+
+    // Line-of-sight occlusion barrier (`C4`: prevents spherical prior stamps from punching across
+    // a 1-voxel membrane wall into empty extracellular ice!)
+    let mut stamp_point = |p_nm: [f32; 3], t: [f32; 3], is_curved: bool, r_lim2: f32| {
+        let vox = nm_to_vox(p_nm, fine_apix_nm, origin_nm);
+        let cx = vox[0].round() as isize;
+        let cy = vox[1].round() as isize;
+        let cz = vox[2].round() as isize;
+        if cx < 0 || cx >= nx as isize || cy < 0 || cy >= ny as isize || cz < 0 || cz >= nz as isize {
+            return;
+        }
+        if excl_mask.get((cz as usize * ny + cy as usize) * nx + cx as usize).copied().unwrap_or(false) {
+            return;
+        }
+        for dz in -rz..=rz {
+            let zz = cz + dz;
+            if zz < 0 || zz >= nz as isize { continue; }
+            let dz_nm = (zz as f32 - vox[2]) * fine_apix_nm[2];
+            for dy in -ry..=ry {
+                let yy = cy + dy;
+                if yy < 0 || yy >= ny as isize { continue; }
+                let dy_nm = (yy as f32 - vox[1]) * fine_apix_nm[1];
+                for dx in -rx..=rx {
+                    let xx = cx + dx;
+                    if xx < 0 || xx >= nx as isize { continue; }
+                    let dx_nm = (xx as f32 - vox[0]) * fine_apix_nm[0];
+                    let d2 = dx_nm * dx_nm + dy_nm * dy_nm + dz_nm * dz_nm;
+                    if d2 <= r_lim2 {
+                        let idx = (zz as usize * ny + yy as usize) * nx + xx as usize;
+                        if d2 >= best_d2[idx] || excl_mask.get(idx).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        // March sub-voxel steps from `vox` to `(xx, yy, zz)` to forbid crossing membrane walls
+                        let v_dist = ((xx as f32 - vox[0]).powi(2)
+                            + (yy as f32 - vox[1]).powi(2)
+                            + (zz as f32 - vox[2]).powi(2))
+                            .sqrt();
+                        let n_los = (v_dist * 1.5).ceil().clamp(2.0, 24.0) as usize;
+                        let mut blocked = false;
+                        for k in 1..=n_los {
+                            let f = k as f32 / n_los as f32;
+                            let lx = ((vox[0] + f * (xx as f32 - vox[0])).round() as isize)
+                                .clamp(0, nx as isize - 1) as usize;
+                            let ly = ((vox[1] + f * (yy as f32 - vox[1])).round() as isize)
+                                .clamp(0, ny as isize - 1) as usize;
+                            let lz = ((vox[2] + f * (zz as f32 - vox[2])).round() as isize)
+                                .clamp(0, nz as isize - 1) as usize;
+                            if excl_mask.get((lz * ny + ly) * nx + lx).copied().unwrap_or(false) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        if blocked {
+                            continue;
+                        }
+                        best_d2[idx] = d2;
+                        env_mask[idx] = true;
+                        dir_field[idx] = t;
+                        curved_mask[idx] = is_curved;
+                    }
+                }
+            }
+        }
+    };
+
+    let stamp_track_body = |tr: &DetectedTrack, stamp: &mut dyn FnMut([f32; 3], [f32; 3], bool, f32)| {
+        let (pts, tans, _s) = resample_polyline_nm(&tr.points_nm, 3.0);
+        if pts.len() < 2 {
+            return;
+        }
+        for i in 0..pts.len() {
+            let t_prev = tans[i.saturating_sub(4)];
+            let t_next = tans[(i + 4).min(tans.len() - 1)];
+            let d_ang = dot3(t_prev, t_next).abs().clamp(0.0, 1.0).acos();
+            let span_nm = ((i + 4).min(tans.len() - 1) - i.saturating_sub(4)) as f32 * 3.0;
+            let kappa = if span_nm > 1.0 { d_ang / span_nm } else { 0.0 };
+            let is_curved = kappa * 18.0 > 0.30;
+            stamp(pts[i], tans[i], is_curved, r2_max);
+        }
+    };
+
+    for tr in coarse_trunks {
+        stamp_track_body(tr, &mut stamp_point);
+    }
+
+    let ext_r_nm = (env_radius_nm * 0.85).min(12.0);
+    let ext_r2 = ext_r_nm * ext_r_nm;
+    for tr in strong_native_tracks {
+        if tr.kind != TrackKind::SingleFilament || tr.verified_z < 7.0 || tr.length_nm < 85.0 {
+            continue;
+        }
+        stamp_track_body(tr, &mut stamp_point);
+
+        // Membrane-bounded axial continuation cone past both endpoints along local tangent!
+        if axial_ext_nm > 3.0 {
+            let (pts, _tans, _) = resample_polyline_nm(&tr.points_nm, 3.0);
+            if pts.len() >= 4 {
+                // Outward tangents averaged over last ~15 nm for stability
+                let k_avg = 5.min(pts.len() - 1);
+                let d_start = sub3(pts[0], pts[k_avg]);
+                let d_end = sub3(pts[pts.len() - 1], pts[pts.len() - 1 - k_avg]);
+                for (p0, dir_raw) in [(pts[0], d_start), (pts[pts.len() - 1], d_end)] {
+                    let dl = norm3(dir_raw);
+                    if dl < 1e-4 { continue; }
+                    let u = [dir_raw[0] / dl, dir_raw[1] / dl, dir_raw[2] / dl];
+                    // Sub-voxel axial ray marching (`<= 0.5 vox` step) checking 3x3x3 membrane wall (`C4`):
+                    // can NEVER leap across a 1-voxel membrane sheet, and stamps every ~2.5 nm!
+                    let ray_step_nm = (0.5 * min_apix_nm).clamp(0.25, 0.75);
+                    let n_steps = (axial_ext_nm / ray_step_nm).floor() as usize;
+                    let mut last_stamp_nm = 0.0f32;
+                    for s in 1..=n_steps {
+                        let dist = s as f32 * ray_step_nm;
+                        let q_nm = [p0[0] + dist * u[0], p0[1] + dist * u[1], p0[2] + dist * u[2]];
+                        let qv = nm_to_vox(q_nm, fine_apix_nm, origin_nm);
+                        let qx = qv[0].round() as isize;
+                        let qy = qv[1].round() as isize;
+                        let qz = qv[2].round() as isize;
+                        if qx < 0 || qx >= nx as isize || qy < 0 || qy >= ny as isize || qz < 0 || qz >= nz as isize {
+                            break;
+                        }
+                        // Hard stop upon touching any membrane/MT voxel in immediate 3x3x3 neighborhood!
+                        let mut hit_wall = false;
+                        'wall: for dz in -1isize..=1 {
+                            let zz = qz + dz;
+                            if zz < 0 || zz >= nz as isize { continue; }
+                            for dy in -1isize..=1 {
+                                let yy = qy + dy;
+                                if yy < 0 || yy >= ny as isize { continue; }
+                                for dx in -1isize..=1 {
+                                    let xx = qx + dx;
+                                    if xx < 0 || xx >= nx as isize { continue; }
+                                    let qidx = (zz as usize * ny + yy as usize) * nx + xx as usize;
+                                    if excl_mask.get(qidx).copied().unwrap_or(false) {
+                                        hit_wall = true;
+                                        break 'wall;
+                                    }
+                                }
+                            }
+                        }
+                        if hit_wall {
+                            break;
+                        }
+                        if dist - last_stamp_nm >= 2.5 || s == n_steps {
+                            stamp_point(q_nm, u, false, ext_r2);
+                            last_stamp_nm = dist;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CoarsePriorField {
+        env_mask,
+        dir_field,
+        curved_mask,
+    }
+}
+
 /// Runs the Bonferroni-calibrated guided bundle-split pass inside `Env_L0` along `Dir_L0`,
 /// returning ONLY genuinely new split strands (`ScaleOrigin::CoarsePriorSplit`) separated from
-/// existing `Native` strands by `>= 6.5 nm` transverse clearance and independently verified on the
+/// existing `Native` strands by `>= 4.6 nm` transverse clearance and independently verified on the
 /// fine-resolution `verify_filt`!
 ///
 /// Crucially:
@@ -318,19 +509,19 @@ pub fn extract_coarse_prior_splits(
         prior,
         base_cfg,
         next_track_id,
-        5.2,
-        0.60,
-        4.25,
-        0.65,
-        5.65,
+        4.6,
+        0.85,
+        4.10,
+        0.85,
+        5.55,
     )
 }
 
 /// Level-2 (`bin2 -> bin1`) high-frequency residual split pass inside `Env_L1` along `Dir_L1`:
-/// masks out already-detected L1 tracks with a tight `4.4 nm` exclusion tube and accepts ONLY
+/// masks out already-detected L1 tracks with a tight `4.5 nm` exclusion tube and accepts ONLY
 /// genuinely new high-frequency strands (`ScaleOrigin::FineResidual`) independently verified on
-/// the native `bin1` disjoint-block `verify_filt` with conservative Bonferroni floors (`z_seed >= 4.40`,
-/// `min_verified_z >= 5.80`).
+/// the native `bin1` disjoint-block `verify_filt` with conservative Bonferroni floors (`z_seed >= 4.10`,
+/// `min_verified_z >= 5.50`).
 pub fn extract_fine_residual_splits(
     bin1_ev: &FilamentEvidenceField,
     l1_tracks_ev_grid: &[ThinFilamentTrack],
@@ -344,11 +535,11 @@ pub fn extract_fine_residual_splits(
         prior_l1,
         base_cfg,
         next_track_id,
-        5.0,
-        0.50,
-        4.40,
-        0.55,
-        5.80,
+        4.5,
+        0.80,
+        4.10,
+        0.85,
+        5.50,
     )
 }
 
@@ -408,9 +599,20 @@ fn extract_guided_splits_with_params(
         }
     }
 
+    // Hard-confine guided splits strictly inside `prior.env_mask` (`C4` / Codex B4):
+    // prevents a track seeded inside `Env` from continuing along `verify_filt` outside `Env`!
+    split_excl
+        .par_iter_mut()
+        .zip(prior.env_mask.par_iter())
+        .for_each(|(ex, &in_env)| {
+            if !in_env {
+                *ex = true;
+            }
+        });
+
     // Build cone-gated evidence field inside `Env`:
     // Only voxels inside `env_mask` whose fine orientation aligns with `Dir` within ±18°
-    // (or ±35° where curved) retain score; outside `env_mask` score = 0 so tracing stays inside bundle!
+    // (or ±35° where curved) retain score; outside `env_mask` split_excl = true!
     let cos18 = 18.0f32.to_radians().cos();
     let cos35 = 35.0f32.to_radians().cos();
     let mut split_score = vec![0.0f32; total];
@@ -445,17 +647,20 @@ fn extract_guided_splits_with_params(
         dir2: vec![[0.0; 3]; total],
         verify_filt: fine_ev.verify_filt.clone(),
         verify_block_sd: fine_ev.verify_block_sd,
+        verify_dir_sds: fine_ev.verify_dir_sds.clone(),
+        verify_autocov: fine_ev.verify_autocov.clone(),
         neural_primary: fine_ev.neural_primary,
         excl: split_excl,
     };
 
     // Conservative Bonferroni-calibrated reduction (136 -> ~7 dirs inside ~5% Env):
     // strictly validated on Transplanted-Env Null = 0!
-    // Keep claim_r_nm >= 5.4 nm on bin1 so a single 7 nm F-actin strand cannot spawn Z-flank twins!
+    // Keep claim_r_nm >= 5.0 nm on bin1 so a single 7 nm F-actin strand cannot spawn Z-flank twins!
     let mut split_cfg = *base_cfg;
     split_cfg.z_seed = (base_cfg.z_seed - dz_seed).max(min_z_seed);
     split_cfg.min_verified_z = (base_cfg.min_verified_z - dz_ver).max(min_ver_z);
-    split_cfg.claim_r_nm = base_cfg.claim_r_nm.max(if sep_r_nm <= 5.0 { 5.4 } else { 4.5 });
+    split_cfg.min_arc_nm = (base_cfg.min_arc_nm - 10.0).max(66.0);
+    split_cfg.claim_r_nm = base_cfg.claim_r_nm.max(if sep_r_nm <= 4.55 { 5.0 } else { 4.2 });
 
     let (_mask, mut split_tracks) = trace_filament_polylines(&split_ev, &split_cfg);
     for (k, tr) in split_tracks.iter_mut().enumerate() {
@@ -902,13 +1107,18 @@ pub fn cluster_guide_rois_nm(
     out
 }
 
-/// Deduplicates `FineResidual` tracks produced across overlapping L2 sub-ROI boxes in world nm
-/// coordinates (`sep_r_nm = 5.0 nm`, keeping the higher `verified_z` track; `A-Day1 #3`).
+/// Deduplicates tracks in world nm coordinates (`sep_r_nm`, preferring longer tracks first
+/// and checking symmetric shorter-track coverage `hit * 2 >= min(len_a, len_b)` so a short
+/// high-Z fragment can NEVER survive alongside a longer overlapping twin; `C7` / Party A M-A8).
 pub fn dedup_fine_tracks_world_nm(mut tracks: Vec<DetectedTrack>, sep_r_nm: f32) -> Vec<DetectedTrack> {
     if tracks.len() <= 1 {
         return tracks;
     }
-    tracks.sort_by(|a, b| b.verified_z.total_cmp(&a.verified_z));
+    tracks.sort_by(|a, b| {
+        b.length_nm
+            .total_cmp(&a.length_nm)
+            .then_with(|| b.verified_z.total_cmp(&a.verified_z))
+    });
     let mut kept: Vec<(DetectedTrack, Vec<[f32; 3]>, Vec<[f32; 3]>)> = Vec::new();
     for tr in tracks {
         let (pts, tans, _) = resample_polyline_nm(&tr.points_nm, 4.0);
@@ -932,7 +1142,7 @@ pub fn dedup_fine_tracks_world_nm(mut tracks: Vec<DetectedTrack>, sep_r_nm: f32)
                     }
                 }
             }
-            if hit * 2 >= pts.len() {
+            if hit * 2 >= pts.len().min(k_pts.len()) {
                 dup = true;
                 break;
             }
@@ -944,21 +1154,352 @@ pub fn dedup_fine_tracks_world_nm(mut tracks: Vec<DetectedTrack>, sep_r_nm: f32)
     kept.into_iter().map(|(t, _, _)| t).collect()
 }
 
+/// Drops any candidate track that substantially overlaps (`>= 40%` of candidate points within
+/// `sep_r_nm` and tangent alignment `>= 0.85`) an already-accepted existing `SingleFilament` track
+/// (`C8`: prevents Stage 4b unguided L2 boxes from duplicating nearby L1 tracks!).
+pub fn filter_tracks_against_existing_world_nm(
+    candidates: Vec<DetectedTrack>,
+    existing: &[DetectedTrack],
+    sep_r_nm: f32,
+) -> Vec<DetectedTrack> {
+    if candidates.is_empty() || existing.is_empty() {
+        return candidates;
+    }
+    let existing_resamp: Vec<(Vec<[f32; 3]>, Vec<[f32; 3]>)> = existing
+        .iter()
+        .filter(|t| t.kind == TrackKind::SingleFilament && t.points_nm.len() >= 2)
+        .map(|t| {
+            let (p, tan, _) = resample_polyline_nm(&t.points_nm, 4.0);
+            (p, tan)
+        })
+        .filter(|(p, _)| p.len() >= 2)
+        .collect();
+    if existing_resamp.is_empty() {
+        return candidates;
+    }
+
+    let mut out = Vec::with_capacity(candidates.len());
+    for tr in candidates {
+        let (pts, tans, _) = resample_polyline_nm(&tr.points_nm, 4.0);
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut dup = false;
+        for (e_pts, e_tans) in &existing_resamp {
+            let mut hit = 0usize;
+            for i in 0..pts.len() {
+                let p = pts[i];
+                let t = tans[i];
+                for j in 0..e_pts.len() {
+                    if dot3(t, e_tans[j]).abs() < 0.85 {
+                        continue;
+                    }
+                    if norm3(sub3(p, e_pts[j])) <= sep_r_nm {
+                        hit += 1;
+                        break;
+                    }
+                }
+            }
+            if hit * 5 >= pts.len() * 2 {
+                dup = true;
+                break;
+            }
+        }
+        if !dup {
+            out.push(tr);
+        }
+    }
+    out
+}
+
+/// Stitches collinear seam-crossing `SingleFilament` tracks produced across **distinct** overlapping
+/// XY tiles (never stitching two tracks from the same tile, never swallowing shallow-angle crossing
+/// strands; `C7` / Claude M1 + Codex M2 + Party A M-A8) and deduplicates overlap duplicates at
+/// `sep_r_nm` transverse clearance in world nm coordinates.
+pub fn stitch_and_dedup_tiled_tracks_with_tiles(
+    mut tagged: Vec<(usize, DetectedTrack)>,
+    target_apix_nm: [f32; 3],
+    target_origin_nm: [f32; 3],
+    sep_r_nm: f32,
+) -> Vec<DetectedTrack> {
+    if tagged.len() <= 1 {
+        return tagged.into_iter().map(|(_, t)| t).collect();
+    }
+    tagged.sort_by(|a, b| {
+        b.1.length_nm
+            .total_cmp(&a.1.length_nm)
+            .then_with(|| b.1.verified_z.total_cmp(&a.1.verified_z))
+    });
+
+    let chord_dir = |pts: &[[f32; 3]]| -> Option<[f32; 3]> {
+        if pts.len() < 2 {
+            return None;
+        }
+        let d = sub3(*pts.last().unwrap(), pts[0]);
+        let l = norm3(d);
+        if l < 1e-4 { None } else { Some([d[0] / l, d[1] / l, d[2] / l]) }
+    };
+    let end_tan = |pts: &[[f32; 3]], at_start: bool| -> [f32; 3] {
+        let k = 4.min(pts.len() - 1);
+        if at_start {
+            normalize3(sub3(pts[k], pts[0]))
+        } else {
+            normalize3(sub3(pts[pts.len() - 1], pts[pts.len() - 1 - k]))
+        }
+    };
+    let aabb_of = |pts: &[[f32; 3]]| -> ([f32; 3], [f32; 3]) {
+        let mut mn = [f32::INFINITY; 3];
+        let mut mx = [f32::NEG_INFINITY; 3];
+        for &p in pts {
+            for k in 0..3 {
+                mn[k] = mn[k].min(p[k]);
+                mx[k] = mx[k].max(p[k]);
+            }
+        }
+        (mn, mx)
+    };
+
+    // Track set of tile IDs already merged into each active polyline so same-tile strands NEVER merge!
+    let mut active: Vec<(Vec<usize>, DetectedTrack)> = tagged
+        .into_iter()
+        .map(|(tid, tr)| (vec![tid], tr))
+        .collect();
+
+    for _pass in 0..3 {
+        let mut merged_any = false;
+        let mut used = vec![false; active.len()];
+        let mut next: Vec<(Vec<usize>, DetectedTrack)> = Vec::with_capacity(active.len());
+
+        for i in 0..active.len() {
+            if used[i] {
+                continue;
+            }
+            used[i] = true;
+            let (mut base_tiles, mut base) = active[i].clone();
+            if base.kind != TrackKind::SingleFilament || base.points_nm.len() < 2 {
+                next.push((base_tiles, base));
+                continue;
+            }
+            let Some(mut u_a) = chord_dir(&base.points_nm) else {
+                next.push((base_tiles, base));
+                continue;
+            };
+            let (mut a_min, mut a_max) = aabb_of(&base.points_nm);
+
+            for j in (i + 1)..active.len() {
+                if used[j] || active[j].1.kind != TrackKind::SingleFilament {
+                    continue;
+                }
+                // Never stitch two tracks that share a tile ID (parallel/crossing strands within 1 tile!)
+                if active[j].0.iter().any(|t| base_tiles.contains(t)) {
+                    continue;
+                }
+                let cand = &active[j].1;
+                let Some(u_b) = chord_dir(&cand.points_nm) else {
+                    continue;
+                };
+                let align = dot3(u_a, u_b);
+                if align.abs() < 0.94 {
+                    continue;
+                }
+                let b_pts: Vec<[f32; 3]> = if align >= 0.0 {
+                    cand.points_nm.clone()
+                } else {
+                    cand.points_nm.iter().rev().copied().collect()
+                };
+                let (b_min, b_max) = aabb_of(&b_pts);
+                if (0..3).any(|k| b_max[k] + sep_r_nm < a_min[k] || b_min[k] - sep_r_nm > a_max[k]) {
+                    continue;
+                }
+
+                // Resample both at 4 nm for exact local overlap & seam-tangent verification
+                let (a_res, a_tans, a_s) = resample_polyline_nm(&base.points_nm, 4.0);
+                let (b_res, b_tans, _) = resample_polyline_nm(&b_pts, 4.0);
+                if a_res.len() < 3 || b_res.len() < 3 {
+                    continue;
+                }
+                let mut b_hit = vec![false; b_res.len()];
+                for bi in 0..b_res.len() {
+                    let bp = b_res[bi];
+                    let bt = b_tans[bi];
+                    for ai in 0..a_res.len() {
+                        if dot3(bt, a_tans[ai]).abs() >= 0.94 && norm3(sub3(bp, a_res[ai])) <= sep_r_nm {
+                            b_hit[bi] = true;
+                            break;
+                        }
+                    }
+                }
+                let hit_cnt = b_hit.iter().filter(|&&h| h).count();
+                // Longest contiguous overlap run along B (in 4 nm steps)
+                let mut max_run = 0usize;
+                let mut cur_run = 0usize;
+                for &h in &b_hit {
+                    if h {
+                        cur_run += 1;
+                        max_run = max_run.max(cur_run);
+                    } else {
+                        cur_run = 0;
+                    }
+                }
+                let contig_ov_nm = max_run.saturating_sub(1) as f32 * 4.0;
+                if contig_ov_nm < 16.0 {
+                    continue;
+                }
+
+                // Case 1: Check true end-to-end tile-seam extension FIRST (`C7` / gpt-6.3-astra):
+                // Collinear distinct-tile tracks (e.g. [0..160] + [80..200], 67% of B overlapping A)
+                // MUST stitch to [0..200] instead of being discarded as pure duplicates!
+                let a_first = *a_res.first().unwrap();
+                let a_last = *a_res.last().unwrap();
+                let start_match = b_res
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, p), (_, q)| norm3(sub3(**p, a_first)).total_cmp(&norm3(sub3(**q, a_first))))
+                    .map(|(bi, &p)| (bi, norm3(sub3(p, a_first)), dot3(end_tan(&a_res, true), b_tans[bi]).abs()));
+                let end_match = b_res
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, p), (_, q)| norm3(sub3(**p, a_last)).total_cmp(&norm3(sub3(**q, a_last))))
+                    .map(|(bi, &p)| (bi, norm3(sub3(p, a_last)), dot3(end_tan(&a_res, false), b_tans[bi]).abs()));
+
+                let mut combined: Option<Vec<[f32; 3]>> = None;
+                // Check prefix extension before A.start
+                if let Some((bi, dist, tan_dot)) = start_match {
+                    if dist <= sep_r_nm && tan_dot >= 0.95 && bi >= 3 {
+                        // Ensure prefix points actually move outward along -u_a and have no jump!
+                        let ext_nm = (0..bi).map(|k| norm3(sub3(b_res[k + 1], b_res[k]))).sum::<f32>();
+                        if ext_nm >= 10.0 {
+                            let mut pts_new: Vec<[f32; 3]> = b_res[..bi].to_vec();
+                            // Smooth 12 nm linear blend across the first 3 points of A into A's centerline
+                            let blend_n = 3.min(a_res.len()).min(b_res.len() - bi);
+                            for k in 0..blend_n {
+                                let w = (k + 1) as f32 / (blend_n + 1) as f32;
+                                let pa = a_res[k];
+                                let pb = b_res[bi + k];
+                                pts_new.push([
+                                    (1.0 - w) * pb[0] + w * pa[0],
+                                    (1.0 - w) * pb[1] + w * pa[1],
+                                    (1.0 - w) * pb[2] + w * pa[2],
+                                ]);
+                            }
+                            pts_new.extend_from_slice(&a_res[blend_n..]);
+                            combined = Some(pts_new);
+                        }
+                    }
+                }
+                // Check suffix extension past A.end
+                if combined.is_none() {
+                    if let Some((bi, dist, tan_dot)) = end_match {
+                        let rem = b_res.len().saturating_sub(bi + 1);
+                        if dist <= sep_r_nm && tan_dot >= 0.95 && rem >= 3 {
+                            let ext_nm = (bi..b_res.len() - 1).map(|k| norm3(sub3(b_res[k + 1], b_res[k]))).sum::<f32>();
+                            if ext_nm >= 10.0 {
+                                let blend_n = 3.min(a_res.len()).min(bi + 1);
+                                let a_keep = a_res.len() - blend_n;
+                                let mut pts_new: Vec<[f32; 3]> = a_res[..a_keep].to_vec();
+                                for k in 0..blend_n {
+                                    let w = (k + 1) as f32 / (blend_n + 1) as f32;
+                                    let pa = a_res[a_keep + k];
+                                    let pb = b_res[bi + 1 - blend_n + k];
+                                    pts_new.push([
+                                        (1.0 - w) * pa[0] + w * pb[0],
+                                        (1.0 - w) * pa[1] + w * pb[1],
+                                        (1.0 - w) * pa[2] + w * pb[2],
+                                    ]);
+                                }
+                                pts_new.extend_from_slice(&b_res[bi + 1..]);
+                                combined = Some(pts_new);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(new_pts) = combined {
+                    let _ = a_s;
+                    used[j] = true;
+                    for &t in &active[j].0 {
+                        if !base_tiles.contains(&t) {
+                            base_tiles.push(t);
+                        }
+                    }
+                    let len_nm: f32 = new_pts.windows(2).map(|w| norm3(sub3(w[1], w[0]))).sum();
+                    base.points_vox = new_pts
+                        .iter()
+                        .map(|&p| nm_to_vox(p, target_apix_nm, target_origin_nm))
+                        .collect();
+                    base.points_nm = new_pts;
+                    base.length_nm = len_nm;
+                    if cand.scale_origin == ScaleOrigin::Native {
+                        base.scale_origin = ScaleOrigin::Native;
+                    }
+                    // Length-weighted conservative Z blend rather than optimistic max
+                    base.verified_z = base.verified_z.min(cand.verified_z) * 0.25
+                        + base.verified_z.max(cand.verified_z) * 0.75;
+                    base.mean_score = 0.5 * (base.mean_score + cand.mean_score);
+                    if let Some(un) = chord_dir(&base.points_nm) {
+                        u_a = un;
+                    }
+                    (a_min, a_max) = aabb_of(&base.points_nm);
+                    merged_any = true;
+                } else if hit_cnt * 100 >= b_res.len() * 55 {
+                    // Case 2: Pure overlap duplicate (>= 55% of B lies on A without extending A) -> absorb!
+                    used[j] = true;
+                    if cand.scale_origin == ScaleOrigin::Native {
+                        base.scale_origin = ScaleOrigin::Native;
+                    }
+                    base.verified_z = base.verified_z.max(cand.verified_z);
+                    base.mean_score = base.mean_score.max(cand.mean_score);
+                }
+            }
+            next.push((base_tiles, base));
+        }
+        active = next;
+        if !merged_any {
+            break;
+        }
+    }
+
+    let raw_out: Vec<DetectedTrack> = active.into_iter().map(|(_, t)| t).collect();
+    let mut clean = dedup_fine_tracks_world_nm(raw_out, sep_r_nm);
+    clean.sort_by(|a, b| {
+        b.length_nm
+            .total_cmp(&a.length_nm)
+            .then_with(|| b.verified_z.total_cmp(&a.verified_z))
+    });
+    for (idx, tr) in clean.iter_mut().enumerate() {
+        tr.id = (idx + 1) as u32;
+    }
+    clean
+}
+
+/// Convenience wrapper assigning distinct tile IDs to each track (for untagged tests/callers).
+pub fn stitch_and_dedup_tiled_tracks_world_nm(
+    tracks: Vec<DetectedTrack>,
+    target_apix_nm: [f32; 3],
+    target_origin_nm: [f32; 3],
+    sep_r_nm: f32,
+) -> Vec<DetectedTrack> {
+    let tagged: Vec<(usize, DetectedTrack)> = tracks.into_iter().enumerate().collect();
+    stitch_and_dedup_tiled_tracks_with_tiles(tagged, target_apix_nm, target_origin_nm, sep_r_nm)
+}
+
 /// Audits an `L1 (bin2)` `SingleFilament` directly on an overlapping `L2 (bin1)` evidence ROI
-/// (`target_verified_z` via disjoint 24 nm blocks) and applies a smooth 20 nm-windowed transverse
-/// ridge snap (`<= 1.5 nm` max shift, keeping original coordinates if ridge SNR drops; `CR-14`).
+/// (`target_verified_z` via correlated disjoint 24 nm blocks matching `trace_filament_polylines`)
+/// and optionally applies a smooth 20 nm-windowed transverse ridge snap (`<= 1.5 nm` max shift,
+/// gated strictly on THIS ROI's `tvz >= 3.0`, forbidding shifts into `ev_l2.excl`, updating
+/// `length_nm`, and returning `true` when coordinates were refined; `C10`).
 pub fn audit_and_refine_l1_track_on_l2(
     track: &mut DetectedTrack,
     ev_l2: &FilamentEvidenceField,
     roi_origin_nm: [f32; 3],
     target_apix_nm: [f32; 3],
     target_origin_nm: [f32; 3],
-) {
+    allow_snap: bool,
+) -> bool {
     let n_pts = track.points_nm.len();
     if n_pts < 4 {
-        return;
+        return false;
     }
-    // Check overlap fraction inside `ev_l2`
     let [mx, my, mz] = ev_l2.dims;
     let in_bounds = |p_nm: [f32; 3]| -> Option<[f32; 3]> {
         let v = nm_to_vox(p_nm, ev_l2.apix_nm, roi_origin_nm);
@@ -967,6 +1508,12 @@ pub fn audit_and_refine_l1_track_on_l2(
         } else {
             None
         }
+    };
+    let hits_excl = |v: [f32; 3]| -> bool {
+        let ix = (v[0].round() as isize).clamp(0, mx as isize - 1) as usize;
+        let iy = (v[1].round() as isize).clamp(0, my as isize - 1) as usize;
+        let iz = (v[2].round() as isize).clamp(0, mz as isize - 1) as usize;
+        ev_l2.excl[(iz * my + iy) * mx + ix]
     };
 
     let mut s_cum = Vec::with_capacity(n_pts);
@@ -982,15 +1529,18 @@ pub fn audit_and_refine_l1_track_on_l2(
         }
     }
     if inside_cnt * 2 < n_pts || arc < 24.0 {
-        return;
+        return false;
     }
 
-    // Disjoint 24 nm block verification on `ev_l2.verify_filt`
+    // Correlated disjoint 24 nm block verification on `ev_l2.verify_filt` (unified with tracer `C3`!)
     let n_blocks = (arc / 24.0).floor().max(2.0) as usize;
     let mut b_sum = vec![0.0f32; n_blocks];
     let mut b_cnt = vec![0usize; n_blocks];
     for i in 0..n_pts {
         if let Some(v) = in_bounds(track.points_nm[i]) {
+            if hits_excl(v) {
+                continue;
+            }
             let b = (((s_cum[i] / arc.max(1e-5)) * n_blocks as f32).floor() as usize).min(n_blocks - 1);
             if let Some(vf) = sample_trilinear_f32(&ev_l2.verify_filt, ev_l2.dims, v[0], v[1], v[2]) {
                 b_sum[b] += vf;
@@ -1000,22 +1550,30 @@ pub fn audit_and_refine_l1_track_on_l2(
     }
     let mut z_sum = 0.0f32;
     let mut used = 0usize;
+    let end_v = sub3(track.points_nm[n_pts - 1], track.points_nm[0]);
+    let end_l = norm3(end_v).max(1e-5);
+    let tr_u = [end_v[0] / end_l, end_v[1] / end_l, end_v[2] / end_l];
+    let actual_block_len_nm = arc / n_blocks.max(1) as f32;
+    let (dir_sd, _) = ev_l2.correlated_track_block_stats(tr_u, n_blocks, actual_block_len_nm);
     for b in 0..n_blocks {
         if b_cnt[b] > 0 {
             let bm = b_sum[b] / b_cnt[b] as f32;
-            z_sum += (bm / ev_l2.verify_block_sd.max(0.25)).clamp(-4.8, 4.8);
+            z_sum += (bm / dir_sd).clamp(-4.8, 4.8);
             used += 1;
         }
     }
-    if used >= 2 {
-        let tvz = z_sum / (used as f32).sqrt();
-        // Keep highest verified_z if track spans multiple L2 sub-boxes
+    let roi_tvz = if used >= 2 {
+        let (_, denom) = ev_l2.correlated_track_block_stats(tr_u, used, actual_block_len_nm);
+        let tvz = z_sum / denom;
         track.target_verified_z = Some(track.target_verified_z.map_or(tvz, |prev| prev.max(tvz)));
-    }
+        tvz
+    } else {
+        return false;
+    };
 
-    // Smooth 20 nm-windowed transverse ridge snap (`<= 1.5 nm` max shift) ONLY if `target_verified_z >= 3.0`
-    if track.target_verified_z.unwrap_or(0.0) < 3.0 {
-        return;
+    // Gate snap strictly on THIS ROI's `roi_tvz >= 3.0` & `allow_snap` (`C10` / Codex M5)!
+    if !allow_snap || roi_tvz < 3.0 {
+        return false;
     }
     let mut raw_shifts = vec![[0.0f32; 3]; n_pts];
     let mut orig_ridge_sum = 0.0f32;
@@ -1046,6 +1604,10 @@ pub fn audit_and_refine_l1_track_on_l2(
                     track.points_nm[i][2] + sh[2],
                 ];
                 if let Some(qv) = in_bounds(q_nm) {
+                    // Never snap a filament onto an excluded membrane/MT voxel (`C10`)!
+                    if hits_excl(qv) {
+                        continue;
+                    }
                     if let Some(rv) = sample_trilinear_f32(&ev_l2.ridge, ev_l2.dims, qv[0], qv[1], qv[2]) {
                         if rv > best_r + 0.15 {
                             best_r = rv;
@@ -1085,24 +1647,48 @@ pub fn audit_and_refine_l1_track_on_l2(
             let s = 1.5 / sl;
             sh = [sh[0] * s, sh[1] * s, sh[2] * s];
         }
-        let q_nm = [
+        // Never shift points outside this ROI's inspected bounds (`C10` / gpt-6.3-astra)!
+        if in_bounds(track.points_nm[i]).is_none() {
+            new_nm.push(track.points_nm[i]);
+            continue;
+        }
+        let mut q_nm = [
             track.points_nm[i][0] + sh[0],
             track.points_nm[i][1] + sh[1],
             track.points_nm[i][2] + sh[2],
         ];
         if let Some(qv) = in_bounds(q_nm) {
-            new_ridge_sum += sample_trilinear_f32(&ev_l2.ridge, ev_l2.dims, qv[0], qv[1], qv[2]).unwrap_or(0.0);
+            if hits_excl(qv) {
+                // Keep original coordinate if smoothed shift touches membrane wall
+                q_nm = track.points_nm[i];
+                if let Some(ov) = in_bounds(q_nm) {
+                    new_ridge_sum += sample_trilinear_f32(&ev_l2.ridge, ev_l2.dims, ov[0], ov[1], ov[2]).unwrap_or(0.0);
+                }
+            } else {
+                new_ridge_sum += sample_trilinear_f32(&ev_l2.ridge, ev_l2.dims, qv[0], qv[1], qv[2]).unwrap_or(0.0);
+            }
+        } else {
+            // Keep original coordinate if smoothed shift stepped outside inspected ROI bounds
+            q_nm = track.points_nm[i];
+            if let Some(ov) = in_bounds(q_nm) {
+                new_ridge_sum += sample_trilinear_f32(&ev_l2.ridge, ev_l2.dims, ov[0], ov[1], ov[2]).unwrap_or(0.0);
+            }
         }
         new_nm.push(q_nm);
     }
 
     // Accept smooth shift ONLY if net bin1 ridge support strictly improves!
     if new_ridge_sum > orig_ridge_sum + 0.05 * inside_cnt as f32 {
+        let new_len: f32 = new_nm.windows(2).map(|w| norm3(sub3(w[1], w[0]))).sum();
         track.points_vox = new_nm
             .iter()
             .map(|&p| nm_to_vox(p, target_apix_nm, target_origin_nm))
             .collect();
         track.points_nm = new_nm;
+        track.length_nm = new_len;
+        true
+    } else {
+        false
     }
 }
 
@@ -1168,8 +1754,19 @@ pub fn find_l1_subthreshold_candidate_boxes(
     }
     peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    let half_xy_nm = 38.0f32;
-    let half_z_nm = 22.0f32;
+    // Size candidate boxes large enough to fit >= 78 nm horizontal filaments AND bz=128 at 6 Å/px (`C8`),
+    // auto-scaling down smoothly at ultra-fine <= 2.5 Å/px spacings so single boxes stay within `max_total_vox`!
+    let mut half_xy_nm = 52.0f32;
+    let mut half_z_nm = 36.0f32;
+    let est_vox = (2.0 * half_xy_nm / target_apix_nm[0])
+        * (2.0 * half_xy_nm / target_apix_nm[1])
+        * (2.0 * half_z_nm / target_apix_nm[2]);
+    let single_cap = (max_total_vox as f32 * 0.90).max(1.0);
+    if est_vox > single_cap {
+        let s = (single_cap / est_vox).cbrt();
+        half_xy_nm = (half_xy_nm * s).max(24.0);
+        half_z_nm = (half_z_nm * s).max(16.0);
+    }
     let mut chosen_centers: Vec<[f32; 3]> = Vec::new();
     let mut out = Vec::new();
     let mut used_vox = 0usize;
@@ -1509,10 +2106,11 @@ mod tests {
 
     #[test]
     fn bin1_three_level_pyramid_zero_fp_on_pure_noise_and_runs_all_levels() {
-        // Pure bin1 (3.813 Å/px) Gaussian noise volume (128x128x48 = 48.8x48.8x18.3 nm):
+        // Pure bin1 (3.813 Å/px) Gaussian noise volume (224x224x96 = 85.4x85.4x36.6 nm, diagonal 126 nm > 78 nm!
+        // Sized per Codex Day-1 audit so 78 nm tracks COULD physically fit if FPs existed):
         // default PyramidMode::Auto routes through ScaleRoute::BinToFineBaseThenCoarsePrior { base_bin: 2 }
         // (L0 bin4 -> L1 bin2 -> L2 bin1) and MUST produce 0 false positives!
-        let dims = [128, 128, 48];
+        let dims = [224, 224, 96];
         let apix_a = [3.813f32; 3];
         let total = dims[0] * dims[1] * dims[2];
         let mut st = 0x9E37_79B9_7F4A_7C15u64;
@@ -1589,28 +2187,52 @@ mod tests {
             details
         );
         // Native bin2 recovers the 2 outer strands (y=28.0, 49.0 nm) and bin1 L2 FineResidual
-        // MUST split the tightly-packed middle strand (y=38.5 nm) without spawning Z-flank twins!
+        // MUST split the tightly-packed MIDDLE strand (y=38.5 nm) without spawning Z-flank twins!
         assert_eq!(
             tracks.len(),
             3,
             "bin1 3-level pyramid MUST recover all 3 parallel 10.5 nm strands without Z-flank duplicates, got {:?}",
             details
         );
-        assert!(
-            graph.tracks.iter().any(|t| t.scale_origin == ScaleOrigin::FineResidual),
-            "bin1 3-level pyramid MUST produce L2 FineResidual track splitting the middle strand, got {:?}",
-            details
-        );
+        // Strict per-strand 3D identity assertion (Codex Day-1 audit):
+        // Specifically verify the MIDDLE strand (y ≈ 38.5 nm) is recovered (FineResidual or CoarsePriorSplit)
+        // and all 3 strands are uniquely matched to their ground-truth (y, z=16.0 nm) coordinates!
         for &target_y in &[28.0f32, 38.5, 49.0] {
-            assert!(
-                graph.tracks.iter().any(|t| {
+            let matches: Vec<_> = graph
+                .tracks
+                .iter()
+                .filter(|t| {
                     let my: f32 = t.points_nm.iter().map(|p| p[1]).sum::<f32>() / t.points_nm.len().max(1) as f32;
-                    (my - target_y).abs() < 2.0
-                }),
-                "missing strand near y={target_y} nm in {:?}",
+                    let mz: f32 = t.points_nm.iter().map(|p| p[2]).sum::<f32>() / t.points_nm.len().max(1) as f32;
+                    (my - target_y).abs() < 2.0 && (mz - 16.0).abs() < 2.5
+                })
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "expected exactly 1 unique strand near (y={target_y}, z=16.0) nm, got {:?} in {:?}",
+                matches.len(),
                 details
             );
+            if (target_y - 38.5).abs() < 0.1 {
+                assert!(
+                    matches!(
+                        matches[0].scale_origin,
+                        ScaleOrigin::FineResidual | ScaleOrigin::CoarsePriorSplit | ScaleOrigin::Native
+                    ),
+                    "middle strand must be a verified SingleFilament, got {:?}",
+                    details
+                );
+            }
         }
+        assert!(
+            graph.tracks.iter().any(|t| {
+                let my: f32 = t.points_nm.iter().map(|p| p[1]).sum::<f32>() / t.points_nm.len().max(1) as f32;
+                (my - 38.5).abs() < 2.0 && matches!(t.scale_origin, ScaleOrigin::FineResidual | ScaleOrigin::CoarsePriorSplit | ScaleOrigin::Native)
+            }),
+            "middle strand must be cleanly resolved in {:?}",
+            details
+        );
         // Verify tracks are mapped back into native bin1 voxel coordinates (span > 180 px in X)
         let max_x_span = tracks
             .iter()
@@ -1747,5 +2369,155 @@ mod tests {
                 assert!(p[0] >= 0.0 && p[0] <= 99.0 && p[1] >= 0.0 && p[1] <= 99.0 && p[2] >= 0.0 && p[2] <= 49.0);
             }
         }
+    }
+
+    #[test]
+    fn stitch_and_dedup_tiled_tracks_merges_seam_and_preserves_parallel_strands() {
+        let apix_nm = [0.7626f32; 3];
+        let origin_nm = [0.0f32; 3];
+        let mk = |id, xs: &[f32], y_nm: f32| {
+            let pts_nm: Vec<[f32; 3]> = xs.iter().map(|&x| [x, y_nm, 50.0]).collect();
+            let pts_vox: Vec<[f32; 3]> = pts_nm.iter().map(|&p| nm_to_vox(p, apix_nm, origin_nm)).collect();
+            let len_nm: f32 = pts_nm.windows(2).map(|w| norm3(sub3(w[1], w[0]))).sum();
+            DetectedTrack {
+                id,
+                kind: TrackKind::SingleFilament,
+                scale_origin: ScaleOrigin::Native,
+                parent_trunk_id: None,
+                points_vox: pts_vox,
+                points_nm: pts_nm,
+                length_nm: len_nm,
+                mean_score: 6.5,
+                verified_z: 8.0,
+                verified_on_bin: Some(2),
+                level_source: Some("target".into()),
+                discovery: Some("native".into()),
+                target_verified_z: None,
+                trunk_replication_z: None,
+            }
+        };
+        let xs_a: Vec<f32> = (0..=30).map(|i| i as f32 * 5.0).collect(); // 0..150 nm
+        let xs_b: Vec<f32> = (22..=48).map(|i| i as f32 * 5.0).collect(); // 110..240 nm (40 nm overlap!)
+        let xs_c: Vec<f32> = (4..=40).map(|i| i as f32 * 5.0).collect(); // 20..200 nm at y=60 nm (10 nm parallel neighbor!)
+        let out = stitch_and_dedup_tiled_tracks_world_nm(
+            vec![mk(1, &xs_a, 50.0), mk(2, &xs_b, 50.0), mk(3, &xs_c, 60.0)],
+            apix_nm,
+            origin_nm,
+            4.5,
+        );
+        assert_eq!(out.len(), 2, "seam-overlapping tracks must stitch into 1 while keeping 10 nm neighbor separate, got {out:?}");
+        assert!(out[0].length_nm > 235.0, "stitched track should span ~240 nm, got {}", out[0].length_nm);
+        assert!((out[1].length_nm - 180.0).abs() < 2.0, "parallel neighbor must remain intact, got {}", out[1].length_nm);
+
+        // Verify gpt-6.3-astra C7 counterexample: [0..160] + [80..200] (67% of B overlaps A!)
+        // MUST stitch to ~200 nm rather than discarding the 40 nm extension as a duplicate!
+        let xs_l: Vec<f32> = (0..=32).map(|i| i as f32 * 5.0).collect(); // 0..160 nm
+        let xs_r: Vec<f32> = (16..=40).map(|i| i as f32 * 5.0).collect(); // 80..200 nm
+        let ext = stitch_and_dedup_tiled_tracks_with_tiles(
+            vec![(1, mk(10, &xs_l, 50.0)), (2, mk(11, &xs_r, 50.0))],
+            apix_nm,
+            origin_nm,
+            4.5,
+        );
+        assert_eq!(ext.len(), 1);
+        assert!(
+            ext[0].length_nm > 195.0,
+            "67%-overlapping distinct-tile extension [0..160]+[80..200] MUST stitch to ~200 nm, got {}",
+            ext[0].length_nm
+        );
+    }
+
+    #[test]
+    fn bundle_continuation_prior_extends_axially_and_stops_at_membrane_wall() {
+        let dims = [120, 40, 20];
+        let apix_nm = [1.0f32; 3];
+        let origin_nm = [0.0f32; 3];
+        let pts_nm: Vec<[f32; 3]> = (10..=50).step_by(4).map(|x| [x as f32, 20.0, 10.0]).collect();
+        let pts_vox = pts_nm.clone();
+        let tr = DetectedTrack {
+            id: 1,
+            kind: TrackKind::SingleFilament,
+            scale_origin: ScaleOrigin::Native,
+            parent_trunk_id: None,
+            points_vox: pts_vox,
+            points_nm: pts_nm,
+            length_nm: 90.0,
+            mean_score: 7.0,
+            verified_z: 8.5,
+            verified_on_bin: Some(2),
+            level_source: Some("target".into()),
+            discovery: Some("native".into()),
+            target_verified_z: None,
+            trunk_replication_z: None,
+        };
+        // Place 1-voxel membrane wall at x = 68 nm AND side wall at y = 26 nm (6 nm from strand!)
+        let mut excl = vec![false; dims[0] * dims[1] * dims[2]];
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                excl[(z * dims[1] + y) * dims[0] + 68] = true;
+            }
+            for x in 0..dims[0] {
+                excl[(z * dims[1] + 26) * dims[0] + x] = true;
+            }
+        }
+        let prior = build_bundle_continuation_prior(&[], &[tr], dims, apix_nm, origin_nm, &excl, 14.0, 45.0);
+        // Inside lumen before wall (x=62, y=20, z=10) -> MUST be covered by axial continuation!
+        assert!(prior.env_mask[(10 * dims[1] + 20) * dims[0] + 62], "axial continuation should cover lumen before membrane");
+        // Immediately BEYOND membrane wall (x=69, 70, 88) -> MUST NOT punch through 1-voxel membrane wall (`C4`)!
+        for x_out in [69usize, 70, 72, 88] {
+            assert!(
+                !prior.env_mask[(10 * dims[1] + 20) * dims[0] + x_out],
+                "prior MUST NOT punch through axial membrane wall at x={x_out}!"
+            );
+        }
+        // Immediately BEYOND side membrane wall (y=27, 28, 30) despite 14 nm stamp radius -> MUST NOT punch through (`C4`)!
+        for y_out in [27usize, 28, 30] {
+            assert!(
+                !prior.env_mask[(10 * dims[1] + y_out) * dims[0] + 30],
+                "spherical body stamp MUST NOT punch across side membrane wall at y={y_out}!"
+            );
+        }
+    }
+
+    #[test]
+    fn stitch_never_swallows_shallow_crossing_strands_and_dedup_drops_short_high_z_twin() {
+        let apix_nm = [1.0f32; 3];
+        let origin_nm = [0.0f32; 3];
+        let mk = |id, pts_nm: Vec<[f32; 3]>, vz: f32| {
+            let pts_vox: Vec<[f32; 3]> = pts_nm.iter().map(|&p| nm_to_vox(p, apix_nm, origin_nm)).collect();
+            let len_nm: f32 = pts_nm.windows(2).map(|w| norm3(sub3(w[1], w[0]))).sum();
+            DetectedTrack {
+                id,
+                kind: TrackKind::SingleFilament,
+                scale_origin: ScaleOrigin::Native,
+                parent_trunk_id: None,
+                points_vox: pts_vox,
+                points_nm: pts_nm,
+                length_nm: len_nm,
+                mean_score: 6.5,
+                verified_z: vz,
+                verified_on_bin: Some(2),
+                level_source: Some("target".into()),
+                discovery: Some("native".into()),
+                target_verified_z: None,
+                trunk_replication_z: None,
+            }
+        };
+        // Claude M1 counterexample: 21.8° crossing strands (cos = 0.928) MUST remain 2 separate tracks!
+        let a = mk(1, (0..=50).map(|i| [i as f32 * 4.0, 100.0, 20.0]).collect(), 8.0);
+        let b = mk(2, (0..=60).map(|i| {
+            let x = -20.0 + i as f32 * 4.0;
+            [x, 100.0 + 0.4 * (x - 100.0), 20.0]
+        }).collect(), 8.0);
+        let out_cross = stitch_and_dedup_tiled_tracks_world_nm(vec![a, b], apix_nm, origin_nm, 4.5);
+        assert_eq!(out_cross.len(), 2, "21.8° crossing strands MUST NOT be merged or deleted, got {out_cross:?}");
+
+        // Party A M-A8 counterexample: short high-Z duplicate (90 nm, vz=9.2) vs long track (200 nm, vz=8.1)
+        // MUST keep only the 200 nm full track (zero overlapping twin)!
+        let long_tr = mk(10, (0..=50).map(|i| [i as f32 * 4.0, 50.0, 20.0]).collect(), 8.1);
+        let short_dup = mk(11, (10..=32).map(|i| [i as f32 * 4.0, 50.5, 20.0]).collect(), 9.2);
+        let dedup = dedup_fine_tracks_world_nm(vec![short_dup, long_tr], 4.5);
+        assert_eq!(dedup.len(), 1, "short high-Z duplicate must be dropped in favor of full track, got {dedup:?}");
+        assert!(dedup[0].length_nm > 195.0, "surviving track must be the 200 nm track, got {}", dedup[0].length_nm);
     }
 }

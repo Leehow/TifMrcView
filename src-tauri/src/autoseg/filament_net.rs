@@ -18,7 +18,7 @@ use burn_store::{HalfPrecisionAdapter, ModuleSnapshot, SafetensorsStore};
 use rayon::prelude::*;
 
 use super::rods::{
-    block_quantile_whitened_dog_3d_pub, compute_verify_block_sd_pub, sample_trilinear_m,
+    analytical_verify_dir_sds_pub, block_quantile_whitened_dog_3d_pub, sample_trilinear_m,
     FilamentEvidenceField, TraceConfig,
 };
 use super::scale_space::{dilate_box, gauss3_aniso, resample_box, robust_median_mad, work_grid_dims};
@@ -676,10 +676,11 @@ pub fn build_neural_or_hybrid_evidence(
     // Enforce F-actin persistence length (`min_arc_nm = 78/84 nm`) & straightness (`>= 0.88` in tracer)
     // so only long continuous F-actin strands survive and short cytoplasmic clutter is eliminated!
     let is_fine = mean_px < 11.5;
-    let (verify_filt, verify_block_sd, cfg) = if resolved.mode == FilamentMode::Hybrid {
+    let (verify_filt, verify_block_sd, verify_dir_sds, verify_autocov, cfg) = if resolved.mode == FilamentMode::Hybrid {
         // M3 Full Hybrid: reuse the ALREADY-COMPUTED 3D block-quantile whitened DoG (`work_vol`) for
-        // zero-extra-cost physical disjoint-block verification!
-        let v_sd = compute_verify_block_sd_pub(&s_eff_blk, blk_dims, work_apix_nm);
+        // zero-extra-cost exact Wiener-Khinchin per-direction physical verification (`C14`)!
+        let (v_dir_sds, v_sd, v_ac) =
+            analytical_verify_dir_sds_pub(&s_eff_blk, blk_dims, work_apix_nm);
         ridge.par_iter_mut().zip(work_vol.par_iter()).for_each(|(r, &f)| {
             *r = 0.50 * (*r) + 0.50 * f;
         });
@@ -694,7 +695,7 @@ pub fn build_neural_or_hybrid_evidence(
             paint_r_nm: if is_fine { 2.0 } else { 2.5 },
             claim_r_nm: if is_fine { 3.8 } else { 4.4 },
         };
-        (work_vol, v_sd, cfg)
+        (work_vol, v_sd, v_dir_sds, Some(v_ac), cfg)
     } else {
         // Pure Neural ablation (M2a / M2b / M2b+Q): verify strictly on neural score!
         let vf: Vec<f32> = score.par_iter().map(|&s| (s - 1.6) * 0.75).collect();
@@ -709,7 +710,7 @@ pub fn build_neural_or_hybrid_evidence(
             paint_r_nm: if is_fine { 2.0 } else { 2.5 },
             claim_r_nm: if is_fine { 3.8 } else { 4.4 },
         };
-        (vf, 0.50, cfg)
+        (vf, 0.50, Vec::new(), None, cfg)
     };
 
     let is_hybrid = resolved.mode == FilamentMode::Hybrid;
@@ -723,6 +724,8 @@ pub fn build_neural_or_hybrid_evidence(
             dir2,
             verify_filt,
             verify_block_sd,
+            verify_dir_sds,
+            verify_autocov,
             // In Hybrid mode keep full physical null-calibrated verification (`neural_primary: false` on
             // `verify_filt` gates — only pure-neural ablation relaxes physical ridge/pos-frac gates!).
             neural_primary: !is_hybrid,

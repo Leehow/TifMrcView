@@ -571,10 +571,11 @@ pub fn segment_volume_with_provenance(
     const TAG_TB: u8 = 4;
     const TAG_THIN: u8 = 5;
     let mut class_tag = vec![0u8; total];
+    let has_ves = is_ves.len() == total;
     for i in 0..total {
         class_tag[i] = if rod_res.microtubules_mask[i] {
             TAG_MT
-        } else if is_ves[i] {
+        } else if has_ves && is_ves[i] {
             TAG_VES
         } else if sheet_res.mask[i] {
             TAG_MEM
@@ -915,7 +916,7 @@ fn segment_multiscale_stack(
             .collect();
         (flagged, is_v)
     } else {
-        (Vec::new(), vec![false; total])
+        (Vec::new(), Vec::new())
     };
     stage_timings_ms.insert("vesicles".into(), t_ves.elapsed().as_secs_f64() * 1e3);
     check_cancel(cancel)?;
@@ -1058,10 +1059,11 @@ fn segment_multiscale_stack(
     const TAG_TB: u8 = 4;
     const TAG_THIN: u8 = 5;
     let mut class_tag = vec![0u8; total];
+    let has_ves = is_ves.len() == total;
     for i in 0..total {
         class_tag[i] = if rod_res.microtubules_mask[i] {
             TAG_MT
-        } else if is_ves[i] {
+        } else if has_ves && is_ves[i] {
             TAG_VES
         } else if sheet_res.mask[i] {
             TAG_MEM

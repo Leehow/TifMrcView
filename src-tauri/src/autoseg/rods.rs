@@ -20,6 +20,7 @@
 //!          shared bidirectional polyline/ID tracer `J(P)` with one-sided endpoint extension.
 
 use std::f32::consts::PI;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -27,8 +28,182 @@ use serde::{Deserialize, Serialize};
 use crate::fft::Fft;
 
 use super::scale_space::{
-    dilate_box, gauss3_aniso, resample_box, robust_median_mad, upsample_mask, work_grid_dims,
+    downsample_mask_any, gauss3_aniso, resample_box, robust_median_mad, upsample_mask,
+    work_grid_dims,
 };
+
+/// Parses a strictly positive finite float from an env override (fixes `Codex m1` NaN gate bypass).
+fn parse_positive_finite_env(var: &str) -> Option<f32> {
+    let raw = std::env::var(var).ok()?;
+    let v = raw.trim().parse::<f32>().ok()?;
+    if v.is_finite() && v > 0.0 {
+        Some(v)
+    } else {
+        eprintln!("[autoseg::rods] ignoring invalid non-finite/non-positive {var}={raw:?}");
+        None
+    }
+}
+
+/// Exact `step = 1` Wiener-Khinchin 3D spatial autocovariance `R(dx, dy, dz)` derived from
+/// `IFFT3(s_eff_blk)` with non-wrapping half-box support (`|dv| < b/2`, cosine-tapered on
+/// `[0.38*b, 0.50*b)`). Eliminates ALL periodic wrap-around aliasing (`C2`) and supports exact
+/// correlated multi-block track variance (`C3`) in microseconds!
+#[derive(Clone, Debug)]
+pub struct AutoCovField {
+    pub r: Vec<f32>,
+    pub dims: [usize; 3],
+    pub apix_nm: [f32; 3],
+}
+
+impl AutoCovField {
+    pub fn from_psd(s_eff_blk: &[f32], blk_dims: [usize; 3], apix_nm: [f32; 3]) -> Self {
+        let [bx, by, bz] = blk_dims;
+        let len = bx * by * bz;
+        let mut re = s_eff_blk.to_vec();
+        let mut im = vec![0.0f32; len];
+        fft3_in_place(&mut re, &mut im, blk_dims, true);
+        let r0 = re[0];
+        if r0.is_finite() && r0 > 1e-12 {
+            let inv = 1.0 / r0;
+            for v in &mut re {
+                *v *= inv;
+            }
+            re[0] = 1.0;
+        } else {
+            re.fill(0.0);
+            re[0] = 1.0;
+        }
+        Self {
+            r: re,
+            dims: blk_dims,
+            apix_nm,
+        }
+    }
+
+    /// Positive-semidefinite Bartlett (triangular) taper `(1 - |v| / (b/2))_+` (`C2`):
+    /// By Bochner's theorem, the 3D separable product of 1D Bartlett windows has strictly
+    /// non-negative Fourier transform (`sinc² >= 0`), guaranteeing `Var(w^T X) >= 0` for EVERY
+    /// PSD and EVERY tap vector (eliminating negative variance from cosine flat-top sidelobes!).
+    #[inline]
+    fn axis_taper(abs_v: f32, b: usize) -> f32 {
+        let half = (b as f32 * 0.5).max(1.0);
+        if abs_v >= half {
+            0.0
+        } else {
+            1.0 - abs_v / half
+        }
+    }
+
+    /// Exact non-wrapping integer-voxel lag lookup `R(dx, dy, dz)`.
+    #[inline]
+    pub fn at_vox_delta(&self, dx: isize, dy: isize, dz: isize) -> f32 {
+        let [bx, by, bz] = self.dims;
+        let wx = Self::axis_taper(dx.unsigned_abs() as f32, bx);
+        if wx <= 0.0 {
+            return 0.0;
+        }
+        let wy = Self::axis_taper(dy.unsigned_abs() as f32, by);
+        if wy <= 0.0 {
+            return 0.0;
+        }
+        let wz = Self::axis_taper(dz.unsigned_abs() as f32, bz);
+        if wz <= 0.0 {
+            return 0.0;
+        }
+        let ix = dx.rem_euclid(bx as isize) as usize;
+        let iy = dy.rem_euclid(by as isize) as usize;
+        let iz = dz.rem_euclid(bz as isize) as usize;
+        self.r[(iz * by + iy) * bx + ix] * (wx * wy * wz)
+    }
+
+    /// Exact non-wrapping trilinear physical-nm lag lookup `R(dx_nm, dy_nm, dz_nm)`.
+    #[inline]
+    pub fn at_nm_delta(&self, dx_nm: f32, dy_nm: f32, dz_nm: f32) -> f32 {
+        let [bx, by, bz] = self.dims;
+        let vx = dx_nm / self.apix_nm[0];
+        let vy = dy_nm / self.apix_nm[1];
+        let vz = dz_nm / self.apix_nm[2];
+        let wx = Self::axis_taper(vx.abs(), bx);
+        if wx <= 0.0 {
+            return 0.0;
+        }
+        let wy = Self::axis_taper(vy.abs(), by);
+        if wy <= 0.0 {
+            return 0.0;
+        }
+        let wz = Self::axis_taper(vz.abs(), bz);
+        if wz <= 0.0 {
+            return 0.0;
+        }
+        let x0f = vx.floor();
+        let y0f = vy.floor();
+        let z0f = vz.floor();
+        let fx = vx - x0f;
+        let fy = vy - y0f;
+        let fz = vz - z0f;
+        let x0 = (x0f as isize).rem_euclid(bx as isize) as usize;
+        let y0 = (y0f as isize).rem_euclid(by as isize) as usize;
+        let z0 = (z0f as isize).rem_euclid(bz as isize) as usize;
+        let x1 = (x0 + 1) % bx;
+        let y1 = (y0 + 1) % by;
+        let z1 = (z0 + 1) % bz;
+        let at = |ix: usize, iy: usize, iz: usize| self.r[(iz * by + iy) * bx + ix];
+        let c00 = at(x0, y0, z0) * (1.0 - fx) + at(x1, y0, z0) * fx;
+        let c10 = at(x0, y1, z0) * (1.0 - fx) + at(x1, y1, z0) * fx;
+        let c01 = at(x0, y0, z1) * (1.0 - fx) + at(x1, y0, z1) * fx;
+        let c11 = at(x0, y1, z1) * (1.0 - fx) + at(x1, y1, z1) * fx;
+        let c0 = c00 * (1.0 - fy) + c10 * fy;
+        let c1 = c01 * (1.0 - fy) + c11 * fy;
+        (c0 * (1.0 - fz) + c1 * fz) * (wx * wy * wz)
+    }
+
+    /// Exact covariance `Cov(B_0, B_d)` between two contiguous 1D blocks of physical length
+    /// `block_len_nm` separated by `shift_nm` along unit direction `u` (6 uniform sub-taps per block).
+    pub fn block_cov(&self, u: [f32; 3], block_len_nm: f32, shift_nm: f32) -> f32 {
+        const K: usize = 6;
+        let dt = block_len_nm / K as f32;
+        let mut sum = 0.0f64;
+        for a in 0..K {
+            let ta = (a as f32 + 0.5) * dt;
+            for b in 0..K {
+                let tb = shift_nm + (b as f32 + 0.5) * dt;
+                let d = tb - ta;
+                sum += self.at_nm_delta(d * u[0], d * u[1], d * u[2]) as f64;
+            }
+        }
+        (sum / (K * K) as f64) as f32
+    }
+
+    /// Exact single-block SD `sigma_B` and correlated multi-block sum denominator
+    /// `sqrt(Var(sum_{b=0}^{n-1} B_b / sigma_B))` for `n_blocks` contiguous blocks of length
+    /// `block_len_nm` along unit direction `u` (`C3`: accounts for inter-block streak correlation!).
+    pub fn correlated_block_stats(
+        &self,
+        u: [f32; 3],
+        n_blocks: usize,
+        block_len_nm: f32,
+        fallback_sd: f32,
+    ) -> (f32, f32) {
+        let base = fallback_sd.max(0.25);
+        let var0 = self.block_cov(u, block_len_nm, 0.0);
+        let sd_b = if var0.is_finite() && var0 > 0.04 {
+            var0.sqrt().max(0.85 * base).max(0.25)
+        } else {
+            base
+        };
+        let n = n_blocks.max(1);
+        let var0_eff = (sd_b * sd_b).max(1e-6);
+        let mut corr_sum = n as f64;
+        for d in 1..n {
+            let cov_d = self.block_cov(u, block_len_nm, d as f32 * block_len_nm);
+            if cov_d > 0.0 {
+                let rho = (cov_d / var0_eff).clamp(0.0, 0.95) as f64;
+                corr_sum += 2.0 * (n - d) as f64 * rho;
+            }
+        }
+        (sd_b, (corr_sum.max(n as f64)).sqrt() as f32)
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,13 +292,82 @@ pub struct FilamentEvidenceField {
     pub dir2: Vec<[f32; 3]>,
     /// 3D block-quantile whitened DoG field on the same grid for physical disjoint-block verification.
     pub verify_filt: Vec<f32>,
-    /// Analytical null SD of a 24 nm direction-locked 1D line average on `verify_filt`.
+    /// Analytical null SD of a 24 nm direction-locked 1D line average on `verify_filt` (median).
     pub verify_block_sd: f32,
+    /// Per-direction analytical 24 nm null SDs matching `build_hemisphere_dirs()` (136 entries;
+    /// empty falls back to scalar `verify_block_sd`). Eliminates directional tilt-axis / missing-wedge
+    /// streak inflation without penalizing non-streak biological orientations.
+    pub verify_dir_sds: Vec<f32>,
+    /// Exact `step = 1` Wiener-Khinchin 3D spatial autocovariance table of `verify_filt` for
+    /// alias-free per-direction & correlated multi-block track verification (`C2` + `C3`).
+    pub verify_autocov: Option<Arc<AutoCovField>>,
     /// When true (neural or hybrid mode), continuation uses `score` primarily and `verify_filt` as gate;
     /// when false (classical mode), continuation uses direction-locked `verify_filt` (1-DOF zero-mean null!).
     pub neural_primary: bool,
     /// Tight exclusion mask (membranes / MTs).
     pub excl: Vec<bool>,
+}
+
+impl FilamentEvidenceField {
+    /// Returns the exact directional 24 nm null SD along unit tangent `u` (taking the max over a
+    /// `±20°` cone in the 136-direction hemisphere codebook so off-grid stationary tilt-axis streaks
+    /// cannot sneak between codebook angles).
+    #[inline]
+    pub fn verify_sd_for_dir(&self, u: [f32; 3]) -> f32 {
+        let base = self.verify_block_sd.max(0.25);
+        if self.verify_dir_sds.len() != 136 {
+            return base;
+        }
+        static DIRS: std::sync::OnceLock<Vec<[f32; 3]>> = std::sync::OnceLock::new();
+        let dirs = DIRS.get_or_init(build_hemisphere_dirs);
+        let ul = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+        if ul < 1e-4 {
+            return base;
+        }
+        let inv_l = 1.0 / ul;
+        let ux = u[0] * inv_l;
+        let uy = u[1] * inv_l;
+        let uz = u[2] * inv_l;
+        let mut max_cone = 0.0f32;
+        let mut best_dot = -1.0f32;
+        let mut nearest = base;
+        for (k, &d) in dirs.iter().enumerate() {
+            let dp = (ux * d[0] + uy * d[1] + uz * d[2]).abs();
+            if dp >= 0.94 {
+                max_cone = max_cone.max(self.verify_dir_sds[k]);
+            }
+            if dp > best_dot {
+                best_dot = dp;
+                nearest = self.verify_dir_sds[k];
+            }
+        }
+        let sd = if max_cone > 0.0 { max_cone } else { nearest };
+        sd.max(0.85 * base).max(0.25)
+    }
+
+    /// Returns `(single_block_sd, correlated_sum_denom)` for `n_blocks` contiguous blocks of
+    /// actual physical length `block_len_nm` along unit direction `u` (`C3`).
+    /// Accounts for inter-block streak correlation via `verify_autocov` when available, falling
+    /// back safely to `(verify_sd_for_dir(u), sqrt(n_blocks))`.
+    #[inline]
+    pub fn correlated_track_block_stats(
+        &self,
+        u: [f32; 3],
+        n_blocks: usize,
+        block_len_nm: f32,
+    ) -> (f32, f32) {
+        let dir_sd = self.verify_sd_for_dir(u);
+        let n = n_blocks.max(1);
+        if let Some(ref ac) = self.verify_autocov {
+            let (sd_b, denom) = ac.correlated_block_stats(u, n, block_len_nm, dir_sd);
+            // Keep conservative max against ±20° cone `dir_sd` (scaled cleanly for block length >= 24 nm)
+            let len_scale = (24.0 / block_len_nm.max(12.0)).sqrt().clamp(0.72, 1.15);
+            let sd_eff = sd_b.max(dir_sd * len_scale);
+            (sd_eff, denom.max((n as f32).sqrt()))
+        } else {
+            (dir_sd, (n as f32).sqrt())
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -147,7 +391,7 @@ impl TraceConfig {
                 z_cont: 1.95,
                 z_ext: 1.40,
                 step_nm: 2.5,
-                max_gap_nm: 14.0,
+                max_gap_nm: 18.0,
                 min_arc_nm: 78.0,
                 min_verified_z: 6.40,
                 paint_r_nm: 2.0,
@@ -159,7 +403,7 @@ impl TraceConfig {
                 z_cont: 2.00,
                 z_ext: 1.45,
                 step_nm: 3.0,
-                max_gap_nm: 15.0,
+                max_gap_nm: 18.0,
                 min_arc_nm: 84.0,
                 min_verified_z: 6.60,
                 paint_r_nm: 2.5,
@@ -385,249 +629,107 @@ pub(crate) fn block_quantile_whitened_dog_3d_pub(
     sigma1_nm: f32,
     sigma2_nm: f32,
 ) -> (Vec<f32>, Vec<f32>, [usize; 3]) {
-    block_quantile_whitened_dog_3d(vol, dims, apix_nm, sigma1_nm, sigma2_nm)
+    block_quantile_whitened_dog_3d(vol, dims, apix_nm, sigma1_nm, sigma2_nm, None)
 }
 
-/// Computes the calibrated 24 nm direction-locked null block SD directly from `s_eff_blk`.
-pub(crate) fn compute_verify_block_sd_pub(
+/// Computes exact alias-free Wiener-Khinchin per-direction 24 nm null SDs, median block SD,
+/// and `AutoCovField` directly from `s_eff_blk` (used by Hybrid `TmvSegNet-F` in `filament_net.rs`).
+pub(crate) fn analytical_verify_dir_sds_pub(
     s_eff_blk: &[f32],
     blk_dims: [usize; 3],
     apix_nm: [f32; 3],
-) -> f32 {
-    let inv_ax = 1.0 / apix_nm[0];
-    let inv_ay = 1.0 / apix_nm[1];
-    let inv_az = 1.0 / apix_nm[2];
-    let l_nm = 64.0f32;
-    let dt = (l_nm / 4.0) / 4.0;
-    let mut tap_s_nm = [0.0f32; 16];
-    for k in 0..16 {
-        tap_s_nm[k] = -0.5 * l_nm + (k as f32 + 0.5) * dt;
-    }
+) -> (Vec<f32>, f32, Arc<AutoCovField>) {
+    let autocov = Arc::new(AutoCovField::from_psd(s_eff_blk, blk_dims, apix_nm));
     let dirs = build_hemisphere_dirs();
-    let offsets: Vec<[[isize; 3]; 16]> = dirs
-        .iter()
-        .map(|u| {
-            let mut arr = [[0isize; 3]; 16];
-            for k in 0..16 {
-                arr[k] = [
-                    (tap_s_nm[k] * u[0] * inv_ax).round() as isize,
-                    (tap_s_nm[k] * u[1] * inv_ay).round() as isize,
-                    (tap_s_nm[k] * u[2] * inv_az).round() as isize,
-                ];
-            }
-            arr
-        })
-        .collect();
-    let mut sds = analytical_dir_sds(s_eff_blk, blk_dims, apix_nm, &offsets);
-    sds.sort_unstable_by(f32::total_cmp);
-    // 24 nm block SD is ~sqrt(64/24) = 1.63x of 64 nm line SD!
-    (sds[sds.len() / 2] * 1.63).clamp(0.45, 0.90)
+    let (sds, med) = analytical_verify_dir_sds(&autocov, &dirs);
+    (sds, med, autocov)
 }
 
-/// 64³ (or 32³ on small volumes) half-overlapping Hann-windowed 20th-percentile 3D directional
-/// PSD whitening + isotropic 3D DoG (`σ_1 = 2.0 nm, σ_2 = 3.2 nm`) in one 3D FFT pair.
-/// Returns `(whitened_dog, block_eff_psd, blk_dims)` where `whitened_dog` is normalized by the
-/// 25th-percentile block MAD (`bg_sd = 1.0`, immune to bundle self-inflation!) and `block_eff_psd`
-/// holds `P_bg(f) * (H_dog(f) * W(f))^2` on `blk_dims` for exact analytical per-direction `σ_k`.
-fn block_quantile_whitened_dog_3d(
-    vol: &[f32],
-    dims: [usize; 3],
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileMode {
+    /// Large XY tiles: use local tile directional PSD (captures cellular `k_y = 0` streaks)
+    /// while flooring `med_vol_sd` and `bg_sd` from below with the global interior median
+    /// so empty-ice tiles never amplify and dense-cytoplasm tiles never over-amplify!
+    FloorOnly,
+    /// Tight L2 `bin1` ROIs cropped around a bundle: use full-volume `w_blk` & `s_eff_blk`
+    /// (prevents bundle self-contamination) while still preventing cytoplasm over-amplification.
+    ReplacePsd,
+}
+
+/// Shared global whitening & normalization profile computed ONCE across the full volume
+/// so tiled L1 (`FloorOnly`) and tight L2 ROIs (`ReplacePsd`) stay calibrated across
+/// ice-rich and cytoplasm-rich regions (`C5`).
+struct GlobalWhiteningProfile {
+    mode: ProfileMode,
+    med_vol_sd: f32,
+    blk_dims: [usize; 3],
+    med_apix_nm: [f32; 3],
+    w_blk: Vec<f32>,
+    s_eff_blk: Vec<f32>,
+    bg_sd: f32,
+}
+
+/// Separable 1-pass gentle `[0.15, 0.70, 0.15]` periodic 3D frequency smoother:
+/// keeps the real-space whitening kernel compact while preserving 70% of razor-thin `k_y = 0`
+/// tilt-axis streak planes (replacing the old triple `3x3x3` box blur that smeared out 74%!).
+fn smooth_psd_gentle_periodic(src: &[f32], dims: [usize; 3]) -> Vec<f32> {
+    let [bx, by, bz] = dims;
+    let len = bx * by * bz;
+    let mut a = vec![0.0f32; len];
+    // X pass
+    for z in 0..bz {
+        let zb = z * by * bx;
+        for y in 0..by {
+            let row = zb + y * bx;
+            for x in 0..bx {
+                let xm = (x + bx - 1) % bx;
+                let xp = (x + 1) % bx;
+                a[row + x] = 0.15 * src[row + xm] + 0.70 * src[row + x] + 0.15 * src[row + xp];
+            }
+        }
+    }
+    let mut b = vec![0.0f32; len];
+    // Y pass
+    for z in 0..bz {
+        let zb = z * by * bx;
+        for y in 0..by {
+            let ym = zb + ((y + by - 1) % by) * bx;
+            let yc = zb + y * bx;
+            let yp = zb + ((y + 1) % by) * bx;
+            for x in 0..bx {
+                b[yc + x] = 0.15 * a[ym + x] + 0.70 * a[yc + x] + 0.15 * a[yp + x];
+            }
+        }
+    }
+    // Z pass
+    let mut out = vec![0.0f32; len];
+    let plane = bx * by;
+    for z in 0..bz {
+        let zm = ((z + bz - 1) % bz) * plane;
+        let zc = z * plane;
+        let zp = ((z + 1) % bz) * plane;
+        for i in 0..plane {
+            out[zc + i] = 0.15 * b[zm + i] + 0.70 * b[zc + i] + 0.15 * b[zp + i];
+        }
+    }
+    out
+}
+
+/// Computes `(w_blk, s_eff_blk)` from raw 20th-percentile block PSD `p_bg_raw`:
+/// uses a gentle 1-pass smoothed `p_bg_sm` for compact real-space whitening gain `w_blk`,
+/// and preserves un-smeared `p_bg_raw.max(p_bg_sm)` in `s_eff_blk` so `AutoCovField` captures
+/// 100% of razor-thin `k_y = 0` tilt-axis streak variance (`C3` / Party A `BLOCKER-A2`).
+fn compute_whitening_gain_and_seff(
+    p_bg_raw: &[f32],
+    blk_dims: [usize; 3],
     apix_nm: [f32; 3],
     sigma1_nm: f32,
     sigma2_nm: f32,
-) -> (Vec<f32>, Vec<f32>, [usize; 3]) {
-    let [mx, my, mz] = dims;
-    let bx = if mx >= 64 { 64 } else if mx >= 32 { 32 } else { 16 };
-    let by = if my >= 64 { 64 } else if my >= 32 { 32 } else { 16 };
-    let bz = if mz >= 64 { 64 } else if mz >= 32 { 32 } else { 16 };
-    let blk_dims = [bx, by, bz];
+) -> (Vec<f32>, Vec<f32>) {
+    let [bx, by, bz] = blk_dims;
     let b_len = bx * by * bz;
+    let p_bg_sm = smooth_psd_gentle_periodic(p_bg_raw, blk_dims);
 
-    let hann1 = |n: usize| -> Vec<f32> {
-        (0..n).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / n as f32).cos()).collect()
-    };
-    let wx = hann1(bx);
-    let wy = hann1(by);
-    let wz = hann1(bz);
-    let mut win = vec![0f32; b_len];
-    let mut win_norm = 0.0f64;
-    for z in 0..bz {
-        for y in 0..by {
-            let wzy = wz[z] * wy[y];
-            for x in 0..bx {
-                let w = wzy * wx[x];
-                win[(z * by + y) * bx + x] = w;
-                win_norm += (w as f64) * (w as f64);
-            }
-        }
-    }
-    let inv_win_norm = (1.0 / win_norm.max(1e-9)) as f32;
-
-    let block_starts = |dim: usize, b: usize| -> Vec<usize> {
-        if dim <= b {
-            return vec![0];
-        }
-        let step = (b / 2).max(1);
-        let mut s: Vec<usize> = (0..=dim - b).step_by(step).collect();
-        if *s.last().unwrap() != dim - b {
-            s.push(dim - b);
-        }
-        // Cap to ~6 starts per axis to keep block PSD fast (< 150 ms)
-        if s.len() > 6 {
-            let stride = (s.len() as f32 / 6.0).ceil() as usize;
-            s = s.into_iter().step_by(stride.max(1)).collect();
-        }
-        s
-    };
-    let xs = block_starts(mx, bx);
-    let ys = block_starts(my, by);
-    let zs = block_starts(mz, bz);
-    let mut coords = Vec::with_capacity(xs.len() * ys.len() * zs.len());
-    for &z0 in &zs {
-        for &y0 in &ys {
-            for &x0 in &xs {
-                coords.push((x0, y0, z0));
-            }
-        }
-    }
-
-    let fx_b = Fft::new(bx);
-    let fy_b = Fft::new(by);
-    let fz_b = Fft::new(bz);
-
-    // Per-block smoothed 3D periodogram in parallel
-    let psds: Vec<Vec<f32>> = coords
-        .par_iter()
-        .map(|&(x0, y0, z0)| {
-            let mut re = vec![0f32; b_len];
-            let mut im = vec![0f32; b_len];
-            let mut mean = 0.0f64;
-            let mut cnt = 0usize;
-            for z in 0..bz {
-                let zz = (z0 + z).min(mz - 1);
-                for y in 0..by {
-                    let yy = (y0 + y).min(my - 1);
-                    let src_row = (zz * my + yy) * mx;
-                    let dst_row = (z * by + y) * bx;
-                    for x in 0..bx {
-                        let xx = (x0 + x).min(mx - 1);
-                        let v = vol[src_row + xx];
-                        re[dst_row + x] = v;
-                        mean += v as f64;
-                        cnt += 1;
-                    }
-                }
-            }
-            let m = (mean / cnt.max(1) as f64) as f32;
-            for i in 0..b_len {
-                re[i] = (re[i] - m) * win[i];
-            }
-            // Local sequential 3D FFT on this tiny block (outer loop is already parallel!)
-            for chunk_idx in 0..(by * bz) {
-                let off = chunk_idx * bx;
-                fx_b.run(&mut re[off..off + bx], &mut im[off..off + bx]);
-            }
-            let mut col_r = vec![0f32; by];
-            let mut col_i = vec![0f32; by];
-            for z in 0..bz {
-                let plane_off = z * bx * by;
-                for x in 0..bx {
-                    for y in 0..by {
-                        col_r[y] = re[plane_off + y * bx + x];
-                        col_i[y] = im[plane_off + y * bx + x];
-                    }
-                    fy_b.run(&mut col_r, &mut col_i);
-                    for y in 0..by {
-                        re[plane_off + y * bx + x] = col_r[y];
-                        im[plane_off + y * bx + x] = col_i[y];
-                    }
-                }
-            }
-            let mut fib_r = vec![0f32; bz];
-            let mut fib_i = vec![0f32; bz];
-            for y in 0..by {
-                for x in 0..bx {
-                    for z in 0..bz {
-                        let idx = (z * by + y) * bx + x;
-                        fib_r[z] = re[idx];
-                        fib_i[z] = im[idx];
-                    }
-                    fz_b.run(&mut fib_r, &mut fib_i);
-                    for z in 0..bz {
-                        let idx = (z * by + y) * bx + x;
-                        re[idx] = (fib_r[z] * fib_r[z] + fib_i[z] * fib_i[z]) * inv_win_norm;
-                    }
-                }
-            }
-            // Fast 3x3x3 periodic frequency smoothing (~27 bins) to stabilize periodogram
-            let mut sm = vec![0f32; b_len];
-            for z in 0..bz {
-                let zm = (z + bz - 1) % bz;
-                let zp = (z + 1) % bz;
-                for y in 0..by {
-                    let ym = (y + by - 1) % by;
-                    let yp = (y + 1) % by;
-                    for x in 0..bx {
-                        let xm = (x + bx - 1) % bx;
-                        let xp = (x + 1) % bx;
-                        let mut s = 0.0f32;
-                        for &zz in &[zm, z, zp] {
-                            let zb = zz * bx * by;
-                            for &yy in &[ym, y, yp] {
-                                let yb = zb + yy * bx;
-                                s += re[yb + xm] + re[yb + x] + re[yb + xp];
-                            }
-                        }
-                        sm[(z * by + y) * bx + x] = s * (1.0 / 27.0);
-                    }
-                }
-            }
-            sm
-        })
-        .collect();
-
-    // 20th percentile across blocks -> captures stationary WBP streaks, rejects localized bundles!
-    let n_blk = psds.len();
-    let q_idx = ((n_blk as f32 - 1.0) * 0.20).round().clamp(0.0, (n_blk - 1) as f32) as usize;
-    let mut p_bg: Vec<f32> = (0..b_len)
-        .into_par_iter()
-        .map(|i| {
-            let mut vals: Vec<f32> = psds.iter().map(|p| p[i]).collect();
-            vals.sort_unstable_by(f32::total_cmp);
-            vals[q_idx]
-        })
-        .collect();
-    drop(psds);
-
-    // Gentle 2-pass 3x3x3 periodic smoothing of p_bg to stabilize directional whitening
-    // while keeping the real-space whitening kernel compact.
-    for _ in 0..2 {
-        let mut sm = vec![0f32; b_len];
-        for z in 0..bz {
-            let zm = (z + bz - 1) % bz;
-            let zp = (z + 1) % bz;
-            for y in 0..by {
-                let ym = (y + by - 1) % by;
-                let yp = (y + 1) % by;
-                for x in 0..bx {
-                    let xm = (x + bx - 1) % bx;
-                    let xp = (x + 1) % bx;
-                    let mut s = 0.0f32;
-                    for &zz in &[zm, z, zp] {
-                        let zb = zz * bx * by;
-                        for &yy in &[ym, y, yp] {
-                            let yb = zb + yy * bx;
-                            s += p_bg[yb + xm] + p_bg[yb + x] + p_bg[yb + xp];
-                        }
-                    }
-                    sm[(z * by + y) * bx + x] = s * (1.0 / 27.0);
-                }
-            }
-        }
-        p_bg = sm;
-    }
-
-    // Radial median of p_bg across 32 shells
     let mut k_max = 0.0f32;
     let mut kr_b = vec![0f32; b_len];
     for z in 0..bz {
@@ -648,7 +750,7 @@ fn block_quantile_whitened_dog_3d(
     let mut shells: Vec<Vec<f32>> = vec![Vec::new(); n_shells];
     for i in 0..b_len {
         let b = ((kr_b[i] / (k_max + 1e-6)) * n_shells as f32) as usize;
-        shells[b.min(n_shells - 1)].push(p_bg[i]);
+        shells[b.min(n_shells - 1)].push(p_bg_sm[i]);
     }
     let mut shell_med = vec![1e-6f32; n_shells];
     for (s, v) in shells.iter_mut().enumerate() {
@@ -662,7 +764,6 @@ fn block_quantile_whitened_dog_3d(
     let rad_floor = sorted_sm[n_shells / 5].max(1e-8);
     let rad_ref = sorted_sm[n_shells / 2].max(1e-8);
 
-    // Compute exact whitening gain W_b and effective filtered background PSD S_eff on blk_dims
     let two_pi2 = 2.0 * PI * PI;
     let mut w_blk = vec![0f32; b_len];
     let mut s_eff_blk = vec![0f32; b_len];
@@ -671,17 +772,231 @@ fn block_quantile_whitened_dog_3d(
         let k2 = kr * kr;
         let b = (((kr / (k_max + 1e-6)) * n_shells as f32) as usize).min(n_shells - 1);
         let rmed = shell_med[b];
-        let pb = p_bg[i];
-        let alive = if pb >= 0.01 * rmed { 1.0f32 } else { 0.0f32 };
-        let p_eff = 0.75 * pb + 0.25 * rmed;
-        let w_rel = (rmed / p_eff.max(1e-8)).sqrt().clamp(0.5, 2.0) * alive;
+        let pb_sm = p_bg_sm[i];
+        let pb_peak = p_bg_raw[i].max(pb_sm);
+        let alive = if pb_peak >= 0.01 * rmed { 1.0f32 } else { 0.0f32 };
+        let p_eff_w = 0.85 * pb_sm + 0.15 * rmed;
+        let w_rel = (rmed / p_eff_w.max(1e-8)).sqrt().clamp(0.35, 2.0) * alive;
         let w_rad = (rad_ref / rmed.max(rad_floor)).sqrt().clamp(0.5, 2.0);
         let h_dog = (-two_pi2 * sigma1_nm * sigma1_nm * k2).exp()
             - (-two_pi2 * sigma2_nm * sigma2_nm * k2).exp();
         let hw = h_dog * w_rel * w_rad;
         w_blk[i] = w_rel * w_rad;
-        s_eff_blk[i] = pb * hw * hw;
+        s_eff_blk[i] = pb_peak * hw * hw;
     }
+    (w_blk, s_eff_blk)
+}
+
+/// Computes a Hann-windowed 3D periodogram for a single `[bx, by, bz]` block (no blurring!).
+fn block_hann_periodogram(
+    block: &[f32],
+    blk_dims: [usize; 3],
+    win: &[f32],
+    inv_win_norm: f32,
+    fx_b: &Fft,
+    fy_b: &Fft,
+    fz_b: &Fft,
+) -> Vec<f32> {
+    let [bx, by, bz] = blk_dims;
+    let b_len = bx * by * bz;
+    let mut re = vec![0f32; b_len];
+    let mut im = vec![0f32; b_len];
+    let mean = block.iter().map(|&v| v as f64).sum::<f64>() / b_len.max(1) as f64;
+    let m = mean as f32;
+    for i in 0..b_len {
+        re[i] = (block[i] - m) * win[i];
+    }
+    for chunk_idx in 0..(by * bz) {
+        let off = chunk_idx * bx;
+        fx_b.run(&mut re[off..off + bx], &mut im[off..off + bx]);
+    }
+    let mut col_r = vec![0f32; by];
+    let mut col_i = vec![0f32; by];
+    for z in 0..bz {
+        let plane_off = z * bx * by;
+        for x in 0..bx {
+            for y in 0..by {
+                col_r[y] = re[plane_off + y * bx + x];
+                col_i[y] = im[plane_off + y * bx + x];
+            }
+            fy_b.run(&mut col_r, &mut col_i);
+            for y in 0..by {
+                re[plane_off + y * bx + x] = col_r[y];
+                im[plane_off + y * bx + x] = col_i[y];
+            }
+        }
+    }
+    let mut fib_r = vec![0f32; bz];
+    let mut fib_i = vec![0f32; bz];
+    for y in 0..by {
+        for x in 0..bx {
+            for z in 0..bz {
+                let idx = (z * by + y) * bx + x;
+                fib_r[z] = re[idx];
+                fib_i[z] = im[idx];
+            }
+            fz_b.run(&mut fib_r, &mut fib_i);
+            for z in 0..bz {
+                let idx = (z * by + y) * bx + x;
+                re[idx] = (fib_r[z] * fib_r[z] + fib_i[z] * fib_i[z]) * inv_win_norm;
+            }
+        }
+    }
+    re
+}
+
+/// 64³ (or 128³ on fine bin1 grids) half-overlapping Hann-windowed 20th-percentile 3D directional
+/// PSD whitening + isotropic 3D DoG (`σ_1 = 2.0 nm, σ_2 = 3.2 nm`) in one 3D FFT pair.
+/// When `global_profile` is `Some`, applies the shared global `w_blk` and `bg_sd` so tiled runs
+/// maintain identical calibration across empty-ice and dense-cytoplasm tiles (`C5`).
+fn block_quantile_whitened_dog_3d(
+    vol: &[f32],
+    dims: [usize; 3],
+    apix_nm: [f32; 3],
+    sigma1_nm: f32,
+    sigma2_nm: f32,
+    global_profile: Option<&GlobalWhiteningProfile>,
+) -> (Vec<f32>, Vec<f32>, [usize; 3]) {
+    let [mx, my, mz] = dims;
+    let pick_blk = |dim: usize, apix: f32| -> usize {
+        if dim >= 256 && apix < 0.85 {
+            128
+        } else if dim >= 112 {
+            64
+        } else if dim >= 48 {
+            32
+        } else {
+            16
+        }
+    };
+
+    let block_starts = |dim: usize, b: usize| -> Vec<usize> {
+        if dim <= b {
+            return vec![0];
+        }
+        let step = (b / 2).max(1);
+        let mut s: Vec<usize> = (0..=dim - b).step_by(step).collect();
+        if *s.last().unwrap() != dim - b {
+            s.push(dim - b);
+        }
+        // Cap to ~6 starts per axis while ALWAYS preserving the final `dim - b` start (`Claude m3`)
+        if s.len() > 6 {
+            let stride = (s.len() as f32 / 6.0).ceil() as usize;
+            s = s.into_iter().step_by(stride.max(1)).collect();
+            if *s.last().unwrap() != dim - b {
+                s.push(dim - b);
+            }
+        }
+        s
+    };
+
+    let use_preset_psd = global_profile.is_some_and(|gp| gp.mode == ProfileMode::ReplacePsd);
+    let (blk_dims, w_blk, s_eff_blk, coords_opt, bg_sd_floor) = if use_preset_psd {
+        let gp = global_profile.unwrap();
+        let xs = block_starts(mx, gp.blk_dims[0].min(mx));
+        let ys = block_starts(my, gp.blk_dims[1].min(my));
+        let zs = block_starts(mz, gp.blk_dims[2].min(mz));
+        let mut coords = Vec::with_capacity(xs.len() * ys.len() * zs.len());
+        for &z0 in &zs {
+            for &y0 in &ys {
+                for &x0 in &xs {
+                    coords.push((x0, y0, z0));
+                }
+            }
+        }
+        (
+            gp.blk_dims,
+            gp.w_blk.clone(),
+            gp.s_eff_blk.clone(),
+            Some(coords),
+            Some(gp.bg_sd),
+        )
+    } else {
+        let bx = pick_blk(mx, apix_nm[0]);
+        let by = pick_blk(my, apix_nm[1]);
+        let bz = pick_blk(mz, apix_nm[2]);
+        let blk_dims = [bx, by, bz];
+        let b_len = bx * by * bz;
+
+        let hann1 = |n: usize| -> Vec<f32> {
+            (0..n).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / n as f32).cos()).collect()
+        };
+        let wx = hann1(bx);
+        let wy = hann1(by);
+        let wz = hann1(bz);
+        let mut win = vec![0f32; b_len];
+        let mut win_norm = 0.0f64;
+        for z in 0..bz {
+            for y in 0..by {
+                let wzy = wz[z] * wy[y];
+                for x in 0..bx {
+                    let w = wzy * wx[x];
+                    win[(z * by + y) * bx + x] = w;
+                    win_norm += (w as f64) * (w as f64);
+                }
+            }
+        }
+        let inv_win_norm = (1.0 / win_norm.max(1e-9)) as f32;
+
+        let xs = block_starts(mx, bx);
+        let ys = block_starts(my, by);
+        let zs = block_starts(mz, bz);
+        let mut coords = Vec::with_capacity(xs.len() * ys.len() * zs.len());
+        for &z0 in &zs {
+            for &y0 in &ys {
+                for &x0 in &xs {
+                    coords.push((x0, y0, z0));
+                }
+            }
+        }
+
+        let fx_b = Fft::new(bx);
+        let fy_b = Fft::new(by);
+        let fz_b = Fft::new(bz);
+
+        let psds: Vec<Vec<f32>> = coords
+            .par_iter()
+            .map(|&(x0, y0, z0)| {
+                let mut blk = vec![0f32; b_len];
+                for z in 0..bz {
+                    let zz = (z0 + z).min(mz - 1);
+                    for y in 0..by {
+                        let yy = (y0 + y).min(my - 1);
+                        let src_row = (zz * my + yy) * mx;
+                        let dst_row = (z * by + y) * bx;
+                        for x in 0..bx {
+                            blk[dst_row + x] = vol[src_row + (x0 + x).min(mx - 1)];
+                        }
+                    }
+                }
+                block_hann_periodogram(&blk, blk_dims, &win, inv_win_norm, &fx_b, &fy_b, &fz_b)
+            })
+            .collect();
+
+        // 20th percentile across blocks -> captures stationary WBP streaks, rejects localized bundles!
+        let n_blk = psds.len();
+        let q_idx = ((n_blk as f32 - 1.0) * 0.20).round().clamp(0.0, (n_blk - 1) as f32) as usize;
+        let p_bg_raw: Vec<f32> = (0..b_len)
+            .into_par_iter()
+            .map(|i| {
+                let mut vals: Vec<f32> = psds.iter().map(|p| p[i]).collect();
+                vals.sort_unstable_by(f32::total_cmp);
+                vals[q_idx]
+            })
+            .collect();
+        drop(psds);
+
+        let (w_blk, s_eff_blk) =
+            compute_whitening_gain_and_seff(&p_bg_raw, blk_dims, apix_nm, sigma1_nm, sigma2_nm);
+        (blk_dims, w_blk, s_eff_blk, Some(coords), global_profile.map(|gp| gp.bg_sd))
+    };
+    let [bx, by, bz] = blk_dims;
+    let prof_apix_nm = if use_preset_psd {
+        global_profile.unwrap().med_apix_nm
+    } else {
+        apix_nm
+    };
+    let two_pi2 = 2.0 * PI * PI;
 
     // Pad volume to next power-of-2 with smooth mirror-reflection padding (ZERO edge-wrap artifacts!)
     let pad_r = 8usize;
@@ -772,9 +1087,15 @@ fn block_quantile_whitened_dog_3d(
         let m = k.rem_euclid(b as isize) as usize;
         m.min(b - 1)
     };
-    let ix_map: Vec<usize> = (0..px).map(|x| map_freq_idx(fft_freq(x, px, apix_nm[0]), bx, apix_nm[0])).collect();
-    let iy_map: Vec<usize> = (0..py).map(|y| map_freq_idx(fft_freq(y, py, apix_nm[1]), by, apix_nm[1])).collect();
-    let iz_map: Vec<usize> = (0..pz).map(|z| map_freq_idx(fft_freq(z, pz, apix_nm[2]), bz, apix_nm[2])).collect();
+    let ix_map: Vec<usize> = (0..px)
+        .map(|x| map_freq_idx(fft_freq(x, px, apix_nm[0]), bx, prof_apix_nm[0]))
+        .collect();
+    let iy_map: Vec<usize> = (0..py)
+        .map(|y| map_freq_idx(fft_freq(y, py, apix_nm[1]), by, prof_apix_nm[1]))
+        .collect();
+    let iz_map: Vec<usize> = (0..pz)
+        .map(|z| map_freq_idx(fft_freq(z, pz, apix_nm[2]), bz, prof_apix_nm[2]))
+        .collect();
     let kx_f: Vec<f32> = (0..px).map(|x| fft_freq(x, px, apix_nm[0])).collect();
     let ky_f: Vec<f32> = (0..py).map(|y| fft_freq(y, py, apix_nm[1])).collect();
     let kz_f: Vec<f32> = (0..pz).map(|z| fft_freq(z, pz, apix_nm[2])).collect();
@@ -813,31 +1134,364 @@ fn block_quantile_whitened_dog_3d(
     });
     drop(re);
 
-    // Bundle-proof background scale: 25th percentile of block MADs!
-    let mut blk_sds: Vec<f32> = coords
-        .par_iter()
-        .map(|&(x0, y0, z0)| {
-            let mut vals = Vec::with_capacity(b_len / 4 + 1);
-            for z in (0..bz).step_by(2) {
-                let zz = (z0 + z).min(mz - 1);
-                for y in (0..by).step_by(2) {
-                    let yy = (y0 + y).min(my - 1);
-                    let row = (zz * my + yy) * mx;
-                    for x in (0..bx).step_by(2) {
-                        vals.push(filt[row + (x0 + x).min(mx - 1)]);
+    // Bundle-proof background scale: 25th percentile of local block MADs, floored by global interior
+    // `bg_sd_floor` so empty-ice tiles never amplify while dense cytoplasm stays at exact SD = 1.0!
+    let bg_sd = {
+        let coords = coords_opt.unwrap_or_default();
+        let bx_s = bx.min(mx);
+        let by_s = by.min(my);
+        let bz_s = bz.min(mz);
+        let mut blk_sds: Vec<f32> = coords
+            .par_iter()
+            .map(|&(x0, y0, z0)| {
+                let mut vals = Vec::with_capacity((bx_s * by_s * bz_s) / 4 + 1);
+                for z in (0..bz_s).step_by(2) {
+                    let zz = (z0 + z).min(mz - 1);
+                    for y in (0..by_s).step_by(2) {
+                        let yy = (y0 + y).min(my - 1);
+                        let row = (zz * my + yy) * mx;
+                        for x in (0..bx_s).step_by(2) {
+                            vals.push(filt[row + (x0 + x).min(mx - 1)]);
+                        }
                     }
                 }
-            }
-            let (_, sd) = robust_median_mad(&vals);
-            sd
-        })
-        .collect();
-    blk_sds.sort_unstable_by(f32::total_cmp);
-    let bg_sd = blk_sds[(blk_sds.len() / 4).min(blk_sds.len().saturating_sub(1))].max(1e-6);
+                let (_, sd) = robust_median_mad(&vals);
+                sd
+            })
+            .collect();
+        blk_sds.sort_unstable_by(f32::total_cmp);
+        let local_sd = if blk_sds.is_empty() {
+            1.0
+        } else {
+            blk_sds[(blk_sds.len() / 4).min(blk_sds.len().saturating_sub(1))]
+        };
+        let floored = match bg_sd_floor {
+            Some(g_sd) => local_sd.max(g_sd),
+            None => local_sd,
+        };
+        floored.max(1e-6)
+    };
     let inv_bg = 1.0 / bg_sd;
     filt.par_iter_mut().for_each(|v| *v *= inv_bg);
 
     (filt, s_eff_blk, blk_dims)
+}
+
+/// Builds a shared `GlobalWhiteningProfile` from ~36–48 strided `64³` medium-grid blocks sampled
+/// evenly across the full volume (using `read_block` callback so BOTH in-memory `&[f32]` AND
+/// out-of-core `SlabSource` run in < 100 MB RAM and < 0.3 s without materializing the full volume!).
+fn estimate_global_whitening_profile<F>(
+    full_dims: [usize; 3],
+    full_apix_a: [f32; 3],
+    med_sd: (f32, f32),
+    bright_density: bool,
+    already_pos_std: bool,
+    read_block: F,
+) -> Option<GlobalWhiteningProfile>
+where
+    F: Fn([usize; 3], [usize; 3]) -> Option<Vec<f32>> + Sync,
+{
+    let mean_px = (full_apix_a[0] + full_apix_a[1] + full_apix_a[2]) / 3.0;
+    let target_a = if mean_px >= 11.5 { mean_px } else { 11.5 };
+    estimate_global_whitening_profile_at(
+        full_dims,
+        full_apix_a,
+        target_a,
+        2.0,
+        3.2,
+        ProfileMode::FloorOnly,
+        med_sd,
+        bright_density,
+        already_pos_std,
+        read_block,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_global_whitening_profile_at<F>(
+    full_dims: [usize; 3],
+    full_apix_a: [f32; 3],
+    target_a: f32,
+    sigma1_nm: f32,
+    sigma2_nm: f32,
+    mode: ProfileMode,
+    med_sd: (f32, f32),
+    bright_density: bool,
+    already_pos_std: bool,
+    read_block: F,
+) -> Option<GlobalWhiteningProfile>
+where
+    F: Fn([usize; 3], [usize; 3]) -> Option<Vec<f32>> + Sync,
+{
+    let scale = [
+        (target_a / full_apix_a[0].max(0.1)).max(1.0),
+        (target_a / full_apix_a[1].max(0.1)).max(1.0),
+        (target_a / full_apix_a[2].max(0.1)).max(1.0),
+    ];
+    let med_dims = [
+        ((full_dims[0] as f32 / scale[0]).round() as usize).max(16),
+        ((full_dims[1] as f32 / scale[1]).round() as usize).max(16),
+        ((full_dims[2] as f32 / scale[2]).round() as usize).max(16),
+    ];
+    let med_apix_nm = [
+        (full_apix_a[0] * (full_dims[0] as f32 / med_dims[0] as f32) * 0.1).max(0.05),
+        (full_apix_a[1] * (full_dims[1] as f32 / med_dims[1] as f32) * 0.1).max(0.05),
+        (full_apix_a[2] * (full_dims[2] as f32 / med_dims[2] as f32) * 0.1).max(0.05),
+    ];
+    let pick_b = |d: usize, apix: f32| {
+        if d >= 256 && apix < 0.85 {
+            128
+        } else if d >= 112 {
+            64
+        } else if d >= 48 {
+            32
+        } else {
+            16
+        }
+    };
+    let blk_dims = [
+        pick_b(med_dims[0], med_apix_nm[0]),
+        pick_b(med_dims[1], med_apix_nm[1]),
+        pick_b(med_dims[2], med_apix_nm[2]),
+    ];
+    let [bx, by, bz] = blk_dims;
+    let b_len = bx * by * bz;
+
+    // Sample 4×4×3 = 48 blocks uniformly, keeping Z strictly inside the lamella interior `[12%..88%]`
+    // so top/bottom empty-ice vacuum faces don't make up 67% of sampled blocks!
+    let sample_starts_range = |lo: usize, hi: usize, k: usize| -> Vec<usize> {
+        if hi <= lo || k <= 1 {
+            return vec![(lo + hi) / 2];
+        }
+        let span = hi - lo;
+        let mut out = Vec::with_capacity(k);
+        for i in 0..k {
+            let s = lo + ((i as f64 * span as f64) / (k - 1) as f64).round() as usize;
+            if out.last().copied() != Some(s) {
+                out.push(s);
+            }
+        }
+        out
+    };
+    let xs = sample_starts_range(0, med_dims[0].saturating_sub(bx), 4);
+    let ys = sample_starts_range(0, med_dims[1].saturating_sub(by), 4);
+    let z_max_s = med_dims[2].saturating_sub(bz);
+    let z_margin = if z_max_s >= 24 { z_max_s / 5 } else { 0 };
+    let zs = sample_starts_range(z_margin, z_max_s.saturating_sub(z_margin).max(z_margin), 3);
+    let mut coords = Vec::with_capacity(xs.len() * ys.len() * zs.len());
+    for &z0 in &zs {
+        for &y0 in &ys {
+            for &x0 in &xs {
+                coords.push((x0, y0, z0));
+            }
+        }
+    }
+
+    let hann1 = |n: usize| -> Vec<f32> {
+        (0..n).map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / n as f32).cos()).collect()
+    };
+    let wx = hann1(bx);
+    let wy = hann1(by);
+    let wz = hann1(bz);
+    let mut win = vec![0f32; b_len];
+    let mut win_norm = 0.0f64;
+    for z in 0..bz {
+        for y in 0..by {
+            let wzy = wz[z] * wy[y];
+            for x in 0..bx {
+                let w = wzy * wx[x];
+                win[(z * by + y) * bx + x] = w;
+                win_norm += (w as f64) * (w as f64);
+            }
+        }
+    }
+    let inv_win_norm = (1.0 / win_norm.max(1e-9)) as f32;
+    let fx_b = Fft::new(bx);
+    let fy_b = Fft::new(by);
+    let fz_b = Fft::new(bz);
+
+    let (g_med, g_sd) = med_sd;
+    let sign = if already_pos_std || bright_density { 1.0f32 } else { -1.0f32 };
+    let inv_sd = 1.0 / g_sd.max(1e-6);
+
+    // Fetch, standardize, resample to `blk_dims`, record pre-tanh MADs, and compute per-block periodograms
+    let raw_blocks: Vec<(Vec<f32>, f32)> = coords
+        .par_iter()
+        .filter_map(|&(mx0, my0, mz0)| {
+            let sx0 = ((mx0 as f64 * full_dims[0] as f64 / med_dims[0] as f64).floor() as usize)
+                .min(full_dims[0] - 1);
+            let sy0 = ((my0 as f64 * full_dims[1] as f64 / med_dims[1] as f64).floor() as usize)
+                .min(full_dims[1] - 1);
+            let sz0 = ((mz0 as f64 * full_dims[2] as f64 / med_dims[2] as f64).floor() as usize)
+                .min(full_dims[2] - 1);
+            let sx1 = (((mx0 + bx) as f64 * full_dims[0] as f64 / med_dims[0] as f64).ceil() as usize)
+                .clamp(sx0 + 1, full_dims[0]);
+            let sy1 = (((my0 + by) as f64 * full_dims[1] as f64 / med_dims[1] as f64).ceil() as usize)
+                .clamp(sy0 + 1, full_dims[1]);
+            let sz1 = (((mz0 + bz) as f64 * full_dims[2] as f64 / med_dims[2] as f64).ceil() as usize)
+                .clamp(sz0 + 1, full_dims[2]);
+            let sdims = [sx1 - sx0, sy1 - sy0, sz1 - sz0];
+            let mut raw = read_block([sx0, sy0, sz0], sdims)?;
+            for v in &mut raw {
+                *v = if v.is_finite() {
+                    if already_pos_std {
+                        *v
+                    } else {
+                        sign * (*v - g_med) * inv_sd
+                    }
+                } else {
+                    0.0
+                };
+            }
+            let blk = resample_box(&raw, sdims, blk_dims);
+            let (_, b_sd) = robust_median_mad(&blk);
+            Some((blk, b_sd))
+        })
+        .collect();
+    if raw_blocks.is_empty() {
+        return None;
+    }
+    let mut pre_sds: Vec<f32> = raw_blocks.iter().map(|(_, s)| *s).collect();
+    pre_sds.sort_unstable_by(f32::total_cmp);
+    let med_vol_sd = pre_sds[pre_sds.len() / 2].max(1e-6);
+    let inv_med_sd = 1.0 / med_vol_sd;
+    let blocks: Vec<Vec<f32>> = raw_blocks
+        .into_par_iter()
+        .map(|(mut blk, _)| {
+            // Normalize by global interior median `med_vol_sd` so `4.5 * tanh` operates at true SD ≈ 1.0
+            for v in &mut blk {
+                let z = *v * inv_med_sd;
+                *v = 4.5 * (z / 4.5).tanh();
+            }
+            blk
+        })
+        .collect();
+
+    let psds: Vec<Vec<f32>> = blocks
+        .par_iter()
+        .map(|blk| block_hann_periodogram(blk, blk_dims, &win, inv_win_norm, &fx_b, &fy_b, &fz_b))
+        .collect();
+    let n_blk = psds.len();
+    let q_idx = ((n_blk as f32 - 1.0) * 0.20).round().clamp(0.0, (n_blk - 1) as f32) as usize;
+    let p_bg_raw: Vec<f32> = (0..b_len)
+        .into_par_iter()
+        .map(|i| {
+            let mut vals: Vec<f32> = psds.iter().map(|p| p[i]).collect();
+            vals.sort_unstable_by(f32::total_cmp);
+            vals[q_idx]
+        })
+        .collect();
+    drop(psds);
+
+    let (w_blk, s_eff_blk) =
+        compute_whitening_gain_and_seff(&p_bg_raw, blk_dims, med_apix_nm, sigma1_nm, sigma2_nm);
+
+    // Filter each sampled block with `H_dog * w_blk` and measure 25th-percentile interior MAD -> global `bg_sd`!
+    let two_pi2 = 2.0 * PI * PI;
+    let s1_sq = sigma1_nm * sigma1_nm;
+    let s2_sq = sigma2_nm * sigma2_nm;
+    let mut hw_blk = vec![0.0f32; b_len];
+    for z in 0..bz {
+        let kz = fft_freq(z, bz, med_apix_nm[2]);
+        for y in 0..by {
+            let ky = fft_freq(y, by, med_apix_nm[1]);
+            for x in 0..bx {
+                let kx = fft_freq(x, bx, med_apix_nm[0]);
+                let k2 = kx * kx + ky * ky + kz * kz;
+                let h_dog = (-two_pi2 * s1_sq * k2).exp() - (-two_pi2 * s2_sq * k2).exp();
+                let idx = (z * by + y) * bx + x;
+                hw_blk[idx] = h_dog * w_blk[idx];
+            }
+        }
+    }
+    let inv_b = 1.0f32 / b_len as f32;
+    let mut blk_sds: Vec<f32> = blocks
+        .par_iter()
+        .map(|blk| {
+            let mut re = blk.clone();
+            let mut im = vec![0.0f32; b_len];
+            // Forward 3D FFT on this block
+            for c in 0..(by * bz) {
+                let off = c * bx;
+                fx_b.run(&mut re[off..off + bx], &mut im[off..off + bx]);
+            }
+            let mut cr = vec![0.0f32; by];
+            let mut ci = vec![0.0f32; by];
+            for z in 0..bz {
+                let po = z * bx * by;
+                for x in 0..bx {
+                    for y in 0..by { cr[y] = re[po + y * bx + x]; ci[y] = im[po + y * bx + x]; }
+                    fy_b.run(&mut cr, &mut ci);
+                    for y in 0..by { re[po + y * bx + x] = cr[y]; im[po + y * bx + x] = ci[y]; }
+                }
+            }
+            let mut fr = vec![0.0f32; bz];
+            let mut fi = vec![0.0f32; bz];
+            for y in 0..by {
+                for x in 0..bx {
+                    for z in 0..bz { let id = (z * by + y) * bx + x; fr[z] = re[id]; fi[z] = im[id]; }
+                    fz_b.run(&mut fr, &mut fi);
+                    for z in 0..bz {
+                        let id = (z * by + y) * bx + x;
+                        let g = hw_blk[id];
+                        re[id] = fr[z] * g;
+                        im[id] = -fi[z] * g; // conjugate for inverse FFT
+                    }
+                }
+            }
+            // Inverse 3D FFT
+            for c in 0..(by * bz) {
+                let off = c * bx;
+                fx_b.run(&mut re[off..off + bx], &mut im[off..off + bx]);
+            }
+            for z in 0..bz {
+                let po = z * bx * by;
+                for x in 0..bx {
+                    for y in 0..by { cr[y] = re[po + y * bx + x]; ci[y] = im[po + y * bx + x]; }
+                    fy_b.run(&mut cr, &mut ci);
+                    for y in 0..by { re[po + y * bx + x] = cr[y]; im[po + y * bx + x] = ci[y]; }
+                }
+            }
+            for y in 0..by {
+                for x in 0..bx {
+                    for z in 0..bz { let id = (z * by + y) * bx + x; fr[z] = re[id]; fi[z] = im[id]; }
+                    fz_b.run(&mut fr, &mut fi);
+                    for z in 0..bz {
+                        let id = (z * by + y) * bx + x;
+                        re[id] = fr[z] * inv_b;
+                    }
+                }
+            }
+            // Measure interior [m..b-m] MAD to exclude circular edge seam
+            let mx_m = (bx / 8).min(8);
+            let my_m = (by / 8).min(8);
+            let mz_m = (bz / 8).min(8);
+            let mut vals = Vec::with_capacity(b_len / 8 + 1);
+            for z in (mz_m..bz.saturating_sub(mz_m).max(mz_m + 1)).step_by(2) {
+                for y in (my_m..by.saturating_sub(my_m).max(my_m + 1)).step_by(2) {
+                    let row = (z * by + y) * bx;
+                    for x in (mx_m..bx.saturating_sub(mx_m).max(mx_m + 1)).step_by(2) {
+                        vals.push(re[row + x]);
+                    }
+                }
+            }
+            robust_median_mad(&vals).1
+        })
+        .collect();
+    blk_sds.sort_unstable_by(f32::total_cmp);
+    // Use 40th percentile of interior-Z blocks as the global floor (prevents empty-ice pull-down!)
+    let q_bg = ((blk_sds.len() as f32 - 1.0) * 0.40).round().clamp(0.0, (blk_sds.len() - 1) as f32) as usize;
+    let bg_sd = blk_sds[q_bg].max(1e-6);
+
+    Some(GlobalWhiteningProfile {
+        mode,
+        med_vol_sd,
+        blk_dims,
+        med_apix_nm,
+        w_blk,
+        s_eff_blk,
+        bg_sd,
+    })
 }
 
 /// Generates 136 approximately uniform unoriented 3D hemisphere directions:
@@ -863,56 +1517,44 @@ fn build_hemisphere_dirs() -> Vec<[f32; 3]> {
     dirs
 }
 
-/// Computes exact analytical null standard deviation `σ_k` of the 16-tap discrete line average
-/// along each direction `u_k` directly from the whitened background PSD `s_eff_blk` (zero bundle bias!).
+/// Computes exact alias-free analytical null SD `σ_k` of the 16-tap discrete line average
+/// along each direction `u_k` via `step = 1` Wiener-Khinchin `AutoCovField` (`C2`), always
+/// matching physical lag coordinates even when `tap_apix_nm != autocov.apix_nm` (`L2 ReplacePsd`).
 fn analytical_dir_sds(
-    s_eff_blk: &[f32],
-    blk_dims: [usize; 3],
-    apix_nm: [f32; 3],
+    autocov: &AutoCovField,
     offsets: &[[[isize; 3]; 16]],
+    tap_apix_nm: [f32; 3],
 ) -> Vec<f32> {
-    let [bx, by, bz] = blk_dims;
-    let step = if bx >= 64 { 2 } else { 1 };
-    let mut freqs: Vec<([f32; 3], f32)> = Vec::new();
-    let mut total_s = 0.0f64;
-    for z in (0..bz).step_by(step) {
-        let kz = fft_freq(z, bz, apix_nm[2]);
-        for y in (0..by).step_by(step) {
-            let ky = fft_freq(y, by, apix_nm[1]);
-            for x in (0..bx).step_by(step) {
-                let s = s_eff_blk[(z * by + y) * bx + x];
-                if s > 0.0 {
-                    let kx = fft_freq(x, bx, apix_nm[0]);
-                    freqs.push(([kx, ky, kz], s));
-                    total_s += s as f64;
-                }
-            }
-        }
-    }
-    if total_s <= 1e-12 {
-        return vec![1.0 / (16.0f32).sqrt(); offsets.len()];
-    }
-    let two_pi = 2.0 * PI;
-    let inv_m = 1.0 / 16.0f32;
+    let inv_m2 = 1.0f64 / (16.0 * 16.0);
+    let same_grid = (tap_apix_nm[0] - autocov.apix_nm[0]).abs() < 1e-4
+        && (tap_apix_nm[1] - autocov.apix_nm[1]).abs() < 1e-4
+        && (tap_apix_nm[2] - autocov.apix_nm[2]).abs() < 1e-4;
     let mut sds: Vec<f32> = offsets
         .par_iter()
         .map(|offs| {
-            let mut var_num = 0.0f64;
-            for &([kx, ky, kz], s) in &freqs {
-                let mut hr = 0.0f32;
-                let mut hi = 0.0f32;
-                for o in offs {
-                    let ph = -two_pi
-                        * (kx * o[0] as f32 * apix_nm[0]
-                            + ky * o[1] as f32 * apix_nm[1]
-                            + kz * o[2] as f32 * apix_nm[2]);
-                    hr += ph.cos();
-                    hi += ph.sin();
+            let mut var = 0.0f64;
+            if same_grid {
+                for i in 0..16 {
+                    let oi = offs[i];
+                    for j in 0..16 {
+                        let oj = offs[j];
+                        var += autocov.at_vox_delta(oi[0] - oj[0], oi[1] - oj[1], oi[2] - oj[2]) as f64;
+                    }
                 }
-                let h2 = (hr * hr + hi * hi) * (inv_m * inv_m);
-                var_num += (s as f64) * (h2 as f64);
+            } else {
+                for i in 0..16 {
+                    let oi = offs[i];
+                    for j in 0..16 {
+                        let oj = offs[j];
+                        var += autocov.at_nm_delta(
+                            (oi[0] - oj[0]) as f32 * tap_apix_nm[0],
+                            (oi[1] - oj[1]) as f32 * tap_apix_nm[1],
+                            (oi[2] - oj[2]) as f32 * tap_apix_nm[2],
+                        ) as f64;
+                    }
+                }
             }
-            ((var_num / total_s) as f32).sqrt()
+            ((var * inv_m2).max(1e-6) as f32).sqrt()
         })
         .collect();
     let mut sorted = sds.clone();
@@ -924,6 +1566,49 @@ fn analytical_dir_sds(
         }
     }
     sds
+}
+
+/// Computes exact alias-free analytical Z-axis (`u = [0, 0, 1]`) null SD for a `tap_s_nm` vertical
+/// beam average in physical nm (`C11`: invariant to `tap_apix_nm != autocov.apix_nm`).
+fn analytical_z_beam_sd(autocov: &AutoCovField, tap_s_nm: &[f32; 16]) -> f32 {
+    let mut var = 0.0f64;
+    for i in 0..16 {
+        for j in 0..16 {
+            var += autocov.at_nm_delta(0.0, 0.0, tap_s_nm[i] - tap_s_nm[j]) as f64;
+        }
+    }
+    ((var / 256.0).max(0.01) as f32).sqrt()
+}
+
+/// Computes exact alias-free per-direction analytical null SDs of the 24 nm (7-tap
+/// `[-12, -8, -4, 0, 4, 8, 12]` nm) direction-locked verification average across all 136 hemisphere
+/// directions via `step = 1` Wiener-Khinchin `AutoCovField` (`C2`).
+fn analytical_verify_dir_sds(autocov: &AutoCovField, dirs: &[[f32; 3]]) -> (Vec<f32>, f32) {
+    const TAPS_NM: [f32; 7] = [-12.0, -8.0, -4.0, 0.0, 4.0, 8.0, 12.0];
+    let inv_m2 = 1.0f64 / 49.0;
+    let mut sds: Vec<f32> = dirs
+        .par_iter()
+        .map(|&u| {
+            let mut var = 0.0f64;
+            for &ti in &TAPS_NM {
+                for &tj in &TAPS_NM {
+                    let d = ti - tj;
+                    var += autocov.at_nm_delta(d * u[0], d * u[1], d * u[2]) as f64;
+                }
+            }
+            ((var * inv_m2).max(0.04) as f32).sqrt().clamp(0.25, 1.35)
+        })
+        .collect();
+    let mut sorted = sds.clone();
+    sorted.sort_unstable_by(f32::total_cmp);
+    let med = sorted[sorted.len() / 2].clamp(0.32, 1.05);
+    let floor = (med * 0.85).max(0.25);
+    for v in &mut sds {
+        if !v.is_finite() || *v < floor {
+            *v = floor;
+        }
+    }
+    (sds, med)
 }
 
 /// Builds two orthogonal unit vectors `(w1, w2)` perpendicular to unit tangent `u`,
@@ -954,6 +1639,18 @@ fn build_classical_v5_evidence(
     mt_mask: &[bool],
     use_cfar: bool,
 ) -> Option<FilamentEvidenceField> {
+    build_classical_v5_evidence_with_profile(pos_std_vol, n, apix_a, exclude_mask, mt_mask, use_cfar, None)
+}
+
+fn build_classical_v5_evidence_with_profile(
+    pos_std_vol: &[f32],
+    n: [usize; 3],
+    apix_a: [f32; 3],
+    exclude_mask: &[bool],
+    mt_mask: &[bool],
+    use_cfar: bool,
+    global_profile: Option<&GlobalWhiteningProfile>,
+) -> Option<FilamentEvidenceField> {
     let mean_px = (apix_a[0] + apix_a[1] + apix_a[2]) / 3.0;
     let use_fine_grid = mean_px < 11.5;
 
@@ -975,9 +1672,14 @@ fn build_classical_v5_evidence(
         (med_apix_a[2] * 0.1).max(0.05),
     ];
 
-    // Resample + re-standardize + soft gold-bead saturation before FFT
+    // Resample + standardize (floored by global interior `med_vol_sd` when tiled so empty-ice tiles
+    // never amplify while cellular tiles normalize to true SD = 1.0!) + soft gold-bead clamp
     let mut med_vol = resample_box(pos_std_vol, n, m_med);
-    let (w_med, w_sd) = robust_median_mad(&med_vol);
+    let (w_med, w_sd_raw) = robust_median_mad(&med_vol);
+    let w_sd = match global_profile {
+        Some(gp) => w_sd_raw.max(gp.med_vol_sd),
+        None => w_sd_raw,
+    };
     if !w_sd.is_finite() || w_sd < 1e-9 {
         return None;
     }
@@ -991,28 +1693,20 @@ fn build_classical_v5_evidence(
         }
     });
 
-    // Tight 1-voxel exclusion mask on medium grid
-    let mut excl_med_raw = vec![false; med_len];
-    excl_med_raw.par_chunks_mut(mx * my).enumerate().for_each(|(z, plane)| {
-        let nz_i = (((z as f64 + 0.5) * n[2] as f64 / mz as f64) as usize).min(n[2] - 1);
-        for y in 0..my {
-            let ny_i = (((y as f64 + 0.5) * n[1] as f64 / my as f64) as usize).min(n[1] - 1);
-            let row = y * mx;
-            for x in 0..mx {
-                let nx_i = (((x as f64 + 0.5) * n[0] as f64 / mx as f64) as usize).min(n[0] - 1);
-                let idx = (nz_i * n[1] + ny_i) * n[0] + nx_i;
-                plane[row + x] = exclude_mask[idx] || mt_mask[idx];
-            }
-        }
-    });
-    let excl_med = dilate_box(&excl_med_raw, m_med, 1, 1, 1);
-    drop(excl_med_raw);
+    // Conservative footprint box-OR exclusion mask on medium grid (`C9`: zero Swiss-cheese holes in
+    // thin 1-voxel membranes without blunt morphological dilation carving into 85 nm shafts!)
+    let excl_union: Vec<bool> = if mt_mask.len() == exclude_mask.len() {
+        exclude_mask.par_iter().zip(mt_mask.par_iter()).map(|(&a, &b)| a || b).collect()
+    } else {
+        exclude_mask.to_vec()
+    };
+    let excl_med = downsample_mask_any(&excl_union, n, m_med);
 
     // 1. 64³ Block-Quantile 3D Directional Whitening + Isotropic Band-Pass DoG (2.0 / 3.2 nm)
     let (filt_med_raw, s_eff_blk, blk_dims) =
-        block_quantile_whitened_dog_3d(&med_vol, m_med, med_apix_nm, 2.0, 3.2);
+        block_quantile_whitened_dog_3d(&med_vol, m_med, med_apix_nm, 2.0, 3.2, global_profile);
     // Soft-saturate whitened DoG (`3.5 * tanh(v / 3.5)`) so a single +19σ gold bead, membrane edge,
-    // or Z-beam streak cannot hijack a 12-tap line integral or 24 nm block sum, while normal
+    // or Z-beam streak cannot hijack a 16-tap line integral or 24 nm block sum, while normal
     // cryo-ET filaments (0.5–2.5σ) remain strictly linear!
     let filt_med: Vec<f32> = filt_med_raw
         .par_iter()
@@ -1062,17 +1756,21 @@ fn build_classical_v5_evidence(
             arr
         })
         .collect();
-    let dir_sds = analytical_dir_sds(&s_eff_blk, blk_dims, med_apix_nm, &offsets);
-    let mut sorted_sds = dir_sds.clone();
-    sorted_sds.sort_unstable_by(f32::total_cmp);
-    // 24 nm block SD is ~sqrt(64/24) = 1.63x of 64 nm line SD (exact calibration for direction-locked tracing!)
-    let verify_block_sd = (sorted_sds[sorted_sds.len() / 2] * 1.63).clamp(0.45, 0.90);
-    // Precompute XY transverse probe offsets `[dx1, dy1, dz1]` (w1 ±4.8 nm, inter-strand valley!)
+    let autocov_apix = if global_profile.is_some_and(|gp| gp.mode == ProfileMode::ReplacePsd) {
+        global_profile.unwrap().med_apix_nm
+    } else {
+        med_apix_nm
+    };
+    let autocov = Arc::new(AutoCovField::from_psd(&s_eff_blk, blk_dims, autocov_apix));
+    let dir_sds = analytical_dir_sds(&autocov, &offsets, med_apix_nm);
+    let z_dir_sd = analytical_z_beam_sd(&autocov, &tap_s_nm);
+    let (verify_dir_sds, verify_block_sd) = analytical_verify_dir_sds(&autocov, &dirs);
+    // Precompute XY transverse probe offsets `[dx1, dy1, dz1]` (w1 ±4.2 nm, exact 7 nm strand valley!)
     let trans_offsets: Vec<[f32; 3]> = dirs
         .iter()
         .map(|&u| {
             let (w1, _) = ortho_frame(u);
-            [4.8 * w1[0] * inv_ax, 4.8 * w1[1] * inv_ay, 4.8 * w1[2] * inv_az]
+            [4.2 * w1[0] * inv_ax, 4.2 * w1[1] * inv_ay, 4.2 * w1[2] * inv_az]
         })
         .collect();
 
@@ -1277,7 +1975,9 @@ fn build_classical_v5_evidence(
                         }
                     }
                     if z_vert_cnt >= 6 {
-                        let z_vert = (z_vert_sum / z_vert_cnt as f32) / dir_sds[best_k];
+                        // Exact Z-axis null SD (`C11`) scaled cleanly if boundary clipped
+                        let z_sd_eff = z_dir_sd * (16.0 / z_vert_cnt as f32).sqrt();
+                        let z_vert = (z_vert_sum / z_vert_cnt as f32) / z_sd_eff;
                         if z_vert > 0.85 * best_z {
                             continue;
                         }
@@ -1288,10 +1988,10 @@ fn build_classical_v5_evidence(
                     let zf = z as f32;
                     let p1p = sample_trilinear_m(&filt_med, m_med, xf + t1[0], yf + t1[1], zf + t1[2]).unwrap_or(c_val);
                     let p1n = sample_trilinear_m(&filt_med, m_med, xf - t1[0], yf - t1[1], zf - t1[2]).unwrap_or(c_val);
-                    if c_val <= 0.5 * (p1p + p1n) + 0.20 {
+                    if c_val <= 0.5 * (p1p + p1n) + 0.14 {
                         continue;
                     }
-                    // Check line-integrated XY flanking valleys along ±4.8 nm (4 sample points along u)
+                    // Check line-integrated XY flanking valleys along ±4.2 nm (4 sample points along u)
                     let mut flank_sum = 0.0f32;
                     let mut line_c_sum = 0.0f32;
                     for &s_nm in &[-20.0f32, -7.0, 7.0, 20.0] {
@@ -1303,7 +2003,7 @@ fn build_classical_v5_evidence(
                         let fn_ = sample_trilinear_m(&filt_med, m_med, lx - t1[0], ly - t1[1], lz - t1[2]).unwrap_or(0.0);
                         flank_sum += 0.5 * (fp + fn_);
                     }
-                    if (line_c_sum - flank_sum) * 0.25 < 0.40 * off_rms {
+                    if (line_c_sum - flank_sum) * 0.25 < 0.32 * off_rms {
                         continue;
                     }
                     // (4) Axial-bump ribosome sphere competition
@@ -1398,6 +2098,8 @@ fn build_classical_v5_evidence(
             dir2: dir2_med,
             verify_filt: verify_med,
             verify_block_sd,
+            verify_dir_sds,
+            verify_autocov: Some(autocov),
             neural_primary: false,
             excl: excl_med,
         });
@@ -1413,11 +2115,17 @@ fn build_classical_v5_evidence(
         (fine_apix_a[2] * 0.1).max(0.05),
     ];
     let mut fine_vol = resample_box(pos_std_vol, n, m_fine);
-    let (fm, fs) = robust_median_mad(&fine_vol);
-    let inv_fs = 1.0 / fs.max(1e-6);
-    fine_vol.par_iter_mut().for_each(|v| {
-        *v = if v.is_finite() { 4.5 * (((*v - fm) * inv_fs) / 4.5).tanh() } else { 0.0 };
-    });
+    if global_profile.is_some() {
+        fine_vol.par_iter_mut().for_each(|v| {
+            *v = if v.is_finite() { 4.5 * (*v / 4.5).tanh() } else { 0.0 };
+        });
+    } else {
+        let (fm, fs) = robust_median_mad(&fine_vol);
+        let inv_fs = 1.0 / fs.max(1e-6);
+        fine_vol.par_iter_mut().for_each(|v| {
+            *v = if v.is_finite() { 4.5 * (((*v - fm) * inv_fs) / 4.5).tanh() } else { 0.0 };
+        });
+    }
 
     // Fast separable 3D DoG (1.8 nm, 3.0 nm) on fine grid -> crisp 7 nm strand ridges without brick blur!
     let ifx = 1.0 / fine_apix_nm[0];
@@ -1441,22 +2149,9 @@ fn build_classical_v5_evidence(
     let inv_ds = 1.0 / ds.max(1e-6);
     fine_dog.par_iter_mut().for_each(|v| *v = (*v - dm) * inv_ds);
 
-    // Tight 1-voxel exclusion mask on fine grid
-    let mut excl_f_raw = vec![false; fine_len];
-    excl_f_raw.par_chunks_mut(fx * fy).enumerate().for_each(|(z, plane)| {
-        let nz_i = (((z as f64 + 0.5) * n[2] as f64 / fz as f64) as usize).min(n[2] - 1);
-        for y in 0..fy {
-            let ny_i = (((y as f64 + 0.5) * n[1] as f64 / fy as f64) as usize).min(n[1] - 1);
-            let row = y * fx;
-            for x in 0..fx {
-                let nx_i = (((x as f64 + 0.5) * n[0] as f64 / fx as f64) as usize).min(n[0] - 1);
-                let idx = (nz_i * n[1] + ny_i) * n[0] + nx_i;
-                plane[row + x] = exclude_mask[idx] || mt_mask[idx];
-            }
-        }
-    });
-    let excl_fine = dilate_box(&excl_f_raw, m_fine, 1, 1, 1);
-    drop(excl_f_raw);
+    // Conservative footprint box-OR exclusion mask on fine grid (`C9`: zero Swiss-cheese holes!)
+    let excl_fine = downsample_mask_any(&excl_union, n, m_fine);
+    drop(excl_union);
 
     // Upsample coarse/medium whitened score + orientations & gate strictly by fine transverse ridge crest!
     // (Hao's Multi-Scale Pyramid rule: medium provides denoised high-SNR orientation & score,
@@ -1546,12 +2241,8 @@ fn build_classical_v5_evidence(
             }
         });
 
-    // Blend whitened `verify_fine` into `fine_dog` ridge field so smooth Wiener tomograms (Nav42)
-    // keep crisp transverse valleys between tightly packed 10 nm microvillus strands!
-    fine_dog.par_iter_mut().zip(verify_fine.par_iter()).for_each(|(r, &v)| {
-        *r = 0.50 * (*r) + 0.50 * v;
-    });
-
+    // Keep `ridge = fine_dog` decoupled from `verify_fine` (`C3` / Claude B1) so transverse
+    // recentering NEVER introduces max-selection bias onto the verification field!
     Some(FilamentEvidenceField {
         dims: m_fine,
         apix_nm: fine_apix_nm,
@@ -1561,23 +2252,27 @@ fn build_classical_v5_evidence(
         dir2: dir2_fine,
         verify_filt: verify_fine,
         verify_block_sd,
+        verify_dir_sds,
+        verify_autocov: Some(autocov),
         neural_primary: false,
         excl: excl_fine,
     })
 }
 
 /// Builds a high-frequency Level-2 (`bin1`, `<= 6.0 Å/px`) ROI `FilamentEvidenceField`
-/// strictly around guide tracks (`L0/L1`), using sharper DoG scales (`1.5 / 2.6 nm`), tighter
-/// transverse valley clearance (`±4.2 nm`), and exact analytical 64³-whitened null variance so
-/// tightly-packed 8–10 nm single strands split cleanly with zero false positives.
+/// strictly around guide tracks (`L0/L1`), working at `~6.0 Å/px` (1.6× sharper than `bin2` while
+/// stripping pure high-frequency shot noise above 12 Å Nyquist and eliminating periodic PSD
+/// wrap-around aliasing via 128³ `>= 72 nm` blocks), with matched `(1.8 / 3.0 nm)` DoG scales and
+/// exact per-direction null variance calibration.
 fn build_bin1_fine_evidence_roi(
     roi_vol: &[f32],
     roi_dims: [usize; 3],
     apix_a: [f32; 3],
     roi_excl: &[bool],
+    global_profile: Option<&GlobalWhiteningProfile>,
 ) -> Option<FilamentEvidenceField> {
     let mean_px = (apix_a[0] + apix_a[1] + apix_a[2]) / 3.0;
-    let (m_grid, g_apix_a) = work_grid_dims(roi_dims, apix_a, mean_px, 28_000_000);
+    let (m_grid, g_apix_a) = work_grid_dims(roi_dims, apix_a, mean_px.max(6.0), 28_000_000);
     let [mx, my, mz] = m_grid;
     if mx < 16 || my < 16 || mz < 8 {
         return None;
@@ -1594,42 +2289,32 @@ fn build_bin1_fine_evidence_roi(
     } else {
         resample_box(roi_vol, roi_dims, m_grid)
     };
-    let (w_med, w_sd) = robust_median_mad(&g_vol);
-    if !w_sd.is_finite() || w_sd < 1e-9 {
-        return None;
-    }
-    let inv_wsd = 1.0 / w_sd;
-    g_vol.par_iter_mut().for_each(|v| {
-        if v.is_finite() {
-            let z = (*v - w_med) * inv_wsd;
-            *v = 4.5 * (z / 4.5).tanh();
-        } else {
-            *v = 0.0;
-        }
-    });
-
-    let mut excl_raw = vec![false; glen];
-    if m_grid == roi_dims {
-        excl_raw.copy_from_slice(roi_excl);
+    if let Some(gp) = global_profile {
+        let inv_wsd = 1.0 / gp.med_vol_sd.max(1e-6);
+        g_vol.par_iter_mut().for_each(|v| {
+            *v = if v.is_finite() { 4.5 * ((*v * inv_wsd) / 4.5).tanh() } else { 0.0 };
+        });
     } else {
-        excl_raw.par_chunks_mut(mx * my).enumerate().for_each(|(z, plane)| {
-            let nz_i = (((z as f64 + 0.5) * roi_dims[2] as f64 / mz as f64) as usize).min(roi_dims[2] - 1);
-            for y in 0..my {
-                let ny_i = (((y as f64 + 0.5) * roi_dims[1] as f64 / my as f64) as usize).min(roi_dims[1] - 1);
-                let row = y * mx;
-                for x in 0..mx {
-                    let nx_i = (((x as f64 + 0.5) * roi_dims[0] as f64 / mx as f64) as usize).min(roi_dims[0] - 1);
-                    plane[row + x] = roi_excl[(nz_i * roi_dims[1] + ny_i) * roi_dims[0] + nx_i];
-                }
+        let (w_med, w_sd) = robust_median_mad(&g_vol);
+        if !w_sd.is_finite() || w_sd < 1e-9 {
+            return None;
+        }
+        let inv_wsd = 1.0 / w_sd;
+        g_vol.par_iter_mut().for_each(|v| {
+            if v.is_finite() {
+                let z = (*v - w_med) * inv_wsd;
+                *v = 4.5 * (z / 4.5).tanh();
+            } else {
+                *v = 0.0;
             }
         });
     }
-    let excl_g = dilate_box(&excl_raw, m_grid, 1, 1, 1);
-    drop(excl_raw);
 
-    // Sharp bin1 directional whitening + DoG (1.5 nm, 2.6 nm) to split 8-10 nm strands!
+    let excl_g = downsample_mask_any(roi_excl, roi_dims, m_grid);
+
+    // Matched high-frequency bin1 directional whitening + DoG (1.8 nm, 3.0 nm) on ~6 Å/px grid
     let (filt_raw, s_eff_blk, blk_dims) =
-        block_quantile_whitened_dog_3d(&g_vol, m_grid, g_apix_nm, 1.5, 2.6);
+        block_quantile_whitened_dog_3d(&g_vol, m_grid, g_apix_nm, 1.8, 3.0, global_profile);
     let filt: Vec<f32> = filt_raw
         .par_iter()
         .map(|&v| 3.5 * (v / 3.5).tanh())
@@ -1671,16 +2356,16 @@ fn build_bin1_fine_evidence_roi(
             arr
         })
         .collect();
-    let dir_sds = analytical_dir_sds(&s_eff_blk, blk_dims, g_apix_nm, &offsets);
-    let mut sorted_sds = dir_sds.clone();
-    sorted_sds.sort_unstable_by(f32::total_cmp);
-    // 24 nm block SD is ~sqrt(56/24) = 1.53x of 56 nm line SD
-    let verify_block_sd = (sorted_sds[sorted_sds.len() / 2] * 1.53).clamp(0.45, 0.90);
+    let autocov_apix = global_profile.map_or(g_apix_nm, |gp| gp.med_apix_nm);
+    let autocov = Arc::new(AutoCovField::from_psd(&s_eff_blk, blk_dims, autocov_apix));
+    let dir_sds = analytical_dir_sds(&autocov, &offsets, g_apix_nm);
+    let z_dir_sd = analytical_z_beam_sd(&autocov, &tap_s_nm);
+    let (verify_dir_sds, verify_block_sd) = analytical_verify_dir_sds(&autocov, &dirs);
     let trans_offsets: Vec<[f32; 3]> = dirs
         .iter()
         .map(|&u| {
             let (w1, _) = ortho_frame(u);
-            [4.2 * w1[0] * inv_ax, 4.2 * w1[1] * inv_ay, 4.2 * w1[2] * inv_az]
+            [4.0 * w1[0] * inv_ax, 4.0 * w1[1] * inv_ay, 4.0 * w1[2] * inv_az]
         })
         .collect();
 
@@ -1716,7 +2401,7 @@ fn build_bin1_fine_evidence_roi(
                         continue;
                     }
                     let c_val = filt[i];
-                    if c_val <= 0.15 {
+                    if c_val <= 0.10 {
                         continue;
                     }
                     let xi = x as isize;
@@ -1765,7 +2450,7 @@ fn build_bin1_fine_evidence_roi(
                         let z_k = 0.25 * (subs[0] + subs[1] + subs[2] + subs[3]) * inv_sd;
                         z_all[k] = z_k;
                         z_valid[k] = true;
-                        if pos_taps < 12 {
+                        if pos_taps < 11 {
                             continue;
                         }
                         if z_k > 1.5 {
@@ -1840,11 +2525,28 @@ fn build_bin1_fine_evidence_roi(
                     if lin2d < 0.56 {
                         continue;
                     }
+                    // Vertical Z-beam streak competitor calibrated by exact `z_dir_sd` (`C11`)
+                    let mut z_vert_sum = 0.0f32;
+                    let mut z_vert_cnt = 0usize;
+                    for &d_nm in &tap_s_nm {
+                        let qz = zi + (d_nm * inv_az).round() as isize;
+                        if qz >= 0 && qz < mzi {
+                            z_vert_sum += filt[(qz as usize * my + y) * mx + x];
+                            z_vert_cnt += 1;
+                        }
+                    }
+                    if z_vert_cnt >= 6 {
+                        let z_sd_eff = z_dir_sd * (16.0 / z_vert_cnt as f32).sqrt();
+                        let z_vert = (z_vert_sum / z_vert_cnt as f32) / z_sd_eff;
+                        if z_vert > 0.85 * best_z {
+                            continue;
+                        }
+                    }
                     let t1 = trans_offsets[best_k];
                     let (xf, yf, zf) = (x as f32, y as f32, z as f32);
                     let p1p = sample_trilinear_m(&filt, m_grid, xf + t1[0], yf + t1[1], zf + t1[2]).unwrap_or(c_val);
                     let p1n = sample_trilinear_m(&filt, m_grid, xf - t1[0], yf - t1[1], zf - t1[2]).unwrap_or(c_val);
-                    if c_val <= 0.5 * (p1p + p1n) + 0.20 {
+                    if c_val <= 0.5 * (p1p + p1n) + 0.14 {
                         continue;
                     }
                     let mut flank_sum = 0.0f32;
@@ -1858,7 +2560,7 @@ fn build_bin1_fine_evidence_roi(
                         let fn_ = sample_trilinear_m(&filt, m_grid, lx - t1[0], ly - t1[1], lz - t1[2]).unwrap_or(0.0);
                         flank_sum += 0.5 * (fp + fn_);
                     }
-                    if (line_c_sum - flank_sum) * 0.25 < 0.40 * loc_rms {
+                    if (line_c_sum - flank_sum) * 0.25 < 0.30 * loc_rms {
                         continue;
                     }
                     let gs0 = g_sphere[i];
@@ -1929,16 +2631,19 @@ fn build_bin1_fine_evidence_roi(
         dir2,
         verify_filt,
         verify_block_sd,
+        verify_dir_sds,
+        verify_autocov: Some(autocov),
         neural_primary: false,
         excl: excl_g,
     })
 }
 
 /// Evaluates a direction-locked 24 nm (7-tap) line Z-score on `verify_filt` strictly along `u`!
-/// Unlike `max_{136} z_k` (which has positive bias ~2.2 in pure noise), a direction-locked 1D line
-/// integral has exact 1-DOF null mean 0.0 and SD 1.0!
+/// Skips `ev.excl` membrane taps (`C9`) and requires `cnt >= 6` with exact partial-tap SD scaling
+/// (`C3` / Codex B3) so boundaries & membrane edges cannot inflate Z.
 #[inline]
 fn direction_locked_z(ev: &FilamentEvidenceField, p: [f32; 3], u: [f32; 3]) -> f32 {
+    let [mx, my, mz] = ev.dims;
     let inv_ax = 1.0 / ev.apix_nm[0];
     let inv_ay = 1.0 / ev.apix_nm[1];
     let inv_az = 1.0 / ev.apix_nm[2];
@@ -1946,21 +2651,25 @@ fn direction_locked_z(ev: &FilamentEvidenceField, p: [f32; 3], u: [f32; 3]) -> f
     let mut sum = 0.0f32;
     let mut cnt = 0usize;
     for &d in &TAPS {
-        if let Some(v) = sample_trilinear_m(
-            &ev.verify_filt,
-            ev.dims,
-            p[0] + d * u[0] * inv_ax,
-            p[1] + d * u[1] * inv_ay,
-            p[2] + d * u[2] * inv_az,
-        ) {
+        let qx = p[0] + d * u[0] * inv_ax;
+        let qy = p[1] + d * u[1] * inv_ay;
+        let qz = p[2] + d * u[2] * inv_az;
+        if let Some(v) = sample_trilinear_m(&ev.verify_filt, ev.dims, qx, qy, qz) {
+            let ix = (qx.round() as isize).clamp(0, mx as isize - 1) as usize;
+            let iy = (qy.round() as isize).clamp(0, my as isize - 1) as usize;
+            let iz = (qz.round() as isize).clamp(0, mz as isize - 1) as usize;
+            if ev.excl[(iz * my + iy) * mx + ix] {
+                continue;
+            }
             sum += v;
             cnt += 1;
         }
     }
-    if cnt < 4 {
+    if cnt < 6 {
         return 0.0;
     }
-    (sum / cnt as f32) / ev.verify_block_sd.max(0.25)
+    let sd = ev.verify_sd_for_dir(u) * (7.0 / cnt as f32).sqrt();
+    (sum / cnt as f32) / sd
 }
 
 /// Shared Continuous 3D Polyline/ID Tracer (`J(P)`):
@@ -2116,13 +2825,34 @@ pub fn trace_filament_polylines(
                     ];
                 }
 
+                // Sub-voxel segment crossing barrier against `ev.excl` (`C9`: `<= 0.5 vox` dynamic step
+                // so fine 0.6 nm L2 grids can NEVER leap a 1-voxel membrane wall!)
+                let seg_vox = ((pred[0] - cur[0]).powi(2)
+                    + (pred[1] - cur[1]).powi(2)
+                    + (pred[2] - cur[2]).powi(2))
+                .sqrt();
+                let n_sub = ((seg_vox * 2.0).ceil() as usize).max(4);
+                let mut hits_excl = false;
+                for sub in 1..=n_sub {
+                    let frac = sub as f32 / n_sub as f32;
+                    let sx_i = ((cur[0] + frac * (pred[0] - cur[0])).round() as isize)
+                        .clamp(0, mx as isize - 1) as usize;
+                    let sy_i = ((cur[1] + frac * (pred[1] - cur[1])).round() as isize)
+                        .clamp(0, my as isize - 1) as usize;
+                    let sz_i = ((cur[2] + frac * (pred[2] - cur[2])).round() as isize)
+                        .clamp(0, mz as isize - 1) as usize;
+                    if ev.excl[(sz_i * my + sy_i) * mx + sx_i] {
+                        hits_excl = true;
+                        break;
+                    }
+                }
+                if hits_excl {
+                    break;
+                }
                 let ix = (pred[0].round() as isize).clamp(0, mx as isize - 1) as usize;
                 let iy = (pred[1].round() as isize).clamp(0, my as isize - 1) as usize;
                 let iz = (pred[2].round() as isize).clamp(0, mz as isize - 1) as usize;
                 let pidx = (iz * my + iy) * mx + ix;
-                if ev.excl[pidx] {
-                    break;
-                }
                 if claimed_id[pidx] != 0 {
                     let cd = claimed_dir[pidx];
                     if (cd[0] * t_cur[0] + cd[1] * t_cur[1] + cd[2] * t_cur[2]).abs() > 0.78 {
@@ -2233,6 +2963,10 @@ pub fn trace_filament_polylines(
         if !ev.neural_primary && pos_pts * 100 < full.len() * 72 {
             continue;
         }
+        let tr_u = [end_d[0] / end_l, end_d[1] / end_l, end_d[2] / end_l];
+        let actual_block_len_nm = arc_nm / n_blocks.max(1) as f32;
+        let (dir_block_sd, corr_denom) =
+            ev.correlated_track_block_stats(tr_u, n_blocks, actual_block_len_nm);
         let mut pos_blocks = 0usize;
         let mut z_block_sum = 0.0f32;
         let mut used_blocks = 0usize;
@@ -2241,7 +2975,7 @@ pub fn trace_filament_polylines(
                 continue;
             }
             let bm = block_sum[b] / block_cnt[b] as f32;
-            let bz = (bm / ev.verify_block_sd.max(0.25)).clamp(-4.8, 4.8);
+            let bz = (bm / dir_block_sd).clamp(-4.8, 4.8);
             if bm > 0.08 {
                 pos_blocks += 1;
             }
@@ -2251,16 +2985,21 @@ pub fn trace_filament_polylines(
         if used_blocks < 2 || pos_blocks * 10 < used_blocks * 8 {
             continue;
         }
-        let verified_z = z_block_sum / (used_blocks as f32).sqrt();
+        let denom = if used_blocks == n_blocks {
+            corr_denom
+        } else {
+            ev.correlated_track_block_stats(tr_u, used_blocks, actual_block_len_nm).1
+        };
+        let verified_z = z_block_sum / denom;
         if verified_z < cfg.min_verified_z {
             continue;
         }
-        // Require track centerline to sit on a clean positive transverse ridge above ±4.5 nm flanks
-        // (calibrated separately for Classical DoG [-3.5..+3.5] vs Neural centerline heatmap [0..1.5]!)
+        // Require track centerline to sit on a clean positive transverse ridge above ±4.0 nm flanks
+        // (exact 7 nm strand valley — prevents neighbor cancellation inside 9-11 nm tight bundles!)
         let (rc_min, ctrst_min, mean_ctrst_min) = if ev.neural_primary {
             (0.18f32, 0.05f32, 0.08f32)
         } else {
-            (0.22f32, 0.35f32, 0.50f32)
+            (0.18f32, 0.28f32, 0.38f32)
         };
         let mut ridge_ok = 0usize;
         let mut ridge_tot = 0usize;
@@ -2280,17 +3019,17 @@ pub fn trace_filament_polylines(
             let rp = sample_trilinear_m(
                 &ev.ridge,
                 ev.dims,
-                pt[0] + 4.5 * w1[0] * inv_ax,
-                pt[1] + 4.5 * w1[1] * inv_ay,
-                pt[2] + 4.5 * w1[2] * inv_az,
+                pt[0] + 4.0 * w1[0] * inv_ax,
+                pt[1] + 4.0 * w1[1] * inv_ay,
+                pt[2] + 4.0 * w1[2] * inv_az,
             )
             .unwrap_or(0.0);
             let rn = sample_trilinear_m(
                 &ev.ridge,
                 ev.dims,
-                pt[0] - 4.5 * w1[0] * inv_ax,
-                pt[1] - 4.5 * w1[1] * inv_ay,
-                pt[2] - 4.5 * w1[2] * inv_az,
+                pt[0] - 4.0 * w1[0] * inv_ax,
+                pt[1] - 4.0 * w1[1] * inv_ay,
+                pt[2] - 4.0 * w1[2] * inv_az,
             )
             .unwrap_or(0.0);
             let ctrst = rc - 0.5 * (rp + rn);
@@ -2300,7 +3039,7 @@ pub fn trace_filament_polylines(
             }
             ridge_tot += 1;
         }
-        if ridge_tot > 0 && (ridge_ok * 100 < ridge_tot * 70 || (contrast_sum / ridge_tot as f32) < mean_ctrst_min) {
+        if ridge_tot > 0 && (ridge_ok * 100 < ridge_tot * 62 || (contrast_sum / ridge_tot as f32) < mean_ctrst_min) {
             continue;
         }
 
@@ -2416,9 +3155,9 @@ pub fn detect_thin_filaments_with_opts(
         DetectedTrack, EvidenceLineage, FilamentGraph, RasterProv, ScaleOrigin, TrackKind,
     };
     use super::pyramid::{
-        box_bin_mask_any, box_bin_volume, build_coarse_prior_field, extract_coarse_prior_splits,
-        extract_fine_residual_splits, reconcile_parent_child_coverage, select_scale_route,
-        ScaleRoute,
+        box_bin_mask_any, box_bin_volume, build_bundle_continuation_prior,
+        build_coarse_prior_field, extract_coarse_prior_splits, extract_fine_residual_splits,
+        reconcile_parent_child_coverage, select_scale_route, ScaleRoute,
     };
 
     let mean_px = (apix_a[0] + apix_a[1] + apix_a[2]) / 3.0;
@@ -2514,30 +3253,32 @@ pub fn detect_thin_filaments_with_opts(
         None
     };
 
-    let (ev, mut cfg, det_tag) = if let Some((ev_n, cfg_n)) = neural_ev {
+    let use_cfar = std::env::var("TMV_ROD_CFAR").ok().as_deref() == Some("1");
+    let need_tiled_l1 = neural_ev.is_none()
+        && base_mean_px < 11.5
+        && ideal_medium_grid_voxels(base_dims, base_apix_a) > 42_000_000;
+
+    let (ev_opt, mut cfg, det_tag) = if let Some((ev_n, cfg_n)) = neural_ev {
         let tag = match resolved.mode {
             super::filament_net::FilamentMode::Hybrid => "tmvseg-f-hybrid".to_string(),
             super::filament_net::FilamentMode::Neural => "tmvseg-f-neural".to_string(),
             super::filament_net::FilamentMode::Classical => "classical-v5".to_string(),
         };
-        (ev_n, cfg_n, tag)
+        (Some(ev_n), cfg_n, tag)
+    } else if need_tiled_l1 {
+        (None, TraceConfig::for_spacing(true), "classical-v5-tiled".to_string())
     } else {
-        let use_cfar = std::env::var("TMV_ROD_CFAR").ok().as_deref() == Some("1");
         let Some(ev_c) = build_classical_v5_evidence(base_vol, base_dims, base_apix_a, base_excl, base_mt, use_cfar) else {
             return (vec![false; n[0] * n[1] * n[2]], Vec::new(), "classical-v5".into(), empty_graph());
         };
-        (ev_c, TraceConfig::for_spacing(base_mean_px < 11.5 || mean_px < 11.5), "classical-v5".into())
+        (Some(ev_c), TraceConfig::for_spacing(base_mean_px < 11.5 || mean_px < 11.5), "classical-v5".into())
     };
 
-    if let Ok(s) = std::env::var("TMV_ROD_Z_SEED") {
-        if let Ok(v) = s.trim().parse::<f32>() {
-            cfg.z_seed = v;
-        }
+    if let Some(v) = parse_positive_finite_env("TMV_ROD_Z_SEED") {
+        cfg.z_seed = v;
     }
-    if let Ok(s) = std::env::var("TMV_ROD_MIN_VZ") {
-        if let Ok(v) = s.trim().parse::<f32>() {
-            cfg.min_verified_z = v;
-        }
+    if let Some(v) = parse_positive_finite_env("TMV_ROD_MIN_VZ") {
+        cfg.min_verified_z = v;
     }
 
     // Helper: maps an evidence-grid track (`ev_apix_nm`, `ev_origin_nm`) cleanly into physical nm
@@ -2575,26 +3316,12 @@ pub fn detect_thin_filaments_with_opts(
         }
     };
 
-    // 1. L1 Native full-136° pass (runs on native `bin2` or exact `base_bin` L1 grid -> zero blind spot for 70° branches!)
-    let (mask_w, native_ev_tracks) = trace_filament_polylines(&ev, &cfg);
-    let mut detected_tracks: Vec<DetectedTrack> = native_ev_tracks
-        .iter()
-        .map(|tr| {
-            ev_track_to_detected(
-                tr,
-                ev.apix_nm,
-                origin_nm,
-                TrackKind::SingleFilament,
-                ScaleOrigin::Native,
-            )
-        })
-        .collect();
-
-    // 2. Pillar 0: Physical-scale adaptive cascading pyramid!
-    //    - `bin2` (6.0..11.5 Å/px): 2-level `L0 (bin4) -> L1 (bin2)` guided bundle split;
-    //    - `bin1` (<= 6.0 Å/px):    3-level `L0 (bin4) -> L1 (bin2) -> L2 (native bin1 ROI)` cascading pyramid!
+    // 1. L0 Coarse Prior (`bin4`) + L1 Native & Guided Splits (unified for single-tile & tiled paths `C6`!)
     let mut coarse_trunks: Vec<DetectedTrack> = Vec::new();
     let mut parent_coverage = Vec::new();
+    let mut coarse_apix_mean_nm = 1.525f32;
+    let mut bridge_verify_fallback: Option<(Vec<f32>, Vec<bool>, [usize; 3], [f32; 3])> = None;
+
     let run_coarse_prior = pyramid_mode == PyramidMode::Auto
         && (matches!(route, ScaleRoute::CoarsePriorAndNativeSplit) || bin1_base_bin.is_some())
         && base_dims[0] >= 32
@@ -2602,7 +3329,6 @@ pub fn detect_thin_filaments_with_opts(
         && base_dims[2] >= 16;
 
     if run_coarse_prior {
-        // L0 (`bin4`, 2x downsample of `base_vol`)
         let (c_vol, c_dims, c_apix_a, _crop_end) = box_bin_volume(base_vol, base_dims, base_apix_a, 2);
         let base_excl_union: Vec<bool> = base_excl
             .iter()
@@ -2625,15 +3351,44 @@ pub fn detect_thin_filaments_with_opts(
                 dt.id = 100_000 + k as u32;
                 coarse_trunks.push(dt);
             }
+            coarse_apix_mean_nm = (c_apix_a[0] + c_apix_a[1] + c_apix_a[2]) / 30.0;
+            if ev_opt.is_none() && bridge_mode == BridgeMode::Auto {
+                bridge_verify_fallback = Some((c_ev.verify_filt, c_ev.excl, c_ev.dims, c_ev.apix_nm));
+            }
+        }
+    }
 
-            // L0 -> L1 Guided Bundle Split inside `Env_L0`
-            if !coarse_trunks.is_empty() {
-                let prior = build_coarse_prior_field(&coarse_trunks, ev.dims, ev.apix_nm, origin_nm, 12.0);
-                let next_id = detected_tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+    let (mask_w_opt, mut detected_tracks): (Option<Vec<bool>>, Vec<DetectedTrack>) =
+        if let Some(ref ev) = ev_opt {
+            let (mask_w, native_ev_tracks) = trace_filament_polylines(ev, &cfg);
+            let mut tracks: Vec<DetectedTrack> = native_ev_tracks
+                .iter()
+                .map(|tr| {
+                    ev_track_to_detected(
+                        tr,
+                        ev.apix_nm,
+                        origin_nm,
+                        TrackKind::SingleFilament,
+                        ScaleOrigin::Native,
+                    )
+                })
+                .collect();
+            if run_coarse_prior && (!coarse_trunks.is_empty() || !tracks.is_empty()) {
+                let prior = build_bundle_continuation_prior(
+                    &coarse_trunks,
+                    &tracks,
+                    ev.dims,
+                    ev.apix_nm,
+                    origin_nm,
+                    &ev.excl,
+                    14.0,
+                    45.0,
+                );
+                let next_id = tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
                 let split_ev_tracks =
-                    extract_coarse_prior_splits(&ev, &native_ev_tracks, &prior, &cfg, next_id);
+                    extract_coarse_prior_splits(ev, &native_ev_tracks, &prior, &cfg, next_id);
                 for strk in split_ev_tracks {
-                    detected_tracks.push(ev_track_to_detected(
+                    tracks.push(ev_track_to_detected(
                         &strk,
                         ev.apix_nm,
                         origin_nm,
@@ -2642,160 +3397,248 @@ pub fn detect_thin_filaments_with_opts(
                     ));
                 }
             }
+            (Some(mask_w), tracks)
+        } else {
+            let noop_prog = |_: &str, _: usize, _: usize| {};
+            let l1_src_tag = if bin1_base_bin.is_some() { "synth" } else { "target" };
+            let tracks = run_tiled_classical_l1_in_memory(
+                base_vol,
+                base_dims,
+                base_apix_a,
+                origin_nm,
+                base_excl,
+                base_mt,
+                &coarse_trunks,
+                pyramid_mode == PyramidMode::Auto,
+                &cfg,
+                use_cfar,
+                apix_nm,
+                origin_nm,
+                l1_src_tag,
+                &noop_prog,
+            );
+            (None, tracks)
+        };
 
-            // L1 -> L2 Native `bin1` High-Frequency Residual Pass (`ScaleOrigin::FineResidual`)!
-            // Strictly ROI-cropped around L0/L1 guide tracks (+20 nm margin) so memory & compute stay bounded
-            // while leveraging true `bin1` high-frequency contrast to split fine parallel strands!
-            if bin1_base_bin.is_some() {
-                let mut guide_tracks: Vec<DetectedTrack> = Vec::with_capacity(coarse_trunks.len() + detected_tracks.len());
-                guide_tracks.extend(coarse_trunks.iter().cloned());
-                guide_tracks.extend(
-                    detected_tracks
+    // 2. L1 -> L2 Native `bin1` High-Frequency Residual Pass (`ScaleOrigin::FineResidual`)!
+    // Uses `cluster_guide_rois_nm` (bounded <= 64M/box, ZERO global-bbox OOM; fixes `C6` / Party A B-A5!)
+    if run_coarse_prior && bin1_base_bin.is_some() {
+        use super::pyramid::{
+            audit_and_refine_l1_track_on_l2, cluster_guide_rois_nm, dedup_fine_tracks_world_nm,
+        };
+        let mut guide_tracks: Vec<DetectedTrack> =
+            Vec::with_capacity(coarse_trunks.len() + detected_tracks.len());
+        guide_tracks.extend(coarse_trunks.iter().cloned());
+        guide_tracks.extend(
+            detected_tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::SingleFilament)
+                .cloned(),
+        );
+        if !guide_tracks.is_empty() {
+            let guide_boxes = cluster_guide_rois_nm(&guide_tracks, n, apix_nm, origin_nm, 20.0, 64_000_000);
+            // Shared full-volume bin1 background PSD profile so tight bundle ROIs NEVER self-contaminate!
+            let bin1_profile = estimate_global_whitening_profile_at(
+                n,
+                apix_a,
+                ((apix_a[0] + apix_a[1] + apix_a[2]) / 3.0).max(6.0),
+                1.8,
+                3.0,
+                ProfileMode::ReplacePsd,
+                (0.0, 1.0),
+                true,
+                true,
+                |orig, bdims| {
+                    let [bx0, by0, bz0] = orig;
+                    let [brx, bry, brz] = bdims;
+                    let mut out = vec![0.0f32; brx * bry * brz];
+                    for dz in 0..brz {
+                        let sz = (bz0 + dz) * n[1];
+                        for dy in 0..bry {
+                            let s_off = (sz + by0 + dy) * n[0] + bx0;
+                            let d_off = (dz * bry + dy) * brx;
+                            out[d_off..d_off + brx].copy_from_slice(&pos_std_vol[s_off..s_off + brx]);
+                        }
+                    }
+                    Some(out)
+                },
+            );
+            let mut l2_new: Vec<DetectedTrack> = Vec::new();
+            let mut next_l2_id = detected_tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+            let mut refined_ids = std::collections::HashSet::<u32>::new();
+            for ([x0, y0, z0], roi_dims) in guide_boxes {
+                let [rx, ry, rz] = roi_dims;
+                let mut roi_vol = vec![0.0f32; rx * ry * rz];
+                let mut roi_excl = vec![false; rx * ry * rz];
+                roi_vol
+                    .par_chunks_mut(rx * ry)
+                    .zip(roi_excl.par_chunks_mut(rx * ry))
+                    .enumerate()
+                    .for_each(|(dz, (vp, ep))| {
+                        let sz = (z0 + dz) * n[1];
+                        for dy in 0..ry {
+                            let src_off = (sz + y0 + dy) * n[0] + x0;
+                            let dst_off = dy * rx;
+                            vp[dst_off..dst_off + rx].copy_from_slice(&pos_std_vol[src_off..src_off + rx]);
+                            for dx in 0..rx {
+                                ep[dst_off + dx] = exclude_mask[src_off + dx] || mt_mask[src_off + dx];
+                            }
+                        }
+                    });
+                let roi_origin_nm = [
+                    origin_nm[0] + x0 as f32 * apix_nm[0],
+                    origin_nm[1] + y0 as f32 * apix_nm[1],
+                    origin_nm[2] + z0 as f32 * apix_nm[2],
+                ];
+                if let Some(ev_l2) = build_bin1_fine_evidence_roi(
+                    &roi_vol,
+                    roi_dims,
+                    apix_a,
+                    &roi_excl,
+                    bin1_profile.as_ref(),
+                ) {
+                    drop(roi_vol);
+                    drop(roi_excl);
+                    let prior_l1 = build_coarse_prior_field(
+                        &guide_tracks,
+                        ev_l2.dims,
+                        ev_l2.apix_nm,
+                        roi_origin_nm,
+                        10.0,
+                    );
+                    let existing_l1_on_l2: Vec<ThinFilamentTrack> = detected_tracks
                         .iter()
                         .filter(|t| t.kind == TrackKind::SingleFilament)
-                        .cloned(),
-                );
-                if !guide_tracks.is_empty() {
-                    let mut min_v = [f32::INFINITY; 3];
-                    let mut max_v = [f32::NEG_INFINITY; 3];
-                    for tr in &guide_tracks {
-                        for &p in &tr.points_vox {
-                            for d in 0..3 {
-                                if p[d] < min_v[d] { min_v[d] = p[d]; }
-                                if p[d] > max_v[d] { max_v[d] = p[d]; }
-                            }
-                        }
-                    }
-                    let pad = [
-                        (20.0 / apix_nm[0]).ceil() as isize,
-                        (20.0 / apix_nm[1]).ceil() as isize,
-                        (20.0 / apix_nm[2]).ceil() as isize,
-                    ];
-                    let x0 = (min_v[0].floor() as isize - pad[0]).clamp(0, n[0] as isize - 1) as usize;
-                    let y0 = (min_v[1].floor() as isize - pad[1]).clamp(0, n[1] as isize - 1) as usize;
-                    let z0 = (min_v[2].floor() as isize - pad[2]).clamp(0, n[2] as isize - 1) as usize;
-                    let x1 = (max_v[0].ceil() as isize + pad[0] + 1).clamp(x0 as isize + 1, n[0] as isize) as usize;
-                    let y1 = (max_v[1].ceil() as isize + pad[1] + 1).clamp(y0 as isize + 1, n[1] as isize) as usize;
-                    let z1 = (max_v[2].ceil() as isize + pad[2] + 1).clamp(z0 as isize + 1, n[2] as isize) as usize;
-                    let roi_dims = [x1 - x0, y1 - y0, z1 - z0];
-                    if roi_dims[0] >= 32 && roi_dims[1] >= 32 && roi_dims[2] >= 12 {
-                        let [rx, ry, rz] = roi_dims;
-                        let mut roi_vol = vec![0.0f32; rx * ry * rz];
-                        let mut roi_excl = vec![false; rx * ry * rz];
-                        roi_vol
-                            .par_chunks_mut(rx * ry)
-                            .zip(roi_excl.par_chunks_mut(rx * ry))
-                            .enumerate()
-                            .for_each(|(dz, (vp, ep))| {
-                                let sz = (z0 + dz) * n[1];
-                                for dy in 0..ry {
-                                    let src_off = (sz + y0 + dy) * n[0] + x0;
-                                    let dst_off = dy * rx;
-                                    vp[dst_off..dst_off + rx].copy_from_slice(&pos_std_vol[src_off..src_off + rx]);
-                                    for dx in 0..rx {
-                                        ep[dst_off + dx] = exclude_mask[src_off + dx] || mt_mask[src_off + dx];
-                                    }
-                                }
-                            });
-                        let roi_origin_nm = [
-                            origin_nm[0] + x0 as f32 * apix_nm[0],
-                            origin_nm[1] + y0 as f32 * apix_nm[1],
-                            origin_nm[2] + z0 as f32 * apix_nm[2],
-                        ];
-                        if let Some(ev_l2) = build_bin1_fine_evidence_roi(&roi_vol, roi_dims, apix_a, &roi_excl) {
-                            let prior_l1 = build_coarse_prior_field(
-                                &guide_tracks,
-                                ev_l2.dims,
-                                ev_l2.apix_nm,
-                                roi_origin_nm,
-                                10.0,
-                            );
-                            let existing_l1_on_l2: Vec<ThinFilamentTrack> = detected_tracks
+                        .map(|t| ThinFilamentTrack {
+                            id: t.id,
+                            points_vox: t
+                                .points_nm
                                 .iter()
-                                .filter(|t| t.kind == TrackKind::SingleFilament)
-                                .map(|t| ThinFilamentTrack {
-                                    id: t.id,
-                                    points_vox: t
-                                        .points_nm
-                                        .iter()
-                                        .map(|&p| nm_to_vox(p, ev_l2.apix_nm, roi_origin_nm))
-                                        .collect(),
-                                    length_nm: t.length_nm,
-                                    mean_score: t.mean_score,
-                                    verified_z: t.verified_z,
-                                })
-                                .collect();
-                            let next_l2_id = detected_tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
-                            let l2_tracks = extract_fine_residual_splits(
+                                .map(|&p| nm_to_vox(p, ev_l2.apix_nm, roi_origin_nm))
+                                .collect(),
+                            length_nm: t.length_nm,
+                            mean_score: t.mean_score,
+                            verified_z: t.verified_z,
+                        })
+                        .collect();
+                    let l2_tracks = extract_fine_residual_splits(
+                        &ev_l2,
+                        &existing_l1_on_l2,
+                        &prior_l1,
+                        &cfg,
+                        next_l2_id,
+                    );
+                    next_l2_id += l2_tracks.len() as u32 + 1;
+                    for l2t in l2_tracks {
+                        l2_new.push(ev_track_to_detected(
+                            &l2t,
+                            ev_l2.apix_nm,
+                            roi_origin_nm,
+                            TrackKind::SingleFilament,
+                            ScaleOrigin::FineResidual,
+                        ));
+                    }
+                    for tr in &mut detected_tracks {
+                        if tr.kind == TrackKind::SingleFilament {
+                            let allow_snap = !refined_ids.contains(&tr.id);
+                            if audit_and_refine_l1_track_on_l2(
+                                tr,
                                 &ev_l2,
-                                &existing_l1_on_l2,
-                                &prior_l1,
-                                &cfg,
-                                next_l2_id,
-                            );
-                            for l2t in l2_tracks {
-                                detected_tracks.push(ev_track_to_detected(
-                                    &l2t,
-                                    ev_l2.apix_nm,
-                                    roi_origin_nm,
-                                    TrackKind::SingleFilament,
-                                    ScaleOrigin::FineResidual,
-                                ));
+                                roi_origin_nm,
+                                apix_nm,
+                                origin_nm,
+                                allow_snap,
+                            ) {
+                                refined_ids.insert(tr.id);
                             }
                         }
                     }
                 }
             }
-
-            if !coarse_trunks.is_empty() {
-                // Exact 4 nm arc-length ParentCoverageLedger reconciling L0 coarse trunks against ALL
-                // L1 + L2 SingleFilament children (resolved -> children only; unresolved >=24 nm -> UnresolvedBundle!)
-                let next_ub_id = detected_tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
-                let c_apix_nm = [c_apix_a[0] * 0.1, c_apix_a[1] * 0.1, c_apix_a[2] * 0.1];
-                let coarse_apix_mean_nm = (c_apix_nm[0] + c_apix_nm[1] + c_apix_nm[2]) / 3.0;
-                let (intervals, child_map, unresolved) = reconcile_parent_child_coverage(
-                    &coarse_trunks,
-                    &detected_tracks,
-                    coarse_apix_mean_nm,
-                    apix_nm,
-                    origin_nm,
-                    next_ub_id,
-                );
-                for dt in &mut detected_tracks {
-                    if let Some(&pid) = child_map.get(&dt.id) {
-                        dt.parent_trunk_id = Some(pid);
-                    }
-                }
-                parent_coverage = intervals;
-                detected_tracks.extend(unresolved);
+            let mut deduped = dedup_fine_tracks_world_nm(l2_new, 5.0);
+            let mut next_clean = detected_tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+            for tr in &mut deduped {
+                tr.id = next_clean;
+                next_clean += 1;
             }
+            detected_tracks.extend(deduped);
         }
     }
 
-    // 3. Pillar 1: Scientifically honest 1-DOF gap completion on canonical `ev.verify_filt`!
-    let ev_apix_a = [
-        ev.apix_nm[0] * 10.0,
-        ev.apix_nm[1] * 10.0,
-        ev.apix_nm[2] * 10.0,
-    ];
+    if run_coarse_prior && !coarse_trunks.is_empty() {
+        let next_ub_id = detected_tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        let (intervals, child_map, unresolved) = reconcile_parent_child_coverage(
+            &coarse_trunks,
+            &detected_tracks,
+            coarse_apix_mean_nm,
+            apix_nm,
+            origin_nm,
+            next_ub_id,
+        );
+        for dt in &mut detected_tracks {
+            if let Some(&pid) = child_map.get(&dt.id) {
+                dt.parent_trunk_id = Some(pid);
+            }
+        }
+        parent_coverage = intervals;
+        detected_tracks.extend(unresolved);
+    }
+
+    // 3. Pillar 1: Scientifically honest 1-DOF gap completion on canonical `verify_filt`!
     let mut graph = if bridge_mode == BridgeMode::Auto {
         let bcfg = BridgeConfig::for_class(opts.filament_class);
-        let mut g = link_filament_gaps(
-            detected_tracks,
-            coarse_trunks,
-            parent_coverage,
-            &ev.verify_filt,
-            &ev.excl,
-            ev.dims,
-            ev_apix_a,
-            opts.origin_a,
-            EvidenceLineage::Canonical,
-            opts.source_sha256.clone(),
-            &bcfg,
-        );
-        g.dims = n;
-        g.apix_a = apix_a;
-        g
+        if let Some(ref ev) = ev_opt {
+            let ev_apix_a = [ev.apix_nm[0] * 10.0, ev.apix_nm[1] * 10.0, ev.apix_nm[2] * 10.0];
+            let mut g = link_filament_gaps(
+                detected_tracks,
+                coarse_trunks,
+                parent_coverage,
+                &ev.verify_filt,
+                &ev.excl,
+                ev.dims,
+                ev_apix_a,
+                opts.origin_a,
+                EvidenceLineage::Canonical,
+                opts.source_sha256.clone(),
+                &bcfg,
+            );
+            g.dims = n;
+            g.apix_a = apix_a;
+            g
+        } else if let Some((ref vf, ref ex, vdims, vapix_nm)) = bridge_verify_fallback {
+            let v_apix_a = [vapix_nm[0] * 10.0, vapix_nm[1] * 10.0, vapix_nm[2] * 10.0];
+            let mut g = link_filament_gaps(
+                detected_tracks,
+                coarse_trunks,
+                parent_coverage,
+                vf,
+                ex,
+                vdims,
+                v_apix_a,
+                opts.origin_a,
+                EvidenceLineage::Canonical,
+                opts.source_sha256.clone(),
+                &bcfg,
+            );
+            g.dims = n;
+            g.apix_a = apix_a;
+            g
+        } else {
+            FilamentGraph {
+                schema_version: 2,
+                lineage: EvidenceLineage::Canonical,
+                source_sha256: opts.source_sha256.clone(),
+                dims: n,
+                apix_a,
+                origin_a: opts.origin_a,
+                tracks: detected_tracks,
+                coarse_trunks,
+                parent_coverage,
+                bridges: Vec::new(),
+                junctions: Vec::new(),
+                merged_chains: Vec::new(),
+            }
+        }
     } else {
         FilamentGraph {
             schema_version: 2,
@@ -2814,7 +3657,8 @@ pub fn detect_thin_filaments_with_opts(
     };
 
     // Rasterize `SingleFilament` tracks + `VerifiedGap` bridges onto native mask (never double-counting UnresolvedBundle)
-    let has_new_geom = bin1_base_bin.is_some()
+    let has_new_geom = ev_opt.is_none()
+        || bin1_base_bin.is_some()
         || graph.verified_bridges().next().is_some()
         || graph.tracks.iter().any(|t| {
             matches!(
@@ -2831,10 +3675,14 @@ pub fn detect_thin_filaments_with_opts(
             }
         }
         m
-    } else if ev.dims == n {
-        mask_w
+    } else if let (Some(ref ev), Some(mask_w)) = (&ev_opt, mask_w_opt) {
+        if ev.dims == n {
+            mask_w
+        } else {
+            upsample_mask(&mask_w, ev.dims, n)
+        }
     } else {
-        upsample_mask(&mask_w, ev.dims, n)
+        vec![false; n[0] * n[1] * n[2]]
     };
 
     // Keep legacy `thin_polylines` synced with all `SingleFilament` tracks
@@ -2859,6 +3707,9 @@ pub fn detect_thin_filaments_with_opts(
 
 /// Projects a boolean exclusion mask from `src_affine` onto `dst_affine` by exact physical
 /// nearest-voxel lookup (no extra coarse dilation that would swallow adjacent F-actin!).
+/// Conservative footprint box-OR world projection (`C9`): every destination voxel `[i, i+1)`
+/// checks ALL source voxels intersecting its physical extent so thin 1-voxel membrane walls
+/// NEVER vanish under 2× downsampling!
 fn project_excl_mask_world(
     src_mask: &[bool],
     src_affine: &super::grid::VolumeAffine,
@@ -2866,34 +3717,46 @@ fn project_excl_mask_world(
 ) -> Vec<bool> {
     let [dx, dy, dz] = dst_affine.dims;
     let [sx, sy, sz] = src_affine.dims;
-    let map_axis = |dn: usize, d_orig: f32, d_sp: f32, s_orig: f32, s_sp: f32, sn: usize| -> Vec<Option<usize>> {
+    let map_spans = |dn: usize, d_orig: f32, d_sp: f32, s_orig: f32, s_sp: f32, sn: usize| -> Vec<Option<(usize, usize)>> {
         (0..dn)
             .map(|i| {
-                let w = d_orig as f64 + (i as f64 + 0.5) * d_sp as f64;
-                let v = (w - s_orig as f64) / s_sp as f64 - 0.5;
-                let r = v.round() as isize;
-                if r >= 0 && r < sn as isize {
-                    Some(r as usize)
-                } else {
-                    None
+                let w0 = d_orig as f64 + i as f64 * d_sp as f64;
+                let w1 = d_orig as f64 + (i + 1) as f64 * d_sp as f64;
+                let s0f = (w0 - s_orig as f64) / s_sp as f64;
+                let s1f = (w1 - s_orig as f64) / s_sp as f64;
+                let lo = s0f.floor() as isize;
+                let hi = (s1f.ceil() as isize).max(lo + 1);
+                if hi <= 0 || lo >= sn as isize {
+                    return None;
                 }
+                let lo_c = lo.clamp(0, sn as isize - 1) as usize;
+                let hi_c = hi.clamp(lo_c as isize + 1, sn as isize) as usize;
+                Some((lo_c, hi_c))
             })
             .collect()
     };
-    let mx = map_axis(dx, dst_affine.origin_a[0], dst_affine.spacing_a[0], src_affine.origin_a[0], src_affine.spacing_a[0], sx);
-    let my = map_axis(dy, dst_affine.origin_a[1], dst_affine.spacing_a[1], src_affine.origin_a[1], src_affine.spacing_a[1], sy);
-    let mz = map_axis(dz, dst_affine.origin_a[2], dst_affine.spacing_a[2], src_affine.origin_a[2], src_affine.spacing_a[2], sz);
+    let mx = map_spans(dx, dst_affine.origin_a[0], dst_affine.spacing_a[0], src_affine.origin_a[0], src_affine.spacing_a[0], sx);
+    let my = map_spans(dy, dst_affine.origin_a[1], dst_affine.spacing_a[1], src_affine.origin_a[1], src_affine.spacing_a[1], sy);
+    let mz = map_spans(dz, dst_affine.origin_a[2], dst_affine.spacing_a[2], src_affine.origin_a[2], src_affine.spacing_a[2], sz);
     let mut out = vec![false; dx * dy * dz];
     out.par_chunks_mut(dx * dy).enumerate().for_each(|(z, plane)| {
-        let Some(sz_i) = mz[z] else { return };
-        let z_off = sz_i * sy;
+        let Some((sz0, sz1)) = mz[z] else { return };
         for y in 0..dy {
-            let Some(sy_i) = my[y] else { continue };
-            let row_s = (z_off + sy_i) * sx;
+            let Some((sy0, sy1)) = my[y] else { continue };
             let row_d = y * dx;
             for x in 0..dx {
-                if let Some(sx_i) = mx[x] {
-                    plane[row_d + x] = src_mask[row_s + sx_i];
+                let Some((sx0, sx1)) = mx[x] else { continue };
+                'scan: for zz in sz0..sz1 {
+                    let z_off = zz * sy;
+                    for yy in sy0..sy1 {
+                        let row_s = (z_off + yy) * sx;
+                        for xx in sx0..sx1 {
+                            if src_mask[row_s + xx] {
+                                plane[row_d + x] = true;
+                                break 'scan;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2908,6 +3771,291 @@ fn standardize_pos_std_scale(raw: &[f32], bright_density: bool) -> Vec<f32> {
     raw.par_iter()
         .map(|&v| if v.is_finite() { sign * (v - med) * inv } else { 0.0 })
         .collect()
+}
+
+/// Estimates ideal voxel count at `11.5 Å/px` medium grid to decide whether XY tiling is needed
+/// so full-frame `1536×1536×320` bin2 tomograms NEVER silently degrade to `21 Å/px`.
+fn ideal_medium_grid_voxels(dims: [usize; 3], apix_a: [f32; 3]) -> usize {
+    let mean_px = (apix_a[0] + apix_a[1] + apix_a[2]) / 3.0;
+    if mean_px >= 11.5 {
+        return dims[0] * dims[1] * dims[2];
+    }
+    let s = (11.5 / mean_px).max(1.0) as f64;
+    let mx = ((dims[0] as f64 / s).round() as usize).max(1);
+    let my = ((dims[1] as f64 / s).round() as usize).max(1);
+    let mz = ((dims[2] as f64 / s).round() as usize).max(1);
+    mx.saturating_mul(my).saturating_mul(mz)
+}
+
+/// Chooses independent `(ntx, nty)` XY tile counts so EVERY tile — including interior tiles with
+/// full overlap `[ov_x, ov_y]` — stays strictly within BOTH the `36M` medium (`11.5 Å/px`) AND
+/// `56M` fine (`9.5 Å/px`) caps (ZERO silent tile coarsening; `C5` / Claude B4 + Codex M1!).
+fn choose_xy_tile_grid(dims: [usize; 3], apix_a: [f32; 3], ov_x: usize, ov_y: usize) -> (usize, usize) {
+    let [lx, ly, lz] = dims;
+    let mean_px = (apix_a[0] + apix_a[1] + apix_a[2]) / 3.0;
+    let fine_a = mean_px.max(9.5);
+    let med_a = mean_px.max(11.5);
+    let tile_vox = |nx: usize, ny: usize, target_a: f32| -> usize {
+        let tx = ((nx as f64) * apix_a[0] as f64 / target_a as f64).round().max(4.0) as usize;
+        let ty = ((ny as f64) * apix_a[1] as f64 / target_a as f64).round().max(4.0) as usize;
+        let tz = ((lz as f64) * apix_a[2] as f64 / target_a as f64).round().max(4.0) as usize;
+        tx.saturating_mul(ty).saturating_mul(tz)
+    };
+    let mut ntx = 1usize;
+    let mut nty = 1usize;
+    while ntx < 12 && nty < 12 {
+        let worst_x = (lx + ntx - 1) / ntx + if ntx > 1 { ov_x } else { 0 };
+        let worst_y = (ly + nty - 1) / nty + if nty > 1 { ov_y } else { 0 };
+        let mv = tile_vox(worst_x.min(lx), worst_y.min(ly), med_a);
+        let fv = tile_vox(worst_x.min(lx), worst_y.min(ly), fine_a);
+        if mv <= 34_000_000 && fv <= 54_000_000 {
+            break;
+        }
+        // Split whichever axis has larger worst-case physical extent
+        if worst_x as f32 * apix_a[0] >= worst_y as f32 * apix_a[1] {
+            ntx += 1;
+        } else {
+            nty += 1;
+        }
+    }
+    (ntx, nty)
+}
+
+/// Runs full-resolution (`11.5 Å/px` medium + `9.5 Å/px` fine) L1 Native + Guided Bundle Split
+/// across overlapping XY tiles (80 nm overlap) using ONE shared `GlobalWhiteningProfile` (`C5`)
+/// and streamed per-tile reads (`read_tile` -> zero 5.6 GiB full-volume copy!).
+#[allow(clippy::too_many_arguments)]
+fn run_tiled_classical_l1_streamed<F>(
+    l1_dims: [usize; 3],
+    l1_apix_a: [f32; 3],
+    l1_origin_nm: [f32; 3],
+    l1_excl: &[bool],
+    l1_mt: &[bool],
+    coarse_trunks: &[super::bridge::DetectedTrack],
+    run_guided_splits: bool,
+    cfg: &TraceConfig,
+    use_cfar: bool,
+    target_apix_nm: [f32; 3],
+    target_origin_nm: [f32; 3],
+    l1_source_tag: &str,
+    global_profile: Option<&GlobalWhiteningProfile>,
+    read_tile_pos_std: F,
+    progress: &(dyn Fn(&str, usize, usize) + Sync),
+) -> anyhow::Result<Vec<super::bridge::DetectedTrack>>
+where
+    F: Fn([usize; 3], [usize; 3]) -> anyhow::Result<Vec<f32>>,
+{
+    use super::bridge::{nm_to_vox, vox_to_nm, DetectedTrack, ScaleOrigin, TrackKind};
+    use super::pyramid::{
+        build_bundle_continuation_prior, extract_coarse_prior_splits,
+        stitch_and_dedup_tiled_tracks_with_tiles,
+    };
+
+    let [lx, ly, lz] = l1_dims;
+    let l1_apix_nm = [l1_apix_a[0] * 0.1, l1_apix_a[1] * 0.1, l1_apix_a[2] * 0.1];
+    let l1_mean_px = (l1_apix_a[0] + l1_apix_a[1] + l1_apix_a[2]) / 3.0;
+    let verified_bin: u8 = if l1_mean_px <= 11.5 { 2 } else { 4 };
+    let ov_x = ((80.0 / l1_apix_nm[0]).ceil() as usize).min(lx / 4);
+    let ov_y = ((80.0 / l1_apix_nm[1]).ceil() as usize).min(ly / 4);
+    let (ntx, nty) = choose_xy_tile_grid(l1_dims, l1_apix_a, ov_x, ov_y);
+
+    let tile_spans = |len: usize, nt: usize, ov: usize| -> Vec<(usize, usize)> {
+        let mut spans = Vec::with_capacity(nt);
+        for i in 0..nt {
+            let core0 = i * len / nt;
+            let core1 = (i + 1) * len / nt;
+            let t0 = core0.saturating_sub(if i > 0 { ov / 2 } else { 0 });
+            let t1 = (core1 + if i + 1 < nt { ov / 2 } else { 0 }).min(len);
+            spans.push((t0, t1));
+        }
+        spans
+    };
+    let x_spans = tile_spans(lx, ntx, ov_x);
+    let y_spans = tile_spans(ly, nty, ov_y);
+    let total_tiles = x_spans.len() * y_spans.len();
+    let has_mt = l1_mt.len() == l1_excl.len();
+
+    let mut tagged_tracks: Vec<(usize, DetectedTrack)> = Vec::new();
+    let mut tile_idx = 0usize;
+
+    for &(y0, y1) in &y_spans {
+        let ty = y1 - y0;
+        for &(x0, x1) in &x_spans {
+            tile_idx += 1;
+            let tx = x1 - x0;
+            progress("多尺度细丝检测：L1 (bin2) 高分辨分块追踪", tile_idx, total_tiles);
+
+            let t_vol = read_tile_pos_std([x0, y0, 0], [tx, ty, lz])?;
+            let tlen = tx * ty * lz;
+            let mut t_excl = vec![false; tlen];
+            let t_mt_empty: Vec<bool> = Vec::new();
+            t_excl
+                .par_chunks_mut(tx * ty)
+                .enumerate()
+                .for_each(|(z, ep)| {
+                    let s_plane = z * ly;
+                    for dy in 0..ty {
+                        let s_row = (s_plane + y0 + dy) * lx + x0;
+                        let d_row = dy * tx;
+                        if has_mt {
+                            for dx in 0..tx {
+                                ep[d_row + dx] = l1_excl[s_row + dx] || l1_mt[s_row + dx];
+                            }
+                        } else {
+                            ep[d_row..d_row + tx].copy_from_slice(&l1_excl[s_row..s_row + tx]);
+                        }
+                    }
+                });
+
+            let t_origin_nm = [
+                l1_origin_nm[0] + x0 as f32 * l1_apix_nm[0],
+                l1_origin_nm[1] + y0 as f32 * l1_apix_nm[1],
+                l1_origin_nm[2],
+            ];
+            let Some(ev_t) = build_classical_v5_evidence_with_profile(
+                &t_vol,
+                [tx, ty, lz],
+                l1_apix_a,
+                &t_excl,
+                &t_mt_empty,
+                use_cfar,
+                global_profile,
+            ) else {
+                eprintln!(
+                    "[autoseg::rods] tiled L1 tile {tile_idx}/{total_tiles} (x={x0}..{x1}, y={y0}..{y1}) skipped (flat/empty)"
+                );
+                continue;
+            };
+            drop(t_vol);
+            drop(t_excl);
+
+            let (_m_t, native_t) = trace_filament_polylines(&ev_t, cfg);
+            let to_det = |tr: &ThinFilamentTrack, origin: ScaleOrigin, disc: &str| -> DetectedTrack {
+                let pts_nm: Vec<[f32; 3]> = tr
+                    .points_vox
+                    .iter()
+                    .map(|&p| vox_to_nm(p, ev_t.apix_nm, t_origin_nm))
+                    .collect();
+                let pts_vox: Vec<[f32; 3]> = pts_nm
+                    .iter()
+                    .map(|&p| nm_to_vox(p, target_apix_nm, target_origin_nm))
+                    .collect();
+                DetectedTrack {
+                    id: tr.id,
+                    kind: TrackKind::SingleFilament,
+                    scale_origin: origin,
+                    parent_trunk_id: None,
+                    points_vox: pts_vox,
+                    points_nm: pts_nm,
+                    length_nm: tr.length_nm,
+                    mean_score: tr.mean_score,
+                    verified_z: tr.verified_z,
+                    verified_on_bin: Some(verified_bin),
+                    level_source: Some(l1_source_tag.to_string()),
+                    discovery: Some(disc.to_string()),
+                    target_verified_z: None,
+                    trunk_replication_z: None,
+                }
+            };
+
+            let tile_native_det: Vec<DetectedTrack> = native_t
+                .iter()
+                .map(|tr| to_det(tr, ScaleOrigin::Native, "native"))
+                .collect();
+
+            if run_guided_splits && (!coarse_trunks.is_empty() || !tile_native_det.is_empty()) {
+                let prior = build_bundle_continuation_prior(
+                    coarse_trunks,
+                    &tile_native_det,
+                    ev_t.dims,
+                    ev_t.apix_nm,
+                    t_origin_nm,
+                    &ev_t.excl,
+                    14.0,
+                    45.0,
+                );
+                let next_id = native_t.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+                let split_t = extract_coarse_prior_splits(&ev_t, &native_t, &prior, cfg, next_id);
+                for tr in tile_native_det {
+                    tagged_tracks.push((tile_idx, tr));
+                }
+                for st in &split_t {
+                    tagged_tracks.push((tile_idx, to_det(st, ScaleOrigin::CoarsePriorSplit, "guidedSplit")));
+                }
+            } else {
+                for tr in tile_native_det {
+                    tagged_tracks.push((tile_idx, tr));
+                }
+            }
+        }
+    }
+
+    Ok(stitch_and_dedup_tiled_tracks_with_tiles(
+        tagged_tracks,
+        target_apix_nm,
+        target_origin_nm,
+        4.5,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tiled_classical_l1_in_memory(
+    l1_pos_std: &[f32],
+    l1_dims: [usize; 3],
+    l1_apix_a: [f32; 3],
+    l1_origin_nm: [f32; 3],
+    l1_excl: &[bool],
+    l1_mt: &[bool],
+    coarse_trunks: &[super::bridge::DetectedTrack],
+    run_guided_splits: bool,
+    cfg: &TraceConfig,
+    use_cfar: bool,
+    target_apix_nm: [f32; 3],
+    target_origin_nm: [f32; 3],
+    l1_source_tag: &str,
+    progress: &(dyn Fn(&str, usize, usize) + Sync),
+) -> Vec<super::bridge::DetectedTrack> {
+    let [lx, ly, _lz] = l1_dims;
+    let slice_box = |orig: [usize; 3], bdims: [usize; 3]| -> Vec<f32> {
+        let [x0, y0, z0] = orig;
+        let [tx, ty, tz] = bdims;
+        let mut out = vec![0.0f32; tx * ty * tz];
+        out.par_chunks_mut(tx * ty).enumerate().for_each(|(dz, vp)| {
+            let s_plane = (z0 + dz) * ly;
+            for dy in 0..ty {
+                let s_row = (s_plane + y0 + dy) * lx + x0;
+                let d_row = dy * tx;
+                vp[d_row..d_row + tx].copy_from_slice(&l1_pos_std[s_row..s_row + tx]);
+            }
+        });
+        out
+    };
+    let g_prof = estimate_global_whitening_profile(
+        l1_dims,
+        l1_apix_a,
+        (0.0, 1.0),
+        true,
+        true,
+        |o, d| Some(slice_box(o, d)),
+    );
+    run_tiled_classical_l1_streamed(
+        l1_dims,
+        l1_apix_a,
+        l1_origin_nm,
+        l1_excl,
+        l1_mt,
+        coarse_trunks,
+        run_guided_splits,
+        cfg,
+        use_cfar,
+        target_apix_nm,
+        target_origin_nm,
+        l1_source_tag,
+        g_prof.as_ref(),
+        |o, d| Ok(slice_box(o, d)),
+        progress,
+    )
+    .unwrap_or_default()
 }
 
 /// True Multi-Volume (`bin4 + bin2 + bin1`) cascading rod & thin-filament detector (`04_final_design.md §3.4`).
@@ -2929,8 +4077,9 @@ pub fn detect_rods_multiscale(
     };
     use super::pyramid::{
         audit_and_refine_l1_track_on_l2, box_bin_mask_any, box_bin_volume,
-        build_coarse_prior_field, clip_tracks_to_target_fov, cluster_guide_rois_nm,
-        dedup_fine_tracks_world_nm, extract_coarse_prior_splits, extract_fine_residual_splits,
+        build_bundle_continuation_prior, build_coarse_prior_field, clip_tracks_to_target_fov,
+        cluster_guide_rois_nm, dedup_fine_tracks_world_nm, extract_coarse_prior_splits,
+        extract_fine_residual_splits, filter_tracks_against_existing_world_nm,
         find_l1_subthreshold_candidate_boxes, reconcile_parent_child_coverage,
         verify_level_replication,
     };
@@ -2947,73 +4096,108 @@ pub fn detect_rods_multiscale(
     ];
     let target_is_bin1 = stack.target_slot == Some(PhysicalSlot::Fine);
 
-    // 1. Acquire L1 (`Mid`, ~7.6 Å) volume & affine:
-    //    - If target is bin1 & Mid External -> cropped true bin2 OctaWedge!
-    //    - If target is bin1 & Mid Synth    -> streamed box-bin of bin1 target!
-    //    - If target is bin2                -> target volume directly!
-    progress("多尺度细丝检测：加载中尺度 (bin2) 基础体", 0, 4);
-    let (l1_pos_std, l1_affine, l1_source_tag): (Vec<f32>, super::grid::VolumeAffine, &'static str) =
-        if target_is_bin1 {
-            if let Some(mid_reg) = stack.mid.external() {
-                let (raw_m, aff_m) = mid_reg.read_target_overlap_box(&stack.target_affine, 20.0)?;
-                (standardize_pos_std_scale(&raw_m, bright_density), aff_m, "external")
-            } else {
-                let b = if stack.target_affine.mean_spacing_a() * 2.0 >= 6.5 { 2 } else { 4 };
-                let (raw_b, bdims) = stack.target_source.box_bin_streamed(b)?;
-                let b_sp = [apix_a[0] * b as f32, apix_a[1] * b as f32, apix_a[2] * b as f32];
-                let b_aff = super::grid::VolumeAffine::new(bdims, b_sp, stack.target_affine.origin_a, true)?;
-                (standardize_pos_std_scale(&raw_b, bright_density), b_aff, "synth")
-            }
-        } else {
-            let raw_t = stack.target_source.read_box_xyz([0, 0, 0], n)?;
-            (standardize_pos_std_scale(&raw_t, bright_density), stack.target_affine, "target")
-        };
+    // Stream-directly check (`C5` / Codex B5 + Claude B4): when target is a large full-frame bin2
+    // tomogram (`1536×1536×320`) and MT detection is disabled, NEVER materialize a 2.81 GiB `raw_t`
+    // + 2.81 GiB `l1_pos_std` copy in RAM! Stream tiles directly from `stack.target_source`!
+    let stream_target_tiled_l1 = !target_is_bin1
+        && !want_mt
+        && stack.target_affine.mean_spacing_a() < 11.5
+        && ideal_medium_grid_voxels(n, apix_a) > 42_000_000;
 
-    let l1_excl = if l1_affine.dims == n && l1_affine.origin_a == stack.target_affine.origin_a {
-        verified_exclude_mask.to_vec()
+    // 1. Acquire L1 (`Mid`, ~7.6 Å) volume (or streamed handle) & affine
+    progress("多尺度细丝检测：加载中尺度 (bin2) 基础体", 0, 4);
+    let (l1_pos_std_opt, l1_affine, l1_source_tag): (
+        Option<Vec<f32>>,
+        super::grid::VolumeAffine,
+        &'static str,
+    ) = if target_is_bin1 {
+        if let Some(mid_reg) = stack.mid.external() {
+            let (mut raw_m, aff_m) = mid_reg.read_target_overlap_box(&stack.target_affine, 20.0)?;
+            let (med, sd) = robust_median_mad(&raw_m);
+            let sign = if bright_density { 1.0f32 } else { -1.0f32 };
+            let inv = 1.0 / sd.max(1e-6);
+            raw_m.par_iter_mut().for_each(|v| {
+                *v = if v.is_finite() { sign * (*v - med) * inv } else { 0.0 };
+            });
+            (Some(raw_m), aff_m, "external")
+        } else {
+            let b = if stack.target_affine.mean_spacing_a() * 2.0 >= 6.5 { 2 } else { 4 };
+            let (mut raw_b, bdims) = stack.target_source.box_bin_streamed(b)?;
+            let (med, sd) = robust_median_mad(&raw_b);
+            let sign = if bright_density { 1.0f32 } else { -1.0f32 };
+            let inv = 1.0 / sd.max(1e-6);
+            raw_b.par_iter_mut().for_each(|v| {
+                *v = if v.is_finite() { sign * (*v - med) * inv } else { 0.0 };
+            });
+            let b_sp = [apix_a[0] * b as f32, apix_a[1] * b as f32, apix_a[2] * b as f32];
+            let b_aff = super::grid::VolumeAffine::new(bdims, b_sp, stack.target_affine.origin_a, true)?;
+            (Some(raw_b), b_aff, "synth")
+        }
+    } else if stream_target_tiled_l1 {
+        (None, stack.target_affine, "target")
     } else {
-        project_excl_mask_world(verified_exclude_mask, &stack.target_affine, &l1_affine)
+        let mut raw_t = stack.target_source.read_box_xyz([0, 0, 0], n)?;
+        let (t_med, t_sd) = target_med_sd;
+        let sign = if bright_density { 1.0f32 } else { -1.0f32 };
+        let inv = 1.0 / t_sd.max(1e-6);
+        raw_t.par_iter_mut().for_each(|v| {
+            *v = if v.is_finite() { sign * (*v - t_med) * inv } else { 0.0 };
+        });
+        (Some(raw_t), stack.target_affine, "target")
     };
 
-    // Optional Microtubules / Tube Bundles (run on L1 ~7.6-15 Å grid -> fast & RAM-bounded!)
-    let mut mt_mask = vec![false; total];
+    // Exact affine match check (`C12` / Codex M4: must also verify `spacing_a`!)
+    let l1_excl_owned: Option<Vec<bool>> = if l1_affine.dims == n
+        && l1_affine.origin_a == stack.target_affine.origin_a
+        && l1_affine.spacing_a == stack.target_affine.spacing_a
+    {
+        None
+    } else {
+        Some(project_excl_mask_world(verified_exclude_mask, &stack.target_affine, &l1_affine))
+    };
+    let l1_excl: &[bool] = l1_excl_owned.as_deref().unwrap_or(verified_exclude_mask);
+
+    // Lazy MT/TB masks (`C5`: avoid sitting on 1.5 GiB of empty `Vec<bool>` when `!want_mt`!)
+    let mut mt_mask_opt: Option<Vec<bool>> = None;
     let mut mt_count = 0usize;
     let mut mt_lengths = Vec::new();
     let mut lumen_checked = false;
-    let mut tb_mask = vec![false; total];
+    let mut tb_mask_opt: Option<Vec<bool>> = None;
     let mut tb_count = 0usize;
-    let mut l1_mt = vec![false; l1_pos_std.len()];
+    let mut l1_mt: Vec<bool> = Vec::new();
 
     if want_mt {
-        progress("多尺度细丝检测：微管/管状束检测", 1, 4);
-        let l1_raw_dark: Vec<f32> = l1_pos_std.par_iter().map(|&v| -v).collect();
-        let mt_sub = detect_rods(
-            &l1_raw_dark,
-            &l1_pos_std,
-            l1_affine.dims,
-            l1_affine.spacing_a,
-            true,
-            &l1_excl,
-            false,
-            progress,
-        );
-        l1_mt = mt_sub.microtubules_mask.clone();
-        mt_count = mt_sub.microtubules_count;
-        mt_lengths = mt_sub.microtubules_lengths_nm;
-        lumen_checked = mt_sub.lumen_checked;
-        tb_count = mt_sub.tube_bundles_count;
-        mt_mask = project_excl_mask_world(&mt_sub.microtubules_mask, &l1_affine, &stack.target_affine);
-        tb_mask = project_excl_mask_world(&mt_sub.tube_bundles_mask, &l1_affine, &stack.target_affine);
+        if let Some(ref l1_pos_std) = l1_pos_std_opt {
+            progress("多尺度细丝检测：微管/管状束检测", 1, 4);
+            let l1_raw_dark: Vec<f32> = l1_pos_std.par_iter().map(|&v| -v).collect();
+            let mt_sub = detect_rods(
+                &l1_raw_dark,
+                l1_pos_std,
+                l1_affine.dims,
+                l1_affine.spacing_a,
+                true,
+                l1_excl,
+                false,
+                progress,
+            );
+            l1_mt = mt_sub.microtubules_mask.clone();
+            mt_count = mt_sub.microtubules_count;
+            mt_lengths = mt_sub.microtubules_lengths_nm;
+            lumen_checked = mt_sub.lumen_checked;
+            tb_count = mt_sub.tube_bundles_count;
+            mt_mask_opt = Some(project_excl_mask_world(&mt_sub.microtubules_mask, &l1_affine, &stack.target_affine));
+            tb_mask_opt = Some(project_excl_mask_world(&mt_sub.tube_bundles_mask, &l1_affine, &stack.target_affine));
+        }
     }
 
     if !want_thin {
         return Ok((
             RodResult {
-                microtubules_mask: mt_mask,
+                microtubules_mask: mt_mask_opt.unwrap_or_else(|| vec![false; total]),
                 microtubules_count: mt_count,
                 microtubules_lengths_nm: mt_lengths,
                 lumen_checked,
-                tube_bundles_mask: tb_mask,
+                tube_bundles_mask: tb_mask_opt.unwrap_or_else(|| vec![false; total]),
                 tube_bundles_count: tb_count,
                 thin_filaments_mask: vec![false; total],
                 thin_filaments_components: 0,
@@ -3027,39 +4211,13 @@ pub fn detect_rods_multiscale(
         ));
     }
 
-    // 2. Build L1 (`bin2`) classical v5 evidence & run full-136° Native pass (100% 70° Arp2/3 branches!)
-    progress("多尺度细丝检测：L1 (bin2) 136向全域追踪", 1, 4);
     let use_cfar = std::env::var("TMV_ROD_CFAR").ok().as_deref() == Some("1");
-    let Some(ev_l1) = build_classical_v5_evidence(&l1_pos_std, l1_affine.dims, l1_affine.spacing_a, &l1_excl, &l1_mt, use_cfar) else {
-        return Ok((
-            RodResult {
-                microtubules_mask: mt_mask,
-                microtubules_count: mt_count,
-                microtubules_lengths_nm: mt_lengths,
-                lumen_checked,
-                tube_bundles_mask: tb_mask,
-                tube_bundles_count: tb_count,
-                thin_filaments_mask: vec![false; total],
-                thin_filaments_components: 0,
-                thin_polylines: Vec::new(),
-                thin_is_bundle: false,
-                thin_detector: "classical-v5-multiscale".into(),
-                thin_graph: None,
-            },
-            0,
-            false,
-        ));
-    };
     let mut cfg = TraceConfig::for_spacing(l1_affine.mean_spacing_a() < 11.5);
-    if let Ok(s) = std::env::var("TMV_ROD_Z_SEED") {
-        if let Ok(v) = s.trim().parse::<f32>() {
-            cfg.z_seed = v;
-        }
+    if let Some(v) = parse_positive_finite_env("TMV_ROD_Z_SEED") {
+        cfg.z_seed = v;
     }
-    if let Ok(s) = std::env::var("TMV_ROD_MIN_VZ") {
-        if let Ok(v) = s.trim().parse::<f32>() {
-            cfg.min_verified_z = v;
-        }
+    if let Some(v) = parse_positive_finite_env("TMV_ROD_MIN_VZ") {
+        cfg.min_verified_z = v;
     }
 
     let l1_origin_nm = [
@@ -3103,36 +4261,46 @@ pub fn detect_rods_multiscale(
         }
     };
 
-    let (_mask_l1, native_l1_tracks) = trace_filament_polylines(&ev_l1, &cfg);
-    let mut detected_tracks: Vec<DetectedTrack> = native_l1_tracks
-        .iter()
-        .map(|tr| {
-            to_detected(
-                tr,
-                ev_l1.apix_nm,
-                l1_origin_nm,
-                TrackKind::SingleFilament,
-                ScaleOrigin::Native,
-                2,
-                l1_source_tag,
-                "native",
-            )
-        })
-        .collect();
-
-    // 3. L0 (`Coarse`, ~15.25 Å): External bin4 OctaWedge + 16-decoy level replication check (fallback Synth!)
+    // 2. L0 (`Coarse`, ~15.25 Å): External bin4 OctaWedge + 16-decoy level replication check (fallback Synth!)
+    //    When streaming a large target bin2 volume (`stream_target_tiled_l1`), builds the 2x proxy directly
+    //    via `box_bin_streamed(2)` (~377 MB instead of 5.6 GiB!) and keeps `c_ev` for Pillar 1 gap bridging (`C6`)!
     let mut coarse_trunks: Vec<DetectedTrack> = Vec::new();
     let mut parent_coverage = Vec::new();
     let mut dropped_trunks = 0usize;
     let mut coarse_demoted = false;
     let mut coarse_apix_mean_nm = 1.525f32;
+    let need_tiled_l1 = l1_affine.mean_spacing_a() < 11.5
+        && ideal_medium_grid_voxels(l1_affine.dims, l1_affine.spacing_a) > 42_000_000;
+    let mut bridge_verify_fallback: Option<(Vec<f32>, Vec<bool>, [usize; 3], [f32; 3], [f32; 3])> = None;
+
+    let build_l0_proxy_2x = || -> anyhow::Result<(Vec<f32>, [usize; 3], [f32; 3])> {
+        if let Some(ref l1_pos) = l1_pos_std_opt {
+            let (bp, bd, bs, _) = box_bin_volume(l1_pos, l1_affine.dims, l1_affine.spacing_a, 2);
+            Ok((bp, bd, bs))
+        } else {
+            let (mut raw_b, bdims) = stack.target_source.box_bin_streamed(2)?;
+            let (t_med, t_sd) = target_med_sd;
+            let sign = if bright_density { 1.0f32 } else { -1.0f32 };
+            let inv = 1.0 / t_sd.max(1e-6);
+            raw_b.par_iter_mut().for_each(|v| {
+                *v = if v.is_finite() { sign * (*v - t_med) * inv } else { 0.0 };
+            });
+            let b_sp = [
+                l1_affine.spacing_a[0] * 2.0,
+                l1_affine.spacing_a[1] * 2.0,
+                l1_affine.spacing_a[2] * 2.0,
+            ];
+            Ok((raw_b, bdims, b_sp))
+        }
+    };
 
     if opts.pyramid_mode == PyramidMode::Auto {
-        progress("多尺度细丝检测：L0 (bin4) 宏观主干与束内劈分", 2, 4);
+        progress("多尺度细丝检测：L0 (bin4) 宏观主干提取", 1, 4);
         let mut got_external_l0 = false;
         if let Some(c_reg) = stack.coarse.external() {
             let (raw_c, aff_c) = c_reg.read_target_overlap_box(&stack.target_affine, 24.0)?;
             let c_pos = standardize_pos_std_scale(&raw_c, bright_density);
+            drop(raw_c);
             let c_excl = project_excl_mask_world(verified_exclude_mask, &stack.target_affine, &aff_c);
             let c_empty_mt = vec![false; c_excl.len()];
             let c_orig_nm = [aff_c.origin_a[0] * 0.1, aff_c.origin_a[1] * 0.1, aff_c.origin_a[2] * 0.1];
@@ -3154,9 +4322,7 @@ pub fn detect_rods_multiscale(
                     dt.id = 100_000 + k as u32;
                     raw_trunks.push(dt);
                 }
-                // Level-level 16-decoy replication check against target-aligned proxy (`CR-4`)
-                let (b_proxy, bp_dims, bp_sp, _) =
-                    box_bin_volume(&l1_pos_std, l1_affine.dims, l1_affine.spacing_a, 2);
+                let (b_proxy, bp_dims, bp_sp) = build_l0_proxy_2x()?;
                 let bp_aff = super::grid::VolumeAffine::new(bp_dims, bp_sp, l1_affine.origin_a, true)?;
                 let (kept_trunks, n_drop, level_ok) =
                     verify_level_replication(raw_trunks, &b_proxy, &bp_aff);
@@ -3165,6 +4331,15 @@ pub fn detect_rods_multiscale(
                     coarse_trunks = kept_trunks;
                     coarse_apix_mean_nm = aff_c.mean_spacing_a() * 0.1;
                     got_external_l0 = true;
+                    if need_tiled_l1 && opts.bridge_mode == BridgeMode::Auto {
+                        bridge_verify_fallback = Some((
+                            c_ev.verify_filt,
+                            c_ev.excl,
+                            c_ev.dims,
+                            c_ev.apix_nm,
+                            aff_c.origin_a,
+                        ));
+                    }
                 } else {
                     coarse_demoted = true;
                 }
@@ -3172,10 +4347,14 @@ pub fn detect_rods_multiscale(
         }
 
         if !got_external_l0 && l1_affine.dims[0] >= 32 && l1_affine.dims[1] >= 32 && l1_affine.dims[2] >= 16 {
-            let (c_vol, c_dims, c_apix_a, _) =
-                box_bin_volume(&l1_pos_std, l1_affine.dims, l1_affine.spacing_a, 2);
-            let l1_excl_union: Vec<bool> = l1_excl.iter().zip(l1_mt.iter()).map(|(&a, &b)| a || b).collect();
+            let (c_vol, c_dims, c_apix_a) = build_l0_proxy_2x()?;
+            let l1_excl_union: Vec<bool> = if l1_mt.len() == l1_excl.len() {
+                l1_excl.par_iter().zip(l1_mt.par_iter()).map(|(&a, &b)| a || b).collect()
+            } else {
+                l1_excl.to_vec()
+            };
             let (c_excl, _) = box_bin_mask_any(&l1_excl_union, l1_affine.dims, 2);
+            drop(l1_excl_union);
             let c_empty_mt = vec![false; c_excl.len()];
             if let Some(c_ev) = build_classical_v5_evidence(&c_vol, c_dims, c_apix_a, &c_excl, &c_empty_mt, false) {
                 let c_cfg = TraceConfig::for_spacing(false);
@@ -3195,28 +4374,151 @@ pub fn detect_rods_multiscale(
                     coarse_trunks.push(dt);
                 }
                 coarse_apix_mean_nm = (c_apix_a[0] + c_apix_a[1] + c_apix_a[2]) / 30.0;
+                if need_tiled_l1 && opts.bridge_mode == BridgeMode::Auto {
+                    bridge_verify_fallback = Some((
+                        c_ev.verify_filt,
+                        c_ev.excl,
+                        c_ev.dims,
+                        c_ev.apix_nm,
+                        l1_affine.origin_a,
+                    ));
+                }
             }
         }
+    }
 
-        // L0 -> L1 Guided Bundle Split inside `Env_L0` (12 nm) on `ev_l1`
-        if !coarse_trunks.is_empty() {
-            let prior = build_coarse_prior_field(&coarse_trunks, ev_l1.dims, ev_l1.apix_nm, l1_origin_nm, 12.0);
-            let next_id = detected_tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+    // 3. L1 (`bin2`) Native 136° Tracking + Unified Guided Bundle Split & Shaft Continuation:
+    //    Automatically tiles XY at exact `11.5 Å/px + 9.5 Å/px` with shared `GlobalWhiteningProfile`!
+    let mut ev_l1_opt: Option<FilamentEvidenceField> = None;
+    let mut detected_tracks: Vec<DetectedTrack> = if need_tiled_l1 {
+        if let Some(ref l1_pos_std) = l1_pos_std_opt {
+            run_tiled_classical_l1_in_memory(
+                l1_pos_std,
+                l1_affine.dims,
+                l1_affine.spacing_a,
+                l1_origin_nm,
+                l1_excl,
+                &l1_mt,
+                &coarse_trunks,
+                opts.pyramid_mode == PyramidMode::Auto,
+                &cfg,
+                use_cfar,
+                apix_nm,
+                origin_nm,
+                l1_source_tag,
+                progress,
+            )
+        } else {
+            // Stream directly from `stack.target_source` (< 4 GB peak RSS on 1536×1536×320!)
+            let (t_med, t_sd) = target_med_sd;
+            let sign = if bright_density { 1.0f32 } else { -1.0f32 };
+            let inv_sd = 1.0 / t_sd.max(1e-6);
+            let g_prof = estimate_global_whitening_profile(
+                l1_affine.dims,
+                l1_affine.spacing_a,
+                target_med_sd,
+                bright_density,
+                false,
+                |o, d| stack.target_source.read_box_xyz(o, d).ok(),
+            );
+            run_tiled_classical_l1_streamed(
+                l1_affine.dims,
+                l1_affine.spacing_a,
+                l1_origin_nm,
+                l1_excl,
+                &l1_mt,
+                &coarse_trunks,
+                opts.pyramid_mode == PyramidMode::Auto,
+                &cfg,
+                use_cfar,
+                apix_nm,
+                origin_nm,
+                l1_source_tag,
+                g_prof.as_ref(),
+                |o, d| {
+                    let mut v = stack.target_source.read_box_xyz(o, d)?;
+                    v.par_iter_mut().for_each(|x| {
+                        *x = if x.is_finite() { sign * (*x - t_med) * inv_sd } else { 0.0 };
+                    });
+                    Ok(v)
+                },
+                progress,
+            )?
+        }
+    } else {
+        let l1_pos_std = l1_pos_std_opt.as_ref().expect("non-tiled path always materializes L1");
+        progress("多尺度细丝检测：L1 (bin2) 136向全域追踪与束内劈分", 2, 4);
+        let Some(ev_l1) = build_classical_v5_evidence(l1_pos_std, l1_affine.dims, l1_affine.spacing_a, l1_excl, &l1_mt, use_cfar) else {
+            return Ok((
+                RodResult {
+                    microtubules_mask: mt_mask_opt.unwrap_or_else(|| vec![false; total]),
+                    microtubules_count: mt_count,
+                    microtubules_lengths_nm: mt_lengths,
+                    lumen_checked,
+                    tube_bundles_mask: tb_mask_opt.unwrap_or_else(|| vec![false; total]),
+                    tube_bundles_count: tb_count,
+                    thin_filaments_mask: vec![false; total],
+                    thin_filaments_components: 0,
+                    thin_polylines: Vec::new(),
+                    thin_is_bundle: false,
+                    thin_detector: "classical-v5-multiscale".into(),
+                    thin_graph: None,
+                },
+                0,
+                false,
+            ));
+        };
+        let l1_vbin: u8 = if l1_affine.mean_spacing_a() <= 11.5 { 2 } else { 4 };
+        let (_mask_l1, native_l1_tracks) = trace_filament_polylines(&ev_l1, &cfg);
+        let mut tracks: Vec<DetectedTrack> = native_l1_tracks
+            .iter()
+            .map(|tr| {
+                to_detected(
+                    tr,
+                    ev_l1.apix_nm,
+                    l1_origin_nm,
+                    TrackKind::SingleFilament,
+                    ScaleOrigin::Native,
+                    l1_vbin,
+                    l1_source_tag,
+                    "native",
+                )
+            })
+            .collect();
+        if opts.pyramid_mode == PyramidMode::Auto && (!coarse_trunks.is_empty() || !tracks.is_empty()) {
+            let prior = build_bundle_continuation_prior(
+                &coarse_trunks,
+                &tracks,
+                ev_l1.dims,
+                ev_l1.apix_nm,
+                l1_origin_nm,
+                &ev_l1.excl,
+                14.0,
+                45.0,
+            );
+            let next_id = tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
             let split_tracks = extract_coarse_prior_splits(&ev_l1, &native_l1_tracks, &prior, &cfg, next_id);
             for strk in split_tracks {
-                detected_tracks.push(to_detected(
+                tracks.push(to_detected(
                     &strk,
                     ev_l1.apix_nm,
                     l1_origin_nm,
                     TrackKind::SingleFilament,
                     ScaleOrigin::CoarsePriorSplit,
-                    2,
+                    l1_vbin,
                     l1_source_tag,
                     "guidedSplit",
                 ));
             }
         }
+        ev_l1_opt = Some(ev_l1);
+        tracks
+    };
+    drop(l1_pos_std_opt);
+    drop(l1_excl_owned);
+    drop(l1_mt);
 
+    if opts.pyramid_mode == PyramidMode::Auto {
         // Clip halo-padded L1/L0 tracks strictly to target volume FOV `[0, n - 1]`
         // BEFORE building L2 guide boxes, ParentCoverageLedger, or gap bridges.
         detected_tracks = clip_tracks_to_target_fov(detected_tracks, n, apix_nm, origin_nm, 28.0);
@@ -3247,6 +4549,21 @@ pub fn detect_rods_multiscale(
             let sign = if bright_density { 1.0f32 } else { -1.0f32 };
             let inv_sd = 1.0 / t_sd.max(1e-6);
 
+            // Shared full-volume bin1 background PSD profile via out-of-core SlabSource so tight
+            // bundle ROIs NEVER self-contaminate their own noise PSD or directional null SDs!
+            let bin1_profile = estimate_global_whitening_profile_at(
+                n,
+                apix_a,
+                ((apix_a[0] + apix_a[1] + apix_a[2]) / 3.0).max(6.0),
+                1.8,
+                3.0,
+                ProfileMode::ReplacePsd,
+                target_med_sd,
+                bright_density,
+                false,
+                |orig, bdims| stack.target_source.read_box_xyz(orig, bdims).ok(),
+            );
+
             let mut l2_new_tracks: Vec<DetectedTrack> = Vec::new();
             let mut next_l2_id = detected_tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
 
@@ -3254,20 +4571,23 @@ pub fn detect_rods_multiscale(
                 let [x0, y0, z0] = orig;
                 let [rx, ry, rz] = bdims;
                 let mut ex = vec![false; rx * ry * rz];
+                let mt_ref = mt_mask_opt.as_deref();
                 ex.par_chunks_mut(rx * ry).enumerate().for_each(|(dz, ep)| {
                     let sz = (z0 + dz) * n[1];
                     for dy in 0..ry {
                         let s_off = (sz + y0 + dy) * n[0] + x0;
                         let d_off = dy * rx;
                         for dx in 0..rx {
-                            ep[d_off + dx] = verified_exclude_mask[s_off + dx] || mt_mask[s_off + dx];
+                            ep[d_off + dx] = verified_exclude_mask[s_off + dx]
+                                || mt_ref.is_some_and(|m| m[s_off + dx]);
                         }
                     }
                 });
                 ex
             };
 
-            // 4a. Guided sub-ROI boxes: FineResidual split + smooth L1 audit/snap
+            // 4a. Guided sub-ROI boxes: FineResidual split + smooth L1 audit/snap (max 1 snap/track `C10`)
+            let mut refined_l1_ids = std::collections::HashSet::<u32>::new();
             let n_guide = guide_boxes.len();
             for (bi, (roi_orig, roi_dims)) in guide_boxes.into_iter().enumerate() {
                 progress("多尺度细丝检测：L2 (bin1) 引导块精修", bi + 1, n_guide.max(1));
@@ -3281,7 +4601,13 @@ pub fn detect_rods_multiscale(
                     origin_nm[1] + roi_orig[1] as f32 * apix_nm[1],
                     origin_nm[2] + roi_orig[2] as f32 * apix_nm[2],
                 ];
-                if let Some(ev_l2) = build_bin1_fine_evidence_roi(&roi_vol, roi_dims, apix_a, &roi_excl) {
+                if let Some(ev_l2) = build_bin1_fine_evidence_roi(
+                    &roi_vol,
+                    roi_dims,
+                    apix_a,
+                    &roi_excl,
+                    bin1_profile.as_ref(),
+                ) {
                     drop(roi_vol);
                     drop(roi_excl);
                     let prior_l1 = build_coarse_prior_field(
@@ -3326,33 +4652,41 @@ pub fn detect_rods_multiscale(
                             "guidedSplit",
                         ));
                     }
-                    // Audit & smooth-refine L1 tracks overlapping this bin1 ROI (`CR-14`)
+                    // Audit & smooth-refine L1 tracks overlapping this bin1 ROI (`CR-14` + `C10`)
                     for tr in &mut detected_tracks {
                         if tr.kind == TrackKind::SingleFilament {
-                            audit_and_refine_l1_track_on_l2(
+                            let allow_snap = !refined_l1_ids.contains(&tr.id);
+                            if audit_and_refine_l1_track_on_l2(
                                 tr,
                                 &ev_l2,
                                 roi_origin_nm,
                                 apix_nm,
                                 origin_nm,
-                            );
+                                allow_snap,
+                            ) {
+                                refined_l1_ids.insert(tr.id);
+                            }
                         }
                     }
                 }
             }
 
             // 4b. Sparse unclaimed L1 sub-threshold candidate boxes (`CR-12`, capped <= 12 boxes / 64M vox)
-            let cand_boxes = find_l1_subthreshold_candidate_boxes(
-                &ev_l1,
-                &detected_tracks,
-                l1_origin_nm,
-                n,
-                apix_nm,
-                origin_nm,
-                cfg.z_seed,
-                12,
-                64_000_000,
-            );
+            let cand_boxes = if let Some(ref ev_l1) = ev_l1_opt {
+                find_l1_subthreshold_candidate_boxes(
+                    ev_l1,
+                    &detected_tracks,
+                    l1_origin_nm,
+                    n,
+                    apix_nm,
+                    origin_nm,
+                    cfg.z_seed,
+                    12,
+                    64_000_000,
+                )
+            } else {
+                Vec::new()
+            };
             if !cand_boxes.is_empty() {
                 let mut strict_l2_cfg = cfg;
                 strict_l2_cfg.z_seed = cfg.z_seed + 0.35;
@@ -3371,9 +4705,50 @@ pub fn detect_rods_multiscale(
                         origin_nm[1] + roi_orig[1] as f32 * apix_nm[1],
                         origin_nm[2] + roi_orig[2] as f32 * apix_nm[2],
                     ];
-                    if let Some(ev_c) = build_bin1_fine_evidence_roi(&roi_vol, roi_dims, apix_a, &roi_excl) {
+                    if let Some(mut ev_c) = build_bin1_fine_evidence_roi(
+                        &roi_vol,
+                        roi_dims,
+                        apix_a,
+                        &roi_excl,
+                        bin1_profile.as_ref(),
+                    ) {
                         drop(roi_vol);
                         drop(roi_excl);
+                        // Mask existing L1 tracks (4.5 nm tube) out of `ev_c.excl` (`C8`: never re-trace L1 tracks!)
+                        let [ex, ey, ez] = ev_c.dims;
+                        let sep_r = 4.5f32;
+                        let sep_r2 = sep_r * sep_r;
+                        let rx = (sep_r / ev_c.apix_nm[0]).ceil() as isize;
+                        let ry = (sep_r / ev_c.apix_nm[1]).ceil() as isize;
+                        let rz = (sep_r / ev_c.apix_nm[2]).ceil() as isize;
+                        for tr in &detected_tracks {
+                            if tr.kind != TrackKind::SingleFilament { continue; }
+                            for &p_nm in &tr.points_nm {
+                                let v = nm_to_vox(p_nm, ev_c.apix_nm, roi_origin_nm);
+                                let (cx, cy, cz) = (v[0].round() as isize, v[1].round() as isize, v[2].round() as isize);
+                                if cx + rx < 0 || cx - rx >= ex as isize || cy + ry < 0 || cy - ry >= ey as isize || cz + rz < 0 || cz - rz >= ez as isize {
+                                    continue;
+                                }
+                                for dz in -rz..=rz {
+                                    let zz = cz + dz;
+                                    if zz < 0 || zz >= ez as isize { continue; }
+                                    let dz_nm = (zz as f32 - v[2]) * ev_c.apix_nm[2];
+                                    for dy in -ry..=ry {
+                                        let yy = cy + dy;
+                                        if yy < 0 || yy >= ey as isize { continue; }
+                                        let dy_nm = (yy as f32 - v[1]) * ev_c.apix_nm[1];
+                                        for dx in -rx..=rx {
+                                            let xx = cx + dx;
+                                            if xx < 0 || xx >= ex as isize { continue; }
+                                            let dx_nm = (xx as f32 - v[0]) * ev_c.apix_nm[0];
+                                            if dx_nm * dx_nm + dy_nm * dy_nm + dz_nm * dz_nm <= sep_r2 {
+                                                ev_c.excl[(zz as usize * ey + yy as usize) * ex + xx as usize] = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let (_mc, unguided) = trace_filament_polylines(&ev_c, &strict_l2_cfg);
                         for mut u in unguided {
                             u.id = next_l2_id;
@@ -3394,8 +4769,9 @@ pub fn detect_rods_multiscale(
             }
 
             // World-coordinate 5 nm dedup across overlapping L2 sub-boxes (`A-Day1 #3`)
-            let mut deduped = dedup_fine_tracks_world_nm(l2_new_tracks, 5.0);
-            // Also ensure no unguided track duplicates an existing L1 track
+            // AND strict dedup against existing (possibly refined) L1 tracks (`C8` / Party A M-A6 + Codex M5)!
+            let deduped_l2 = dedup_fine_tracks_world_nm(l2_new_tracks, 5.0);
+            let mut deduped = filter_tracks_against_existing_world_nm(deduped_l2, &detected_tracks, 4.5);
             let mut next_clean_id = detected_tracks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
             for tr in &mut deduped {
                 tr.id = next_clean_id;
@@ -3427,31 +4803,68 @@ pub fn detect_rods_multiscale(
         detected_tracks = clip_tracks_to_target_fov(detected_tracks, n, apix_nm, origin_nm, 28.0);
     }
 
-    // 6. Pillar 1 gap bridging on `ev_l1.verify_filt` + unified rasterization on target grid `n`
-    let ev_apix_a = [
-        ev_l1.apix_nm[0] * 10.0,
-        ev_l1.apix_nm[1] * 10.0,
-        ev_l1.apix_nm[2] * 10.0,
-    ];
+    // 6. Pillar 1 gap bridging on `ev_l1.verify_filt` (or `bridge_verify_fallback` when tiled `C6`)
+    //    + unified rasterization on target grid `n`
     let mut graph = if opts.bridge_mode == BridgeMode::Auto {
         let bcfg = BridgeConfig::for_class(opts.filament_class);
-        let mut g = link_filament_gaps(
-            detected_tracks,
-            coarse_trunks,
-            parent_coverage,
-            &ev_l1.verify_filt,
-            &ev_l1.excl,
-            ev_l1.dims,
-            ev_apix_a,
-            l1_affine.origin_a,
-            EvidenceLineage::Canonical,
-            opts.source_sha256.clone(),
-            &bcfg,
-        );
-        g.dims = n;
-        g.apix_a = apix_a;
-        g.origin_a = stack.target_affine.origin_a;
-        g
+        if let Some(ref ev_l1) = ev_l1_opt {
+            let ev_apix_a = [
+                ev_l1.apix_nm[0] * 10.0,
+                ev_l1.apix_nm[1] * 10.0,
+                ev_l1.apix_nm[2] * 10.0,
+            ];
+            let mut g = link_filament_gaps(
+                detected_tracks,
+                coarse_trunks,
+                parent_coverage,
+                &ev_l1.verify_filt,
+                &ev_l1.excl,
+                ev_l1.dims,
+                ev_apix_a,
+                l1_affine.origin_a,
+                EvidenceLineage::Canonical,
+                opts.source_sha256.clone(),
+                &bcfg,
+            );
+            g.dims = n;
+            g.apix_a = apix_a;
+            g.origin_a = stack.target_affine.origin_a;
+            g
+        } else if let Some((ref vf, ref ex, vdims, vapix_nm, vorig_a)) = bridge_verify_fallback {
+            let v_apix_a = [vapix_nm[0] * 10.0, vapix_nm[1] * 10.0, vapix_nm[2] * 10.0];
+            let mut g = link_filament_gaps(
+                detected_tracks,
+                coarse_trunks,
+                parent_coverage,
+                vf,
+                ex,
+                vdims,
+                v_apix_a,
+                vorig_a,
+                EvidenceLineage::Canonical,
+                opts.source_sha256.clone(),
+                &bcfg,
+            );
+            g.dims = n;
+            g.apix_a = apix_a;
+            g.origin_a = stack.target_affine.origin_a;
+            g
+        } else {
+            FilamentGraph {
+                schema_version: 2,
+                lineage: EvidenceLineage::Canonical,
+                source_sha256: opts.source_sha256.clone(),
+                dims: n,
+                apix_a,
+                origin_a: stack.target_affine.origin_a,
+                tracks: detected_tracks,
+                coarse_trunks,
+                parent_coverage,
+                bridges: Vec::new(),
+                junctions: Vec::new(),
+                merged_chains: Vec::new(),
+            }
+        }
     } else {
         FilamentGraph {
             schema_version: 2,
@@ -3468,6 +4881,8 @@ pub fn detect_rods_multiscale(
             merged_chains: Vec::new(),
         }
     };
+    drop(ev_l1_opt);
+    drop(bridge_verify_fallback);
     graph.dims = n;
     graph.apix_a = apix_a;
     graph.origin_a = stack.target_affine.origin_a;
@@ -3475,8 +4890,9 @@ pub fn detect_rods_multiscale(
     graph.coarse_trunks = clip_tracks_to_target_fov(graph.coarse_trunks, n, apix_nm, origin_nm, 35.0);
 
     let mut mask_full = rasterize_filament_graph(&graph, None, cfg.paint_r_nm, RasterProv::AllVerified);
+    let mt_ref = mt_mask_opt.as_deref();
     for i in 0..mask_full.len() {
-        if verified_exclude_mask[i] || mt_mask[i] {
+        if verified_exclude_mask[i] || mt_ref.is_some_and(|m| m[i]) {
             mask_full[i] = false;
         }
     }
@@ -3495,11 +4911,11 @@ pub fn detect_rods_multiscale(
     let thin_comps = legacy_tracks.len();
     Ok((
         RodResult {
-            microtubules_mask: mt_mask,
+            microtubules_mask: mt_mask_opt.unwrap_or_else(|| vec![false; total]),
             microtubules_count: mt_count,
             microtubules_lengths_nm: mt_lengths,
             lumen_checked,
-            tube_bundles_mask: tb_mask,
+            tube_bundles_mask: tb_mask_opt.unwrap_or_else(|| vec![false; total]),
             tube_bundles_count: tb_count,
             thin_filaments_mask: mask_full,
             thin_filaments_components: thin_comps,
@@ -3652,5 +5068,43 @@ mod tests {
         // Midpoints between strands (y=42, y=53) must stay SEPARATED (zero bundle slab merging!)
         assert!(!mask[(20 * n[1] + 42) * n[0] + 64], "gap y=42 between parallel strands must stay open!");
         assert!(!mask[(20 * n[1] + 53) * n[0] + 64], "gap y=53 between parallel strands must stay open!");
+    }
+
+    #[test]
+    fn autocov_bartlett_taper_is_psd_and_matches_physical_lag() {
+        // Reproduces gpt-6.3-astra C2 counterexample: 64^3 PSD supported solely at ±(2, 0, 0).
+        // Cosine flat-top taper yielded negative variance (-0.05379); Bartlett taper guarantees Var >= 0!
+        let blk_dims = [64usize, 64, 64];
+        let mut psd = vec![0.0f32; 64 * 64 * 64];
+        psd[2] = 1.0;
+        psd[62] = 1.0;
+        let apix_nm = [1.15f32; 3];
+        let ac = AutoCovField::from_psd(&psd, blk_dims, apix_nm);
+        let l_nm = 64.0f32;
+        let dt = l_nm / 16.0;
+        let tap_s_nm: [f32; 16] = std::array::from_fn(|k| -0.5 * l_nm + (k as f32 + 0.5) * dt);
+        let x_offs: [[isize; 3]; 16] =
+            std::array::from_fn(|k| [(tap_s_nm[k] / apix_nm[0]).round() as isize, 0, 0]);
+        let mut var = 0.0f64;
+        for i in 0..16 {
+            for j in 0..16 {
+                var += ac.at_vox_delta(x_offs[i][0] - x_offs[j][0], 0, 0) as f64;
+            }
+        }
+        let var_mean = var / 256.0;
+        assert!(
+            var_mean > 0.01 && var_mean.is_finite(),
+            "Bartlett-tapered autocovariance MUST be positive semidefinite on ±(2,0,0) PSD, got {var_mean}"
+        );
+        // Verify physical-lag invariance when tap grid spacing differs from autocov grid spacing (`C2/C11`)
+        let fine_apix = [0.726f32; 3];
+        let x_offs_fine: [[isize; 3]; 16] =
+            std::array::from_fn(|k| [(tap_s_nm[k] / fine_apix[0]).round() as isize, 0, 0]);
+        let sd_same = analytical_dir_sds(&ac, &[x_offs], apix_nm)[0];
+        let sd_diff = analytical_dir_sds(&ac, &[x_offs_fine], fine_apix)[0];
+        assert!(
+            (sd_same - sd_diff).abs() < 0.05,
+            "Physical lag SD must agree across grid spacings: same={sd_same:.4} vs diff={sd_diff:.4}"
+        );
     }
 }

@@ -355,44 +355,72 @@ impl SlabSource {
         if let Self::InMemory { data, .. } = self {
             return Ok(super::scale_space::resample_box(data, [nx, ny, nz], out_dims));
         }
+        // Exact 1D intersection-length fractional overlap weights (`C12`: matches in-memory `resample_box`!)
+        let axis_spans = |in_n: usize, out_m: usize| -> Vec<Vec<(usize, f64)>> {
+            let s = in_n as f64 / out_m as f64;
+            (0..out_m)
+                .map(|i| {
+                    let a = i as f64 * s;
+                    let b = (i + 1) as f64 * s;
+                    let lo = (a.floor() as usize).min(in_n.saturating_sub(1));
+                    let hi = (b.ceil() as usize).clamp(lo + 1, in_n);
+                    let mut w = Vec::with_capacity(hi - lo);
+                    for k in lo..hi {
+                        let ov = (b.min((k + 1) as f64) - a.max(k as f64)).max(0.0);
+                        if ov > 1e-12 {
+                            w.push((k, ov));
+                        }
+                    }
+                    if w.is_empty() {
+                        w.push((lo, 1.0));
+                    }
+                    w
+                })
+                .collect()
+        };
+        let wx = axis_spans(nx, mx);
+        let wy = axis_spans(ny, my);
+        let wz = axis_spans(nz, mz);
+
         let mut out = vec![0.0f32; mx * my * mz];
         let slab_mz = 16usize.min(mz).max(1);
         let mut oz = 0usize;
         while oz < mz {
             let cur_mz = slab_mz.min(mz - oz);
-            let sz0 = (oz * nz) / mz;
-            let sz1 = (((oz + cur_mz) * nz + mz - 1) / mz).max(sz0 + 1).min(nz);
+            let sz0 = wz[oz].first().map_or(0, |&(k, _)| k);
+            let sz1 = wz[oz + cur_mz - 1]
+                .last()
+                .map_or(sz0 + 1, |&(k, _)| (k + 1).min(nz));
             let slab = self.read_box_xyz([0, 0, sz0], [nx, ny, sz1 - sz0])?;
             out[oz * mx * my..(oz + cur_mz) * mx * my]
                 .par_chunks_mut(mx * my)
                 .enumerate()
                 .for_each(|(lz, plane)| {
                     let z = oz + lz;
-                    let z_a = (z * nz) / mz;
-                    let z_b = (((z + 1) * nz) / mz).max(z_a + 1).min(nz);
+                    let sz_w = &wz[z];
                     for y in 0..my {
-                        let y_a = (y * ny) / my;
-                        let y_b = (((y + 1) * ny) / my).max(y_a + 1).min(ny);
+                        let sy_w = &wy[y];
                         let dst_row = y * mx;
                         for x in 0..mx {
-                            let x_a = (x * nx) / mx;
-                            let x_b = (((x + 1) * nx) / mx).max(x_a + 1).min(nx);
+                            let sx_w = &wx[x];
                             let mut sum = 0.0f64;
-                            let mut cnt = 0usize;
-                            for zz in z_a..z_b {
+                            let mut wsum = 0.0f64;
+                            for &(zz, fz) in sz_w {
                                 let z_off = (zz - sz0) * ny;
-                                for yy in y_a..y_b {
+                                for &(yy, fy) in sy_w {
                                     let row_off = (z_off + yy) * nx;
-                                    for xx in x_a..x_b {
+                                    let fzy = fz * fy;
+                                    for &(xx, fx) in sx_w {
                                         let v = slab[row_off + xx];
                                         if v.is_finite() {
-                                            sum += v as f64;
-                                            cnt += 1;
+                                            let w = fzy * fx;
+                                            sum += v as f64 * w;
+                                            wsum += w;
                                         }
                                     }
                                 }
                             }
-                            plane[dst_row + x] = if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 };
+                            plane[dst_row + x] = if wsum > 1e-12 { (sum / wsum) as f32 } else { 0.0 };
                         }
                     }
                 });

@@ -533,9 +533,6 @@ pub fn detect_membranes_multiscale(
                         let fr = pos as f32 / v.len().max(1) as f32;
                         (0.0003..=0.35).contains(&fr)
                     };
-                    let l_tgt_ok = sane(&l_tgt_w);
-                    let l_mid_ok = l_mid_w.as_deref().is_some_and(sane);
-                    let l_coarse_ok = l_coarse_w.as_deref().is_some_and(sane);
 
                     // Target-anchored Hessian sheetness check on `W` (blocks pure-noise target hallucination!)
                     let mut w_pos_std = stack.target_source.resample_box_streamed(w_dims)?;
@@ -548,26 +545,36 @@ pub fn detect_membranes_multiscale(
                     drop(w_pos_std);
                     let (sh_med, _) = robust_pos(&sh_w);
 
-                    let (l1_arg, l2_arg) = if target_is_bin1 {
-                        (
-                            l_tgt_ok.then_some(l_tgt_w.as_slice()),
-                            l_mid_ok.then_some(l_mid_w.as_deref().unwrap()),
-                        )
-                    } else {
-                        (None, l_tgt_ok.then_some(l_tgt_w.as_slice()))
-                    };
-                    let l4_arg = l_coarse_ok.then_some(l_coarse_w.as_deref().unwrap());
+                    // Safe lazy companion selection (fixes Codex B1 `then_some(opt.unwrap())` panic!)
+                    let (l1_arg, l2_arg, l4_arg) = select_sane_multiscale_layers(
+                        target_is_bin1,
+                        &l_tgt_w,
+                        l_mid_w.as_deref(),
+                        l_coarse_w.as_deref(),
+                        sane,
+                    );
 
                     if l1_arg.is_some() || l2_arg.is_some() {
                         progress("多尺度膜检测：10 Å 网格脊面融合与 Z-cap 闭合", 0, 1);
-                        let fused_grid = crate::membrane::fuse_multiscale_membrane_logits(
+                        let mut fused_grid = crate::membrane::fuse_multiscale_membrane_logits(
                             l1_arg,
                             l2_arg,
                             l4_arg,
                             w_dims,
                             w_apix_mean,
                         );
-                        // Verify target sheetness enrichment on verified positives (`prov in {1,2,3}`)
+                        // Per-component target sheetness gate (`Codex M6`): prevents one strong real
+                        // membrane from pulling an unrelated false component above global 1.05 and
+                        // granting it hard filament exclusion!
+                        fused_grid.components = filter_membrane_components_by_sheetness(
+                            &mut fused_grid.mask_w,
+                            &mut fused_grid.prov_w,
+                            w_dims,
+                            &sh_w,
+                            sh_med,
+                            1.00,
+                        );
+                        // Verify target sheetness enrichment on surviving verified positives (`prov in {1,2,3}`)
                         let mut p_sum = 0.0f64;
                         let mut p_cnt = 0usize;
                         for i in 0..fused_grid.mask_w.len() {
@@ -641,4 +648,192 @@ pub fn detect_membranes_multiscale(
     }
     fb.warnings.extend(warnings);
     Ok(fb)
+}
+
+/// Safe lazy companion layer selection for multi-scale membrane fusion (fixes `Codex B1` panic).
+fn select_sane_multiscale_layers<'a, F>(
+    target_is_bin1: bool,
+    l_tgt_w: &'a [f32],
+    l_mid_w: Option<&'a [f32]>,
+    l_coarse_w: Option<&'a [f32]>,
+    sane: F,
+) -> (Option<&'a [f32]>, Option<&'a [f32]>, Option<&'a [f32]>)
+where
+    F: Fn(&[f32]) -> bool,
+{
+    let tgt_ok = sane(l_tgt_w).then_some(l_tgt_w);
+    let mid_ok = l_mid_w.filter(|v| sane(v));
+    let coarse_ok = l_coarse_w.filter(|v| sane(v));
+    if target_is_bin1 {
+        (tgt_ok, mid_ok, coarse_ok)
+    } else {
+        (None, tgt_ok, coarse_ok)
+    }
+}
+
+/// Filters 26-connected membrane components on grid `W` by per-component target sheetness enrichment
+/// (`Codex M6`): drops isolated ungrounded components whose own verified voxels have mean target
+/// sheetness `< min_ratio * sh_med`, preventing false components from receiving hard exclusion.
+fn filter_membrane_components_by_sheetness(
+    mask_w: &mut [bool],
+    prov_w: &mut [u8],
+    dims: [usize; 3],
+    sh_w: &[f32],
+    sh_med: f32,
+    min_ratio: f32,
+) -> usize {
+    if sh_med <= 1e-9 {
+        mask_w.fill(false);
+        prov_w.fill(0);
+        return 0;
+    }
+    let [nx, ny, nz] = dims;
+    let total = nx * ny * nz;
+    let mut seen = vec![false; total];
+    let mut stack = Vec::new();
+    let mut comp = Vec::new();
+    let mut kept_comps = 0usize;
+    let thresh = sh_med as f64 * min_ratio as f64;
+
+    // Traverse 26-connected components STRICTLY over verified voxels (`prov != CoarseOnly`, `C13` /
+    // gpt-6.3-astra) so a CoarseOnly bridge can NEVER join strong and weak verified components!
+    for start in 0..total {
+        if !mask_w[start] || seen[start] || prov_w[start] == crate::membrane::MEM_PROV_COARSE_ONLY {
+            continue;
+        }
+        seen[start] = true;
+        stack.push(start);
+        comp.clear();
+        let mut ver_sum = 0.0f64;
+        let mut ver_cnt = 0usize;
+        while let Some(i) = stack.pop() {
+            comp.push(i);
+            ver_sum += sh_w[i] as f64;
+            ver_cnt += 1;
+            let x = i % nx;
+            let y = (i / nx) % ny;
+            let z = i / (nx * ny);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(nx - 1);
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(ny - 1);
+            let z0 = z.saturating_sub(1);
+            let z1 = (z + 1).min(nz - 1);
+            for zz in z0..=z1 {
+                let zoff = zz * ny * nx;
+                for yy in y0..=y1 {
+                    let yoff = zoff + yy * nx;
+                    for xx in x0..=x1 {
+                        let j = yoff + xx;
+                        if mask_w[j]
+                            && !seen[j]
+                            && prov_w[j] != crate::membrane::MEM_PROV_COARSE_ONLY
+                        {
+                            seen[j] = true;
+                            stack.push(j);
+                        }
+                    }
+                }
+            }
+        }
+        let ok = ver_cnt > 0 && (ver_sum / ver_cnt as f64) >= thresh;
+        if ok {
+            kept_comps += 1;
+        } else {
+            for &idx in &comp {
+                mask_w[idx] = false;
+                prov_w[idx] = 0;
+            }
+        }
+    }
+    // Keep CoarseOnly Z-cap voxels ONLY when anchored within ±2 voxels of a surviving verified membrane!
+    for i in 0..total {
+        if !mask_w[i] || prov_w[i] != crate::membrane::MEM_PROV_COARSE_ONLY {
+            continue;
+        }
+        let x = i % nx;
+        let y = (i / nx) % ny;
+        let z = i / (nx * ny);
+        let x0 = x.saturating_sub(2);
+        let x1 = (x + 2).min(nx - 1);
+        let y0 = y.saturating_sub(2);
+        let y1 = (y + 2).min(ny - 1);
+        let z0 = z.saturating_sub(2);
+        let z1 = (z + 2).min(nz - 1);
+        let mut anchored = false;
+        'chk: for zz in z0..=z1 {
+            let zoff = zz * ny * nx;
+            for yy in y0..=y1 {
+                let yoff = zoff + yy * nx;
+                for xx in x0..=x1 {
+                    let j = yoff + xx;
+                    if mask_w[j] && prov_w[j] != crate::membrane::MEM_PROV_COARSE_ONLY {
+                        anchored = true;
+                        break 'chk;
+                    }
+                }
+            }
+        }
+        if !anchored {
+            mask_w[i] = false;
+            prov_w[i] = 0;
+        }
+    }
+    kept_comps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_sane_multiscale_layers_never_panics_when_optional_companions_absent() {
+        let tgt = vec![1.0f32; 16];
+        let mid = vec![1.0f32; 16];
+        let coarse = vec![1.0f32; 16];
+        // bin1 target with NO mid and NO coarse
+        let (l1, l2, l4) = select_sane_multiscale_layers(true, &tgt, None, None, |_| true);
+        assert!(l1.is_some() && l2.is_none() && l4.is_none());
+        // bin1 target with mid only
+        let (l1, l2, l4) = select_sane_multiscale_layers(true, &tgt, Some(&mid), None, |_| true);
+        assert!(l1.is_some() && l2.is_some() && l4.is_none());
+        // bin1 target with coarse only (the exact Codex B1 crash scenario!)
+        let (l1, l2, l4) = select_sane_multiscale_layers(true, &tgt, None, Some(&coarse), |_| true);
+        assert!(l1.is_some() && l2.is_none() && l4.is_some());
+        // bin2 target with NO coarse (also crashed under old `then_some(unwrap)`)
+        let (l1, l2, l4) = select_sane_multiscale_layers(false, &tgt, None, None, |_| true);
+        assert!(l1.is_none() && l2.is_some() && l4.is_none());
+    }
+
+    #[test]
+    fn filter_membrane_components_drops_ungrounded_false_component() {
+        let dims = [10, 10, 4];
+        let total = 400;
+        let mut mask = vec![false; total];
+        let mut prov = vec![0u8; total];
+        let mut sh = vec![0.5f32; total];
+        // Component 1: strong real membrane (x=1..3, y=1..3, z=1) with sh=3.0
+        for y in 1..=3 {
+            for x in 1..=3 {
+                let i = (1 * 10 + y) * 10 + x;
+                mask[i] = true;
+                prov[i] = 1;
+                sh[i] = 3.0;
+            }
+        }
+        // Component 2: false isolated patch (x=7..9, y=7..9, z=2) with sh=0.4 < sh_med=1.0
+        for y in 7..=9 {
+            for x in 7..=9 {
+                let i = (2 * 10 + y) * 10 + x;
+                mask[i] = true;
+                prov[i] = 1;
+                sh[i] = 0.4;
+            }
+        }
+        let kept = filter_membrane_components_by_sheetness(&mut mask, &mut prov, dims, &sh, 1.0, 1.0);
+        assert_eq!(kept, 1, "only real sheet component must survive");
+        assert!(mask[(1 * 10 + 2) * 10 + 2]);
+        assert!(!mask[(2 * 10 + 8) * 10 + 8]);
+        assert_eq!(prov[(2 * 10 + 8) * 10 + 8], 0);
+    }
 }

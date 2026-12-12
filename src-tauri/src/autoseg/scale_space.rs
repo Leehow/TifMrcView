@@ -107,7 +107,8 @@ pub fn gauss3_aniso(v: &[f32], dims: [usize; 3], sigmas: [f64; 3]) -> Vec<f32> {
     a
 }
 
-/// Resamples a 3D volume to target grid `m` via trilinear/box averaging (anti-aliased downsample).
+/// Resamples a 3D volume to target grid `m` via exact fractional-overlap box averaging
+/// (anti-aliased downsample preserving exact half-voxel centroids on odd/non-integer scales).
 pub fn resample_box(v: &[f32], n: [usize; 3], m: [usize; 3]) -> Vec<f32> {
     if n == m {
         return v.to_vec();
@@ -117,32 +118,113 @@ pub fn resample_box(v: &[f32], n: [usize; 3], m: [usize; 3]) -> Vec<f32> {
     let sx = nx as f64 / mx as f64;
     let sy = ny as f64 / my as f64;
     let sz = nz as f64 / mz as f64;
+    // Precompute exact 1D intersection-length weights per output index along each axis
+    let axis_spans = |in_n: usize, out_m: usize, s: f64| -> Vec<Vec<(usize, f64)>> {
+        (0..out_m)
+            .map(|i| {
+                let a = i as f64 * s;
+                let b = (i + 1) as f64 * s;
+                let lo = (a.floor() as usize).min(in_n.saturating_sub(1));
+                let hi = (b.ceil() as usize).clamp(lo + 1, in_n);
+                let mut w = Vec::with_capacity(hi - lo);
+                for k in lo..hi {
+                    let ov = (b.min((k + 1) as f64) - a.max(k as f64)).max(0.0);
+                    if ov > 1e-12 {
+                        w.push((k, ov));
+                    }
+                }
+                if w.is_empty() {
+                    w.push((lo, 1.0));
+                }
+                w
+            })
+            .collect()
+    };
+    let wx = axis_spans(nx, mx, sx);
+    let wy = axis_spans(ny, my, sy);
+    let wz = axis_spans(nz, mz, sz);
+
     let mut out = vec![0f32; mx * my * mz];
     out.par_chunks_mut(mx * my).enumerate().for_each(|(z, plane)| {
-        let z0 = ((z as f64 * sz).floor() as usize).min(nz - 1);
-        let z1 = (((z + 1) as f64 * sz).ceil() as usize).clamp(z0 + 1, nz);
+        let sz_w = &wz[z];
         for y in 0..my {
-            let y0 = ((y as f64 * sy).floor() as usize).min(ny - 1);
-            let y1 = (((y + 1) as f64 * sy).ceil() as usize).clamp(y0 + 1, ny);
+            let sy_w = &wy[y];
+            let row = y * mx;
             for x in 0..mx {
-                let x0 = ((x as f64 * sx).floor() as usize).min(nx - 1);
-                let x1 = (((x + 1) as f64 * sx).ceil() as usize).clamp(x0 + 1, nx);
+                let sx_w = &wx[x];
                 let mut sum = 0.0f64;
-                let mut cnt = 0usize;
-                for zz in z0..z1 {
+                let mut wsum = 0.0f64;
+                for &(zz, fz) in sz_w {
                     let zoff = zz * ny * nx;
-                    for yy in y0..y1 {
+                    for &(yy, fy) in sy_w {
                         let yoff = zoff + yy * nx;
-                        for xx in x0..x1 {
+                        let fzy = fz * fy;
+                        for &(xx, fx) in sx_w {
                             let val = v[yoff + xx];
                             if val.is_finite() {
-                                sum += val as f64;
-                                cnt += 1;
+                                let w = fzy * fx;
+                                sum += val as f64 * w;
+                                wsum += w;
                             }
                         }
                     }
                 }
-                plane[y * mx + x] = if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 };
+                plane[row + x] = if wsum > 1e-12 { (sum / wsum) as f32 } else { 0.0 };
+            }
+        }
+    });
+    out
+}
+
+/// Downsamples a boolean mask from grid `n` to grid `m` via conservative footprint box-OR
+/// (any source voxel overlapping the target voxel's footprint sets it `true`, preventing
+/// Swiss-cheese holes in thin 1-voxel membrane sheets without extra morphological dilation).
+pub fn downsample_mask_any(mask: &[bool], n: [usize; 3], m: [usize; 3]) -> Vec<bool> {
+    if n == m {
+        return mask.to_vec();
+    }
+    let [nx, ny, nz] = n;
+    let [mx, my, mz] = m;
+    let sx = nx as f64 / mx as f64;
+    let sy = ny as f64 / my as f64;
+    let sz = nz as f64 / mz as f64;
+    let span = |in_n: usize, out_m: usize, s: f64| -> Vec<(usize, usize)> {
+        (0..out_m)
+            .map(|i| {
+                let a = i as f64 * s;
+                let b = (i + 1) as f64 * s;
+                let lo = (a.floor() as usize).min(in_n.saturating_sub(1));
+                let hi = (b.ceil() as usize).clamp(lo + 1, in_n);
+                (lo, hi)
+            })
+            .collect()
+    };
+    let rx = span(nx, mx, sx);
+    let ry = span(ny, my, sy);
+    let rz = span(nz, mz, sz);
+
+    let mut out = vec![false; mx * my * mz];
+    out.par_chunks_mut(mx * my).enumerate().for_each(|(z, plane)| {
+        let (z0, z1) = rz[z];
+        for y in 0..my {
+            let (y0, y1) = ry[y];
+            let row = y * mx;
+            for x in 0..mx {
+                let (x0, x1) = rx[x];
+                let mut any = false;
+                'outer: for zz in z0..z1 {
+                    let zoff = zz * ny * nx;
+                    for yy in y0..y1 {
+                        let yoff = zoff + yy * nx;
+                        for xx in x0..x1 {
+                            if mask[yoff + xx] {
+                                any = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                plane[row + x] = any;
             }
         }
     });
@@ -377,4 +459,38 @@ pub fn dilate_box(mask: &[bool], dims: [usize; 3], rx: usize, ry: usize, rz: usi
         }
     });
     a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resample_box_uses_exact_fractional_overlap_weights() {
+        // Codex M4 counterexample: [0, 1, 0] downsampled 3 -> 2 MUST give [1/3, 1/3]
+        // (each output bin spans 1.5 input voxels: 1.0 of zero + 0.5 of one -> 0.5 / 1.5 = 1/3!).
+        let v = vec![0.0f32, 1.0, 0.0];
+        let out = resample_box(&v, [3, 1, 1], [2, 1, 1]);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 1.0 / 3.0).abs() < 1e-5, "expected 1/3, got {}", out[0]);
+        assert!((out[1] - 1.0 / 3.0).abs() < 1e-5, "expected 1/3, got {}", out[1]);
+    }
+
+    #[test]
+    fn downsample_mask_any_preserves_thin_sheet_without_holes() {
+        // 1-voxel thin sheet at x=4 in a 9x4x4 grid downsampled to 6x4x4 (non-integer 1.5x)
+        let mut mask = vec![false; 9 * 4 * 4];
+        for z in 0..4 {
+            for y in 0..4 {
+                mask[(z * 4 + y) * 9 + 4] = true;
+            }
+        }
+        let ds = downsample_mask_any(&mask, [9, 4, 4], [6, 4, 4]);
+        for z in 0..4 {
+            for y in 0..4 {
+                let any_row = (0..6).any(|x| ds[(z * 4 + y) * 6 + x]);
+                assert!(any_row, "thin sheet must never develop holes at (y={y}, z={z})");
+            }
+        }
+    }
 }
