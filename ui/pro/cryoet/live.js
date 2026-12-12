@@ -33,6 +33,7 @@
   let watching = false;
 
   dock.start = async () => {
+    endWatch();
     on = true;
     shown = false;
     pane.hidden = false;
@@ -80,4 +81,132 @@
     }
   };
   dock.shown = () => shown;
+
+  // ---------- a tmv job running outside the window ----------
+  // `tmv tomo/sta/denoise/…` started in a terminal or by an AI assistant
+  // keeps a record (src/jobs.rs) and copies its pictures there: the same
+  // ones live_picture gives while the window runs a job (the tilt being
+  // motion-corrected, the section being reconstructed, raw beside
+  // denoised, each round's average). ui/pro/agent.js finds the job and
+  // hands it here, so it is drawn in this same pane.
+  const head = pane.querySelector(".ld-head");
+  const stopBtn = document.createElement("button");
+  stopBtn.className = "small ld-stop";
+  stopBtn.textContent = "停止";
+  stopBtn.hidden = true;
+  const closeBtn = document.createElement("button");
+  closeBtn.className = "small ld-close";
+  closeBtn.textContent = "×";
+  closeBtn.title = "关掉";
+  closeBtn.hidden = true;
+  head.insertBefore(stopBtn, fold);
+  head.append(closeBtn);
+  const whoLine = document.createElement("div");
+  whoLine.className = "ld-who dim";
+  whoLine.hidden = true;
+  head.after(whoLine);
+  const acts = document.createElement("div");
+  acts.className = "ld-acts";
+  acts.hidden = true;
+  pane.append(acts);
+  const headTitle = head.querySelector("b");
+
+  let watched = null, wGen = -1, wBusy = false, wEta = () => "";
+  dock.watching = () => watched?.id || null;
+  dock.onClose = null;
+
+  function endWatch() {
+    watched = null;
+    wGen = -1;
+    stopBtn.hidden = closeBtn.hidden = whoLine.hidden = acts.hidden = true;
+    acts.replaceChildren();
+    headTitle.textContent = "正在处理";
+  }
+  dock.unwatch = () => {
+    endWatch();
+    if (!on) pane.hidden = true;
+  };
+  stopBtn.onclick = async () => {
+    if (!watched) return;
+    stopBtn.disabled = true;
+    try { await invoke("agent_job_cancel", { id: watched.id }); } catch (e) { toast(String(e), 5000); }
+    stopBtn.disabled = false;
+  };
+  closeBtn.onclick = () => {
+    const id = watched?.id;
+    dock.unwatch();
+    if (id) dock.onClose?.(id);
+  };
+
+  async function drawFrame(job) {
+    const f = job.frame;
+    if (!f || f.gen === wGen || wBusy) return;
+    wBusy = true;
+    try {
+      const buf = await invoke("agent_job_frame", { id: job.id, png: f.kind === "png" });
+      if (watched?.id !== job.id || !buf || !buf.byteLength) return;
+      if (f.kind === "png") {
+        const bmp = await createImageBitmap(new Blob([buf], { type: "image/png" }));
+        cv.width = bmp.width;
+        cv.height = bmp.height;
+        cv.getContext("2d").drawImage(bmp, 0, 0);
+        cap.textContent = f.title || "";
+      } else {
+        const pic = R.decodePicture(buf);
+        if (!pic) return;
+        cv.width = pic.w;
+        cv.height = pic.h;
+        cv.getContext("2d").putImageData(new ImageData(pic.rgba, pic.w, pic.h), 0, 0);
+        cap.textContent = pic.title;
+      }
+      pane.querySelector(".ld-pic").hidden = false;
+      wGen = f.gen;
+    } catch (_) {
+      // The next frame will do.
+    } finally {
+      wBusy = false;
+    }
+  }
+
+  /** Shows job `job` (a record from agent_jobs) in the pane; `label` is
+   *  {who, what, state, outputs}. False while the window runs a job itself. */
+  dock.watch = (job, label) => {
+    if (on) return false;
+    if (watched?.id !== job.id) {
+      endWatch();
+      watched = job;
+      wEta = window.TmvEta?.() || (() => "");
+      pane.hidden = false;
+      pane.querySelector(".ld-pic").hidden = true;
+      side();
+    }
+    watched = job;
+    headTitle.textContent = `${label.who}正在处理`;
+    whoLine.hidden = false;
+    whoLine.textContent = label.what;
+    whoLine.title = `任务 ${job.id} · ${job.version || ""} · ${job.host || ""}`;
+    const running = job.state === "running";
+    stopBtn.hidden = !running;
+    closeBtn.hidden = running;
+    if (running) {
+      const t = job.total > 1 ? `${job.stage} ${job.done}/${job.total}` : job.stage || "开始…";
+      dock.progress([t, wEta(job)].filter(Boolean).join(" · "));
+    } else {
+      headTitle.textContent = `${label.who} · ${label.state}`;
+      dock.progress(job.result?.error || "");
+      if (acts.hidden && label.outputs.length) {
+        for (const p of label.outputs) {
+          const b = document.createElement("button");
+          b.className = "small";
+          b.textContent = label.outputs.length > 1 ? `打开 ${p.split(/[\\/]/).pop()}` : "打开结果";
+          b.title = p;
+          b.onclick = () => (window.TifMrcViewPro.documents ? window.TifMrcViewPro.documents.open(p) : openPath(p));
+          acts.append(b);
+        }
+        acts.hidden = false;
+      }
+    }
+    drawFrame(job);
+    return true;
+  };
 })();

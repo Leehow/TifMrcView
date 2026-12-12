@@ -28,7 +28,7 @@ pub const VERSION: &str = match option_env!("TMV_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-const HELP: &str = r#"tmv — TifMrcView Pro command line (no window needed)
+pub(crate) const HELP: &str = r#"tmv — TifMrcView Pro command line (no window needed)
 
 USAGE
   tmv run <path>                 Detect what <path> is and run the right command
@@ -49,7 +49,32 @@ USAGE
   tmv ctf <folder>               CTF of every micrograph (movies are motion corrected)
         [--pixel Å] [--kv kV] [--dose e/Å²] [--gain file] [--fresh]
   tmv denoise <image|stack>      Self-supervised denoising → <name>_denoised.mrc
+  tmv look <image> [--z N] [--region x,y,w,h] [--size px]
+                                 A PNG of slice N (default: the middle one) for an agent
+                                 to read coordinates from: contrast stretched, label
+                                 layers outlined, a grid with image-pixel numbers
+  tmv labels <image> --marks marks.json
+                                 Label layers from marks given as numbers: a point
+                                 [x,y,z] on an object is a click of the smart
+                                 selection tool, polygons are filled, strokes painted
+                                 → <image>.labels.tif, the layers the app's Labels brush
+                                 shows. marks.json: {"layers": [{"name": "膜",
+                                 "color": [r,g,b], "points": [[x,y,z],…], "size": px,
+                                 "polygons": [{"z": z, "pts": [[x,y],…]}],
+                                 "strokes": [{"z": z, "pts": […], "radius": px}],
+                                 "erase": false}], "masks": ["own_mask.tif"]}
+                                 (pixels, z from 0; size: about how large the
+                                 objects are; masks: whole masks made elsewhere)
   tmv info                       Version, GPU and models found
+  tmv jobs [--all] | --id ID [--wait S] [--cancel]
+                                 The recorded jobs (every tomo/sta/spa/ctf/…
+                                 run keeps one: command, version, machine,
+                                 progress, time per step, result and outputs);
+                                 the open Pro window shows the running ones
+  tmv app [action] [key=value …] Drive the open TifMrcView Pro window: the user
+                                 watches each step (tmv app --help)
+  tmv mcp                        MCP server on stdin/stdout: the tmv commands
+                                 as background jobs, plus the open window
   tmv setup [--membrane membrain.ckpt] [--sam]
                                  Remember the MemBrain-seg model; download SAM 2.1
 
@@ -161,6 +186,13 @@ pub fn main(args: Vec<String>) -> i32 {
         println!("tmv {VERSION}");
         return 0;
     }
+    // Driving the open desktop app (app_control.rs) needs no GPU turn.
+    if cmd == "app" {
+        return crate::app_control::cli_app(&args[1..]);
+    }
+    if cmd == "mcp" {
+        return crate::app_control::cli_mcp(VERSION);
+    }
     if args[1..].iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         print!("{HELP}");
         return 0;
@@ -175,8 +207,12 @@ pub fn main(args: Vec<String>) -> i32 {
         }
     }
     let started = Instant::now();
+    // The shared record of this job (jobs.rs): the window and agents follow it.
+    if crate::jobs::RECORDED.contains(&cmd) {
+        crate::jobs::begin(cmd, &args[1..], opts.input.as_deref());
+    }
     // Held until this job ends.
-    let _turn = if matches!(cmd, "run" | "tomo" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise") { gpu_turn() } else { None };
+    let _turn = if matches!(cmd, "run" | "tomo" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise" | "labels") { gpu_turn() } else { None };
     let result = match cmd {
         "run" => run(&opts),
         "tomo" => tomo(&opts),
@@ -185,12 +221,17 @@ pub fn main(args: Vec<String>) -> i32 {
         "spa" => spa(&opts),
         "ctf" => ctf(&opts),
         "denoise" => denoise(&opts),
+        "labels" => labels(&opts),
+        "look" => look(&opts),
         "info" => info(),
+        "jobs" => jobs(&opts),
         "setup" => setup(&opts),
         other => Err(anyhow!("unknown command `{other}` (see tmv --help)")),
     };
     match result {
         Ok(mut v) => {
+            // Pictures made for the window (STA rounds, cards) are not for the JSON.
+            drop_pictures(&mut v);
             let status = if v.get("needsChoice").and_then(Value::as_bool) == Some(true) { NEEDS_CHOICE } else { 0 };
             if let Value::Object(o) = &mut v {
                 let mut head = serde_json::Map::new();
@@ -199,12 +240,29 @@ pub fn main(args: Vec<String>) -> i32 {
                 head.insert("version".into(), json!(VERSION));
                 head.insert("seconds".into(), json!((started.elapsed().as_secs_f64() * 10.0).round() / 10.0));
                 head.extend(std::mem::take(o));
+                if let Some(id) = crate::jobs::current_id() {
+                    head.insert("job".into(), json!(id));
+                }
                 v = Value::Object(head);
             }
+            crate::jobs::finish(&v);
             emit(&v, result_file(cmd, &opts));
             status
         }
         Err(e) => fail(cmd, &e, result_file(cmd, &opts)),
+    }
+}
+
+/// Removes the base64 PNG pictures in a result (the STA code makes them for
+/// the window: in the JSON they would only be noise).
+fn drop_pictures(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.retain(|_, x| !x.as_str().is_some_and(|s| s.starts_with("iVBORw0KGgo")));
+            o.values_mut().for_each(drop_pictures);
+        }
+        Value::Array(a) => a.iter_mut().for_each(drop_pictures),
+        _ => {}
     }
 }
 
@@ -215,6 +273,7 @@ fn fail(cmd: &str, e: &anyhow::Error, file: Option<PathBuf>) -> i32 {
     if let Some(h) = hint(&msg) {
         v["hint"] = json!(h);
     }
+    crate::jobs::finish(&v);
     emit(&v, file);
     1
 }
@@ -282,7 +341,7 @@ struct Opts {
 
 impl Opts {
     fn parse(args: &[String]) -> Result<Opts> {
-        const FLAGS: [&str; 6] = ["--sam", "--fresh", "--auto", "--kinds", "--membranes", "--only"];
+        const FLAGS: [&str; 8] = ["--sam", "--fresh", "--auto", "--kinds", "--membranes", "--only", "--cancel", "--all"];
         let mut o = Opts::default();
         let mut it = args.iter().peekable();
         while let Some(a) = it.next() {
@@ -360,6 +419,7 @@ impl Progress {
     }
 
     fn report(&self, stage: &str, done: usize, total: usize) {
+        crate::jobs::progress(stage, done, total);
         let tenth = if total > 0 { done * 10 / total } else { 0 };
         let mut last = self.last.lock().unwrap();
         let line = if total > 1 { format!("{stage} {done}/{total}") } else { stage.to_string() };
@@ -832,10 +892,11 @@ fn sta_marks(o: &Opts, file: &str, found: &[auto_sta::Resolved], out: &Path, pro
     let emit = |name: &str, v: Value| match name {
         "sta-progress" => progress.report(v["label"].as_str().unwrap_or(""), v["done"].as_u64().unwrap_or(0) as usize, v["total"].as_u64().unwrap_or(0) as usize),
         "sta-note" => eprintln!("tmv sta: {v}"),
+        "sta-live" => sta_live_png(&v),
         _ => {}
     };
     let dev = || Ok(device());
-    let mut v = run_marks(&inputs, &marks, size.as_deref(), o.flag("only"), Some(&out.to_string_lossy()), &dev, &emit, &|_| String::new())?;
+    let mut v = run_marks(&inputs, &marks, size.as_deref(), o.flag("only"), Some(&out.to_string_lossy()), &dev, &emit, &crate::app_control::b64_encode)?;
     progress.done();
     let r = &v["report"];
     let map = r["map"].as_str().unwrap_or("average.mrc");
@@ -870,10 +931,11 @@ fn sta_template(map: &str, found: &[auto_sta::Resolved], out: &Path, progress: &
     let emit = |name: &str, v: Value| match name {
         "sta-progress" => progress.report(v["label"].as_str().unwrap_or(""), v["done"].as_u64().unwrap_or(0) as usize, v["total"].as_u64().unwrap_or(0) as usize),
         "sta-note" => eprintln!("tmv sta: {v}"),
+        "sta-live" => sta_live_png(&v),
         _ => {}
     };
     let dev = || Ok(device());
-    let b64 = |_: &[u8]| String::new();
+    let b64 = crate::app_control::b64_encode;
     let own = review::own_map(&inputs, &map, &out_s, &b64).with_context(|| format!("--template {map}"))?;
     if own["assumed"] == true {
         eprintln!("tmv sta: the map does not say its voxel size; the tomogram's is taken");
@@ -914,9 +976,10 @@ fn sta_kinds(keep: Option<&[usize]>, found: &[auto_sta::Resolved], out: &Path, p
     let emit = |name: &str, v: Value| match name {
         "sta-progress" => progress.report(v["label"].as_str().unwrap_or(""), v["done"].as_u64().unwrap_or(0) as usize, v["total"].as_u64().unwrap_or(0) as usize),
         "sta-note" => eprintln!("tmv sta: {v}"),
+        "sta-live" => sta_live_png(&v),
         _ => {}
     };
-    let b64 = |_: &[u8]| String::new();
+    let b64 = crate::app_control::b64_encode;
     let saved = if keep.is_some() { placed::kinds_saved(&out_s, None, &b64).ok().flatten() } else { None };
     let mut v = match saved {
         Some(v) => v,
@@ -1035,7 +1098,7 @@ fn sta(o: &Opts) -> Result<Value> {
         .collect();
 
     if let StaMode::Find = mode {
-        let cards = auto_sta::find(&sources, &out, &|| Ok(device()), &|s, i, n| progress.report(s, i, n), &|_| {}, &note)?;
+        let cards = auto_sta::find(&sources, &out, &|| Ok(device()), &|s, i, n| progress.report(s, i, n), &sta_live, &note)?;
         progress.done();
         let cards_dir = out.join("cards");
         let tomos: Vec<&str> = found.iter().map(|f| f.tomogram.as_str()).collect();
@@ -1072,7 +1135,7 @@ fn sta(o: &Opts) -> Result<Value> {
         let marks: Vec<Mark> = serde_json::from_slice::<Saved>(&bytes).map(|s| s.marks).or_else(|_| serde_json::from_slice::<Vec<Mark>>(&bytes)).with_context(|| format!("--points {file}: not a marks.json"))?;
         let points = points_of(&marks, &inputs, &sources)?;
         let dir = out.join(auto_sta::MARKED);
-        let outcome = auto_sta::auto_points(&sources, &points, &out, &|| Ok(device()), &|s, i, n| progress.report(s, i, n), &|_| {}, &note)?;
+        let outcome = auto_sta::auto_points(&sources, &points, &out, &|| Ok(device()), &|s, i, n| progress.report(s, i, n), &sta_live, &note)?;
         progress.done();
         let auto_sta::Outcome::Done(d) = outcome else { bail!("no average") };
         eprintln!("{}", sta_summary(&d.report));
@@ -1088,7 +1151,7 @@ fn sta(o: &Opts) -> Result<Value> {
         v["open"] = json!(d.report.map);
         return Ok(v);
     }
-    let outcome = auto_sta::auto(&sources, if let StaMode::Pick(n) = mode { Some(n) } else { None }, &out, &|| Ok(device()), &|s, i, n| progress.report(s, i, n), &|_| {}, &note)?;
+    let outcome = auto_sta::auto(&sources, if let StaMode::Pick(n) = mode { Some(n) } else { None }, &out, &|| Ok(device()), &|s, i, n| progress.report(s, i, n), &sta_live, &note)?;
     let cards_dir = out.join("cards");
     let d = match outcome {
         auto_sta::Outcome::Done(d) => d,
@@ -1407,8 +1470,25 @@ fn denoise(o: &Opts) -> Result<Value> {
     let pairs: Vec<(Vec<f32>, Option<Vec<f32>>)> = (0..k).map(|i| Ok((crate::denoise::input(&img, 0, i * nz / k, 0, 0)?, None))).collect::<Result<_>>()?;
     let corr = crate::denoise::noise_correlation(&pairs[0].0, w, h);
     let cfg = dl::TrainConfig::default();
+    // What the window shows while it trains (live.rs): the middle of one
+    // training slice, as it is on the left and denoised so far on the right.
+    let (cw, ch) = (w.min(384), h.min(384));
+    let (x0, y0) = ((w - cw) / 2, (h - ch) / 2);
+    let crop: Vec<f32> = (0..ch).flat_map(|y| pairs[0].0[(y0 + y) * w + x0..][..cw].to_vec()).collect();
     let ((net, mean, std, loss), backend) = crate::classify::on_device(|dev| {
-        crate::ctf_gpu::guarded(|| dl::train(dev, &pairs, w, h, Mode::N2v, &cfg, |s, n, _| progress.report("训练降噪网络", s, n)))?
+        let mut snapshot = |net: dl::Net, mean: f32, std: f32, step: usize, loss: f32| {
+            let model = Learned { net, mode: Mode::N2v, mean, std, loss, source: info.name.clone(), bin: 1 };
+            let out = model.apply(dev, &crop, cw, ch);
+            let gap = 6;
+            let ww = cw * 2 + gap;
+            let mut pic = vec![f32::NAN; ww * ch];
+            for y in 0..ch {
+                pic[y * ww..][..cw].copy_from_slice(&crop[y * cw..][..cw]);
+                pic[y * ww + cw + gap..][..cw].copy_from_slice(&out[y * cw..][..cw]);
+            }
+            crate::live::show(&format!("降噪：左 原图 · 右 降噪后（第 {step} 步）"), ww, ch, &pic, &[]);
+        };
+        crate::ctf_gpu::guarded(|| dl::train_live(dev, &pairs, w, h, Mode::N2v, &cfg, |s, n, _| progress.report("训练降噪网络", s, n), &mut snapshot))?
     })?;
     *MODEL.lock().unwrap() = Some(std::sync::Arc::new(Learned { net, mode: Mode::N2v, mean, std, loss, source: info.name.clone(), bin: 1 }));
     let p = Path::new(input);
@@ -1427,6 +1507,101 @@ fn denoise(o: &Opts) -> Result<Value> {
 }
 
 /// `tmv info`: what this server offers.
+/// `tmv look IMAGE`: look.rs, with the image's label layers when it has any.
+fn look(o: &Opts) -> Result<Value> {
+    let input = o.input()?;
+    let img = open_image(input)?;
+    let info = img.info();
+    let z = match o.get("z") { Some(z) => z.parse::<usize>().with_context(|| format!("--z: `{z}` is not a slice number (0, 1, …)"))?, None => info.size_z / 2 };
+    let region = match o.get("region") {
+        Some(r) => {
+            let v: Vec<usize> = r.split(',').map(|x| x.trim().parse::<f64>().map(|f| f.max(0.0) as usize)).collect::<std::result::Result<_, _>>().context("--region x,y,w,h")?;
+            anyhow::ensure!(v.len() == 4, "--region x,y,w,h");
+            Some([v[0], v[1], v[2], v[3]])
+        }
+        None => None,
+    };
+    let size = o.number("size")?.map(|s| s as usize).unwrap_or(1024);
+    let path = crate::labels::labels_path(&info.path, info.series_index);
+    let labels = if Path::new(&path).exists() { crate::labels::Labels::load(Path::new(&path), info.width, info.height, info.size_z).ok() } else { None };
+    let (png, mut meta) = crate::look::look(&img, labels.as_ref(), z, region, size)?;
+    let out = match o.get("out") { Some(p) => PathBuf::from(p), None => crate::look::out_path(&info.name, z) };
+    std::fs::write(&out, png)?;
+    meta["png"] = json!(out);
+    meta["open"] = json!(info.path);
+    Ok(meta)
+}
+
+const STA_LIVE_TITLE: &str = "子断层平均：正在得到的平均（正中的三个截面）";
+
+/// An STA round's average as the window draws it, for the open window
+/// watching this job (live.rs → jobs.rs), at most every 350 ms.
+fn sta_live(vol: &[f32]) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(350)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    if let Some(png) = crate::sta::auto::live_png(vol, 120) {
+        crate::live::png(STA_LIVE_TITLE, png);
+    }
+}
+
+/// The same from an `sta-live` event ({png: base64}).
+fn sta_live_png(v: &Value) {
+    if let Some(png) = v["png"].as_str().and_then(|b| crate::app_control::b64_decode(b).ok()) {
+        crate::live::png(STA_LIVE_TITLE, png);
+    }
+}
+
+/// `tmv jobs`: the recorded jobs (jobs.rs), started here, by an agent or in
+/// the window's terminal: `tmv jobs [--all]` lists them, `tmv jobs --id ID
+/// [--wait S]` shows one (waiting up to S seconds for it to end),
+/// `tmv jobs --id ID --cancel` stops it.
+fn jobs(o: &Opts) -> Result<Value> {
+    let Some(id) = o.get("id") else {
+        let recent = if o.flag("all") { None } else { Some(Duration::from_secs(24 * 3600)) };
+        let list: Vec<Value> = crate::jobs::list(recent).iter().map(crate::jobs::brief).collect();
+        return Ok(json!({"folder": crate::jobs::dir(), "jobs": list}));
+    };
+    if o.flag("cancel") {
+        return Ok(json!({"cancelled": crate::jobs::cancel(id)?}));
+    }
+    let wait = o.number("wait")?.unwrap_or(0.0);
+    let v = if wait > 0.0 { crate::jobs::wait(id, Duration::from_secs_f64(wait))? } else { crate::jobs::get(id, 15)? };
+    Ok(json!({"job": v}))
+}
+
+/// `tmv labels IMAGE --marks marks.json`: label_marks.rs on the image's label map.
+fn labels(o: &Opts) -> Result<Value> {
+    let input = o.input()?;
+    let file = o.get("marks").context("--marks marks.json is needed (see tmv labels --help)")?;
+    let marks: crate::label_marks::Marks = serde_json::from_str(&std::fs::read_to_string(file).with_context(|| format!("cannot read {file}"))?)
+        .with_context(|| format!("{file} is not marks JSON"))?;
+    let img = open_image(input)?;
+    let info = img.info();
+    let path = crate::labels::labels_path(&info.path, info.series_index);
+    let mut l = if Path::new(&path).exists() {
+        crate::labels::Labels::load(Path::new(&path), info.width, info.height, info.size_z)?
+    } else {
+        crate::labels::Labels::new(info.width, info.height, info.size_z)
+    };
+    let picks = marks.layers.iter().any(|m| !m.points.is_empty());
+    let loaded = if picks { sam() } else { None };
+    let without_sam = picks && loaded.is_none();
+    let sam = loaded.unwrap_or_default();
+    let (zs, layers) = crate::label_marks::apply(&mut l, &img, &sam, 1, &marks)?;
+    l.save(Path::new(&path))?;
+    let mut v = json!({"labels": path, "open": info.path, "layers": layers, "slicesChanged": zs.len()});
+    if without_sam {
+        v["note"] = json!("SAM 2.1 is not set up here, so points were picked by the simpler picker; `tmv setup --sam` (156 MB) makes them better, or give polygons");
+    }
+    Ok(v)
+}
+
 fn info() -> Result<Value> {
     let (gpu, card) = match gpu() {
         Some((dev, name)) => (*name, crate::ctf_gpu::guarded(|| dev.identity().map(|i| i.name)).ok().flatten()),

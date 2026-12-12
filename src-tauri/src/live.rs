@@ -7,7 +7,27 @@
 //! show one picture instead: the middle section as it is built
 //! (`Picture`, read with `picture`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+
+/// Counts changes of `PICTURE` and `PNG`, so a job's record (jobs.rs) can
+/// pass each new frame to the window watching it.
+pub static GEN: AtomicU64 = AtomicU64::new(0);
+
+fn changed() {
+    GEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A finished picture some steps show instead of a grey section (the
+/// average of a subtomogram-averaging round): title and PNG bytes, and the
+/// `GEN` it was set at.
+pub static PNG: Mutex<Option<(String, Vec<u8>, u64)>> = Mutex::new(None);
+
+/// Shows a PNG picture (it stays the newest frame until the next one).
+pub fn png(title: &str, bytes: Vec<u8>) {
+    let g = GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    *PNG.lock().unwrap() = Some((title.into(), bytes, g));
+}
 
 /// A class map over the open image (class 0 = nothing to draw).
 pub struct Map {
@@ -127,6 +147,7 @@ pub const MASK_COLOR: [u8; 3] = [255, 196, 0];
 /// Starts an empty picture.
 pub fn begin(title: &str, w: usize, h: usize) {
     *PICTURE.lock().unwrap() = Some(Picture { title: title.into(), w, h, values: vec![f32::NAN; w * h], mask: vec![] });
+    changed();
 }
 
 /// Fills rows from `y0` of the picture (`rows` is whole rows).
@@ -136,6 +157,7 @@ pub fn rows(y0: usize, rows: &[f32]) {
         let n = rows.len().min(p.values.len() - start);
         p.values[start..start + n].copy_from_slice(&rows[..n]);
     }
+    changed();
 }
 
 /// Shows a whole picture, with a mask when `mask` is not empty.
@@ -144,6 +166,7 @@ pub fn show(title: &str, w: usize, h: usize, values: &[f32], mask: &[bool]) {
         return;
     }
     *PICTURE.lock().unwrap() = Some(Picture { title: title.into(), w, h, values: values.to_vec(), mask: mask.to_vec() });
+    changed();
 }
 
 /// Shows section `z` of a volume (dims `n`, X fastest), with the same

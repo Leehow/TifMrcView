@@ -624,6 +624,10 @@ body[data-layer-focus="label"] .merge-layer-row.selected { background: none; bor
 #live-dock figcaption { margin-top:2px; font-size:11px; overflow-wrap:anywhere; }
 #live-dock.folded .ld-pic { display:none; }
 #live-dock.folded .ld-text { max-width:200px; }
+#live-dock .ld-who { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#live-dock .ld-close { border:0; background:none; padding:0 2px; }
+#live-dock .ld-acts { display:flex; gap:6px; flex-wrap:wrap; }
+#live-dock.folded .ld-acts { display:none; }
 
 /* The three jobs of the Cryo-ET panel (cryoet/jobs.js): tabs under its title. */
 #cryoet-workspace[data-job="recon"] #cryo-sta,
