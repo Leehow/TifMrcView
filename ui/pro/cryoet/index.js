@@ -181,25 +181,50 @@
     return r?.result ?? null;
   };
 
-  function close() {
-    panel.hidden = true;
-    document.dispatchEvent(new CustomEvent("cryoet-close"));
-    button.classList.remove("on");
-  }
-  button.onclick = () => {
-    if (!panel.hidden) return close();
+  // The workspace is a tab of the window (documents.js, type "workspace"), not a floating panel:
+  // the Cryo-ET button opens or shows it; while another tab is shown the panel stays in the page
+  // (hidden by pro.css) so its runs, scans and the 工作中 list go on. Marking on a tomogram for
+  // subtomogram averaging opens the tomogram in its own tab and the panel narrows beside it.
+  const docs = () => window.TifMrcViewPro.documents;
+  W.icon = '<svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="9" ry="4" transform="rotate(-35 12 12)"/><ellipse cx="12" cy="12" rx="9" ry="4" transform="rotate(35 12 12)"/><path d="M12 2v20"/></svg>';
+  W.tab = null;
+  W.shown = () => !!W.tab && docs()?.current?.() === W.tab;
+  const tabName = () => {
+    const f = W.reconFolder?.() || (S.folder?.dir) || "";
+    const name = (window.TmvRemote?.displayPath(f) || f).split(/[\\/]/).filter(Boolean).pop();
+    return name ? `Cryo-ET · ${name}` : "Cryo-ET";
+  };
+  W.rename = () => docs()?.setWorkspace(W.tab, { name: tabName() });
+  W.badge = (n) => docs()?.setWorkspace(W.tab, { badge: n });
+  /** Opens the workspace tab (made once) and shows `view` in it ("recon", "work", "sta", "spa"). */
+  W.open = async (view) => {
     if (F.on) setFft(false);
-    document.dispatchEvent(new CustomEvent("pro-panel", { detail: panel.id }));
+    if (!docs()) return;
+    const first = panel.hidden;
     panel.hidden = false;
-    button.classList.add("on");
-    // Start with the open tilt series when there is no dataset yet.
-    // Quietly: a movie of the folder is no tilt series, and says nothing.
-    if (!W.dataset && S.info?.sizeZ >= 3 && !W.busy) invoke("tomo_dataset", { stack: S.info.path }).then((d) => { if (d.angles.length && !W.dataset) W.setDataset(d); }).catch(() => {});
-    W.select(W.current);
+    W.tab = await docs().workspace("cryoet", { name: tabName(), icon: W.icon });
+    if (view) W.go?.(view);
+    if (first) {
+      // Start with the open tilt series when there is no dataset yet. Quietly: a movie of the
+      // folder is no tilt series, and says nothing.
+      if (!W.dataset && S.info?.sizeZ >= 3 && !W.busy) invoke("tomo_dataset", { stack: S.info.path }).then((d) => { if (d.angles.length && !W.dataset) W.setDataset(d); }).catch(() => {});
+      W.select(W.current);
+    }
     document.dispatchEvent(new CustomEvent("cryoet-open"));
   };
-  $("cryo-close").onclick = close;
-  document.addEventListener("pro-panel", (e) => { if (e.detail !== panel.id && !panel.hidden) close(); });
-  $("btn-fft").addEventListener("click", () => { if (F.on) close(); });
+  button.onclick = () => W.open();
+  $("cryo-close").onclick = () => { if (W.tab) docs()?.close(W.tab); };
+  document.addEventListener("tmv-document", (e) => {
+    const doc = e.detail;
+    if (W.tab && !docs().tabs.includes(W.tab)) {
+      // The tab was closed: the workspace goes with it (a run goes on and shows when it is opened again).
+      W.tab = null;
+      panel.hidden = true;
+      document.dispatchEvent(new CustomEvent("cryoet-close"));
+    }
+    button.classList.toggle("on", !!W.tab && doc === W.tab);
+    if (W.tab && doc === W.tab) document.dispatchEvent(new CustomEvent("cryoet-shown"));
+  });
+  document.addEventListener("cryoet-session", W.rename);
   W.select(W.current);
 })();

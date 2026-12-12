@@ -27,6 +27,13 @@ pub struct Resources {
     #[serde(default)]
     pub disks: Vec<Disk>,
     pub warnings: Vec<String>,
+    /// How busy the CPUs are, in percent: the one-minute load average over the threads (the
+    /// bottom bar's meter); none where the system does not give one.
+    #[serde(default)]
+    pub cpu_load: Option<f32>,
+    /// The machine's memory, for "used / total" in the bottom bar (0: unknown).
+    #[serde(default)]
+    pub memory_total_mb: u64,
 }
 /// A mounted disk: where it is mounted, its free (usable) and total space.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -181,6 +188,49 @@ pub fn memory_available_bytes() -> u64 {
             .saturating_mul(1024)
     }
 }
+/// The one-minute load average as a share of the threads, in percent (Linux and macOS).
+pub fn cpu_load(threads: usize) -> Option<f32> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let mut avg = [0f64; 3];
+        let n = unsafe { libc::getloadavg(avg.as_mut_ptr(), 3) };
+        if n < 1 || threads == 0 {
+            return None;
+        }
+        Some(((avg[0] / threads as f64) * 100.0).clamp(0.0, 100.0) as f32)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = threads;
+        None
+    }
+}
+/// The machine's physical memory in bytes (0 when unknown).
+pub fn memory_total_bytes() -> u64 {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut size: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let name = c"hw.memsize";
+        if libc::sysctlbyname(name.as_ptr(), &mut size as *mut u64 as *mut _, &mut len, std::ptr::null_mut(), 0) == 0 {
+            return size;
+        }
+        return 0;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("MemTotal:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|n| n.parse::<u64>().ok())
+            })
+            .unwrap_or(0)
+            .saturating_mul(1024)
+    }
+}
 /// Remaining budget for new resident tensors; no tensor backend is initialized.
 pub fn gpu_available_bytes() -> u64 {
     #[cfg(target_os = "macos")]
@@ -325,15 +375,18 @@ pub fn inspect(output: Option<&Path>) -> Resources {
     if gpus.is_empty() {
         warnings.push("未探测到可见 NVIDIA GPU，将检查本机其他计算后端".into());
     }
+    let cpu_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
     Resources {
-        cpu_threads: std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1),
+        cpu_threads,
         memory_available_mb,
         gpus,
         output_free_mb,
         disks: disks(),
         warnings,
+        cpu_load: cpu_load(cpu_threads),
+        memory_total_mb: memory_total_bytes() / 1024 / 1024,
     }
 }
 /// Called before the parent's first CUDA initialization. Child workers get a

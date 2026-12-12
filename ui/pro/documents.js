@@ -104,6 +104,17 @@
       select.setAttribute("aria-selected", String(doc === active));
       const name = doc.type === "merge" && !/\.tmvmerge$/i.test(doc.name) ? `${doc.name}.tmvmerge` : doc.name;
       select.textContent = `${name}${doc.dirty ? " •" : ""}`;
+      // A workspace tab (Cryo-ET of a folder): its icon first, the number of running jobs after.
+      if (doc.type === "workspace") {
+        item.classList.add("workspace-tab");
+        if (doc.icon) select.insertAdjacentHTML("afterbegin", doc.icon);
+        const badge = document.createElement("span");
+        badge.className = "ws-badge";
+        badge.hidden = !doc.badge;
+        badge.textContent = doc.badge || "";
+        badge.title = doc.badge ? `${doc.badge} 个任务正在运行` : "";
+        select.append(badge);
+      }
       select.title = doc.path || doc.name;
       select.onclick = () => enqueue(() => activate(doc));
       const close = document.createElement("button");
@@ -124,6 +135,7 @@
     bar.append(add);
     bar.querySelector(".selected")?.scrollIntoView({ inline: "nearest", block: "nearest" });
     document.body.classList.toggle("merge-mode", active?.type === "merge");
+    document.body.classList.toggle("ws-mode", active?.type === "workspace");
     syncSourceUi();
     document.dispatchEvent(new CustomEvent("tmv-document", { detail: active }));
     if (schedule) for (const doc of tabs) if (doc.type === "merge" && doc.dirty) autosave(doc);
@@ -190,7 +202,12 @@
     active = doc;
     changed();
     if (doc.type === "image") { restore(doc); changed(); }
-    else {
+    else if (doc.type === "workspace") {
+      stopPlay();
+      $("empty").hidden = true;
+      $("zbar").hidden = true;
+      T.window.getCurrentWindow().setTitle(`${doc.name} — ${EDITION.name}`).catch(() => {});
+    } else {
       stopPlay();
       $("empty").hidden = true;
       $("zbar").hidden = true;
@@ -234,7 +251,7 @@
         await releaseUnused();
         changed();
       }
-      if (previous?.type === "merge") {
+      if (previous?.type === "merge" || previous?.type === "workspace") {
         setupSliders(); updateInfo(); draw(); requestRender(); watchLoad();
       }
       return doc;
@@ -529,6 +546,8 @@
       enqueue(() => activate(doc));
     } else if (mod && e.key.toLowerCase() === "s" && active?.type === "merge") {
       e.preventDefault(); e.stopImmediatePropagation(); e.target.blur?.(); save(active);
+    } else if (active?.type === "workspace" && !input && !mod) {
+      e.stopImmediatePropagation();
     } else if (active?.type === "merge" && !input && !(mod && e.key.toLowerCase() === "o") && (mod || !sidebarControl)) {
       // Image tools and slice shortcuts must not edit the hidden source tab.
       e.stopImmediatePropagation();
@@ -549,7 +568,35 @@
     } finally { closing = false; }
   }).catch(() => {});
 
+  // A workspace tab (kind "cryoet": the Cryo-ET and single-particle work of a folder): at most
+  // one per kind, always first in the bar. `name`, `icon` (svg) and `badge` are set by its owner.
+  function workspace(kind, init = {}) {
+    let doc = tabs.find((d) => d.type === "workspace" && d.kind === kind);
+    if (!doc) {
+      doc = { id: `document-${++nextId}`, type: "workspace", kind, name: init.name || kind, icon: init.icon || "", badge: 0, dirty: false, used: Date.now() };
+      tabs.unshift(doc);
+    }
+    return enqueue(() => activate(doc)).then(() => doc);
+  }
+  function setWorkspace(doc, props) {
+    if (!doc) return;
+    const was = `${doc.name}|${doc.badge}`;
+    Object.assign(doc, props);
+    if (`${doc.name}|${doc.badge}` === was) return;
+    // Name and badge only: the tab bar is drawn again without the document event.
+    const item = bar.querySelector(`[data-document="${doc.id}"]`);
+    if (!item) return;
+    const select = item.querySelector("[role=tab]");
+    select.firstChild && [...select.childNodes].forEach((n) => { if (n.nodeType === 3) n.textContent = doc.name; });
+    select.title = doc.name;
+    const badge = item.querySelector(".ws-badge");
+    badge.hidden = !doc.badge;
+    badge.textContent = doc.badge || "";
+    if (doc === active) T.window.getCurrentWindow().setTitle(`${doc.name} — ${EDITION.name}`).catch(() => {});
+  }
+
   window.TifMrcViewPro.documents = {
+    workspace, setWorkspace,
     tabs, sources, open, source, addPaths, save, autosave, touch, recover, recoveryList, scaleBarSnapshot, changed, enqueue, releaseUnused, rememberProject,
     current: () => active, activate: (doc) => enqueue(() => activate(doc)), close: (doc) => enqueue(() => closeTab(doc)),
     pin(tokens) {

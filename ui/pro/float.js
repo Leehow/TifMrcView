@@ -92,6 +92,6 @@
     window.addEventListener("resize", place);
     place();
   };
-  const spa = document.getElementById("spa-workspace");
-  if (spa) window.TifMrcViewPro.float(spa, "spa-box-win");
+  // The Cryo-ET and single-particle panels are a tab of the window now (cryoet/index.js, jobs.js);
+  // this stays for floating panels that need it.
 })();

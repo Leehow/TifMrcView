@@ -229,6 +229,8 @@ window.TmvEta ||= () => { let key = null, at = 0, d0 = 0;
       // Once per connection and folder: pick up jobs that kept running while the app was closed.
       const ctx=folder.processing;if(ctx){ctx.discoveredFor||=new Set();if(!ctx.discoveredFor.has(identity)){ctx.discoveredFor.add(identity);setTimeout(()=>discover(ctx),0);}}},
     label, updateBar, pack, attach, discover:()=>discover(current(),true),
+    // The server's resources now (CPU, memory, GPUs, disks), for the bottom bar (pro/perfbar.js); null without a server.
+    inspect:()=>{const ctx=current();if(!ctx)return Promise.resolve(null);return request(ctx,{action:'inspect',outputRoot:ctx.outputRoot}).then(r=>{ctx.resources=r.resources;return r.resources;});},
     // A server path as the panels name it: the open folder itself, or a packed remote path.
     localPath:(record,path)=>{const ctx=contexts.get(record.identity)||current();return path===S.folder?.remotePath&&ctx===current()?S.folder.dir:pack(ctx.identity,path);},
     displayPath:path=>unpack(path)?.path||path,
