@@ -322,9 +322,32 @@ body[data-layer-focus="label"] .merge-layer-row.selected { background: none; bor
 /* Single-particle workspace (same frame as the Cryo-ET one). */
 #spa-workspace { position:absolute; top:10px; bottom:10px; right:10px; z-index:9; width:min(660px, calc(100% - 20px)); display:flex; flex-direction:column; overflow:auto; padding:12px; box-sizing:border-box; border:1px solid var(--line); border-radius:12px; background:var(--surface); box-shadow:var(--shadow); font-size:12px; }
 #spa-workspace[hidden], #spa-workspace [hidden] { display:none; }
-#spa-auto { padding:4px 0 10px; border-bottom:1px solid var(--line); }
+#spa-auto { padding:4px 0 6px; }
 #spa-auto p { line-height:1.6; }
-#spa-a-start, #spa-a-go { font-size:13px; padding:6px 18px; }
+/* The three-step guide: a card per step, the active one open and marked. */
+#spa-workspace .spa-intro { margin:0 0 8px; }
+#spa-workspace .spa-wz { margin:0 0 8px; border:1px solid var(--line); border-radius:10px; background:var(--surface); }
+#spa-workspace .spa-wz > header { display:flex; align-items:center; gap:8px; padding:8px 10px; cursor:pointer; user-select:none; }
+#spa-workspace .spa-wz > header b { font-size:13px; }
+#spa-workspace .spa-wz-n { flex:none; display:inline-flex; align-items:center; justify-content:center; width:22px; height:22px; border-radius:50%; background:var(--muted); color:var(--dim); font-weight:600; font-variant-numeric:tabular-nums; }
+#spa-workspace .spa-wz-state { margin-left:auto; display:inline-flex; align-items:center; gap:4px; color:var(--dim); font-size:11px; }
+#spa-workspace .spa-wz-state svg { width:12px; height:12px; fill:none; stroke:currentColor; stroke-width:2; }
+#spa-workspace .spa-wz-body { display:none; padding:0 12px 10px 40px; }
+#spa-workspace .spa-wz.open .spa-wz-body { display:block; }
+#spa-workspace .spa-wz-body h4 { margin:10px 0 2px; font-size:12px; }
+#spa-workspace .spa-wz-result { margin:0; padding:0 12px 8px 40px; line-height:1.5; font-variant-numeric:tabular-nums; }
+#spa-workspace .spa-wz.active { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
+#spa-workspace .spa-wz.active .spa-wz-n { background:var(--accent); color:#fff; }
+#spa-workspace .spa-wz.active .spa-wz-state { color:var(--accent); font-weight:600; }
+#spa-workspace .spa-wz.done .spa-wz-n { background:color-mix(in srgb, #1a7f37 18%, transparent); color:#1a7f37; }
+#spa-workspace .spa-wz.done .spa-wz-result { color:#1a7f37; }
+#spa-workspace .spa-wz.locked { opacity:.55; }
+#spa-workspace .spa-wz.locked > header { cursor:default; }
+#spa-workspace .spa-wz .primary:not(.small) { font-size:13px; padding:6px 18px; }
+#spa-workspace .spa-wz-tip { margin:6px 0 2px; }
+#spa-workspace .spa-autobox { margin-top:10px; }
+#spa-workspace .spa-autobox > summary { cursor:pointer; color:var(--dim); }
+#spa-workspace .spa-fsc { width:100%; height:auto; margin-top:6px; background:var(--subtle); border:1px solid var(--line); border-radius:6px; }
 #spa-advanced { margin-top:8px; display:flex; flex-direction:column; min-height:0; }
 #spa-advanced > summary { cursor:pointer; color:var(--dim); padding:4px 0 8px; }
 #spa-workspace .ws-dataset { display:flex; align-items:center; gap:8px; padding-bottom:8px; }
@@ -603,10 +626,6 @@ body[data-layer-focus="label"] .merge-layer-row.selected { background: none; bor
 #live-dock.folded .ld-text { max-width:200px; }
 
 /* The three jobs of the Cryo-ET panel (cryoet/jobs.js): tabs under its title. */
-.ws-jobs { display:flex; gap:2px; margin:2px 0 10px; border-bottom:1px solid var(--line); }
-.ws-jobs button { height:30px; padding:0 14px; border:0; border-bottom:2px solid transparent; border-radius:6px 6px 0 0; background:none; font-size:13px; color:var(--dim); }
-.ws-jobs button:hover { background:var(--muted); }
-.ws-jobs button.on { color:var(--accent); border-bottom-color:var(--accent); font-weight:600; }
 #cryoet-workspace[data-job="recon"] #cryo-sta,
 #cryoet-workspace[data-job="sta"] :is(#cryo-dataset, #cryo-export-box, #cryo-advanced, #cryo-session, #cryo-foot) { display:none; }
 /* The 子断层平均 part scrolls with the whole panel, as 三维重构 does (no box of its own that scrolls). */
@@ -760,3 +779,27 @@ dialog.cs-ask .danger { background:#cf222e; border-color:#cf222e; color:#fff; }
 #spa-workspace > * { flex-shrink:0; }
 #spa-workspace > .ws-foot { position:sticky; bottom:-12px; margin-bottom:-12px; padding-bottom:12px; background:var(--surface); z-index:1; }
 .remote-processing-location .remote-error { color:#cf222e; font-size:12px; line-height:1.5; margin:4px 0; white-space:normal; }
+#spa-ex .spa-teach li { line-height:1.6; margin:2px 0; }
+/* The step guide on top of a workspace (guide.js): one thin row of steps and a 「怎么做」 switch. */
+.pg { margin:2px 0 10px; border-bottom:1px solid var(--line); }
+.pg-row { display:flex; align-items:center; gap:6px; }
+.pg-steps { flex:1; min-width:0; display:flex; align-items:stretch; gap:2px; margin:0; padding:0; list-style:none; }
+.pg-steps li { display:flex; align-items:center; min-width:0; }
+.pg-steps li + li::before { content:""; flex:none; width:10px; height:1px; margin:0 2px; background:var(--line-strong, var(--line)); }
+.pg-steps button { display:flex; align-items:center; gap:6px; min-width:0; height:32px; padding:0 8px; border:0; border-bottom:2px solid transparent; border-radius:6px 6px 0 0; background:none; color:var(--dim); font-size:13px; }
+.pg-steps button:hover { background:var(--muted); }
+.pg-steps .pg-t { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.pg-n { flex:none; display:inline-flex; align-items:center; justify-content:center; width:18px; height:18px; border-radius:50%; background:var(--muted); font-size:11px; font-weight:600; font-variant-numeric:tabular-nums; }
+.pg-n svg { width:12px; height:12px; fill:none; stroke:currentColor; stroke-width:2.4; stroke-linecap:round; stroke-linejoin:round; }
+.pg-steps .pg-done .pg-n { background:color-mix(in srgb, #1a7f37 18%, transparent); color:#1a7f37; }
+.pg-steps .pg-now .pg-n { background:var(--accent); color:#fff; }
+.pg-steps .pg-locked { opacity:.6; }
+.pg-steps .pg-locked .pg-n svg { width:10px; height:10px; stroke-width:2; }
+.pg-steps .pg-at { color:var(--accent); border-bottom-color:var(--accent); font-weight:600; }
+.pg-help { flex:none; color:var(--dim); }
+.pg-help.on { color:var(--accent); border-color:var(--accent); }
+.pg-detail { margin:0 0 8px; padding:8px 10px; border-radius:8px; background:var(--subtle, var(--muted)); font-size:12px; line-height:1.6; }
+.pg-detail b { margin-right:8px; }
+.pg-detail .pg-tag { color:var(--dim); font-size:11px; }
+.pg-detail div { margin-top:2px; }
+.pg-detail[hidden] { display:none; }
