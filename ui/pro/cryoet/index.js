@@ -97,7 +97,9 @@
   // Makes `d` the workspace's dataset and lets every step show it.
   W.setDataset = (d) => {
     W.dataset = d;
-    $("cryo-dataset-name").textContent = d?.angles.length ? `数据集：${W.name(d.stack)} · ${d.angles.length} 个倾角` : "";
+    $("cryo-dataset-name").textContent = d?.angles.length
+      ? `数据集：${W.name(d.stack)} · ${d.angles.length} 个倾角${d.dualPartner ? ` · 双轴 (${W.name(d.dualPartner)})` : ""}`
+      : "";
     $("cryo-export").disabled = !d?.alignment;
     marks();
     for (const h of W.hooks.values()) h.dataset?.(d);

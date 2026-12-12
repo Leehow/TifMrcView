@@ -348,30 +348,109 @@ fn coarse_peak(pr: &[f32], pi: &[f32], g: &Geom, fft_m: &Fft, max: f64) -> [f64;
     best.1
 }
 
-/// Peak near `start`, to a fraction of a binned pixel: the best of a 5 × 5
-/// grid (moving the grid if the best is on its edge), then a parabola in x
-/// and in y through it and its neighbours. Returns the shift and the peak.
-fn refine_peak(pr: &[f32], pi: &[f32], g: &Geom, start: [f64; 2]) -> ([f64; 2], f64) {
-    let mut c = [start[0].round(), start[1].round()];
+/// Peak near `start`, to a fraction of a binned pixel, strictly bounded within
+/// radius `max`: searches a 5 × 5 grid (re-centering if the best interior/in-bounds
+/// point sits on its edge), fits a joint 2D quadratic over the 3 × 3 neighborhood
+/// to obtain the exact `-H⁻¹ g` subpixel peak, evaluates the exact correlation at
+/// the fractional offset, and returns `(shift, peak_value, -H)`.
+fn refine_peak_2d(
+    pr: &[f32],
+    pi: &[f32],
+    g: &Geom,
+    start: [f64; 2],
+    max: f64,
+) -> ([f64; 2], f64, [[f64; 2]; 2]) {
+    let clamp_circle = |p: [f64; 2]| -> [f64; 2] {
+        let r = p[0].hypot(p[1]);
+        if max > 0.0 && r > max {
+            [p[0] * max / r, p[1] * max / r]
+        } else {
+            p
+        }
+    };
+    let mut c = clamp_circle([start[0].round(), start[1].round()]);
+    c = [c[0].round(), c[1].round()];
+    let mut last_grid = None;
     for _ in 0..4 {
         let xs: Vec<f64> = (-2..=2).map(|i| c[0] + i as f64).collect();
         let ys: Vec<f64> = (-2..=2).map(|i| c[1] + i as f64).collect();
         let v = correlate_at(pr, pi, g, &xs, &ys);
-        let (bi, _) = v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
+        let mut bi = 12usize; // centre (2, 2)
+        let mut best_v = f64::NEG_INFINITY;
+        for (idx, &val) in v.iter().enumerate() {
+            let (ix, iy) = (idx % 5, idx / 5);
+            if max <= 0.0 || xs[ix].hypot(ys[iy]) <= max + 0.501 {
+                if val > best_v {
+                    best_v = val;
+                    bi = idx;
+                }
+            }
+        }
         let (bx, by) = (bi % 5, bi / 5);
         if (1..=3).contains(&bx) && (1..=3).contains(&by) {
-            let at = |x: usize, y: usize| v[y * 5 + x];
+            last_grid = Some((xs, ys, v, bx, by));
+            break;
+        }
+        let next = [xs[bx], ys[by]];
+        if next == c {
+            last_grid = Some((xs, ys, v, bx, by));
+            break;
+        }
+        c = next;
+        last_grid = Some((xs, ys, v, bx, by));
+    }
+    let Some((xs, ys, v, bx, by)) = last_grid else {
+        let p = clamp_circle(c);
+        return (p, correlate_at(pr, pi, g, &[p[0]], &[p[1]])[0], [[0.0; 2]; 2]);
+    };
+    let at = |x: usize, y: usize| v[y * 5 + x];
+    let mut pos = [xs[bx], ys[by]];
+    let mut curv = [[0.0; 2]; 2];
+    if (1..=3).contains(&bx) && (1..=3).contains(&by) {
+        // Exact 3×3 unweighted least-squares quadratic fit:
+        // Q(dx, dy) = c0 + gx dx + gy dy + ½ hxx dx² + hxy dx dy + ½ hyy dy².
+        let f = |dx: isize, dy: isize| at((bx as isize + dx) as usize, (by as isize + dy) as usize);
+        let gx = ((f(1, -1) - f(-1, -1)) + (f(1, 0) - f(-1, 0)) + (f(1, 1) - f(-1, 1))) / 6.0;
+        let gy = ((f(-1, 1) - f(-1, -1)) + (f(0, 1) - f(0, -1)) + (f(1, 1) - f(1, -1))) / 6.0;
+        let hxx = ((f(1, -1) - 2.0 * f(0, -1) + f(-1, -1))
+            + (f(1, 0) - 2.0 * f(0, 0) + f(-1, 0))
+            + (f(1, 1) - 2.0 * f(0, 1) + f(-1, 1)))
+            / 3.0;
+        let hyy = ((f(-1, 1) - 2.0 * f(-1, 0) + f(-1, -1))
+            + (f(0, 1) - 2.0 * f(0, 0) + f(0, -1))
+            + (f(1, 1) - 2.0 * f(1, 0) + f(1, -1)))
+            / 3.0;
+        let hxy = 0.25 * (f(1, 1) - f(1, -1) - f(-1, 1) + f(-1, -1));
+        let (kxx, kxy, kyy) = (-hxx, -hxy, -hyy);
+        let det = kxx * kyy - kxy * kxy;
+        let (fx, fy) = if kxx > 0.0 && kyy > 0.0 && det > 1e-12 * kxx * kyy {
+            curv = [[kxx, kxy], [kxy, kyy]];
+            (
+                ((kyy * gx - kxy * gy) / det).clamp(-0.5, 0.5),
+                ((-kxy * gx + kxx * gy) / det).clamp(-0.5, 0.5),
+            )
+        } else {
             let para = |a: f64, b: f64, c: f64| {
                 let den = a - 2.0 * b + c;
                 if den < 0.0 { (0.5 * (a - c) / den).clamp(-0.5, 0.5) } else { 0.0 }
             };
-            let fx = para(at(bx - 1, by), at(bx, by), at(bx + 1, by));
-            let fy = para(at(bx, by - 1), at(bx, by), at(bx, by + 1));
-            return ([xs[bx] + fx, ys[by] + fy], at(bx, by));
-        }
-        c = [xs[bx], ys[by]];
+            curv = [[kxx.max(0.0), 0.0], [0.0, kyy.max(0.0)]];
+            (
+                para(at(bx - 1, by), at(bx, by), at(bx + 1, by)),
+                para(at(bx, by - 1), at(bx, by), at(bx, by + 1)),
+            )
+        };
+        pos = clamp_circle([xs[bx] + fx, ys[by] + fy]);
+    } else {
+        pos = clamp_circle(pos);
     }
-    (c, correlate_at(pr, pi, g, &[c[0]], &[c[1]])[0])
+    let peak = correlate_at(pr, pi, g, &[pos[0]], &[pos[1]])[0].max(at(bx, by));
+    (pos, peak, curv)
+}
+
+fn refine_peak(pr: &[f32], pi: &[f32], g: &Geom, start: [f64; 2], max: f64) -> ([f64; 2], f64) {
+    let (p, v, _) = refine_peak_2d(pr, pi, g, start, max);
+    (p, v)
 }
 
 /// Normalised correlation from a peak value and the two spectra's energies.
@@ -416,7 +495,7 @@ fn align_movie_cpu(specs: &[Spec], g: &Geom, fft_m: &Fft, max: f64, progress: &(
                 let er: f64 = rr.iter().zip(&ri).map(|(&a, &b)| (a as f64).powi(2) + (b as f64).powi(2)).sum();
                 let (pr, pi) = cross(s, &rr, &ri);
                 let start = if it == 0 { coarse_peak(&pr, &pi, g, fft_m, max) } else { di };
-                let (p, v) = refine_peak(&pr, &pi, g, start);
+                let (p, v) = refine_peak(&pr, &pi, g, start, max);
                 (p, norm_cc(v, s.energy, er))
             })
             .collect();
@@ -437,7 +516,7 @@ fn align_movie_cpu(specs: &[Spec], g: &Geom, fft_m: &Fft, max: f64, progress: &(
 fn pair_shift(a: &Spec, b: &Spec, g: &Geom, fft_m: &Fft, max: f64) -> ([f64; 2], f64) {
     let (pr, pi) = cross(b, &a.re, &a.im);
     let start = coarse_peak(&pr, &pi, g, fft_m, max);
-    let (p, v) = refine_peak(&pr, &pi, g, start);
+    let (p, v) = refine_peak(&pr, &pi, g, start, max);
     (p, norm_cc(v, a.energy, b.energy))
 }
 
@@ -1107,6 +1186,29 @@ fn patch_plan(n: usize) -> Arc<PatchPlan> {
     PATCH_PLANS.with(|plans| plans.borrow_mut().entry(n).or_insert_with(|| Arc::new(PatchPlan::new(n))).clone())
 }
 
+/// Subpixel 2D cross-correlation peak with normalized local peak curvature `-H / √(Ea·Eb)`.
+#[cfg(feature = "pro")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Peak2D {
+    pub shift: [f64; 2],
+    pub cc: f64,
+    /// Symmetric positive-semidefinite curvature `[k_xx, k_xy, k_yy]` in patch-pixel⁻².
+    pub curv: [f64; 3],
+}
+
+#[cfg(feature = "pro")]
+fn normalize_curv(curv: [[f64; 2]; 2], ea: f64, eb: f64) -> [f64; 3] {
+    let d = (ea * eb).sqrt();
+    if d <= 0.0 || !d.is_finite() {
+        return [0.0; 3];
+    }
+    let kxx = (curv[0][0] / d).max(0.0);
+    let kyy = (curv[1][1] / d).max(0.0);
+    let max_xy = (kxx * kyy).sqrt() * 0.99;
+    let kxy = (curv[0][1] / d).clamp(-max_xy, max_xy);
+    [kxx, kxy, kyy]
+}
+
 #[cfg(feature = "pro")]
 pub(crate) fn patch_shift(a: &[f32], b: &[f32], n: usize, max: f64) -> ([f64; 2], f64) {
     let plan=patch_plan(n);
@@ -1124,6 +1226,140 @@ pub(crate) fn patch_gpu_peak(
 ) -> Result<Vec<([f64;2],f64)>> {
     let g=Geom { x0:0, y0:0, bin:1, n, m:n/2, w:n, h:n };
     gpu::patch_peak(pr,pi,energies,&g,max,dev)
+}
+
+#[cfg(feature = "pro")]
+pub(crate) fn patch_shift_2d(a: &[f32], b: &[f32], n: usize, max: f64) -> Peak2D {
+    let plan = patch_plan(n);
+    let sa = spectrum(&plan.g, &plan.fft, &plan.filter, [0, 0], |x, y| a[y * n + x]);
+    let sb = spectrum(&plan.g, &plan.fft, &plan.filter, [0, 0], |x, y| b[y * n + x]);
+    let (pr, pi) = cross(&sb, &sa.re, &sa.im);
+    let start = coarse_peak(&pr, &pi, &plan.g, &plan.small, max);
+    let (shift, v, curv) = refine_peak_2d(&pr, &pi, &plan.g, start, max);
+    Peak2D {
+        shift,
+        cc: norm_cc(v, sa.energy, sb.energy),
+        curv: normalize_curv(curv, sa.energy, sb.energy),
+    }
+}
+
+/// Anisotropic thick-slab Knapp–Carter correlation between two square patches:
+/// - Gentle DC-only high-pass preserving low-frequency bins 1–3 (critical for
+///   low-SNR cryo-ET lamellae where `make_filter` crushed bins 1–3 to 0.014–0.46).
+/// - Thick-slab Fourier coherence weight `max(sinc(π k_u L_parallax), 0)` along
+///   frequencies perpendicular to the tilt axis `axis_deg`, while preserving full
+///   coherent bandwidth along the tilt axis (`k_v`).
+/// - Mild capped spectral whitening (exponent 0.35 with noise floor) so neither
+///   low-frequency ice ramps nor high-frequency shot noise dominate.
+/// - Returns subpixel 2D quadratic shift, Cauchy–Schwarz bounded NCC, and 2×2
+///   normalized peak curvature for anisotropic bundle adjustment.
+#[cfg(feature = "pro")]
+pub(crate) fn patch_shift_aniso(
+    a: &[f32],
+    b: &[f32],
+    n: usize,
+    max: f64,
+    axis_deg: f64,
+    parallax_px: f64,
+) -> Peak2D {
+    let plan = patch_plan(n);
+    let m = plan.g.m;
+    let ones = vec![1.0f32; m * m];
+    let mut sa = spectrum(&plan.g, &plan.fft, &ones, [0, 0], |x, y| a[y * n + x]);
+    let mut sb = spectrum(&plan.g, &plan.fft, &ones, [0, 0], |x, y| b[y * n + x]);
+    let (s_axis, c_axis) = (90.0 - axis_deg).to_radians().sin_cos();
+    let sigma = m as f64 / 3.5;
+    let par = parallax_px.max(0.0);
+    let mut w_aniso = vec![0.0f64; m * m];
+    let mut mags = Vec::with_capacity(m * m);
+    for r in 0..m {
+        let ky = r as f64 - (m / 2) as f64;
+        for c in 0..m {
+            let kx = c as f64 - (m / 2) as f64;
+            let r2 = kx * kx + ky * ky;
+            if r2 < 0.5 {
+                continue;
+            }
+            // Gentle DC-only high-pass: 0 at DC, ~0.79 at r=1, ~0.96 at r=2.
+            let hp = 1.0 - (-0.5 * r2 / 0.64).exp();
+            let lp = (-0.5 * r2 / (sigma * sigma)).exp();
+            // Thick-slab sinc transfer along k_u = (kx·c_axis + ky·s_axis)/n.
+            let coh = if par > 1e-6 {
+                let ku = (kx * c_axis + ky * s_axis) / n as f64;
+                let arg = PI * ku * par;
+                if arg.abs() < 1e-6 { 1.0 } else { (arg.sin() / arg).max(0.0) }
+            } else {
+                1.0
+            };
+            let w = hp * lp * coh;
+            let idx = r * m + c;
+            w_aniso[idx] = w;
+            if w > 0.05 {
+                let ma = (sa.re[idx] as f64).hypot(sa.im[idx] as f64);
+                let mb = (sb.re[idx] as f64).hypot(sb.im[idx] as f64);
+                let mg = (ma * mb).sqrt();
+                if mg > 0.0 {
+                    mags.push(mg);
+                }
+            }
+        }
+    }
+    mags.sort_by(f64::total_cmp);
+    let med_mag = mags.get(mags.len() / 2).copied().unwrap_or(1.0).max(1e-12);
+    let eps = 0.1 * med_mag;
+    let (mut ea, mut eb) = (0.0f64, 0.0f64);
+    for idx in 0..m * m {
+        let w = w_aniso[idx];
+        if w <= 0.0 {
+            sa.re[idx] = 0.0;
+            sa.im[idx] = 0.0;
+            sb.re[idx] = 0.0;
+            sb.im[idx] = 0.0;
+            continue;
+        }
+        let ma = (sa.re[idx] as f64).hypot(sa.im[idx] as f64);
+        let mb = (sb.re[idx] as f64).hypot(sb.im[idx] as f64);
+        let mg = (ma * mb).sqrt();
+        // Symmetric √w / (mg + eps)^(β/2) weighting keeps Cauchy–Schwarz |NCC| ≤ 1.
+        let scale = (w.sqrt() / (mg + eps).powf(0.175)) as f32;
+        sa.re[idx] *= scale;
+        sa.im[idx] *= scale;
+        sb.re[idx] *= scale;
+        sb.im[idx] *= scale;
+        ea += (sa.re[idx] as f64).powi(2) + (sa.im[idx] as f64).powi(2);
+        eb += (sb.re[idx] as f64).powi(2) + (sb.im[idx] as f64).powi(2);
+    }
+    sa.energy = ea;
+    sb.energy = eb;
+    let (pr, pi) = cross(&sb, &sa.re, &sa.im);
+    let start = coarse_peak(&pr, &pi, &plan.g, &plan.small, max);
+    let (shift, v, curv) = refine_peak_2d(&pr, &pi, &plan.g, start, max);
+    Peak2D {
+        shift,
+        cc: norm_cc(v, ea, eb),
+        curv: normalize_curv(curv, ea, eb),
+    }
+}
+
+#[cfg(feature = "pro")]
+pub(crate) fn patch_cross_peak(pr: &[f32], pi: &[f32], n: usize, energies: [f64;2], max: f64) -> ([f64;2],f64) {
+    let p=patch_plan(n);
+    let start=coarse_peak(pr,pi,&p.g,&p.small,max);
+    let (d,v)=refine_peak(pr,pi,&p.g,start,max);
+    (d,norm_cc(v,energies[0],energies[1]))
+}
+
+#[cfg(feature = "pro")]
+#[allow(dead_code)]
+pub(crate) fn patch_cross_peak_2d(pr: &[f32], pi: &[f32], n: usize, energies: [f64;2], max: f64) -> Peak2D {
+    let p = patch_plan(n);
+    let start = coarse_peak(pr, pi, &p.g, &p.small, max);
+    let (shift, v, curv) = refine_peak_2d(pr, pi, &p.g, start, max);
+    Peak2D {
+        shift,
+        cc: norm_cc(v, energies[0], energies[1]),
+        curv: normalize_curv(curv, energies[0], energies[1]),
+    }
 }
 
 #[cfg(feature = "pro")]

@@ -3,7 +3,7 @@
 (() => {
   const kinds = new Map();
   for (const name of ['tomo_align','tomo_ctf','tomo_reconstruct','tomo_denoise','tomo_auto','tomo_wedge','tomo_session_run','tomo_save_aligned','tomo_export']) kinds.set(name,'tomo');
-  for (const [name,kind] of Object.entries({spa_run:'spa',denoise_train:'denoise',denoise_preview:'denoise',denoise_save:'denoise',ctf_fit:'ctf',ctf_fit_stack:'ctf',motion_run:'tomo',motion_series:'tomo',align_estimate:'tomo'})) kinds.set(name,kind);
+  for (const [name,kind] of Object.entries({spa_run:'spa',denoise_train:'denoise',denoise_icosym_train:'denoise',denoise_preview:'denoise',denoise_save:'denoise',ctf_fit:'ctf',ctf_fit_stack:'ctf',motion_run:'tomo',motion_series:'tomo',align_estimate:'tomo'})) kinds.set(name,kind);
   const jobs = new Map(), latest = new Map();
   let listening, resources, resourcesAt = 0;
   const node = (tag,text) => { const e=document.createElement(tag); if(text!=null)e.textContent=text; return e; };

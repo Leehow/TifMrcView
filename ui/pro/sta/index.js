@@ -59,7 +59,10 @@
     <div class="al-head"><b>子断层平均 · Subtomogram averaging</b><span class="sta-head-btns"><button id="sta-fold" class="small" title="收起面板，让出图像" aria-expanded="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg></button><button id="sta-close" class="small" title="关闭">✕</button></span></div>
     <p class="dim">程序不知道你想平均什么：用标签画笔在三维重构得到的断层图上标出来（膜、颗粒、囊泡…），在这里勾选要用的图层，其余的（回到原始断层图、找齐、对齐、平均）由程序完成。</p>
     <div id="sta-data"></div>
-    <div id="sta-draw-slot"></div>
+    <details id="sta-classic-box" class="sta-opts">
+      <summary>经典手动标注（兼容旧 marks.json）</summary>
+      <div id="sta-draw-slot"></div>
+    </details>
     <details id="sta-opts-box" class="sta-opts">
       <summary>高级选项（对称性、颗粒上限、2D 姿态精修）</summary>
       <div class="sta-opts-grid">

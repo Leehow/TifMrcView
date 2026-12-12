@@ -1,0 +1,82 @@
+{
+  "topic": "multiscale_octawedge_autoseg_pyramid",
+  "created_utc": "2026-12-11T14:48:00Z",
+  "workspace_commit": "0f40695",
+  "resolved_models": {
+    "party_a": "host-agent",
+    "party_b_claude": {
+      "cli": "/Users/haoli/.local/bin/claude",
+      "model": "fable",
+      "effort": "medium"
+    },
+    "party_c_codex": {
+      "cli": "/Users/haoli/.npm-global/bin/codex",
+      "model": "gpt-6.2-astra",
+      "reasoning_effort": "high"
+    }
+  },
+  "runs": [
+    {
+      "timestamp_utc": "2026-12-11T14:58:25.282823+00:00",
+      "party": "codex",
+      "stage": "design",
+      "out": "/Users/haoli/leehow/tifview/.claude/worktrees/agy-wedge-quality/docs/design/multiscale_octawedge_autoseg_pyramid/tri-party/01_design_codex.md",
+      "returncode": 0,
+      "requested_model": "gpt-6.2-astra",
+      "canonical_model": "gpt-6.2-astra",
+      "effort": "high",
+      "duration_sec": 217.07,
+      "output_bytes": 19783,
+      "stderr_tail": "ener，比较时固定同一目标变体。每臂同一物理 ROI、classes、预算与硬件，记录冷启动一次及三次热运行中位数。四片 `Nav34/40/42/43` 完整 bin2 另验配准与规模，禁止拿 Nav42 同一批验证块既定阈值又证明低拒绝率。\n\n**建议冻结的验收线**如下。三体 ROI 峰值 RSS 目标 `<12 GiB`、硬限 `<16 GiB`；完整 bin2 双体目标 `<16 GiB`、硬限 `<20 GiB`。同机 CPU 三体 ROI 耗时初始预算为实测去楔 bin1 单图的 `≤1.5×`，L2 必须完成全域种子扫描。有效配对全部通过并报告样本数；错误身份、固定 FOV 错移和随机相位移植全部拒绝。独立保留 300 个 null 体，要求零膜组件、零单丝、零粗束；即使全过，按独立试验推算的每体误报率单侧 95% 上界仍约为 1%。\n\n科学验收按盲标的物理对象比较。要求已标注的 70° 分支全部保留，12–15 nm 膜隙新增桥接为零；与 bin2 基线配对的已确认单丝保留率目标 `≥95%`，并报告 bin1 新增丝的人工确认数、总数及边界定位误差。膜按表面积、法向距离和 Z-cap 连续性评价，单列粗层支撑面积。`90` 条轨迹、`2,210,765` 膜体素是复现实验的参照；增加轨迹数或膜体素数本身不能证明级联改善。\ntokens used\n47,117\n"
+    },
+    {
+      "timestamp_utc": "2026-12-11T14:58:47.197304+00:00",
+      "party": "claude",
+      "stage": "design",
+      "out": "/Users/haoli/leehow/tifview/.claude/worktrees/agy-wedge-quality/docs/design/multiscale_octawedge_autoseg_pyramid/tri-party/01_design_claude.md",
+      "returncode": 0,
+      "requested_model": "fable",
+      "canonical_model": "claude-fable-5-2",
+      "effort": "medium",
+      "duration_sec": 239.62,
+      "output_bytes": 21189,
+      "stderr_tail": "",
+      "meta": {
+        "cost_usd": 1.1569760000000002,
+        "duration_api_ms": 237439,
+        "is_error": false
+      }
+    },
+    {
+      "timestamp_utc": "2026-12-11T15:04:45.184754+00:00",
+      "party": "codex",
+      "stage": "review",
+      "out": "/Users/haoli/leehow/tifview/.claude/worktrees/agy-wedge-quality/docs/design/multiscale_octawedge_autoseg_pyramid/tri-party/03_review_codex.md",
+      "returncode": 0,
+      "requested_model": "gpt-6.2-astra",
+      "canonical_model": "gpt-6.2-astra",
+      "effort": "high",
+      "duration_sec": 118.8,
+      "output_bytes": 11674,
+      "stderr_tail": "，需用同一代次校验并演练中途崩溃。[CCP-EM MRC2014 规范](https://www.ccpem.ac.uk/mrc-format/mrc2014/)\n2. **冻结六臂输入和成功条件。** Arm 1–4 锁定原单文件路由，Arm 4 的 `wiener/rawHF` 分列；Arm 5 必须断言两个外部槽位、实际偏移及完整执行阶段。Arm 6 分开跑独立噪声、相关 WBP 噪声、相位随机、固定 FOV 平移和异源替换。阈值校准与最终评价按 lamella 隔离，保留每例接受、拒绝与回退原因。\n3. **量结构误差。** 在同一物理 ROI 核验裂隙误桥、膜壁定位、小囊泡封闭依赖、单丝重复、70° 分支配对召回和未解束长度；同时记录端到端耗时、峰值 RSS 与设备内存。90 条丝是上下文中的一次基线，单凭轨迹数上升无法证明分割改善。\n\n## 5. 最值得保留的 Top 3\n\n1. **复用训练产物并在 full-data 边界导出**，同时满足零新增训练和 held-out 隔离。\n2. **固定 FOV 只核验，未知子 ROI 才搜索**，给错移拒绝与真实裁剪恢复划出了清晰边界。\n3. **世界坐标几何提议、逐层验证、4 nm `ParentCoverageLedger`**，让宏观连续性、单丝分辨率和下游采样资格可以分别追溯。\ntokens used\n62,925\n"
+    },
+    {
+      "timestamp_utc": "2026-12-11T15:08:02.334931+00:00",
+      "party": "claude",
+      "stage": "review",
+      "out": "/Users/haoli/leehow/tifview/.claude/worktrees/agy-wedge-quality/docs/design/multiscale_octawedge_autoseg_pyramid/tri-party/03_review_claude.md",
+      "returncode": 0,
+      "requested_model": "fable",
+      "canonical_model": "claude-fable-5-2",
+      "effort": "medium",
+      "duration_sec": 316.61,
+      "output_bytes": 13695,
+      "stderr_tail": "",
+      "meta": {
+        "cost_usd": 1.6978399999999998,
+        "duration_api_ms": 314426,
+        "is_error": false
+      }
+    }
+  ]
+}

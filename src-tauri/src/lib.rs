@@ -20,6 +20,12 @@ pub mod ctf_gpu;
 pub mod denoise_gpu;
 #[cfg(feature = "pro")]
 pub mod denoise_learn;
+#[cfg(feature = "pro")]
+pub mod denoise_m1;
+#[cfg(feature = "pro")]
+pub mod denoise_sym;
+#[cfg(feature = "pro")]
+pub mod denoise_icosym;
 pub mod edition;
 #[cfg_attr(not(all(feature = "desktop", feature = "pro")), allow(dead_code))]
 mod documents;
@@ -30,8 +36,20 @@ mod merge_project;
 pub mod fft;
 pub mod formats;
 pub mod imod;
+pub mod color_zone;
+pub mod density_grid;
+pub mod figure_render;
+pub mod figure_spec;
+pub mod fitmap;
+pub mod geom3;
+pub mod iso_pipeline;
+pub mod isosurface;
 pub mod labels;
 pub mod label_import;
+pub mod mesh_components;
+pub mod mesh_export;
+pub mod mesh_wire;
+pub mod pdb_mesh;
 pub mod surfaces;
 #[cfg(feature = "pro")]
 pub mod classify;
@@ -44,7 +62,11 @@ pub mod conv_grad;
 #[cfg(feature = "pro")]
 pub mod wedge;
 #[cfg(feature = "pro")]
+pub mod wedge_pyramid;
+#[cfg(feature = "pro")]
 pub mod wedge_d1;
+#[cfg(feature = "pro")]
+pub mod autoseg;
 #[cfg(feature = "pro")]
 pub mod membrane;
 #[cfg(feature = "pro")]
@@ -107,9 +129,40 @@ pub mod spa;
 #[cfg(feature = "pro")]
 pub mod sta;
 
+/// Automated Cryo-EM / Cryo-ET molecular docking & in-situ back-mapping (Pro).
+#[cfg(feature = "pro")]
+pub mod dock;
+
 /// The headless command-line tool `tmv` (Pro processing on servers).
 #[cfg(feature = "pro")]
 pub mod cli;
+
+/// Artifact safety, write confinement, `.tmv-meta.json` provenance & unified memory accounting.
+pub mod artifacts;
+
+/// Pure-Rust visual QC sheets, Conical Z-FSC, and shared engine diagnostics.
+#[cfg(feature = "pro")]
+pub mod qc;
+
+/// Single-source 3-tier MCP contract (profiles, closed schemas, errors, L3 ops, docs).
+#[cfg(feature = "pro")]
+pub mod contract;
+
+/// Isolated background job supervisor & detached CLI/DAG worker runtime.
+#[cfg(feature = "pro")]
+pub mod jobs;
+
+/// Strongly-typed L3 operator & zero-I/O DAG execution engine.
+#[cfg(feature = "pro")]
+pub mod pipeline_dag;
+
+/// Sandboxed `TMS-1` static SSA physical-unit recipe compiler & transactional runner.
+#[cfg(feature = "pro")]
+pub mod script;
+
+/// Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`tmv mcp`).
+#[cfg(feature = "pro")]
+pub mod mcp;
 
 #[cfg(feature = "pro")]
 pub mod remote_agent;

@@ -82,6 +82,7 @@ burn = { version = "0.22.1", optional = true, default-features = false, features
 burn-store = { version = "0.22.1", optional = true, default-features = false, features = ["std", "safetensors", "pytorch"] }
 # Custom NAD stencil kernels share the existing Burn device and runtime.
 burn-cubecl = { version = "=0.22.1", optional = true, default-features = false }
+cubek = { version = "=0.3.1", optional = true, default-features = false, features = ["convolution", "fft", "matmul", "matmul-multi-level", "matmul-tiled", "stdlib"] }
 # Imaris LZ4 chunks (HDF5 filter 32004).
 lz4_flex = { version = "0.14.0", default-features = false, features = ["safe-decode"] }
 
@@ -92,9 +93,9 @@ ssh = ["dep:ssh2", "dep:base64"]
 # The static Linux helper `tmv-ssh-preview` run on SSH servers.
 ssh-preview-helper = []
 # TifMrcView Pro: build with --config tauri.pro.conf.json (see src/edition.rs).
-pro = ["dep:tmv-sam", "dep:burn", "dep:burn-store", "dep:burn-cubecl"]
+pro = ["dep:tmv-sam", "dep:burn", "dep:burn-store", "dep:burn-cubecl", "dep:cubek", "dep:base64"]
 # The `tmv` command-line tool (Pro without the desktop parts).
-cli = ["pro"]
+cli = ["pro", "dep:base64"]
 # Training the membrane network (examples/membrane_train.rs) on CUDA or LibTorch.
 train-cuda = ["pro", "burn/cuda"]
 train-tch = ["pro", "burn/tch"]
@@ -284,4 +285,16 @@ required-features = ["cli"]
 
 [[example]]
 name = "quick_motion"
+required-features = ["pro"]
+
+[[example]]
+name = "denoise_phase0"
+required-features = ["pro"]
+
+[[example]]
+name = "denoise_phase1"
+required-features = ["pro"]
+
+[[example]]
+name = "denoise_phase2"
 required-features = ["pro"]

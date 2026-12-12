@@ -1,0 +1,271 @@
+# Experimental Provenance, Hardware, Software & Reproducibility Manifest
+# Target Venues: Nature Methods / Nature Communications
+# Strictly Tier-0 verified from live hardware probes, git commits, MRC headers, and public EMPIAR/DataverseNL entries.
+# Unverified in-house microscope/sample metadata are explicitly flagged "[AUTHOR_TO_CONFIRM]".
+
+schema_version: "1.1"
+last_updated: "2026-12-07"
+manuscript_branch: "claude/wedge-quality-1796439082"
+google_drive_archive:
+  folder_id: "1nKAihyWmPfIwJI8kkq9GBocIo3PXf7Wh"
+  folder_name: "cryoet_bench_results_20261206"
+  total_size_gb: 74.83
+  mrc_file_count: 744
+  a100_campaign_subdirs:
+    - "empiar10164_5tomo_cohort_wave7_20261207/"
+    - "speed_attribution_a100_20261207/"
+    - "pyramid3_sta_a100_20261207/"
+    - "task4_a100_20261207/"
+    - "bin/wedge_d1_cuda_task4_v2_b38a7c6"
+    - "bin/conv_bench_cuda_task4_v2_b38a7c6"
+
+compute_nodes:
+  colab_g4_blackwell:
+    platform: "Google Colab Pro (G4)"
+    gpu_model: "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    gpu_architecture: "Blackwell (sm_120, compute_cap 12.0)"
+    gpu_count: 1
+    gpu_vram_mib: 97887
+    cpu_cores: 48
+    ram_gib: 176
+    cuda_version: "13.0 (V13.0.88)"
+    pytorch_version: "2.14.1+cu130"
+    precision_modes:
+      tifmrcview_v2: "FP16 Tensor Core / FP32 master weights (Burn 0.22.1 + CubeCL 0.11.3)"
+      isonet2: "FP16 AMP (PyTorch)"
+      deepdewedge: "FP16 / FP32 (PyTorch Lightning)"
+    experiments_run:
+      - "Main 8-dataset authoritative benchmark (Raw WBP, TifMrcView Pro v2 L3/L2, IsoNet2 n2n, IsoNet2 Denoise, DeepDeWedge)"
+      - "Partial SHREC 2021 SNR=1/2 (Raw WBP, TifMrcView Pro v2 L3, L2)"
+    same_hardware_validity: "All 4–6 compared methods per dataset executed on this exact single Blackwell GPU."
+
+  colab_t4_turing:
+    platform: "Google Colab Pro (T4)"
+    gpu_model: "NVIDIA Tesla T4"
+    gpu_architecture: "Turing (sm_75, compute_cap 7.5)"
+    gpu_count: 1
+    gpu_vram_mib: 15360
+    cpu_model: "Intel(R) Xeon(R) CPU @ 2.00GHz"
+    cpu_cores: 8
+    cuda_version: "13.0"
+    experiments_run:
+      - "Capacity scaling ablation (0.15M L1, 0.6M L2, 2.4M L3, 5.4M L3-b24) on phantom_shapes_128, EMPIAR-10164 TS_01 bin4, EMPIAR-10988"
+      - "Self-Wiener post-filter ablation (L3_2.4M_SW)"
+    hardware_accessibility_note: "TifMrcView Pro v2 (0.15M–5.4M) runs within 6.1–13.0 GB VRAM on a 16 GB T4; IsoNet2 (39–48 GB) and DeepDeWedge (43–44 GB) OOM on 16 GB GPUs."
+
+  colab_l4_ada:
+    platform: "Google Colab Pro (L4)"
+    gpu_model: "NVIDIA L4"
+    gpu_architecture: "Ada Lovelace (sm_89, compute_cap 8.9)"
+    gpu_count: 1
+    gpu_vram_mib: 23034
+    gpu_tdp_watts: 72.0
+    driver_version: "580.82.07"
+    os: "Ubuntu 24.04.4 LTS (Linux 6.6.159+ x86_64, glibc 2.39)"
+    cpu_model: "Intel(R) Xeon(R) CPU @ 2.20GHz"
+    cpu_cores: 12
+    ram_gib: 52
+    cuda_version: "13.0 (r13.0/compiler.36424714_0)"
+    cudnn_version: 92801
+    python_version: "3.13.16"
+    pytorch_version: "2.14.1+cu130"
+    numpy_version: "2.4.6"
+    scipy_version: "1.16.3"
+    mrcfile_version: "1.5.4"
+    scikit_image_version: "0.25.2"
+    rustc_version: "1.100.1 (20ddd0171 2026-11-25)"
+    cargo_version: "1.100.1 (3acc79c0c 2026-11-05)"
+    experiments_run:
+      - "WUCON (Van Veen et al., IJMS 2024) full 3D benchmarks (official w0=30, tuned w0=10, nonneg_oracle) on phantom_shapes_128 & EMPIAR-10164 TS_01 bin4"
+      - "Direct same-GPU L4 timing & quality match of TifMrcView Pro v2 (L3 2.4M) on phantom_shapes_128 & EMPIAR-10164 TS_01 bin4"
+      - "SHREC 2021 (SNR=1/2) 6-group controlled multi-tomogram cohort scaling & zero-shot generalization experiment (G0..G6)"
+    same_hardware_validity: "WUCON vs TifMrcView Pro v2 timing and all 6 cohort-scaling groups executed on this exact single L4 GPU."
+
+  colab_a100_ampere:
+    platform: "Google Colab Pro+ (A100)"
+    gpu_model: "NVIDIA A100-SXM4-80GB"
+    gpu_architecture: "Ampere (sm_80, compute_cap 8.0)"
+    gpu_count: 1
+    gpu_vram_mib: 81920
+    gpu_tdp_watts: 400.0
+    driver_version: "580.82.07"
+    os: "Ubuntu 24.04.4 LTS (Linux 6.6.159+ x86_64, glibc 2.39)"
+    cpu_model: "Intel(R) Xeon(R) CPU @ 2.20GHz"
+    cpu_cores: 12
+    ram_gib: 167
+    cuda_version: "13.0 (r13.0/compiler.36424714_0)"
+    cudnn_version: 92801
+    python_version: "3.13.16"
+    pytorch_version: "2.14.1+cu130"
+    experiments_run:
+      - "Task 1: Real-data EMPIAR-10164 5-tomogram HIV-1 Gag VLP cohort scaling (E0..E4) & out-of-defocus zero-shot generalization (E5: train 4 tomos -> infer unseen TS_01; audit: benchmarks/empiar10164_cohort_complete_audit.json)"
+      - "Task 2: Same-card Algorithm vs. Operator Speed Attribution Ablation (R0..R8, capacity scaling, PyTorch+cuDNN 52.51 ms/step parity check, 3D rotation & crop microbenchmarks; audit: benchmarks/speed_attribution_audit.json)"
+      - "Task 3: 3-Level Recursive Auto-Pyramid (bin4 -> bin2 -> bin1, P0..P3) + Calibrated 6-Way Real RELION-5 3.32 A HIV-1 Gag STA Benchmark (1,829 GT hexamers, 1,808 in-bounds; audit: benchmarks/pyramid3_sta_audit.json)"
+      - "Task 4: Joint Mathematical & GPU-Systems Optimization (Opt A-D custom CubeCL kernels + native cubek-fft 3D RFFT + S1 BF16 AMP + S2 2 GiB GPU Z-slab VolStore + M1-M5 ablations across phantom_shapes_128, TS_01 bin2 3k, TS_01 bin1 3k + 7D eval + calibrated RELION-5 STA; audit: benchmarks/task4_ablation_audit.json)"
+    same_hardware_validity: "All 4 campaigns (Tasks 1-4), including PyTorch+cuDNN parity, before/after conv_bench (a58c1d6 vs b38a7c6), and C0 vs C1 M3 Wiener STA, executed on this identical single A100-SXM4-80GB GPU."
+
+software_baselines:
+  tifmrcview_pro_v2:
+    repository: "https://github.com/Leehow/TifMrcView"
+    branch: "claude/wedge-quality-1796439082"
+    commit_rust_binary: "cd13275d6eaef95ca97d9690a043c0bf4bed8e72 (Wave-7); a58c1d6 (S0-S4/M1-M5); b38a7c6 (Opt A-D CubeCL + cubek-fft 3D RFFT)"
+    commit_scripts: "9768f50 (Node A-C); 49848a4 / 7f8594d / 759a6d0 / f6eb86c (A100 Tasks 1-4)"
+    framework: "Rust (Burn 0.22.1 + CubeCL 0.11.3 + cubek 0.3.1 fft, --profile fast / --release opt-level=3)"
+    architecture: "3D U-Net (levels=3, base=16 -> 2.4M params; L2 base=16 -> 0.6M; L1 -> 0.15M; L3 base=24 -> 5.4M), n_conv=3, BatchNorm3d (256-CTA coop smem), LeakyReLU(0.01), SkipKind::Auto (identity if FSC@0.20>=0.55, frozen 7x7x7 isotropic Wiener FIR if FSC@0.05>=0.10, Off only on degenerate noise), Opt A pool patch2 GEMM x_grad, Opt B 16x16x16 CMMA split-K w_grad"
+    training_recipe:
+      cube_size: 64
+      batch_size: 4
+      steps: "6000 (standard real/SHREC), 3000 (phantom_128), 18000 (cohort long)"
+      optimizer: "AdamW (lr=4e-4, cosine decay to 0.1*lr, weight_decay=0.01)"
+      loss: "Exact discrete .tlt Fourier-weighted cross-half Noise2Noise (omega=2.0) + empirical FSC(r) spectral gating (freq_weight=-1.0) + spatial Hann taper"
+      augmentations: "Zero-interpolation 3D octahedral group O_h (40/44 symmetries) + native-orientation SSDU-tilt v2 (p=0.25, 20 masks, 2n-context leak-free cut)"
+      refill: "Online EMA teacher (decay=0.995) + cut_refill + radial-spectrum-matched colored_noise_bank"
+      sampling: "Continuous whole-volume cropping (ContCropper) with 70/20/10 stratified sampling + optional seam-free multi_y_stride for multi-tomogram cohorts"
+      inference: "Strict independent even/odd half inference, 4-fold Friedel-invariant TTA, Hann cosine tile blending, zero post-hoc Wiener unless explicitly flagged"
+      multi_scale_bin1: "2-Level (bin2->bin1) and 3-Level Recursive Auto-Pyramid (bin4->bin2->bin1, 3D low-frequency ball guard, power-of-two analysis FFT, adaptive f_cut with abstention, smooth Gaussian wedge fill + phys_keep separation)"
+      precision_modes: "FP16 Tensor Core default (57.62 ms/step on A100 bin2; 57.45 ms/step on bin1 with 2 GiB Z-slab VolStore); opt-in native Ampere BF16 (TMV_CONV_AMP=bf16, 52.98 ms/step, within 0.9% of same-card PyTorch+cuDNN 52.51 ms/step)"
+      seed: 1
+
+  isonet2:
+    repository: "https://github.com/IsoNet-cryoET/IsoNet2.git"
+    mode_variants:
+      - "IsoNet2 n2n (24M params, missing-wedge + Noise2Noise, cube=96, batch=8, 1200 subtomos, 30 epochs)"
+      - "IsoNet2 Denoise (denoising-only ablation, 800 subtomos, 25 epochs)"
+    hardware_executed: "colab_g4_blackwell"
+    vram_gb_range: "12.3–47.5 GB"
+
+  deepdewedge:
+    repository: "https://github.com/MLI-lab/DeepDeWedge.git"
+    architecture: "3D U-Net (19M params), subtomo_size=96, target_steps=3600, offline noiseless refill every 10 epochs"
+    hardware_executed: "colab_g4_blackwell"
+    vram_gb_range: "43.8 GB (bin2/bin1/real)"
+
+  wucon_2024:
+    citation: "Van Veen et al., 'Missing Wedge Completion via Unsupervised Learning with Coordinate Networks', IJMS 2024"
+    repository: "https://github.com/davevanveen/wucon.git"
+    commit: "5429625f3616b633f0ce1b87632673e26d85a824"
+    architecture: "Official CoordinateNet (4-layer, 256-wide SIREN MLP, 264,449 params/chunk, pe_scale=4, N_SLICES_PER_NET=2)"
+    forward_operator: "Exact cuBLAS GEMM parallel-beam Radon matrix matching recon.rs::forward (<1e-5) with [0,1]^3 coords & BF16 autocast"
+    variants_tested:
+      - "wucon_official (w0=30, lam_tv=0.05 phantom / 1.0 real, epochs_mid=2001, epochs_all=401, lr 2e-4->2e-5)"
+      - "wucon_tuned (w0=10, lam_tv=0.05 phantom / 0.5 real — selected by mid-slab 1D missing-wedge FRC sweep)"
+      - "wucon_nonneg_oracle (w0=30, lam_tv=0.5, ReLU>=0 — synthetic positive-only oracle, invalid on real zero-mean cryo-ET)"
+    hardware_executed: "colab_l4_ada"
+
+datasets:
+  - id: "phantom_shapes_128"
+    category: "Synthetic Multi-Geometry Ground-Truth"
+    source: "Deterministic generator (`wedge_d1::phantom_shapes`, seed=21, noise=1.0 per half)"
+    specimen: "Spheres, thin flat sheets, thin tilted rods, amorphous blobs (tests roundness hallucination)"
+    shape_xyz: "128x128x128"
+    voxel_size_a: 10.0
+    tilt_scheme: "-60° to +60°, step 3° (41 tilts)"
+    held_out_tilts: "+42° to +60° (7 tilts)"
+    input_snr_db: -3.83
+    polarity: "Positive object on zero background"
+    ground_truth: "Exact 3D volume + per-class masks"
+
+  - id: "empiar10164_ts01_bin4"
+    category: "Public Cryo-ET (Purified Virus)"
+    accession: "EMPIAR-10164 (TS_01)"
+    specimen: "Purified immature HIV-1 Gag virus-like particles (VLPs) + 10 nm gold fiducials"
+    microscope: "FEI/Thermo Fisher Titan Krios, 300 kV, X-FEG"
+    detector: "Gatan K2 Summit (counting/dose-fractionation) + Gatan Quantum energy filter (20 eV slit)"
+    tilt_scheme: "Dose-symmetric, -57.6° to +61.0°, 3° increment (39 tilts)"
+    shape_xyz: "231x239x120"
+    voxel_size_a: 21.6
+    held_out_tilts: "+42° to +61° (7 real tilts)"
+    input_snr_db: 2.48
+    polarity: "Dark-protein negative cryo-ET contrast"
+    analytical_dependence: "Multi-resolution sibling of bin2 and bin1 from same tomogram TS_01"
+
+  - id: "empiar10164_ts01_bin2"
+    category: "Public Cryo-ET (Purified Virus, Mid-Res)"
+    accession: "EMPIAR-10164 (TS_01)"
+    specimen: "Purified immature HIV-1 Gag VLPs"
+    microscope: "Titan Krios 300 kV, Gatan K2 Summit + Quantum GIF"
+    shape_xyz: "463x479x240"
+    voxel_size_a: 10.8
+    held_out_tilts: "+42° to +61° (7 real tilts)"
+    input_snr_db: -4.64
+    analytical_dependence: "Multi-resolution sibling of bin4 and bin1 from TS_01"
+
+  - id: "empiar10164_ts01_bin1"
+    category: "Public Cryo-ET (Purified Virus, Native Full-Res)"
+    accession: "EMPIAR-10164 (TS_01)"
+    specimen: "Purified immature HIV-1 Gag VLPs (native unbinned, 1.71 GB)"
+    microscope: "Titan Krios 300 kV, Gatan K2 Summit + Quantum GIF"
+    shape_xyz: "927x959x480"
+    voxel_size_a: 5.4
+    held_out_tilts: "+40° to +61° (8 real tilts)"
+    input_snr_db: -10.63
+    analytical_dependence: "Multi-resolution sibling of bin4 and bin2 from TS_01"
+
+  - id: "empiar10988_ts026_lamella_bin4"
+    category: "Public Cellular Cryo-FIB Lamella"
+    accession: "EMPIAR-10988 (TS_026, de Teresa-Trueba et al., Nature Methods 2023)"
+    specimen: "Schizosaccharomyces pombe (fission yeast) cellular cryo-FIB lamella (gold-bead free)"
+    microscope: "Thermo Fisher Titan Krios, 300 kV, Gatan K2 Summit + Quantum GIF (20 eV slit)"
+    tilt_scheme: "Dose-symmetric; asymmetric held-out creating 116° effective missing wedge"
+    shape_xyz: "479x463x168"
+    voxel_size_a: 27.0
+    held_out_tilts: "+32° to +51°"
+    input_snr_db: -0.52
+
+  - id: "empiar10045_ts05_80s_ribosome"
+    category: "Public Ultra-Low-SNR Purified Ribosomes"
+    accession: "EMPIAR-10045 (IS002_291013_005)"
+    specimen: "Purified Saccharomyces cerevisiae 80S ribosomes (405 expert-picked coordinates)"
+    microscope: "FEI Titan Krios, 300 kV, Gatan K2 Summit + Quantum GIF"
+    shape_xyz: "960x256x128"
+    voxel_size_a: 9.1
+    held_out_tilts: "None (even/odd frame halves only, evaluates SNR/CNR/Thon-ring CTF preservation)"
+    input_snr_db: -10.21
+
+  - id: "shrec2021_snr50_cohort"
+    category: "Public Crowded Cellular Synthetic Ground-Truth & Multi-Tomogram Cohort"
+    accession: "SHREC 2021 (Gubins et al., DataverseNL doi:10.34894/XRTJMA; DeepDeWedge Nat Commun 2024 Fig. 6 protocol)"
+    specimen: "Crowded simulated cellular tomograms (model_0..3): 13 PDB protein classes (~1,382 particles/tomo), vesicles/membranes, gold fiducials"
+    slab_crop: "Z=[166..346] -> 512x512x180 per tomogram (cohort_4T: 512x2048x180; cohort_3T_unseen: 512x1536x180)"
+    voxel_size_a: 10.0
+    tilt_scheme: "-60° to +60°, step 2° (61 tilts), ramp-filtered WBP of independent even/odd noisy projections"
+    snr_protocol: "Full-series projection SNR = 1/2 (sigma_half = sqrt(2) * sigma_full); deterministic seeds 2026..2029 for model_0..3"
+    polarity: "Inverted dark-protein cryo-ET polarity (truth = -grandmodel)"
+    ground_truth: "Exact 3D grandmodel + semantic class_mask + 1,382 exact 3D PDB coordinates on model_0"
+
+  - id: "empiar10164_5tomo_cohort_relion5"
+    category: "Public Cryo-ET Multi-Tomogram Real-Data Cohort & STA Ground Truth"
+    accession: "EMPIAR-10164 (Schur et al., Science 2016; RELION-5 job006 tutorial 5-tomogram cohort: TS_01, TS_03, TS_43, TS_45, TS_54)"
+    specimen: "Purified immature HIV-1 Gag VLPs spanning distinct defocus regimes (TS_01 at ~1.9 um held out in E5 zero-shot test)"
+    shape_xyz: "400x400x200 per tomogram (10.0 A/px; 5-tomo seam-free cohort 400x2000x200 with multi_y_stride=400)"
+    sta_ground_truth: "RELION-5 3.32 A refined HIV-1 Gag CA-SP1 hexamer coordinates & Euler angles on TS_01 (1,829 total, 1,808 in-bounds at bin1 5.4 A/px; frame registration verified cc=0.3102, shift=[-35,-1,-2] px)"
+    analytical_dependence: "5 independent tilt series from one EMPIAR-10164 grid cohort; 1,808 STA particles within TS_01 are within-tomogram dependent observations"
+
+  - id: "lab_nav24_lowsnr"
+    category: "In-House Experimental Cryo-ET (Low-SNR)"
+    accession: "In-house (unpublished) [AUTHOR_TO_CONFIRM: specimen, microscope, detector, kV, dose, pixel_size_A]"
+    shape_xyz: "512x512x152"
+    voxel_size_a: "[AUTHOR_TO_CONFIRM]"
+    held_out_tilts: "+42° to +64°"
+    input_snr_db: -3.56
+
+  - id: "lab_nav43_falcon4i_bin4"
+    category: "In-House Experimental Cryo-ET (Falcon 4i, Sparse 75% Ice)"
+    accession: "In-house (unpublished) [AUTHOR_TO_CONFIRM: specimen, microscope, kV, dose, tilt_scheme]"
+    detector: "Thermo Fisher Falcon 4i [AUTHOR_TO_CONFIRM: Selectris/Selectris X energy filter]"
+    shape_xyz: "512x512x152"
+    voxel_size_a: 30.5
+    held_out_tilts: "+42° to +64°"
+    input_snr_db: 0.09
+
+evaluation_protocol:
+  anti_leakage_rules:
+    - "Even and odd movie-frame halves are kept strictly separate through WBP reconstruction, training, and independent half-map inference."
+    - "Held-out real tilt angles are excluded BEFORE WBP reconstruction; no algorithm sees held-out views during training or inference."
+    - "Zero-shot cohort test (G6) trains strictly on model_1..3 and infers on completely unseen model_0 with zero adaptation."
+    - "All 3DFSC, SNR, CNR, and Dim-7 BioHF metrics are computed on independent even/odd predicted halves with gold fiducials (>5.5 sigma dilated) masked before foreground Laplacian evaluation."
+  reference_frames:
+    held_frc: "Exact Rust quality::score_halves cross-half 2D FRC of forward-projected predicted half vs opposite half's real unseen tilts, uniform radial-shell average over [0.05, 0.25] cyc/px + 4 bands ([0.02-0.05], [0.05-0.10], [0.10-0.20], [0.20-0.35]) + max-tilt view."
+    gt_metrics: "3D Pearson CC (overall, missing-wedge Fourier cone, known-wedge cone, proteins-only, membranes-only), PSNR (dB), 3D SSIM, GT-FSC."
+    bio_hf_audit: "Gold-masked foreground Laplacian correlation (FG_Lap_Corr) and separate lateral/axial autocorrelation widths (FWHM_xy, FWHM_z) to expose denoising-induced over-smoothing."
+    downstream_picking: "Blind multi-scale 3D Difference-of-Gaussians matched filter + NMS (gold-masked) matched 1-to-1 within 10 px (100 A) to 1,382 ground-truth SHREC 2021 PDB coordinates -> AUPRC, Best-F1, Top-K Recall, GT-center Z-score."

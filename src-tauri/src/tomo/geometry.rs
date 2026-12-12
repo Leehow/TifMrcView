@@ -19,6 +19,12 @@ pub struct Metadata {
     /// Cumulative pre-exposure before each section (`PriorRecordDose` in SerialEM mdoc), e⁻/Å².
     #[serde(default)]
     pub prior_doses: Vec<Option<f64>>,
+    /// Accelerating voltage (kV) when recorded in `.mdoc` or MRC header labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv: Option<f64>,
+    /// Cumulative pre-exposure dose before each ZValue section (e⁻/Å²), when known.
+    #[serde(default)]
+    pub pre_exposures: Vec<Option<f64>>,
 }
 
 /// Cumulative mid-exposure dose (e⁻/Å²) per section from per-tilt exposure
@@ -44,7 +50,6 @@ pub fn cumulative_doses(angles: &[f64], doses: &[Option<f64>], prior_doses: &[Op
     let mono_dec = angles.windows(2).all(|w| w[0] >= w[1] - 1e-6);
     let mut order: Vec<usize> = (0..n).collect();
     if mono_inc || mono_dec {
-        // Sorted-by-angle stack without PriorRecordDose: assume dose-symmetric acquisition from 0° outward.
         order.sort_by(|&a, &b| angles[a].abs().total_cmp(&angles[b].abs()).then(a.cmp(&b)));
     }
     let mut out = vec![None; n];
@@ -58,9 +63,49 @@ pub fn cumulative_doses(angles: &[f64], doses: &[Option<f64>], prior_doses: &[Op
     out
 }
 
+/// Parses SerialEM `DateTime` (`dd-Mon-yy  HH:MM:SS` or `YYYY-MM-DD HH:MM:SS`) into a sortable key.
+fn parse_date_key(s: &str) -> Option<[u32; 6]> {
+    let p: Vec<_> = s.split_whitespace().collect();
+    let date: Vec<_> = p.first()?.split('-').collect();
+    let time: Vec<_> = p.get(1)?.split(':').collect();
+    if date.len() != 3 || time.len() != 3 {
+        return None;
+    }
+    let (year, month, day) = if date[0].len() == 4 {
+        (date[0].parse::<u32>().ok()?, date[1].parse::<u32>().ok()?, date[2].parse::<u32>().ok()?)
+    } else {
+        let month = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ]
+        .iter()
+        .position(|m| m.eq_ignore_ascii_case(date[1]))? as u32
+            + 1;
+        let mut year = date[2].parse::<u32>().ok()?;
+        if year < 100 {
+            year += 2000;
+        }
+        (year, month, date[0].parse::<u32>().ok()?)
+    };
+    Some([
+        year,
+        month,
+        day,
+        time[0].parse().ok()?,
+        time[1].parse().ok()?,
+        time[2].parse().ok()?,
+    ])
+}
+
 pub fn parse_mdoc(text: &str) -> Result<Metadata> {
+    struct Sec {
+        z: usize,
+        angle: Option<f64>,
+        dose: Option<f64>,
+        prior: Option<f64>,
+        date_time: Option<String>,
+    }
     let mut m = Metadata::default();
-    let mut sections: Vec<(usize, Option<f64>, Option<f64>, Option<f64>)> = Vec::new();
+    let mut sections: Vec<Sec> = Vec::new();
     let mut current = None;
     for line in text.lines().map(str::trim) {
         if m.axis.is_none() {
@@ -83,7 +128,7 @@ pub fn parse_mdoc(text: &str) -> Result<Metadata> {
                 .and_then(|s| s.split_once('=').map(|(_, v)| v))
             {
                 let z = v.trim().trim_end_matches(']').trim().parse::<usize>()?;
-                sections.push((z, None, None, None));
+                sections.push(Sec { z, angle: None, dose: None, prior: None, date_time: None });
                 current = Some(sections.len() - 1);
             }
             continue;
@@ -91,36 +136,72 @@ pub fn parse_mdoc(text: &str) -> Result<Metadata> {
         let Some((key, val)) = line.split_once('=') else {
             continue;
         };
-        let v = val.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        let trimmed = val.trim();
+        let v = trimmed.parse::<f64>().ok().filter(|v| v.is_finite());
         match key.trim() {
             "TiltAngle" => {
                 if let Some(i) = current {
-                    sections[i].1 = v;
+                    sections[i].angle = v;
                 }
             }
             "ExposureDose" => {
                 if let Some(i) = current {
-                    sections[i].2 = v;
+                    sections[i].dose = v.filter(|x| *x >= 0.0);
                 }
             }
             "PriorRecordDose" => {
                 if let Some(i) = current {
-                    sections[i].3 = v;
+                    sections[i].prior = v.filter(|x| *x >= 0.0);
+                }
+            }
+            "DateTime" => {
+                if let Some(i) = current {
+                    sections[i].date_time = Some(trimmed.to_string());
                 }
             }
             "PixelSpacing" if m.pixel_a.is_none() => m.pixel_a = v.filter(|v| *v > 0.0),
+            "Voltage" if m.kv.is_none() => m.kv = v.filter(|v| (50.0..=500.0).contains(v)),
             _ => {}
         }
     }
-    sections.sort_by_key(|s| s.0);
-    for (i, (z, angle, dose, prior)) in sections.into_iter().enumerate() {
-        if i != z {
+    sections.sort_by_key(|s| s.z);
+    for (i, s) in sections.iter().enumerate() {
+        if i != s.z {
             bail!("mdoc ZValue 必须连续且从 0 开始");
         }
         m.angles
-            .push(angle.ok_or_else(|| anyhow::anyhow!("mdoc 缺少 TiltAngle: {z}"))?);
-        m.doses.push(dose);
-        m.prior_doses.push(prior);
+            .push(s.angle.ok_or_else(|| anyhow::anyhow!("mdoc 缺少 TiltAngle: {}", s.z))?);
+        m.doses.push(s.dose);
+        m.prior_doses.push(s.prior);
+    }
+    let n = sections.len();
+    m.pre_exposures = vec![None; n];
+    if n > 0 {
+        if sections.iter().all(|s| s.prior.is_some()) {
+            for (i, s) in sections.iter().enumerate() {
+                m.pre_exposures[i] = s.prior;
+            }
+        } else if sections.iter().all(|s| s.dose.is_some()) {
+            let mut acq: Vec<usize> = (0..n).collect();
+            let all_dates = sections
+                .iter()
+                .all(|s| s.date_time.as_deref().and_then(parse_date_key).is_some());
+            if all_dates {
+                acq.sort_by_key(|&i| {
+                    (parse_date_key(sections[i].date_time.as_deref().unwrap()).unwrap(), i)
+                });
+            }
+            let mut pre = 0.0;
+            for i in acq {
+                let p = sections[i].prior.unwrap_or(pre);
+                m.pre_exposures[i] = Some(p);
+                pre = p + sections[i].dose.unwrap_or(0.0).max(0.0);
+            }
+        } else {
+            for (i, s) in sections.iter().enumerate() {
+                m.pre_exposures[i] = s.prior;
+            }
+        }
     }
     if m.axis.is_some_and(|v| !v.is_finite()) {
         bail!("mdoc 倾转轴角无效");
@@ -148,6 +229,20 @@ pub fn metadata(path: &str, nz: usize) -> Result<Metadata> {
     }
     if let Some(a) = crate::ctf::tilt_angles(path, nz) {
         m.angles = a;
+    }
+    if let Some(h) = crate::formats::mrc::read_tilt_header(p) {
+        if m.angles.is_empty() && h.angles.len() == nz {
+            m.angles = h.angles;
+        }
+        if m.axis.is_none() {
+            m.axis = h.axis;
+        }
+        if m.pixel_a.is_none() {
+            m.pixel_a = h.pixel_a;
+        }
+        if m.kv.is_none() {
+            m.kv = h.kv;
+        }
     }
     if !m.angles.is_empty() && m.angles.len() != nz {
         bail!("倾转角数与叠层不一致");

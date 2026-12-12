@@ -198,18 +198,109 @@ pub(crate) fn finish(sum: &[f64], n: usize, tiles: usize) -> Spectrum {
 /// Reply of the `power_spectrum` command: `u32 n, u32 tiles`, then n × n
 /// f32 (log10 power, centred), then n/2 + 1 f32 (radial average).
 pub fn power_spectrum(img: &Arc<OpenImage>, c: usize, z: usize, t: usize, region: [f64; 4], n: usize) -> Result<Vec<u8>> {
+    power_spectrum_stack(img, c, z, t, region, n, false)
+}
+
+/// Like `power_spectrum`, and when `stack_avg` is true on a multi-slice Z stack,
+/// averages the linear 2D power spectrum across up to 32 evenly spaced interior
+/// slices (especially useful in XZ / YZ side views to reveal missing-wedge /
+/// missing-cone streaks and high-frequency fill cleanly).
+pub fn power_spectrum_stack(
+    img: &Arc<OpenImage>,
+    c: usize,
+    z: usize,
+    t: usize,
+    region: [f64; 4],
+    n: usize,
+    stack_avg: bool,
+) -> Result<Vec<u8>> {
     let info = img.info();
-    let (page, sample) = info.locate(c, z, t);
-    let planes = img.page(page)?;
-    let p = &planes[sample.min(planes.len() - 1)];
+    let (page0, sample0) = info.locate(c, z, t);
+    let planes0 = img.page(page0)?;
+    let p0 = &planes0[sample0.min(planes0.len() - 1)];
     let x0 = region[0].max(0.0).floor() as usize;
     let y0 = region[1].max(0.0).floor() as usize;
-    let x1 = ((region[0] + region[2]).ceil() as usize).min(p.w);
-    let y1 = ((region[1] + region[3]).ceil() as usize).min(p.h);
+    let x1 = ((region[0] + region[2]).ceil() as usize).min(p0.w);
+    let y1 = ((region[1] + region[3]).ceil() as usize).min(p0.h);
     if x1 <= x0 || y1 <= y0 {
         bail!("区域在图像外");
     }
-    let s = spectrum(|x, y| p.data.get_f64(y * p.w + x) as f32, [x0, y0, x1 - x0, y1 - y0], n)?;
+    let s = if stack_avg && info.size_z > 1 {
+        let (n_eff, xs, ys) = tiling([x0, y0, x1 - x0, y1 - y0], n)?;
+        let fft = Fft::new(n_eff);
+        let win = hann(n_eff);
+        let z_lo = if info.size_z >= 10 { info.size_z / 10 } else { 0 };
+        let z_hi = if info.size_z >= 10 { info.size_z - info.size_z / 10 } else { info.size_z };
+        let span = (z_hi - z_lo).max(1);
+        let max_slices = 32usize.min(span);
+        let zs: Vec<usize> = if max_slices <= 1 {
+            vec![z.min(info.size_z - 1)]
+        } else {
+            (0..max_slices)
+                .map(|i| z_lo + i * (span - 1) / (max_slices - 1))
+                .collect()
+        };
+        let per_slice: Vec<Result<(Vec<f64>, usize)>> = zs
+            .par_iter()
+            .map(|&zk| {
+                let (page, sample) = info.locate(c, zk, t);
+                let planes = img.page(page)?;
+                let p = &planes[sample.min(planes.len() - 1)];
+                let mut sum = vec![0f64; n_eff * n_eff];
+                let mut cnt = 0usize;
+                for &ty in &ys {
+                    if ty + n_eff > p.h {
+                        continue;
+                    }
+                    for &tx in &xs {
+                        if tx + n_eff > p.w {
+                            continue;
+                        }
+                        let mut tile = vec![0f32; n_eff * n_eff];
+                        let mut mean = 0.0f64;
+                        for y in 0..n_eff {
+                            let row_off = (ty + y) * p.w + tx;
+                            let dst_off = y * n_eff;
+                            for x in 0..n_eff {
+                                let v = p.data.get_f64(row_off + x);
+                                tile[dst_off + x] = v as f32;
+                                mean += v;
+                            }
+                        }
+                        mean /= (n_eff * n_eff) as f64;
+                        for y in 0..n_eff {
+                            let wy = win[y];
+                            let dst_off = y * n_eff;
+                            for x in 0..n_eff {
+                                tile[dst_off + x] = ((tile[dst_off + x] as f64 - mean) as f32) * win[x] * wy;
+                            }
+                        }
+                        let p2 = power_2d(&fft, &tile);
+                        for (s, v) in sum.iter_mut().zip(p2) {
+                            *s += v as f64;
+                        }
+                        cnt += 1;
+                    }
+                }
+                Ok((sum, cnt))
+            })
+            .collect();
+        let mut total_sum = vec![0f64; n_eff * n_eff];
+        let mut total_tiles = 0usize;
+        for item in per_slice {
+            let (part, cnt) = item?;
+            for (s, v) in total_sum.iter_mut().zip(part) {
+                *s += v;
+            }
+            total_tiles += cnt;
+        }
+        if total_tiles == 0 {
+            bail!("区域在图像外");
+        }
+        finish(&total_sum, n_eff, total_tiles)
+    } else {
+        spectrum(|x, y| p0.data.get_f64(y * p0.w + x) as f32, [x0, y0, x1 - x0, y1 - y0], n)?
+    };
     let mut out = Vec::with_capacity(8 + (s.log.len() + s.radial.len()) * 4);
     out.extend_from_slice(&(s.n as u32).to_le_bytes());
     out.extend_from_slice(&(s.tiles as u32).to_le_bytes());
@@ -294,5 +385,51 @@ mod tests {
         // A small region shrinks the tile to fit.
         assert_eq!(spectrum(f, [0, 0, 100, 300], 512).unwrap().n, 64);
         assert!(spectrum(f, [0, 0, 20, 300], 512).is_err());
+    }
+
+    #[cfg(feature = "pro")]
+    #[test]
+    fn power_spectrum_stack_avg_averages_multiple_slices() {
+        let (w, h, d) = (64usize, 64usize, 16usize);
+        let mut data = vec![0.0f32; w * h * d];
+        for z in 0..d {
+            for y in 0..h {
+                for x in 0..w {
+                    // Shared coherent sine wave along X (period 8 px) + independent per-slice splitmix64 white noise
+                    let sig = (2.0 * PI * x as f64 / 8.0).cos();
+                    let mut st = ((z * 4096 + y * 64 + x) as u64).wrapping_add(0x9e3779b97f4a7c15);
+                    st = (st ^ (st >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                    st = (st ^ (st >> 27)).wrapping_mul(0x94d049bb133111eb);
+                    let hval = ((st ^ (st >> 31)) & 0xffff) as f64 / 32768.0 - 1.0;
+                    data[(z * h + y) * w + x] = (sig + 1.5 * hval) as f32;
+                }
+            }
+        }
+        let tmp = std::env::temp_dir().join(format!("tmv_test_fft_stack_{}.mrc", std::process::id()));
+        crate::tomo::output::write_mrc(tmp.to_str().unwrap(), &data, [w, h, d], 10.0, false).unwrap();
+        let img = crate::tomo::pipeline::open(tmp.to_str().unwrap()).unwrap();
+        let b_one = power_spectrum_stack(&img, 0, 8, 0, [0.0, 0.0, 64.0, 64.0], 64, false).unwrap();
+        let b_avg = power_spectrum_stack(&img, 0, 8, 0, [0.0, 0.0, 64.0, 64.0], 64, true).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let n_one = u32::from_le_bytes(b_one[0..4].try_into().unwrap());
+        let t_one = u32::from_le_bytes(b_one[4..8].try_into().unwrap());
+        let n_avg = u32::from_le_bytes(b_avg[0..4].try_into().unwrap());
+        let t_avg = u32::from_le_bytes(b_avg[4..8].try_into().unwrap());
+        assert_eq!((n_one, n_avg), (64, 64));
+        assert_eq!(t_one, 1);
+        assert!(t_avg >= 10, "expected >=10 averaged slices, got {t_avg}");
+        // Multi-slice averaging reduces variance of the log-power noise floor!
+        let parse_log = |b: &[u8]| -> Vec<f32> {
+            b[8..8 + 64 * 64 * 4].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        let l1 = parse_log(&b_one);
+        let la = parse_log(&b_avg);
+        let var_bg = |l: &[f32]| -> f64 {
+            let bg: Vec<f64> = l.iter().enumerate().filter(|&(i, _)| (i / 64) != 32).map(|(_, &v)| v as f64).collect();
+            let m = bg.iter().sum::<f64>() / bg.len() as f64;
+            bg.iter().map(|v| (v - m).powi(2)).sum::<f64>() / bg.len() as f64
+        };
+        assert!(var_bg(&la) < var_bg(&l1) * 0.35, "stack avg should sharply reduce noise variance: {} vs {}", var_bg(&la), var_bg(&l1));
     }
 }

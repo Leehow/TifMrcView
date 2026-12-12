@@ -96,12 +96,18 @@ fn refine(
                         0.
                     }
                 };
+                let dx = para(at(x - 1, y), at(x, y), at(x + 1, y));
+                let dy = para(at(x, y - 1), at(x, y), at(x, y + 1));
+                let peak_v = (at(x, y)
+                    + 0.25 * (at(x + 1, y) - at(x - 1, y)) * dx
+                    + 0.25 * (at(x, y + 1) - at(x, y - 1)) * dy)
+                    .max(at(x, y));
                 out[i] = Some((
                     [
-                        centres[i][0] + x as f64 - 2. + para(at(x - 1, y), at(x, y), at(x + 1, y)),
-                        centres[i][1] + y as f64 - 2. + para(at(x, y - 1), at(x, y), at(x, y + 1)),
+                        centres[i][0] + x as f64 - 2. + dx,
+                        centres[i][1] + y as f64 - 2. + dy,
                     ],
-                    at(x, y),
+                    peak_v,
                 ));
             } else {
                 centres[i][0] += x as f64 - 2.;
@@ -185,6 +191,7 @@ pub(super) fn movie_tensors(
                     &ii[j * m * m..(j + 1) * m * m],
                     g,
                     starts[j],
+                    max,
                 );
                 let error = (cpu.0[0] - next[j].0[0]).hypot(cpu.0[1] - next[j].0[1]);
                 anyhow::ensure!(

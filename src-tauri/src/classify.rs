@@ -289,14 +289,50 @@ impl Forest {
         p
     }
 
+    /// Class probabilities of `n` samples stored feature-major (`feats[f * n + i]`),
+    /// returned sample-major `[n * classes]`.
+    pub fn predict_probs_cpu(&self, feats: &[f32], n: usize) -> Vec<f32> {
+        let c = self.classes;
+        let mut out = vec![0.0f32; n * c];
+        out.par_chunks_mut(c).enumerate().for_each(|(i, dst)| {
+            let mut s = [0.0f32; 64];
+            let k = self.features.min(64);
+            for f in 0..k {
+                s[f] = feats[f * n + i];
+            }
+            let sample = if self.features <= 64 {
+                &s[..self.features]
+            } else {
+                // fallback handled below
+                &s[..0]
+            };
+            let p = if !sample.is_empty() {
+                self.predict_one(sample)
+            } else {
+                let sv: Vec<f32> = (0..self.features).map(|f| feats[f * n + i]).collect();
+                self.predict_one(&sv)
+            };
+            dst.copy_from_slice(&p);
+        });
+        out
+    }
+
     /// Classes and confidences (the winning probability) of `n` samples
     /// stored feature-major (`feats[f * n + i]`), on the CPU.
     pub fn predict_cpu(&self, feats: &[f32], n: usize) -> (Vec<u16>, Vec<f32>) {
         (0..n)
             .into_par_iter()
             .map(|i| {
-                let s: Vec<f32> = (0..self.features).map(|f| feats[f * n + i]).collect();
-                let p = self.predict_one(&s);
+                let mut s_buf = [0.0f32; 64];
+                let p = if self.features <= 64 {
+                    for f in 0..self.features {
+                        s_buf[f] = feats[f * n + i];
+                    }
+                    self.predict_one(&s_buf[..self.features])
+                } else {
+                    let s: Vec<f32> = (0..self.features).map(|f| feats[f * n + i]).collect();
+                    self.predict_one(&s)
+                };
                 let c = argmax(&p);
                 (c as u16, p[c])
             })
@@ -607,6 +643,327 @@ impl Classifier {
     }
 }
 
+// ---------------------------------------------------------------------------
+// TmvSeg v2 P0: Versioned 37-channel Physical-Scale Pyramid 3D Forest (`Classifier3d`)
+// ---------------------------------------------------------------------------
+
+/// Stratified per-class training cap for fast interactive 3D forest fitting (< 0.5 s).
+pub const MAX_3D_PER_CLASS: usize = 4_096;
+
+/// Versioned physical-scale 3D voxel classifier (`tmv-voxel-forest-features3d-v1`).
+/// Uses S0 robust z-score normalization (independent of display contrast) and physical
+/// nanometer filter scales so one trained model generalizes across Z slices, binnings,
+/// and tomograms (both Cryo-ET and heavy-metal resin ET).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Classifier3d {
+    pub schema: String,
+    pub forest: Forest,
+    pub labels: Vec<u16>,
+    pub norm: crate::autoseg::features3d::RobustNorm,
+    pub trained_apix_a: [f32; 3],
+    pub sigmas_nm: [f32; 4],
+    /// Fixed 32-bin quantile edges recorded at training time for drift diagnostics & audit.
+    pub bin_edges: Vec<Vec<f32>>,
+    pub samples: usize,
+}
+
+impl Classifier3d {
+    pub fn default_config() -> ForestConfig {
+        ForestConfig { trees: 32, max_depth: 10, min_leaf: 4, bins: 32, seed: 0x544D_5633 }
+    }
+
+    pub fn num_trees(&self) -> usize {
+        self.forest.trees.len()
+    }
+
+    pub fn validate_checkpoint(&self) -> Result<()> {
+        use crate::autoseg::features3d::{FEATURES_3D, SCHEMA_3D_V1};
+        let f = &self.forest;
+        if self.schema != SCHEMA_3D_V1
+            || !(2..=4096).contains(&self.labels.len())
+            || self.labels.len() != f.classes
+            || f.features != FEATURES_3D
+            || f.trees.is_empty()
+            || f.trees.len() > 512
+            || !self.labels.windows(2).all(|w| w[0] < w[1])
+            || self.labels[0] == 0
+            || !self.norm.median.is_finite()
+            || !self.norm.std.is_finite()
+            || self.norm.std <= 0.0
+            || self.trained_apix_a.iter().any(|&a| !a.is_finite() || a <= 0.0)
+            || !f.oob_accuracy.is_finite()
+        {
+            bail!("3D 分类器模型结构无效");
+        }
+        for tree in &f.trees {
+            if tree.nodes.is_empty()
+                || tree.depth > 64
+                || tree.leaves.is_empty()
+                || tree.leaves.len() % f.classes != 0
+                || tree.leaves.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+            {
+                bail!("3D 分类树模型无效");
+            }
+            for (i, node) in tree.nodes.iter().enumerate() {
+                if node.feature == LEAF {
+                    if (node.left as usize + 1).checked_mul(f.classes).is_none_or(|n| n > tree.leaves.len()) {
+                        bail!("3D 分类树叶节点越界");
+                    }
+                } else if node.feature as usize >= f.features
+                    || !node.threshold.is_finite()
+                    || [node.left, node.right].iter().any(|&n| n as usize <= i || n as usize >= tree.nodes.len())
+                {
+                    bail!("3D 分类树节点越界或循环");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Trains a 37-channel physical-scale 3D Random Forest from scribbled slices `[(z, slice_u16)]`
+    /// (`0` = unpainted/unknown, `> 0` = class label). Computes 3D pyramid features ONLY on the
+    /// tight bounding ROI covering scribbled voxels (+ physical halo), never over the whole volume.
+    pub fn train_from_volume(
+        raw: &[f32],
+        dims: [usize; 3],
+        apix_a: [f32; 3],
+        scribbles: &[(usize, &[u16])],
+        cfg: &ForestConfig,
+    ) -> Result<Self> {
+        use crate::autoseg::features3d::{features_3d_roi, RobustNorm, FEATURES_3D, SCHEMA_3D_V1, SIGMAS_NM};
+        let [nx, ny, nz] = dims;
+        let plane = nx * ny;
+        if raw.len() != nx * ny * nz {
+            bail!("Classifier3d::train_from_volume: buffer length mismatch");
+        }
+        let mut labels: Vec<u16> = scribbles
+            .iter()
+            .flat_map(|(_, s)| s.iter().copied())
+            .filter(|&v| v != 0)
+            .collect();
+        labels.sort_unstable();
+        labels.dedup();
+        if labels.len() < 2 {
+            bail!("先用画笔在图上标几笔，至少两种标签");
+        }
+        let class_of = |v: u16| labels.binary_search(&v).ok();
+
+        let mut per_class: Vec<Vec<[usize; 3]>> = vec![vec![]; labels.len()];
+        let (mut min_c, mut max_c) = ([usize::MAX; 3], [0usize; 3]);
+        for &(z, s) in scribbles {
+            if z >= nz || s.len() != plane {
+                continue;
+            }
+            for (idx, &v) in s.iter().enumerate() {
+                if v == 0 {
+                    continue;
+                }
+                if let Some(c) = class_of(v) {
+                    let x = idx % nx;
+                    let y = idx / nx;
+                    per_class[c].push([x, y, z]);
+                    min_c = [min_c[0].min(x), min_c[1].min(y), min_c[2].min(z)];
+                    max_c = [max_c[0].max(x), max_c[1].max(y), max_c[2].max(z)];
+                }
+            }
+        }
+        if min_c[0] == usize::MAX {
+            bail!("未找到有效的涂抹体素");
+        }
+
+        // Stratified reservoir thinning per class
+        let mut rng = Rng(cfg.seed | 1);
+        for v in per_class.iter_mut() {
+            while v.len() > MAX_3D_PER_CLASS {
+                let k = rng.below(v.len());
+                v.swap_remove(k);
+            }
+        }
+        let norm = RobustNorm::from_volume(raw);
+
+        // Compute 3D pyramid features ONLY on the tight scribbled bounding ROI (padded by 2 vox)
+        let origin = [min_c[0].saturating_sub(2), min_c[1].saturating_sub(2), min_c[2].saturating_sub(2)];
+        let end = [(max_c[0] + 3).min(nx), (max_c[1] + 3).min(ny), (max_c[2] + 3).min(nz)];
+        let size = [end[0] - origin[0], end[1] - origin[1], end[2] - origin[2]];
+        let roi_n = size[0] * size[1] * size[2];
+        let feats = features_3d_roi(raw, dims, apix_a, norm, origin, size);
+
+        let total_samples: usize = per_class.iter().map(Vec::len).sum();
+        let mut x = vec![0.0f32; total_samples * FEATURES_3D];
+        let mut y = vec![0u16; total_samples];
+        let mut row = 0usize;
+        for (c, pts) in per_class.iter().enumerate() {
+            for &[px, py, pz] in pts {
+                let li = ((pz - origin[2]) * size[1] + (py - origin[1])) * size[0] + (px - origin[0]);
+                for f in 0..FEATURES_3D {
+                    x[row * FEATURES_3D + f] = feats[f * roi_n + li];
+                }
+                y[row] = c as u16;
+                row += 1;
+            }
+        }
+
+        // Record fixed training quantile bin edges for cross-ROI / cross-volume stability
+        let bin_edges: Vec<Vec<f32>> = (0..FEATURES_3D)
+            .map(|f| {
+                let mut v: Vec<f32> = (0..total_samples).map(|i| x[i * FEATURES_3D + f]).collect();
+                v.sort_by(f32::total_cmp);
+                let mut edges: Vec<f32> = (1..cfg.bins)
+                    .filter_map(|k| v.get(k * v.len() / cfg.bins).copied())
+                    .collect();
+                edges.dedup();
+                edges
+            })
+            .collect();
+
+        let forest = Forest::train(&x, &y, FEATURES_3D, labels.len(), cfg)?;
+        Ok(Self {
+            schema: SCHEMA_3D_V1.into(),
+            forest,
+            labels,
+            norm,
+            trained_apix_a: apix_a,
+            sigmas_nm: SIGMAS_NM,
+            bin_edges,
+            samples: total_samples,
+        })
+    }
+
+    /// Predicts `(labels_u16, confidence_f32)` on a bounded 3D ROI `[origin .. origin + size]`.
+    /// When applied to a different tomogram, pass `target_norm = RobustNorm::from_volume(raw)`
+    /// so cross-tomogram contrast shifts are normalized identically.
+    pub fn predict_roi(
+        &self,
+        raw: &[f32],
+        dims: [usize; 3],
+        apix_a: [f32; 3],
+        target_norm: Option<crate::autoseg::features3d::RobustNorm>,
+        origin: [usize; 3],
+        size: [usize; 3],
+        cache: Option<&mut crate::autoseg::features3d::Feature3dCache>,
+        vol_gen: u64,
+    ) -> (Vec<u16>, Vec<f32>) {
+        use crate::autoseg::features3d::{features_3d_roi, FeatureCacheKey};
+        let norm = target_norm.unwrap_or(self.norm);
+        let roi_n = size[0] * size[1] * size[2];
+        let (cls, conf) = match cache {
+            Some(c) => {
+                let key = FeatureCacheKey { vol_gen, origin, size };
+                let f = c.get_or_compute(key, raw, dims, apix_a, norm);
+                self.forest.predict_cpu(f, roi_n)
+            }
+            None => {
+                let f = features_3d_roi(raw, dims, apix_a, norm, origin, size);
+                self.forest.predict_cpu(&f, roi_n)
+            }
+        };
+        let mapped = cls.into_iter().map(|c| self.labels[c as usize]).collect();
+        (mapped, conf)
+    }
+
+    /// Returns per-voxel class probabilities `[roi_voxels * num_classes]` on a bounded 3D ROI
+    /// (for feeding `sta::grow::cut_with_unary` log-odds unary potentials).
+    pub fn predict_roi_probs(
+        &self,
+        raw: &[f32],
+        dims: [usize; 3],
+        apix_a: [f32; 3],
+        target_norm: Option<crate::autoseg::features3d::RobustNorm>,
+        origin: [usize; 3],
+        size: [usize; 3],
+    ) -> Vec<f32> {
+        use crate::autoseg::features3d::features_3d_roi;
+        let norm = target_norm.unwrap_or(self.norm);
+        let roi_n = size[0] * size[1] * size[2];
+        let f = features_3d_roi(raw, dims, apix_a, norm, origin, size);
+        self.forest.predict_probs_cpu(&f, roi_n)
+    }
+
+    /// Streams tiled 3D prediction (`tile_xy × tile_xy × tile_z`, e.g. `256×256×64`) across an
+    /// entire tomogram while keeping temporary feature scratch RAM strictly `<= 1 GiB`.
+    pub fn predict_volume_tiled(
+        &self,
+        raw: &[f32],
+        dims: [usize; 3],
+        apix_a: [f32; 3],
+        tile_xy: usize,
+        tile_z: usize,
+        min_conf: f32,
+        cancel: &std::sync::atomic::AtomicBool,
+        progress: &(dyn Fn(usize, usize) + Sync),
+    ) -> Result<crate::labels::Labels> {
+        use crate::autoseg::features3d::RobustNorm;
+        use std::sync::atomic::Ordering;
+        let [nx, ny, nz] = dims;
+        let norm = RobustNorm::from_volume(raw);
+        let txy = tile_xy.max(32);
+        let tz = tile_z.max(8);
+        let z_chunks = nz.div_ceil(tz);
+        let y_chunks = ny.div_ceil(txy);
+        let x_chunks = nx.div_ceil(txy);
+        let total_tiles = z_chunks * y_chunks * x_chunks;
+        let mut done_tiles = 0usize;
+
+        let mut labels = crate::labels::Labels::new(nx, ny, nz);
+        let pal: &[[u8; 3]] = &[
+            [88, 174, 224],
+            [238, 132, 62],
+            [118, 196, 108],
+            [174, 134, 228],
+            [242, 192, 72],
+            [224, 98, 126],
+        ];
+        for (i, &lid) in self.labels.iter().enumerate() {
+            let name = format!("类 {lid}");
+            let _ = labels.material_label(&name, pal[i % pal.len()]);
+        }
+
+        let plane = nx * ny;
+        for zc in 0..z_chunks {
+            let z0 = zc * tz;
+            let zd = (nz - z0).min(tz);
+            let mut slab_planes: Vec<Vec<u16>> = (0..zd).map(|_| vec![0u16; plane]).collect();
+            for yc in 0..y_chunks {
+                let y0 = yc * txy;
+                let yh = (ny - y0).min(txy);
+                for xc in 0..x_chunks {
+                    if cancel.load(Ordering::SeqCst) {
+                        bail!("已取消");
+                    }
+                    let x0 = xc * txy;
+                    let xw = (nx - x0).min(txy);
+                    let (pred, conf) = self.predict_roi(raw, dims, apix_a, Some(norm), [x0, y0, z0], [xw, yh, zd], None, 0);
+                    for lz in 0..zd {
+                        let dst_plane = &mut slab_planes[lz];
+                        for ly in 0..yh {
+                            let dst_row = (y0 + ly) * nx + x0;
+                            let src_row = (lz * yh + ly) * xw;
+                            for lx in 0..xw {
+                                if conf[src_row + lx] >= min_conf {
+                                    dst_plane[dst_row + lx] = pred[src_row + lx];
+                                }
+                            }
+                        }
+                    }
+                    done_tiles += 1;
+                    progress(done_tiles, total_tiles);
+                }
+            }
+            let batch: Vec<(usize, Vec<u16>)> = slab_planes
+                .into_iter()
+                .enumerate()
+                .filter(|(_, p)| p.iter().any(|&v| v != 0))
+                .map(|(lz, p)| (z0 + lz, p))
+                .collect();
+            if !batch.is_empty() {
+                labels.apply_classes(&batch, 0);
+            }
+        }
+        Ok(labels)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,5 +1123,65 @@ mod tests {
             right += (out[i] == if d < 2.0 { 3 } else { 1 }) as usize;
         }
         assert!(right as f32 / total as f32 > 0.97, "{right}/{total}");
+    }
+
+    #[test]
+    fn classifier3d_learns_3d_multilayer_and_generalizes_across_z() {
+        // Synthetic 3D volume (48x48x32 @ 10 A/px):
+        //   - Class 2: thin dark planar membrane sheet around y = 16 (thickness ~2 vox)
+        //   - Class 3: thick dark plaque band around y = 32 (thickness ~6 vox)
+        //   - Class 1: noisy background
+        let dims = [48, 48, 32];
+        let [nx, ny, nz] = dims;
+        let mut raw = vec![0.0f32; nx * ny * nz];
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let noise = (((x * 31 + y * 17 + z * 13) % 29) as f32 - 14.0) * 0.03;
+                    let v = if (y as isize - 16).abs() <= 1 {
+                        -2.2 + noise
+                    } else if (y as isize - 32).abs() <= 3 {
+                        -1.6 + noise
+                    } else {
+                        0.2 + noise
+                    };
+                    raw[(z * ny + y) * nx + x] = v;
+                }
+            }
+        }
+        // Paint sparse strokes ONLY on z = 10
+        let mut s10 = vec![0u16; nx * ny];
+        for x in 8..40 {
+            s10[16 * nx + x] = 2; // thin sheet
+            s10[32 * nx + x] = 3; // thick plaque
+            s10[6 * nx + x] = 1;  // bg
+            s10[24 * nx + x] = 1; // cleft bg
+            s10[42 * nx + x] = 1; // bg
+        }
+        let cfg = Classifier3d::default_config();
+        let c3 = Classifier3d::train_from_volume(&raw, dims, [10.0; 3], &[(10, s10.as_slice())], &cfg).unwrap();
+        c3.validate_checkpoint().unwrap();
+        assert_eq!(c3.labels, vec![1, 2, 3]);
+        assert!(c3.forest.oob_accuracy > 0.90, "oob={}", c3.forest.oob_accuracy);
+
+        // JSON checkpoint roundtrip
+        let json = serde_json::to_string(&c3).unwrap();
+        let c3_back: Classifier3d = serde_json::from_str(&json).unwrap();
+        c3_back.validate_checkpoint().unwrap();
+
+        // Evaluate on a spatially separated held-out Z slice (z = 22)
+        let (pred, _conf) = c3_back.predict_roi(&raw, dims, [10.0; 3], None, [6, 4, 22], [36, 40, 1], None, 1);
+        let mut sheet_hit = 0usize;
+        let mut plaque_hit = 0usize;
+        for lx in 0..36 {
+            if pred[(16 - 4) * 36 + lx] == 2 {
+                sheet_hit += 1;
+            }
+            if pred[(32 - 4) * 36 + lx] == 3 {
+                plaque_hit += 1;
+            }
+        }
+        assert!(sheet_hit >= 32, "thin sheet recall on held-out z=22 too low: {sheet_hit}/36");
+        assert!(plaque_hit >= 32, "thick plaque recall on held-out z=22 too low: {plaque_hit}/36");
     }
 }

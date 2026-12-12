@@ -62,6 +62,8 @@ const WORDS = [
   ["四个画面：XY、XZ、YZ 和三维切片", "Four views: XY, XZ, YZ, and intersecting 3D slices", "Vier Ansichten: XY, XZ, YZ und 3D-Schnitte", "4 画面：XY、XZ、YZ と 3D スライス", "Cuatro vistas: XY, XZ, YZ y cortes 3D", "Quatre vues : XY, XZ, YZ et coupes 3D", "Четыре вида: XY, XZ, YZ и 3D-срезы"],
   ["直接支持", "Built in", "Integriert", "標準で対応", "Integrado", "Intégré", "Встроенная поддержка"],
   ["Z 堆叠", "Z stacks", "Z-Stapel", "Z スタック", "Pilas Z", "Piles Z", "Z-стеки"],
+  ["3D 渲染图", "3D Figures", "3D-Abbildungen", "3D レンダリング図", "Figuras 3D", "Figures 3D", "3D-рендеры"],
+  ["在 3D 出图中编辑此场景", "Edit scene in 3D Figure", "Szene in 3D-Abbildung bearbeiten", "3D 出図でこのシーンを編集", "Editar escena en Figura 3D", "Modifier dans Figure 3D", "Редактировать сцену в 3D"],
   ["其他", "Other", "Andere", "その他", "Otros", "Autres", "Другое"],
   ["普通图片", "Common images", "Gängige Bilder", "一般的な画像", "Imágenes comunes", "Images courantes", "Обычные изображения"],
   ["连续切片按顺序组成 Z 堆叠", "serial slices become a Z stack, in order", "Serienschnitte werden der Reihe nach zum Z-Stapel", "連続スライスを順に Z スタックに", "los cortes seriados forman una pila Z en orden", "les coupes sériées forment une pile Z, dans l'ordre", "серийные срезы по порядку собираются в Z-стек"],

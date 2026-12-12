@@ -23,8 +23,8 @@
     <div class="al-row cs-controls">
       <div class="cs-purpose-box" role="group" aria-label="重构时要做的处理">
         <label class="cs-use"><input type="checkbox" data-step="fineAlign"><span><b>精对齐</b><span>多试几种对齐方式，自动去掉对不齐的倾角（会标出来，可以改回）</span></span></label>
-        <label class="cs-use"><input type="checkbox" data-step="denoise"><span><b>N2N 降噪</b><span>去掉噪点，结构更干净（有电影数据时效果最好）</span></span></label>
-        <label class="cs-use"><input type="checkbox" data-step="wedge"><span><b>去缺失楔</b><span>减轻上下方向的拉长和模糊；比较慢（台式机 GPU 每个序列约 20 分钟，更慢的电脑会更久），但一定做完</span></span></label>
+        <label class="cs-use"><input type="checkbox" data-step="denoise"><span><b>IcoSym-3D 降噪</b><span>零相位三维自监督降噪（68k 参数），去噪同时保留膜和晶格细节</span></span></label>
+        <label class="cs-use"><input type="checkbox" data-step="wedge"><span><b>OctaWedge 去缺失楔 / 缺失锥</b><span>八面体等变 + 三级金字塔去楔，减轻沿电子束方向的拉长和模糊（双轴数据自动切为去缺失锥）；比较慢，但一定做完</span></span></label>
         <label class="cs-use"><input type="checkbox" data-step="flatten"><span><b>自动展平</b><span>把斜着的薄片转平，翻层时整层都在样品里</span></span></label>
       </div>
       <label class="cs-bin" title="每个体素合并多少个原始像素（bin）。bin 越小细节越多，但越慢、文件越大">体素大小 <select class="cs-bin-pick" aria-label="体素大小（bin）"></select></label>
@@ -318,6 +318,12 @@
     nm.title = s.name;
     const meta = el("div", "cs-meta");
     meta.append(el("span", `cs-chip ${chip.tone}`, chip.text));
+    if (s.dualStack) {
+      const d = el("span", "cs-chip ok", "双轴 (A+B)");
+      const why = s.dualReason ? ` · ${s.dualReason}` : "";
+      d.title = `双轴倾转序列：自动配对 ${s.dualStack.split(/[\\/]/).pop()}${why}；重构时自动三维配准合并并支持去缺失锥`;
+      meta.append(d);
+    }
     if (verdict) {
       const v = el("span", `cs-chip cs-verdict ${verdict.tone}`, verdict.tone === "ok" ? "可用" : verdict.tone === "warn" ? "看一下" : "不建议用");
       v.title = verdict.text;
@@ -445,7 +451,7 @@
   // the fast tomogram). Order and settings stay the program's choice.
   // Subtomogram averaging is not asked here: its part of the panel makes
   // what it needs itself.
-  const STEP_NAMES = { fineAlign: "精对齐", denoise: "N2N 降噪", wedge: "去缺失楔", flatten: "自动展平" };
+  const STEP_NAMES = { fineAlign: "精对齐", denoise: "IcoSym-3D 降噪", wedge: "OctaWedge 去缺失楔", flatten: "自动展平" };
   let steps = { fineAlign: false, denoise: false, wedge: false, flatten: false, bin: null };
   try { Object.assign(steps, pref.get("cryo-steps", {}) || {}); } catch {}
   const boxes = [...host.querySelectorAll(".cs-purpose-box input[data-step]")];
@@ -495,7 +501,7 @@
     const res = list.length ? `，分辨率最高约 ${nyq(list, (s) => steps.bin || autoBin(s, voxel))}` : "";
     q(".cs-steps-line").textContent = !on.length
       ? `都不勾：快速重构，${size} 体素${res}，每个序列几分钟`
-      : `将运行：${on.map((k) => STEP_NAMES[k]).join(" · ")}（${size} 体素${res}${steps.wedge ? "，去缺失楔每个序列约 20 分钟起，进度里会显示预计剩余时间" : ""}）`;
+      : `将运行：${on.map((k) => STEP_NAMES[k]).join(" · ")}（${size} 体素${res}${steps.wedge ? "，OctaWedge 去缺失楔每个序列约 20 分钟起，进度里会显示预计剩余时间" : ""}）`;
   };
   for (const b of boxes) b.onchange = () => { steps = { ...steps, [b.dataset.step]: b.checked }; pref.set("cryo-steps", steps); showSteps(); };
   binPick.onchange = () => { steps = { ...steps, bin: binPick.value ? Number(binPick.value) : null }; pref.set("cryo-steps", steps); showSteps(); };

@@ -59,6 +59,17 @@ use serde::{Deserialize, Serialize};
 /// Fixed: the deconvolution always runs (cheap, restores the low-resolution
 /// contrast); about 9 Å voxels when any of the first three is ticked, else
 /// about 18 Å; halves are reconstructed when denoise or wedge needs them.
+/// Denoising algorithm used by `Steps.denoise`.
+#[derive(Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum DenoiseMethod {
+    /// Unified zero-phase 3D self-supervised / zero-shot cryo-ET denoiser (68k params).
+    #[default]
+    IcoSym,
+    /// Legacy slice-wise 2D Noise2Noise U-Net.
+    N2n,
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize, Default, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Steps {
@@ -69,21 +80,30 @@ pub struct Steps {
     /// The binning the user chose (1, 2, 4, 8 or 16 stack pixels per voxel);
     /// None: the program's (about 9 Å with the clearing steps, else 18 Å).
     pub bin: Option<usize>,
+    /// Which denoiser to run when `denoise` is enabled (`icosym` default, or `n2n`).
+    pub denoise_method: DenoiseMethod,
 }
 
 impl Steps {
-    pub const ALL: Steps = Steps { fine_align: true, denoise: true, wedge: true, flatten: true, bin: None };
+    pub const ALL: Steps = Steps { fine_align: true, denoise: true, wedge: true, flatten: true, bin: None, denoise_method: DenoiseMethod::IcoSym };
     /// Steps worth the finer voxels.
     fn clear(self) -> bool {
         self.fine_align || self.denoise || self.wedge
     }
-    /// From `align,n2n,wedge,flat` (the CLI's `--steps`; empty: none).
+    /// From `align,icosym,n2n,wedge,flat` (the CLI's `--steps`; empty: none).
     pub fn parse(list: &str) -> Result<Steps> {
         let mut s = Steps::default();
         for w in list.split([',', ' ']).map(str::trim).filter(|w| !w.is_empty()) {
             match w {
                 "align" | "fine-align" => s.fine_align = true,
-                "n2n" | "denoise" => s.denoise = true,
+                "icosym" | "icosym3d" | "denoise" => {
+                    s.denoise = true;
+                    s.denoise_method = DenoiseMethod::IcoSym;
+                }
+                "n2n" => {
+                    s.denoise = true;
+                    s.denoise_method = DenoiseMethod::N2n;
+                }
                 "wedge" => s.wedge = true,
                 w if w.starts_with("bin") => {
                     let b: usize = w.trim_start_matches("bin").trim_start_matches(['=', ':']).parse().map_err(|_| anyhow::anyhow!("--steps {w}: bin1, bin2, bin4, bin8 or bin16"))?;
@@ -92,7 +112,7 @@ impl Steps {
                 }
                 "flat" | "flatten" => s.flatten = true,
                 "none" | "fast" => {}
-                _ => bail!("--steps {w}: use align, n2n, wedge, flat (comma separated) or none"),
+                _ => bail!("--steps {w}: use align, icosym, n2n, wedge, flat (comma separated) or none"),
             }
         }
         Ok(s)
@@ -131,7 +151,7 @@ impl Purpose {
         }
     }
     /// Output voxel size aimed at, Å.
-    fn voxel(self) -> f64 {
+    pub(crate) fn voxel(self) -> f64 {
         match self {
             Purpose::Sta => 4.5,
             p if p.steps().clear() => 9.0,
@@ -140,7 +160,11 @@ impl Purpose {
     }
 }
 
-#[derive(Clone, Deserialize, Default)]
+fn default_high_precision() -> bool {
+    true
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AutoReq {
     /// Pixel size of the stack, Å, when neither the file nor the mdoc has it.
@@ -152,6 +176,24 @@ pub struct AutoReq {
     /// picked the model). Not by default: it takes several times as long as
     /// everything before it, and has its own button.
     pub membranes: bool,
+    /// Optional `.icosym` model path for ~2s Zero-Shot denoising in the pipeline.
+    pub denoise_model: Option<String>,
+    /// Enable holdout-gated Tier-3A differentiable 3D half-set alignment refinement (default: true).
+    #[serde(default = "default_high_precision")]
+    pub high_precision: bool,
+}
+
+impl Default for AutoReq {
+    fn default() -> Self {
+        Self {
+            pixel_a: None,
+            purpose: Purpose::default(),
+            fresh: false,
+            membranes: false,
+            denoise_model: None,
+            high_precision: true,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -295,7 +337,7 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         have.sort_unstable();
         if have != out {
             let grown = have.iter().all(|z| out.contains(z));
-            let again = super::AlignReq { token: 0, c: 0, t: 0, angles: d.angles.clone(), start: None, step: None, axis: Some(a.axis), bin: a.bin, sweep: false, patch: Some(a.patch), excluded: out.clone(), groups: None, previous: grown.then_some(a) };
+            let again = super::AlignReq { token: 0, c: 0, t: 0, angles: d.angles.clone(), start: None, step: None, axis: Some(a.axis), bin: a.bin, sweep: false, patch: Some(a.patch), excluded: out.clone(), groups: None, previous: grown.then_some(a), high_precision: false };
             d.alignment = Some(super::align(&img, &again, &|i, n| stage(1)("倾转对齐", i, n))?);
             d.aligned = None;
             moved = true;
@@ -308,20 +350,38 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     if fresh_alignment {
         d.fine_aligned = None;
     }
-    let align_req = super::AlignReq { token: 0, c: 0, t: 0, angles: d.angles.clone(), start: None, step: None, axis: d.axis_hint, bin: 0, sweep: true, patch: None, excluded: out, groups: None, previous: None };
+    let align_req = super::AlignReq { token: 0, c: 0, t: 0, angles: d.angles.clone(), start: None, step: None, axis: d.axis_hint, bin: 0, sweep: true, patch: None, excluded: out, groups: None, previous: None, high_precision: false };
     match (d.alignment.is_none(), d.ctf.is_none()) {
         // With the acquisition's axis known, the CTF does not wait for the
         // alignment: both run at once (the CTF on a copy of the dataset).
         (true, true) if d.axis_hint.is_some() => {
+            let hint = d.axis_hint.unwrap();
             let mut copy = d.clone();
             let (a, c) = std::thread::scope(|s| {
                 let c = s.spawn(|| pipeline::ctf(&mut copy, &params, 512, &stage(2)));
                 let a = super::align(&img, &align_req, &|i, n| stage(1)("倾转对齐", i, n));
                 (a, c.join().unwrap_or_else(|_| Err(anyhow::anyhow!("CTF 拟合线程崩溃"))))
             });
-            d.alignment = Some(a?);
-            d.ctf = Some(c?);
-            d.save()?;
+            let aligned = a?;
+            let fitted_ctf = c?;
+            d.alignment = Some(aligned);
+            // Reconcile concurrent CTF if alignment flipped the axis convention (e.g. 90°).
+            let axis_diff = {
+                let diff = (d.alignment.as_ref().unwrap().axis - hint).rem_euclid(180.0);
+                diff.min(180.0 - diff)
+            };
+            if axis_diff > 3.0 {
+                eprintln!(
+                    "tomo: aligned axis {:.2}° differs from hint {:.2}° by {:.2}°; refitting CTF",
+                    d.alignment.as_ref().unwrap().axis,
+                    hint,
+                    axis_diff
+                );
+                pipeline::ctf(d, &params, 512, &stage(2))?;
+            } else {
+                d.ctf = Some(fitted_ctf);
+                d.save()?;
+            }
         }
         (need_align, need_ctf) => {
             if need_align {
@@ -335,9 +395,8 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         }
     }
     check_cancel()?;
-    // Views that make the tomogram worse are left out, judged by quick
-    // tomograms in batches (`select`): 精对齐. Not again for an alignment
-    // it already went over with these views.
+    // Early rough specimen slab probe + tilted-plane re-tracking + CV patch/view selection +
+    // Tier-2 LOO-gated 3D deformation + optional Tier-3A differentiable 3D half-set NCC (`精对齐`).
     let mut selection = vec![];
     let mut done = vec![];
     let out_now = |d: &Dataset| -> Vec<usize> { d.alignment.as_ref().map(|a| a.views.iter().filter(|v| v.excluded).map(|v| v.file_index).collect()).unwrap_or_default() };
@@ -345,14 +404,84 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
         done.push("精对齐".to_string());
     } else if st.fine_align {
         done.push("精对齐".to_string());
-        let (chosen, batches) = super::select::choose_patches(&img, d, d.alignment.as_ref().unwrap(), &stage(3))?;
+        let probe_bin = 8usize;
+        let rough = probe_slab(&img, d.alignment.as_ref().unwrap(), px, probe_bin, &stage(3)).ok();
+        if let Some(rp) = rough {
+            let tilt_x_deg = -rp.sx.atan().to_degrees();
+            if tilt_x_deg.abs() > 3.0 || rp.sy.abs() > 0.04 {
+                let base_a = d.alignment.as_ref().unwrap().clone();
+                let plane = super::track::Plane {
+                    tilt_x_deg,
+                    y_slope: rp.sy,
+                    thickness_px: rp.thickness as f64 * (probe_bin as f64 / base_a.bin as f64),
+                };
+                if let Ok(st_tr) = super::read_stack(&img, 0, 0, base_a.bin, &d.angles) {
+                    let excluded: Vec<usize> = base_a.views.iter().filter(|v| v.excluded).map(|v| v.file_index).collect();
+                    if let Ok((tr, sol)) = super::track_and_solve_plane(
+                        &st_tr,
+                        base_a.axis,
+                        base_a.patch,
+                        &excluded,
+                        plane,
+                        true,
+                        &|_, _| {},
+                    ) {
+                        let groups = super::model::Groups::default_for(st_tr.angles.len());
+                        let mut cand_sol = sol;
+                        if let Ok(ref_s) = super::model::solve(&tr, &st_tr.angles, cand_sol.axis, groups) {
+                            if ref_s.residual < cand_sol.residual
+                                && ref_s.gcv <= cand_sol.gcv * 1.02
+                                && super::model::plausible(&ref_s)
+                            {
+                                cand_sol = ref_s;
+                            }
+                        }
+                        let mut cand = base_a.clone();
+                        cand.axis = cand_sol.axis;
+                        cand.residual = cand_sol.residual * base_a.bin as f64;
+                        cand.quality = super::quality(cand.residual).into();
+                        cand.tracks = tr;
+                        for (i, v) in cand.views.iter_mut().enumerate() {
+                            v.residual = cand_sol.per_view[i] * base_a.bin as f64;
+                            v.shift = cand_sol.shifts[i].map(|x| x * base_a.bin as f64);
+                            v.mag = cand_sol.magnifications[i];
+                            v.rotation = cand_sol.rotations[i];
+                            v.tilt = st_tr.angles[i] + cand_sol.tilts[i];
+                            v.tilt_set = true;
+                        }
+                        let ctf_ref = d.ctf.as_ref().map(|c| (c, &d.optics, px));
+                        let held = super::quality::spread_views(&base_a, 6, &[]);
+                        if held.len() >= 2 {
+                            if let (Ok(sb), Ok(sc)) = (
+                                super::quality::held_out_views(&img, &base_a, ctf_ref, probe_bin, rp.thickness, rp.z_offset, &held),
+                                super::quality::held_out_views(&img, &cand, ctf_ref, probe_bin, rp.thickness, rp.z_offset, &held),
+                            ) {
+                                let (gain, se) = sc.better(&sb);
+                                if gain > se && se.is_finite() {
+                                    d.alignment = Some(cand);
+                                    moved = true;
+                                    d.save()?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (cv_depth, cv_zoff) = rough.map_or(
+            (((3000.0 / (px * 8.0)).ceil() as usize).clamp(16, 256), 0.0),
+            |rp| (rp.thickness, rp.z_offset),
+        );
+        let (chosen, batches) =
+            super::select::choose_patches_slab(&img, d, d.alignment.as_ref().unwrap(), cv_depth, cv_zoff, &stage(3))?;
         if batches.iter().any(|b| b.kept.is_some()) {
             d.alignment = Some(chosen);
             moved = true;
             d.save()?;
         }
         selection.extend(batches);
-        let (picked, batches) = super::select::exclude_views(&img, d, d.alignment.as_ref().unwrap(), &stage(3))?;
+        let (picked, batches) =
+            super::select::exclude_views_slab(&img, d, d.alignment.as_ref().unwrap(), cv_depth, cv_zoff, &stage(3))?;
         if batches.iter().any(|b| b.kept.is_some()) {
             d.alignment = Some(picked);
             moved = true;
@@ -375,6 +504,76 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
             d.verdict = Some(super::triage::verdict(&d.checks, &dropped));
             d.aligned = None;
             d.save()?;
+        }
+
+        // Local 1D-operator reprojection matching + LOO-gated Tier-2 3D deformation.
+        let ref_bin = output_bin(w, h, px, req.purpose.voxel()).max(4);
+        let ref_scale = 8.0 / ref_bin as f64;
+        let ref_depth = ((cv_depth as f64 * ref_scale).round() as usize).clamp(16, 512);
+        let ref_zoff = cv_zoff * ref_scale;
+        let ctf_ref = d.ctf.as_ref().map(|c| (c, &d.optics, px));
+        let mut refined_al = d.alignment.clone().unwrap();
+        if let Ok(r) = super::refine::refine_with_ctf(
+            &img,
+            &mut refined_al,
+            ctf_ref,
+            &d.pre_exposure,
+            ref_bin,
+            ref_depth,
+            ref_zoff,
+            2,
+            true,
+            &stage(3),
+        ) {
+            if !r.rounds.is_empty() || r.deform_accepted {
+                d.alignment = Some(refined_al);
+                moved = true;
+                d.save()?;
+            }
+        }
+        // Optional High-Precision Mode: holdout-gated Tier-3A differentiable 3D half-set NCC.
+        if req.high_precision {
+            let mut neural_al = d.alignment.clone().unwrap();
+            let ncfg = super::neural::Config {
+                mode: super::neural::Mode::DiffHalfNcc,
+                bin: ref_bin,
+                thickness: ref_depth,
+                z_offset: ref_zoff,
+                cube: 32,
+                patches: 16,
+                lbfgs_iters: 20,
+                fit_deform: true,
+                iterative_anchoring: false,
+                deform_reg: 0.002,
+                require_holdout_gate: true,
+                ..Default::default()
+            };
+            if let Ok(nr) = super::neural::align_neural(
+                dev,
+                &img,
+                &mut neural_al,
+                ctf_ref,
+                &d.pre_exposure,
+                &ncfg,
+                &stage(3),
+            ) {
+                if nr.accepted {
+                    if let Some((res, per_view)) = super::deform::track_reprojection_residual(&neural_al) {
+                        if res < neural_al.residual && per_view.len() == neural_al.views.len() {
+                            neural_al.residual = res;
+                            neural_al.quality = super::quality(res).into();
+                            for (v, r) in neural_al.views.iter_mut().zip(per_view) {
+                                if !v.excluded {
+                                    v.residual = r;
+                                }
+                            }
+                        }
+                    }
+                    d.alignment = Some(neural_al);
+                    moved = true;
+                    d.save()?;
+                }
+            }
         }
         d.fine_aligned = Some(out_now(d));
         d.save()?;
@@ -418,11 +617,24 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     if place.tilt_offset != 0.0 {
         d.alignment = Some(leveled);
         moved = true;
+        if let Some(c) = d.ctf.as_mut() {
+            c.pretilt_x = place.tilt_offset;
+        }
         d.save()?;
     }
     let thickness = place.thickness;
-    let params = recon::Params { thickness, method: recon::Method::Sart, iterations: 3, lambda: 0.5, z_offset: place.z_offset, y_slope: place.y_slope, ..Default::default() };
-    let step = pipeline::ReconStep { bin, params, halves, phase_flip: true, ctf_3d: false, label: None };
+    let out_px_a = px * bin as f64;
+    let has_fitted_ctf = d.ctf.as_ref().is_some_and(|c| c.tilts.iter().any(|t| !t.estimated && t.score > 0.05));
+    // Default to 3D-CTF phase-flipped WBP at bin2/bin1 (<= 10.0 Å/px) or STA so high-frequency
+    // phase contrast & linear transfer are preserved without SART stripe/over-damping bias; keep
+    // fast 3-iteration SART only for coarse > 10 Å/px survey/display previews.
+    let use_wbp_3d = out_px_a <= 10.0 || req.purpose == Purpose::Sta;
+    let params = if use_wbp_3d {
+        recon::Params { thickness, method: recon::Method::Wbp, iterations: 1, lambda: 1.0, z_offset: place.z_offset, y_slope: place.y_slope, ..Default::default() }
+    } else {
+        recon::Params { thickness, method: recon::Method::Sart, iterations: 3, lambda: 0.5, z_offset: place.z_offset, y_slope: place.y_slope, ..Default::default() }
+    };
+    let step = pipeline::ReconStep { bin, params, halves, phase_flip: true, ctf_3d: use_wbp_3d && has_fitted_ctf, label: None };
     let made = pipeline::reconstruct(d, &step, &stage(4))?;
     let raw = made.paths[0].clone();
     if moved {
@@ -440,11 +652,33 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
     if !sta {
         // Noise2Noise, the deconvolution, then the missing wedge.
         let mut k = 4;
+        let denoise_step = |src: String| -> pipeline::DenoiseStep {
+            match st.denoise_method {
+                DenoiseMethod::IcoSym => pipeline::DenoiseStep {
+                    source: Some(src),
+                    steps: 150,
+                    method: Some("icosym".into()),
+                    model: req.denoise_model.clone(),
+                    save_model: None,
+                    rh_guard: false,
+                },
+                DenoiseMethod::N2n => pipeline::DenoiseStep {
+                    source: Some(src),
+                    steps: 1000,
+                    method: Some("n2n".into()),
+                    ..Default::default()
+                },
+            }
+        };
+        let denoise_label = match st.denoise_method {
+            DenoiseMethod::IcoSym => if req.denoise_model.is_some() { "IcoSym-3D 零样本降噪" } else { "IcoSym-3D 降噪" },
+            DenoiseMethod::N2n => "N2N 降噪",
+        };
         if n2n {
             check_cancel()?;
             k += 1;
-            path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(path), steps: 1000 }, &stage(k))?.paths.remove(0);
-            done.push("N2N 降噪".to_string());
+            path = pipeline::denoise(dev, d, &denoise_step(path), &stage(k))?.paths.remove(0);
+            done.push(denoise_label.to_string());
         }
         check_cancel()?;
         k += 1;
@@ -453,7 +687,16 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
             check_cancel()?;
             k += 1;
             let (source, paired) = display_wedge_source(d, &raw, &path);
-            let step = pipeline::WedgeStep { source: Some(source.to_owned()), cfg: None, single: false, budget_s: None };
+            let hybrid_icosym = paired && st.denoise && st.denoise_method == DenoiseMethod::IcoSym;
+            let step = pipeline::WedgeStep {
+                source: Some(source.to_owned()),
+                cfg: None,
+                single: false,
+                budget_s: None,
+                self_wiener: hybrid_icosym,
+                hybrid_icosym,
+                denoise_model: req.denoise_model.clone(),
+            };
             match pipeline::wedge(dev, d, &step, &stage(k)) {
                 Ok(mut m) => {
                     // The network's result as it is: no deconvolution
@@ -471,9 +714,9 @@ pub fn run(dev: &burn::tensor::Device, d: &mut Dataset, req: &AutoReq, progress:
                         // Denoising was left to the wedge step: done now instead.
                         if st.denoise && wedge_denoises {
                             check_cancel()?;
-                            path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(raw.clone()), steps: 1000 }, &stage(k))?.paths.remove(0);
+                            path = pipeline::denoise(dev, d, &denoise_step(raw.clone()), &stage(k))?.paths.remove(0);
                             path = pipeline::deconvolve(d, Some(&path), &stage(k))?.paths.remove(0);
-                            done.push("N2N 降噪".to_string());
+                            done.push(denoise_label.to_string());
                         }
                     }
                     _ => return Err(e),
@@ -580,7 +823,7 @@ fn clear_companion(
 ) -> Result<Option<Look>> {
     let Some((made, mut look)) = reconstruct_look(d, raw_step, progress[0])? else { return Ok(None) };
     check_cancel()?;
-    let path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(made), steps: 1000 }, progress[1])?.paths.remove(0);
+    let path = pipeline::denoise(dev, d, &pipeline::DenoiseStep { source: Some(made), steps: 150, method: Some("icosym".into()), ..Default::default() }, progress[1])?.paths.remove(0);
     check_cancel()?;
     look.path = pipeline::deconvolve(d, Some(&path), progress[2])?.paths.remove(0);
     attach_look(d, raw, &look)?;
@@ -680,6 +923,72 @@ pub fn level(
 /// Most the views are turned in all to lay the specimen flat (degrees).
 const MOST_TURN: f64 = 20.0;
 
+/// Computes the `[u_lo, u_hi]` non-constant horizontal support of each view in an aligned stack
+/// (excluding alignment-shift/rotation constant-filled borders) and returns a `depth × w` boolean
+/// mask marking every `(z, x)` voxel whose projection stays strictly inside every view's valid
+/// interior by at least `margin` pixels. This eliminates diagonal WBP/SART view-dropout diamond
+/// edges from Z-extent and plane estimation on thick/offset lamellae.
+fn valid_fov_mask(stack: &[f32], w: usize, h: usize, angles: &[f64], depth: usize, z_offset: f64) -> Option<Vec<bool>> {
+    let nv = angles.len();
+    if nv == 0 || w < 32 || h < 8 || stack.len() < nv * w * h {
+        return None;
+    }
+    let g = recon::Geometry::new(w, depth, angles, z_offset).ok()?;
+    let y0 = h / 4;
+    let y1 = (3 * h / 4).max(y0 + 1).min(h);
+    let mut bounds: Vec<(f64, f64)> = Vec::with_capacity(nv);
+    for v in 0..nv {
+        let base = v * w * h;
+        // Scan central Y rows to find the strict intersection `[lo, hi]` where EVERY row has
+        // non-flat real data (rotated/shifted tilt edges are trapezoidal, so intersection prevents
+        // any rotated border edge from leaking into the valid diamond).
+        let mut lo = 0usize;
+        let mut hi = w - 1;
+        let mut seen = false;
+        let step_y = ((y1 - y0) / 12).max(1);
+        for y in (y0..y1).step_by(step_y) {
+            let row = &stack[base + y * w..base + (y + 1) * w];
+            let mut l = 0usize;
+            while l + 1 < w && (row[l + 1] - row[l]).abs() <= 1e-4 {
+                l += 1;
+            }
+            let mut r = w - 1;
+            while r > l && (row[r] - row[r - 1]).abs() <= 1e-4 {
+                r -= 1;
+            }
+            if r > l + 16 {
+                lo = lo.max(l);
+                hi = hi.min(r);
+                seen = true;
+            }
+        }
+        if !seen || lo + 16 >= hi {
+            bounds.push((0.0, (w - 1) as f64));
+        } else {
+            bounds.push((lo as f64, hi as f64));
+        }
+    }
+    // Margin > 4 * sigma(4) so the band_pass kernel never touches a view-dropout step edge.
+    let margin = (18.0f64).min(w as f64 * 0.14);
+    let mut mask = vec![false; depth * w];
+    let mut any_valid = false;
+    for k in 0..depth {
+        for x in 0..w {
+            let mut ok = true;
+            for (v, &(ulo, uhi)) in bounds.iter().enumerate() {
+                let u = g.detector(v, x, k);
+                if u < ulo + margin || u > uhi - margin {
+                    ok = false;
+                    break;
+                }
+            }
+            mask[k * w + x] = ok;
+            any_valid |= ok;
+        }
+    }
+    any_valid.then_some(mask)
+}
+
 pub fn level_as(
     img: &std::sync::Arc<crate::image::OpenImage>,
     a: &mut super::Alignment,
@@ -690,25 +999,35 @@ pub fn level_as(
 ) -> Result<Placement> {
     let level_y = mode == Flatten::Both;
     let probe = 8usize.max(bin);
-    // 600 nm of depth is more than a lamella or a thin cell edge has.
-    let depth = ((6000.0 / (px * probe as f64)).ceil() as usize).clamp(16, 512);
+    // 1400 nm (±700 nm) covers thick cellular lamellae even with large eucentric Z offsets
+    // and pre-tilt, while `valid_fov_mask` strictly excludes diagonal view-dropout diamond edges.
+    let depth = ((14000.0 / (px * probe as f64)).ceil() as usize).clamp(32, 512);
     let mut y_slope = 0.0;
     let mut offset = 0.0;
+    let mut z_offset_probe = 0.0;
     let mut round = 0;
-    let (vol, w, h) = loop {
+    let (vol, w, h, mask) = loop {
         check_cancel()?;
         let (stack, w, h, angles) = output::aligned(img, a, probe, 0, 0, &|i, n| progress("估计厚度和倾斜", i, n))?;
-        let params = recon::Params { thickness: depth, y_slope, ..Default::default() };
+        let mask = valid_fov_mask(&stack, w, h, &angles, depth, z_offset_probe);
+        let params = recon::Params { thickness: depth, y_slope, z_offset: z_offset_probe, ..Default::default() };
         let how = pipeline::Build { alignment: a, bin: probe, params: &params, ctf: None, ctf_3d: false };
         let vol = pipeline::volume(&how, stack, w, h, &angles)?;
         round += 1;
         if mode == Flatten::No {
-            break (vol, w, h);
+            let (lo, hi) = specimen_extent_masked(&vol, w, h, depth, mask.as_deref());
+            let dz = (lo + hi) as f64 / 2.0 - (depth as f64 - 1.0) / 2.0;
+            if round == 1 && dz.abs() > 4.0 {
+                z_offset_probe += dz;
+                continue;
+            }
+            break (vol, w, h, mask);
         }
-        let Some([sx, sy, _]) = plane(&vol, w, h, depth) else { break (vol, w, h) };
+        let Some([sx, sy, c]) = plane_masked(&vol, w, h, depth, mask.as_deref()) else { break (vol, w, h, mask) };
         let sy = if level_y { sy } else { 0.0 };
-        if (sx.abs() < LEVEL && sy.abs() < LEVEL) || round == 4 {
-            break (vol, w, h);
+        let dz = c - (depth as f64 - 1.0) / 2.0;
+        if (sx.abs() < LEVEL && sy.abs() < LEVEL && dz.abs() < 4.0) || round == 4 {
+            break (vol, w, h, mask);
         }
         // The band rises by sx sections per column: turning every view by
         // −atan(sx) lays it flat.
@@ -719,28 +1038,104 @@ pub fn level_as(
         // believed, the views are left as they are.
         let steepest = a.views.iter().map(|v| (v.refined() + turn).abs()).fold(0.0, f64::max);
         if (offset + turn).abs() > MOST_TURN || steepest >= 85.0 {
-            break (vol, w, h);
+            if dz.abs() > 4.0 && round == 1 {
+                z_offset_probe += dz;
+                continue;
+            }
+            break (vol, w, h, mask);
         }
         for v in &mut a.views {
             v.tilt = v.refined() + turn;
+            v.tilt_set = true;
         }
         a.tilt_offset += turn;
         offset += turn;
         y_slope += sy;
+        z_offset_probe += dz;
     };
-    let (lo, hi) = specimen_extent(&vol, w, h, depth);
+    let (lo, hi) = specimen_extent_masked(&vol, w, h, depth, mask.as_deref());
     let scale = probe as f64 / bin as f64;
     // A margin of a quarter of the extent (at least 20 nm) on each side.
     let margin = ((hi - lo) as f64 / 4.0).max(200.0 / (px * probe as f64));
     let extent = ((hi - lo) as f64 + 2.0 * margin) * scale;
     let thickness = (extent.round() as usize).clamp(32, 2048);
-    let centre = ((lo + hi) as f64 / 2.0 - (depth as f64 - 1.0) / 2.0) * scale;
+    let centre = (z_offset_probe + ((lo + hi) as f64 / 2.0 - (depth as f64 - 1.0) / 2.0)) * scale;
     Ok(Placement { thickness: thickness.div_ceil(8) * 8, z_offset: centre, y_slope, tilt_offset: offset })
+}
+
+/// Rough single-pass specimen slab estimate (`sx`, `sy`, thickness & z_offset at `probe_bin`).
+#[derive(Clone, Copy, Debug)]
+struct RoughSlab {
+    sx: f64,
+    sy: f64,
+    thickness: usize,
+    z_offset: f64,
+}
+
+fn probe_slab(
+    img: &std::sync::Arc<crate::image::OpenImage>,
+    a: &super::Alignment,
+    px: f64,
+    probe: usize,
+    progress: pipeline::Progress,
+) -> Result<RoughSlab> {
+    let depth = ((6000.0 / (px * probe as f64)).ceil() as usize).clamp(16, 512);
+    let (stack, w, h, angles) = output::aligned(img, a, probe, 0, 0, &|i, n| progress("预估样品平面", i, n))?;
+    let params = recon::Params { thickness: depth, ..Default::default() };
+    let how = pipeline::Build { alignment: a, bin: probe, params: &params, ctf: None, ctf_3d: false };
+    let vol = pipeline::volume(&how, stack, w, h, &angles)?;
+    let [sx, sy, _] = plane(&vol, w, h, depth).unwrap_or([0.0; 3]);
+    let (lo, hi) = specimen_extent(&vol, w, h, depth);
+    let margin = ((hi - lo) as f64 / 4.0).max(200.0 / (px * probe as f64));
+    let thickness = (((hi - lo) as f64 + 2.0 * margin).round() as usize).clamp(16, depth);
+    let z_offset = (lo + hi) as f64 / 2.0 - (depth as f64 - 1.0) / 2.0;
+    Ok(RoughSlab { sx, sy, thickness, z_offset })
+}
+
+/// Computes the specimen's robust intensity scale across the whole volume (90th
+/// percentile of per-section MADNs) so outlier clipping never clips normal tilted
+/// specimen structure on mostly-empty upper/lower slices.
+fn volume_scale(vol: &[f32], w: usize, h: usize, z: usize) -> f64 {
+    let plane = w * h;
+    if plane < 16 || z == 0 {
+        return f64::INFINITY;
+    }
+    let step = (plane / 1024).max(1);
+    let mut madns: Vec<f64> = (0..z)
+        .map(|k| {
+            let s = &vol[k * plane..(k + 1) * plane];
+            let mut samp: Vec<f64> = s.iter().step_by(step).map(|&v| v as f64).collect();
+            samp.sort_by(f64::total_cmp);
+            let med = samp[samp.len() / 2];
+            let mut devs: Vec<f64> = samp.iter().map(|v| (v - med).abs()).collect();
+            devs.sort_by(f64::total_cmp);
+            devs[devs.len() / 2] * 1.4826
+        })
+        .collect();
+    madns.sort_by(f64::total_cmp);
+    let p90 = madns[(madns.len() * 9) / 10];
+    p90.max(1e-6)
+}
+
+/// Clips extreme high-density outliers (> 8 specimen MADN from section median, e.g.
+/// surface crystalline ice or gold beads) before band-passing.
+fn clip_outliers(s: &[f32], specimen_madn: f64) -> Vec<f32> {
+    if s.len() < 16 || !specimen_madn.is_finite() {
+        return s.to_vec();
+    }
+    let step = (s.len() / 1024).max(1);
+    let mut samp: Vec<f64> = s.iter().step_by(step).map(|&v| v as f64).collect();
+    samp.sort_by(f64::total_cmp);
+    let med = samp[samp.len() / 2];
+    let lo = (med - 8.0 * specimen_madn) as f32;
+    let hi = (med + 8.0 * specimen_madn) as f32;
+    s.iter().map(|&v| v.clamp(lo, hi)).collect()
 }
 
 /// Band-pass of one section (Gaussian σ 1 minus σ 4 pixels): particle-sized
 /// detail, neither pixel noise nor slow shading.
-fn band_pass(s: &[f32], w: usize, h: usize) -> Vec<f32> {
+fn band_pass(s: &[f32], w: usize, h: usize, specimen_madn: f64) -> Vec<f32> {
+    let s = clip_outliers(s, specimen_madn);
     let blur = |s: &[f32], sigma: f32| -> Vec<f32> {
         let r = (3.0 * sigma).ceil() as isize;
         let k: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp()).collect();
@@ -759,7 +1154,7 @@ fn band_pass(s: &[f32], w: usize, h: usize) -> Vec<f32> {
         };
         pass(&pass(s, 1, 0), 0, 1)
     };
-    let (a, b) = (blur(s, 1.0), blur(s, 4.0));
+    let (a, b) = (blur(&s, 1.0), blur(&s, 4.0));
     a.iter().zip(&b).map(|(a, b)| a - b).collect()
 }
 
@@ -770,35 +1165,58 @@ fn band_pass(s: &[f32], w: usize, h: usize) -> Vec<f32> {
 /// weighted by the excess; blocks without a clear band are left out, and
 /// the fit drops blocks far off it (local structure) twice.
 pub fn plane(vol: &[f32], w: usize, h: usize, z: usize) -> Option<[f64; 3]> {
+    plane_masked(vol, w, h, z, None)
+}
+
+fn plane_masked(vol: &[f32], w: usize, h: usize, z: usize, valid_xz: Option<&[bool]>) -> Option<[f64; 3]> {
     use rayon::prelude::*;
     let plane = w * h;
+    let scale = volume_scale(vol, w, h, z);
     let power: Vec<Vec<f32>> = (0..z)
         .into_par_iter()
-        .map(|k| band_pass(&vol[k * plane..(k + 1) * plane], w, h).into_iter().map(|v| v * v).collect())
+        .map(|k| band_pass(&vol[k * plane..(k + 1) * plane], w, h, scale).into_iter().map(|v| v * v).collect())
         .collect();
     // About 12 blocks along the longer side, at least 16 pixels each.
     let side = (w.max(h) / 12).max(16);
     let (nx, ny) = ((w / side).max(1), (h / side).max(1));
     let mut points = Vec::new();
+    let bx_range = if nx >= 5 { 1..(nx - 1) } else { 0..nx };
     for by in 0..ny {
-        for bx in 0..nx {
+        for bx in bx_range.clone() {
             let (x0, x1, y0, y1) = (bx * w / nx, (bx + 1) * w / nx, by * h / ny, (by + 1) * h / ny);
-            let raw: Vec<f64> = power
+            // Collect only depths where the entire block stays inside the all-views valid FOV.
+            let valid_ks: Vec<usize> = match valid_xz {
+                Some(mask) => (0..z)
+                    .filter(|&k| (x0..x1).all(|x| mask[k * w + x]))
+                    .collect(),
+                None => (0..z).collect(),
+            };
+            let nz_v = valid_ks.len();
+            if nz_v < 12 {
+                continue;
+            }
+            let raw: Vec<f64> = valid_ks
                 .iter()
-                .map(|p| (y0..y1).map(|y| p[y * w + x0..y * w + x1].iter().map(|&v| v as f64).sum::<f64>()).sum::<f64>())
+                .map(|&k| {
+                    let p = &power[k];
+                    (y0..y1).map(|y| p[y * w + x0..y * w + x1].iter().map(|&v| v as f64).sum::<f64>()).sum::<f64>()
+                })
                 .collect();
-            let prof: Vec<f64> = (0..z).map(|k| {
-                let r = &raw[k.saturating_sub(2)..(k + 3).min(z)];
+            let prof: Vec<f64> = (0..nz_v).map(|i| {
+                let r = &raw[i.saturating_sub(2)..(i + 3).min(nz_v)];
                 r.iter().sum::<f64>() / r.len() as f64
             }).collect();
             let mut sorted = prof.clone();
             sorted.sort_by(f64::total_cmp);
-            let median = sorted[z / 2];
-            let mut dev: Vec<f64> = prof.iter().map(|p| (p - median).abs()).collect();
+            // Quiet baseline from the lower 30% tail so thick cellular lamellae filling >50% of Z
+            // never pull the baseline inside the specimen.
+            let qn = ((nz_v * 3) / 10).max(4).min(nz_v);
+            let quiet = sorted[qn / 2];
+            let mut dev: Vec<f64> = sorted[..qn].iter().map(|p| (p - quiet).abs()).collect();
             dev.sort_by(f64::total_cmp);
-            let spread = (dev[z / 2] * 1.4826).max(1e-12);
-            let top = (0..z).max_by(|&a, &b| prof[a].total_cmp(&prof[b])).unwrap();
-            if prof[top] < median + 6.0 * spread {
+            let spread = (dev[qn / 2] * 1.4826).max((sorted[qn - 1] - sorted[0]) * 0.25).max(1e-12);
+            let top = (0..nz_v).max_by(|&a, &b| prof[a].total_cmp(&prof[b])).unwrap();
+            if prof[top] < (quiet + 6.0 * spread).max(quiet * 1.20) {
                 continue;
             }
             // The band: the run around the peak clearly above the quiet
@@ -806,22 +1224,26 @@ pub fn plane(vol: &[f32], w: usize, h: usize, z: usize) -> Option<[f64; 3]> {
             // (contamination on a lamella) would then stand for the band in
             // some blocks and not in others, and tilt the fit
             // (EMPIAR-10988 TS_026: 3.6° found, 2.2° true).
-            let cut = median + 3.0 * spread;
+            let cut = (quiet + 3.0 * spread).max(quiet * 1.15);
             let (mut lo, mut hi) = (top, top);
             while lo > 0 && prof[lo - 1] >= cut {
                 lo -= 1;
             }
-            while hi + 1 < z && prof[hi + 1] >= cut {
+            while hi + 1 < nz_v && prof[hi + 1] >= cut {
                 hi += 1;
             }
             let (mut sum, mut at) = (0.0, 0.0);
-            for k in lo..=hi {
-                sum += prof[k] - median;
-                at += (prof[k] - median) * k as f64;
+            for i in lo..=hi {
+                let ex = (prof[i] - quiet).max(0.0);
+                sum += ex;
+                at += ex * valid_ks[i] as f64;
+            }
+            if sum <= 1e-12 {
+                continue;
             }
             let cx = (x0 + x1) as f64 / 2.0 - w as f64 / 2.0;
             let cy = (y0 + y1) as f64 / 2.0 - h as f64 / 2.0;
-            points.push((cx, cy, at / sum, ((prof[top] - median) / spread).sqrt()));
+            points.push((cx, cy, at / sum, ((prof[top] - quiet) / spread).sqrt()));
         }
     }
     let mut keep = vec![true; points.len()];
@@ -892,62 +1314,123 @@ fn least_squares(p: &[&(f64, f64, f64, f64)]) -> Option<[f64; 3]> {
 /// particles, vesicles) show detail at their surfaces and little inside,
 /// and a layer of gold beside them shows more than they do.
 pub fn specimen_extent(vol: &[f32], w: usize, h: usize, z: usize) -> (usize, usize) {
+    specimen_extent_masked(vol, w, h, z, None)
+}
+
+fn specimen_extent_masked(vol: &[f32], w: usize, h: usize, z: usize, valid_xz: Option<&[bool]>) -> (usize, usize) {
     use rayon::prelude::*;
     let plane = w * h;
-    let raw: Vec<f64> = (0..z)
+    // Exclude outer 15% X/Y border when unmasked so WBP side-edge backprojection fan rays
+    // never inflate empty Z-slice variance, and clamp gold beads via `volume_scale`.
+    let scale = volume_scale(vol, w, h, z);
+    let (mx, my) = if w >= 48 && h >= 48 { (w * 15 / 100, h * 15 / 100) } else { (0, 0) };
+    let (x0, x1, y0, y1) = (mx, w - mx, my, h - my);
+    let min_cols = (w / 2).max(16).min(w);
+    let raw_opt: Vec<Option<f64>> = (0..z)
         .into_par_iter()
         .map(|k| {
-            let d = band_pass(&vol[k * plane..(k + 1) * plane], w, h);
-            let m = d.iter().map(|&v| v as f64).sum::<f64>() / d.len() as f64;
-            d.iter().map(|&v| (v as f64 - m).powi(2)).sum::<f64>() / d.len() as f64
+            let d = band_pass(&vol[k * plane..(k + 1) * plane], w, h, scale);
+            let (mut sum, mut sum2, mut cnt) = (0.0f64, 0.0f64, 0usize);
+            match valid_xz {
+                Some(mask) => {
+                    let row_mask = &mask[k * w..(k + 1) * w];
+                    let valid_cols = row_mask.iter().filter(|&&ok| ok).count();
+                    if valid_cols < min_cols {
+                        return None;
+                    }
+                    for y in y0..y1 {
+                        let row = y * w;
+                        for x in 0..w {
+                            if row_mask[x] {
+                                let v = d[row + x] as f64;
+                                sum += v;
+                                sum2 += v * v;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for y in y0..y1 {
+                        let row = y * w;
+                        for x in x0..x1 {
+                            let v = d[row + x] as f64;
+                            sum += v;
+                            sum2 += v * v;
+                            cnt += 1;
+                        }
+                    }
+                }
+            }
+            if cnt == 0 {
+                return None;
+            }
+            let n = cnt as f64;
+            let m = sum / n;
+            Some((sum2 / n - m * m).max(0.0))
         })
         .collect();
-    let detail: Vec<f64> = (0..z).map(|k| {
-        let r: Vec<f64> = (k.saturating_sub(2)..(k + 3).min(z)).map(|j| raw[j]).collect();
+    let valid_ks: Vec<usize> = (0..z).filter(|&k| raw_opt[k].is_some()).collect();
+    let nz_v = valid_ks.len();
+    if nz_v < 8 {
+        return (z / 4, 3 * z / 4);
+    }
+    let raw: Vec<f64> = valid_ks.iter().map(|&k| raw_opt[k].unwrap()).collect();
+    let detail: Vec<f64> = (0..nz_v).map(|i| {
+        let r = &raw[i.saturating_sub(2)..(i + 3).min(nz_v)];
         r.iter().sum::<f64>() / r.len() as f64
     }).collect();
     let mut sorted = detail.clone();
     sorted.sort_by(f64::total_cmp);
-    let median = sorted[z / 2];
-    let mut dev: Vec<f64> = detail.iter().map(|d| (d - median).abs()).collect();
+    // Quiet baseline from the lower 30% tail (immune even when a thick cellular lamella spans
+    // 50-65% of the probe depth, where the global median would land inside the specimen).
+    let qn = ((nz_v * 3) / 10).max(4).min(nz_v);
+    let quiet = sorted[qn / 2];
+    let mut dev: Vec<f64> = sorted[..qn].iter().map(|d| (d - quiet).abs()).collect();
     dev.sort_by(f64::total_cmp);
-    let spread = dev[z / 2] * 1.4826;
-    let peak = sorted[z - 1];
-    if peak < median + 4.0 * spread {
+    let spread = (dev[qn / 2] * 1.4826).max((sorted[qn - 1] - sorted[0]) * 0.25).max(1e-12);
+    let peak = sorted[nz_v - 1];
+    if peak < (quiet + 4.0 * spread).max(quiet * 1.35) {
         return (z / 4, 3 * z / 4);
     }
-    let cut = median + 3.0 * spread;
+    // Require runs to rise above both the quiet noise floor AND 4% of peak excess variance
+    // (20% of peak amplitude), so high-contrast stained sections / gold fiducials cannot let
+    // distant ±65° backprojection fan rays inflate a thin slab to the full probe depth, while
+    // multi-layer hollow specimens (e.g. vesicles at 25% of gold peak variance) stay intact.
+    let cut = (quiet + 3.5 * spread)
+        .max(quiet * 1.30)
+        .max(quiet + 0.04 * (peak - quiet));
     // Runs above the cut, as (first, one past the last); one or two
     // sections alone are not a structure (the level is smoothed over five).
     let mut runs: Vec<(usize, usize)> = vec![];
-    let mut k = 0;
-    while k < z {
-        if detail[k] >= cut {
-            let first = k;
-            while k < z && detail[k] >= cut {
-                k += 1;
+    let mut i = 0;
+    while i < nz_v {
+        if detail[i] >= cut {
+            let first = i;
+            while i < nz_v && detail[i] >= cut {
+                i += 1;
             }
-            if k - first >= 3 {
-                runs.push((first, k));
+            if i - first >= 3 {
+                runs.push((valid_ks[first], valid_ks[i - 1] + 1));
             }
         } else {
-            k += 1;
+            i += 1;
         }
     }
     match (runs.first(), runs.last()) {
         (Some(a), Some(b)) => (a.0, b.1),
         _ => {
             // Only the peak itself stands out: out from it to the quiet level.
-            let top = (0..z).max_by(|&a, &b| detail[a].total_cmp(&detail[b])).unwrap();
+            let top = (0..nz_v).max_by(|&a, &b| detail[a].total_cmp(&detail[b])).unwrap();
             let mut lo = top;
             while lo > 0 && detail[lo - 1] >= cut {
                 lo -= 1;
             }
             let mut hi = top;
-            while hi + 1 < z && detail[hi + 1] >= cut {
+            while hi + 1 < nz_v && detail[hi + 1] >= cut {
                 hi += 1;
             }
-            (lo, hi + 1)
+            (valid_ks[lo], valid_ks[hi] + 1)
         }
     }
 }
@@ -1010,5 +1493,260 @@ mod tests {
         assert!((sx - 0.1).abs() < 0.02, "sx {sx}");
         assert!((sy + 0.05).abs() < 0.02, "sy {sy}");
         assert!((c - 24.0).abs() < 1.5, "c {c}");
+    }
+
+    #[test]
+    fn specimen_extent_finds_thick_offset_lamella_with_edge_streaks() {
+        // Thick cellular lamella occupying 58% of Z (sections 36..92 of 96), shifted to the top,
+        // with strong WBP side-edge backprojection fan rays along the outer left/right 10% columns
+        // across ALL Z (including empty bottom sections 0..36). Previously the p50 median landed
+        // inside the lamella and edge streaks polluted empty sections, triggering (z/4, 3z/4).
+        let (w, h, z) = (96usize, 64usize, 96usize);
+        let mut seed = 99u64;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 1000) as f32 / 1000.0 - 0.5
+        };
+        let mut vol = vec![0f32; w * h * z];
+        for k in 0..z {
+            let in_lamella = (36..92).contains(&k);
+            for y in 0..h {
+                for x in 0..w {
+                    let edge_streak = x < 9 || x >= w - 9;
+                    let amp = if edge_streak {
+                        2.5
+                    } else if in_lamella {
+                        0.6
+                    } else {
+                        0.08
+                    };
+                    vol[(k * h + y) * w + x] = noise() * amp;
+                }
+            }
+        }
+        let (lo, hi) = super::specimen_extent(&vol, w, h, z);
+        assert!((33..=39).contains(&lo), "expected lo near 36, got {lo}");
+        assert!((89..=96).contains(&hi), "expected hi near 92, got {hi}");
+    }
+
+    #[test]
+    fn specimen_extent_rejects_distant_backprojection_rays_on_high_contrast_thin_slab() {
+        // High-contrast 150 nm stained plastic section centered at z=46..54 (amp 1.0) with deep
+        // valleys (amp 0.06) and distant backprojection fan-out artifacts (amp 0.14, ~2% variance
+        // of peak) at z=0..22 and z=78..96. Must isolate the thin slab instead of spanning 0..96.
+        let (w, h, z) = (64usize, 64usize, 96usize);
+        let mut seed = 134u64;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 1000) as f32 / 1000.0 - 0.5
+        };
+        let mut vol = vec![0f32; w * h * z];
+        for k in 0..z {
+            let amp = if (46..=54).contains(&k) {
+                1.0
+            } else if k < 22 || k >= 78 {
+                0.14
+            } else {
+                0.06
+            };
+            for i in 0..w * h {
+                vol[k * w * h + i] = noise() * amp;
+            }
+        }
+        let (lo, hi) = super::specimen_extent(&vol, w, h, z);
+        assert!((43..=48).contains(&lo), "expected lo near 46, got {lo}");
+        assert!((53..=58).contains(&hi), "expected hi near 54, got {hi}");
+    }
+
+    /// Real-dataset Z-range & leveling check (read-only on input dataset).
+    /// Run with:
+    ///   TMV_LEVEL_TOMO_JSON=/path/to/foo.tomo.json TMV_LEVEL_OUT_DIR=/tmp/out \
+    ///   cargo test --release --features pro --lib level_as_real_dataset_smoke -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn level_as_real_dataset_smoke() {
+        let json_path = std::env::var("TMV_LEVEL_TOMO_JSON").expect("set TMV_LEVEL_TOMO_JSON");
+        let out_dir = std::env::var("TMV_LEVEL_OUT_DIR").expect("set TMV_LEVEL_OUT_DIR");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let d: super::super::dataset::Dataset =
+            serde_json::from_slice(&std::fs::read(&json_path).unwrap()).unwrap();
+        let px = d.optics.pixel_a.expect("pixel_a");
+        let a0 = d.alignment.clone().expect("alignment");
+        let img = std::sync::Arc::new(
+            crate::image::OpenImage::new(
+                1,
+                crate::formats::open(std::path::Path::new(&d.stack)).unwrap(),
+                256 << 20,
+            ),
+        );
+        // Bin=4 reconstruction preview (e.g. 512x512 on 2048x2048 stack -> fast & crisp)
+        let eval_bin = 4usize;
+        let save_xz_slab = |name: &str, vol: &[f32], w: usize, h: usize, depth: usize| {
+            // Average central 16 Y rows around h/2 for clean XZ visualization
+            let y0 = h / 2 - 8;
+            let y1 = (h / 2 + 8).min(h);
+            let mut xz = vec![0f32; depth * w];
+            for k in 0..depth {
+                for y in y0..y1 {
+                    let row = (k * h + y) * w;
+                    for x in 0..w {
+                        xz[k * w + x] += vol[row + x];
+                    }
+                }
+                let inv = 1.0 / (y1 - y0) as f32;
+                for x in 0..w {
+                    xz[k * w + x] *= inv;
+                }
+            }
+            let bytes: Vec<u8> = xz.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(format!("{out_dir}/{name}_{depth}x{w}.f32"), bytes).unwrap();
+        };
+
+        // 1. OLD baseline: thickness=600 at bin=1 -> 150 at bin=4, z_offset=0, y_slope=0, unlevelled
+        let (stack0, w, h, angles0) =
+            super::output::aligned(&img, &a0, eval_bin, 0, 0, &|_, _| {}).unwrap();
+        let p_old = super::recon::Params {
+            thickness: 150,
+            method: super::recon::Method::Sart,
+            iterations: 3,
+            lambda: 0.5,
+            z_offset: 0.0,
+            y_slope: 0.0,
+            ..Default::default()
+        };
+        let v_old = super::pipeline::volume(
+            &super::pipeline::Build { alignment: &a0, bin: eval_bin, params: &p_old, ctf: None, ctf_3d: false },
+            stack0.clone(),
+            w,
+            h,
+            &angles0,
+        )
+        .unwrap();
+        save_xz_slab("before_old_z0_t150", &v_old, w, h, 150);
+
+        // Also dump wide unlevelled probe (1400 nm) to see FULL true specimen depth
+        let wide_d = ((14000.0 / (px * eval_bin as f64)).ceil() as usize).clamp(64, 512);
+        let p_wide = super::recon::Params {
+            thickness: wide_d,
+            method: super::recon::Method::Sart,
+            iterations: 3,
+            lambda: 0.5,
+            z_offset: 0.0,
+            y_slope: 0.0,
+            ..Default::default()
+        };
+        let v_wide = super::pipeline::volume(
+            &super::pipeline::Build { alignment: &a0, bin: eval_bin, params: &p_wide, ctf: None, ctf_3d: false },
+            stack0,
+            w,
+            h,
+            &angles0,
+        )
+        .unwrap();
+        save_xz_slab("wide_unlevelled", &v_wide, w, h, wide_d);
+
+        // 2. NEW level_as(Flatten::No)
+        let mut a_no = a0.clone();
+        let pl_no = super::level_as(&img, &mut a_no, px, 1, super::Flatten::No, &|_, _, _| {}).unwrap();
+        eprintln!("NEW Flatten::No  (bin=1): {:?}", pl_no);
+        let t_no = pl_no.thickness.div_ceil(eval_bin);
+        let z_no = pl_no.z_offset / eval_bin as f64;
+        let (st_no, w, h, ang_no) =
+            super::output::aligned(&img, &a_no, eval_bin, 0, 0, &|_, _| {}).unwrap();
+        let v_no = super::pipeline::volume(
+            &super::pipeline::Build {
+                alignment: &a_no,
+                bin: eval_bin,
+                params: &super::recon::Params {
+                    thickness: t_no,
+                    method: super::recon::Method::Sart,
+                    iterations: 3,
+                    lambda: 0.5,
+                    z_offset: z_no,
+                    y_slope: pl_no.y_slope,
+                    ..Default::default()
+                },
+                ctf: None,
+                ctf_3d: false,
+            },
+            st_no,
+            w,
+            h,
+            &ang_no,
+        )
+        .unwrap();
+        save_xz_slab("after_flatten_no", &v_no, w, h, t_no);
+
+        // 3. NEW level_as(Flatten::Both)
+        let mut a_both = a0.clone();
+        let pl_both = super::level_as(&img, &mut a_both, px, 1, super::Flatten::Both, &|_, _, _| {}).unwrap();
+        eprintln!("NEW Flatten::Both (bin=1): {:?}", pl_both);
+        let t_both = pl_both.thickness.div_ceil(eval_bin);
+        let z_both = pl_both.z_offset / eval_bin as f64;
+        let (st_both, w, h, ang_both) =
+            super::output::aligned(&img, &a_both, eval_bin, 0, 0, &|_, _| {}).unwrap();
+        let v_both = super::pipeline::volume(
+            &super::pipeline::Build {
+                alignment: &a_both,
+                bin: eval_bin,
+                params: &super::recon::Params {
+                    thickness: t_both,
+                    method: super::recon::Method::Sart,
+                    iterations: 3,
+                    lambda: 0.5,
+                    z_offset: z_both,
+                    y_slope: pl_both.y_slope,
+                    ..Default::default()
+                },
+                ctf: None,
+                ctf_3d: false,
+            },
+            st_both,
+            w,
+            h,
+            &ang_both,
+        )
+        .unwrap();
+        save_xz_slab("after_flatten_both", &v_both, w, h, t_both);
+
+        let meta = serde_json::json!({
+            "px_bin1_A": px,
+            "eval_bin": eval_bin,
+            "w": w, "h": h, "wide_d": wide_d,
+            "old": {"thickness_b1": 600, "z_offset_b1": 0.0, "eval_d": 150},
+            "flatten_no": {"thickness_b1": pl_no.thickness, "z_offset_b1": pl_no.z_offset, "tilt_offset_deg": pl_no.tilt_offset, "y_slope": pl_no.y_slope, "eval_d": t_no},
+            "flatten_both": {"thickness_b1": pl_both.thickness, "z_offset_b1": pl_both.z_offset, "tilt_offset_deg": pl_both.tilt_offset, "y_slope": pl_both.y_slope, "eval_d": t_both},
+        });
+        std::fs::write(format!("{out_dir}/meta.json"), serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn valid_fov_mask_excludes_rotated_shifted_diamond_edges() {
+        // Synthetic 60-view aligned stack (w=128, h=64) where high-tilt views have a 16-px
+        // constant-filled alignment border on the right and angles span -56..+64 deg.
+        let (w, h, depth) = (128usize, 64usize, 112usize);
+        let angles: Vec<f64> = (0..60).map(|i| -56.0 + i as f64 * (120.0 / 59.0)).collect();
+        let mut stack = vec![0f32; angles.len() * w * h];
+        for (v, &ang) in angles.iter().enumerate() {
+            let border = if ang.abs() > 45.0 { 16usize } else { 2usize };
+            for y in 0..h {
+                for x in 0..w {
+                    let idx = (v * h + y) * w + x;
+                    // Real varying image interior vs constant-filled shifted border
+                    stack[idx] = if x + border < w { ((x * 7 + y * 13 + v) % 97) as f32 } else { 42.0 };
+                }
+            }
+        }
+        let mask = super::valid_fov_mask(&stack, w, h, &angles, depth, 0.0).expect("valid mask");
+        // Centre of the diamond (mid-Z, mid-X) must be valid
+        assert!(mask[(depth / 2) * w + (w / 2)], "diamond centre should be valid");
+        // Corners outside the high-tilt FOV diamond (top-left, bottom-right, extreme Z) must be excluded
+        assert!(!mask[0 * w + 10], "top-left outside diamond should be masked");
+        assert!(!mask[(depth - 1) * w + (w - 10)], "bottom-right outside diamond should be masked");
+        assert!(!mask[(depth / 2) * w + (w - 5)], "constant-filled right border should be masked");
     }
 }

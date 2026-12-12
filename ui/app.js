@@ -529,13 +529,13 @@ function under(path, dir) {
   return !!dir && path.startsWith(dir) && /[\\/]/.test(path[dir.length] || "");
 }
 
-async function refreshFolder(path, keepScroll = false) {
+async function refreshFolder(path, keepScroll = false, forceReload = false) {
   const remote = ext.remoteFiles?.get(path);
   if (remote) {
     showBrowserFolder(remote.folder, path);
     return;
   }
-  if (!S.folder.remote && S.folder.entries && S.folder.files.includes(path)) {
+  if (!forceReload && !S.folder.remote && S.folder.entries && S.folder.files.includes(path)) {
     S.folder.index = S.folder.files.indexOf(path);
     markStrip(keepScroll);
     return;
@@ -548,17 +548,18 @@ async function refreshFolder(path, keepScroll = false) {
   // between its step folders keeps the list.
   const inProject = !stackDir && S.folder.steps && under(path, S.folder.dir);
   const dir = stackDir || (inProject ? S.folder.dir : dirname(path));
-  if (dir !== S.folder.dir || S.folder.entries) {
+  if (forceReload || dir !== S.folder.dir || S.folder.entries) {
     const f = await invoke("list_folder", { path: stackDir || path });
     if (token !== S.token) return;
     const stacks = f.stacks || [];
     const steps = !stackDir && f.steps && f.root ? f.steps : null;
     // List the files group by group, in the order the side panel shows them.
     const series = f.series || {};
+    const figures = f.figures || {};
     const all = [
       ...stacks.map((s) => ({ path: s.path, size: 0, group: STACK_GROUP })),
       ...f.files.flatMap((p, i) => {
-        const group = steps ? STEP_GROUPS[steps[i]] || STEP_GROUPS.raw : fileGroup(p);
+        const group = steps ? STEP_GROUPS[steps[i]] || STEP_GROUPS.raw : (figures[p] ? FIGURE_GROUP : fileGroup(p));
         // Each image of a multi-image file (a LIF project) is an entry.
         if (series[p]) return series[p].map((s, k) => ({ path: seriesKey(p, k), size: f.sizes[i], group, series: s }));
         return [{ path: p, size: f.sizes[i], group }];
@@ -568,17 +569,35 @@ async function refreshFolder(path, keepScroll = false) {
     // exported from: their groups come first, and open.
     const vendor = (g) => g.light && !steps;
     const hasTiff = all.some((e) => e.group.id === "tiff");
-    const rank = (g) => (hasTiff && vendor(g) ? -1 : g.order);
+    const rank = (g) => (g === FIGURE_GROUP ? -2 : (hasTiff && vendor(g) ? -1 : g.order));
     all.sort((a, b) => rank(a.group) - rank(b.group));
     if (hasTiff) for (const e of all) if (vendor(e.group) && !(e.group.id in stripFold)) stripOpened.add(e.group.id);
+    const nextDir = steps ? f.root : dir;
+    const nextFiles = all.map((e) => e.path);
+    const nextSizes = all.map((e) => e.size);
+    const nextGroups = all.map((e) => e.group);
+    const sameList =
+      forceReload &&
+      nextDir === S.folder.dir &&
+      !!steps === !!S.folder.steps &&
+      !S.folder.entries &&
+      nextFiles.length === S.folder.files.length &&
+      nextFiles.every((p, i) => p === S.folder.files[i] && nextSizes[i] === S.folder.sizes[i] && nextGroups[i] === (S.folder.groups && S.folder.groups[i]));
+    if (sameList) {
+      S.folder.index = folderIndex(path);
+      markStrip(keepScroll);
+      return;
+    }
+    const prevScroll = keepScroll ? $("sidebar").scrollTop : 0;
     S.folder = {
-      dir: steps ? f.root : dir,
+      dir: nextDir,
       steps: !!steps,
-      files: all.map((e) => e.path),
-      sizes: all.map((e) => e.size),
-      groups: all.map((e) => e.group),
+      files: nextFiles,
+      sizes: nextSizes,
+      groups: nextGroups,
       stacks: Object.fromEntries(stacks.map((s) => [s.path, s])),
       series: Object.fromEntries(all.filter((e) => e.series).map((e) => [e.path, e.series])),
+      figures,
       index: -1,
     };
     $("folder-name").textContent = basename(S.folder.dir) || S.folder.dir;
@@ -587,11 +606,12 @@ async function refreshFolder(path, keepScroll = false) {
     S.folder.index = folderIndex(path);
     updateSaveDir();
     buildStrip();
+    if (keepScroll) $("sidebar").scrollTop = prevScroll;
+    document.dispatchEvent(new CustomEvent("tmv-folder-synced", { detail: { folder: S.folder } }));
   } else {
     S.folder.index = folderIndex(path);
     if (S.folder.index < 0 && !stackDir) {
-      S.folder.dir = null;
-      return refreshFolder(path, keepScroll);
+      return refreshFolder(path, keepScroll, true);
     }
   }
   markStrip(keepScroll);
@@ -798,7 +818,7 @@ async function openHere(path, force = false, series = 0) {
 // Other code that makes new files while the image is open (processing)
 // dispatches `tmv-folder-changed` on document to have the list read again.
 let folderTimer = 0;
-document.addEventListener("tmv-folder-changed", () => {
+function scheduleFolderRescan(delay = 500) {
   clearTimeout(folderTimer);
   folderTimer = setTimeout(async () => {
     if (!S.folder.dir || S.folder.remote) return;
@@ -807,12 +827,11 @@ document.addEventListener("tmv-folder-changed", () => {
       return;
     }
     if (!S.info) return;
-    const top = $("sidebar").scrollTop;
-    S.folder.dir = null;
-    await refreshFolder(S.info.path, true);
-    $("sidebar").scrollTop = top;
-  }, 500);
-});
+    await refreshFolder(S.info.path, true, true).catch(() => {});
+  }, delay);
+}
+document.addEventListener("tmv-folder-changed", () => scheduleFolderRescan(500));
+window.addEventListener("focus", () => scheduleFolderRescan(300));
 
 async function pickFile() {
   const p = await invoke("pick_file");
@@ -1191,6 +1210,7 @@ function setZ(z) {
     requestRender();
   }, 250);
   requestRender();
+  document.dispatchEvent(new CustomEvent("tmv-slice", { detail: { z: S.z, t: S.t } }));
   pluginEmit("slice", { z: S.z, t: S.t });
 }
 
@@ -1200,6 +1220,7 @@ function setT(t) {
   $("tslider").value = t;
   updateZLabel();
   requestRender();
+  document.dispatchEvent(new CustomEvent("tmv-slice", { detail: { z: S.z, t: S.t } }));
   pluginEmit("slice", { z: S.z, t: S.t });
 }
 
@@ -1961,9 +1982,49 @@ async function renderNow() {
 // ---------- FFT / power spectrum ----------
 
 /** Power spectrum of the visible region, for lattice spacings and Thon rings. */
-const F = { on: false, timer: 0, busy: false, again: false, key: "", data: null, hover: null };
+const F = { on: false, timer: 0, busy: false, again: false, key: "", data: null, hover: null, stack: false, inferno: false };
+
+/** Perceptual 5-decade inferno colormap LUT (piecewise-linear from matplotlib inferno stops). */
+const INFERNO_LUT = (() => {
+  const stops = [
+    [0.00,   0,   0,   4],
+    [0.13,  31,  12,  72],
+    [0.25,  85,  15, 109],
+    [0.38, 136,  34, 106],
+    [0.50, 186,  54,  85],
+    [0.63, 227,  89,  51],
+    [0.75, 249, 140,  10],
+    [0.88, 249, 201,  50],
+    [1.00, 252, 255, 164],
+  ];
+  const lut = new Uint8Array(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255;
+    let j = 0;
+    while (j < stops.length - 2 && t > stops[j + 1][0]) j++;
+    const [t0, r0, g0, b0] = stops[j];
+    const [t1, r1, g1, b1] = stops[j + 1];
+    const u = (t - t0) / Math.max(1e-6, t1 - t0);
+    lut[i * 3] = Math.round(r0 + (r1 - r0) * u);
+    lut[i * 3 + 1] = Math.round(g0 + (g1 - g0) * u);
+    lut[i * 3 + 2] = Math.round(b0 + (b1 - b0) * u);
+  }
+  return lut;
+})();
+
+function syncFftUi() {
+  const stackBtn = $("fft-stack");
+  if (stackBtn) {
+    const isStack = !!(S.info && S.info.sizeZ > 1);
+    stackBtn.hidden = !isStack;
+    stackBtn.classList.toggle("on", F.stack && isStack);
+  }
+  const infBtn = $("fft-inferno");
+  if (infBtn) infBtn.classList.toggle("on", F.inferno);
+}
 
 function scheduleFft() {
+  syncFftUi();
   if (!F.on || !S.info) return;
   clearTimeout(F.timer);
   F.timer = setTimeout(computeFft, 150);
@@ -1985,17 +2046,18 @@ async function computeFft() {
   }
   const n = +$("fft-n").value;
   const c = fftChannel();
-  const key = JSON.stringify([S.token, S.z, S.t, c, region, n]);
+  const stackAvg = !!(F.stack && S.info.sizeZ > 1);
+  const key = JSON.stringify([S.token, stackAvg ? -1 : S.z, S.t, c, region, n, stackAvg]);
   if (key === F.key) return;
   const token = S.token;
   F.busy = true;
   try {
-    const buf = await invoke("power_spectrum", { token, z: S.z, t: S.t, c, region, n });
+    const buf = await invoke("power_spectrum", { token, z: S.z, t: S.t, c, region, n, stackAvg });
     if (token !== S.token) return;
     const dv = new DataView(buf);
     const size = dv.getUint32(0, true);
     const all = new Float32Array(buf.slice(8));
-    F.data = { n: size, tiles: dv.getUint32(4, true), log: all.subarray(0, size * size), radial: all.subarray(size * size) };
+    F.data = { n: size, tiles: dv.getUint32(4, true), stackAvg, log: all.subarray(0, size * size), radial: all.subarray(size * size) };
     F.key = key;
     drawFft();
   } catch (e) {
@@ -2013,8 +2075,8 @@ async function computeFft() {
   }
 }
 
-/** Display range of the spectrum: a percentile window that ignores the centre. */
-function fftRange(log, n) {
+/** Display range of the spectrum: a percentile window (or 5-decade [-4.5, 0] relative to peak in inferno mode). */
+function fftRange(log, n, inferno = false) {
   const sample = [];
   const step = Math.max(1, Math.floor((n * n) / 40000));
   for (let i = 0; i < n * n; i += step) {
@@ -2024,6 +2086,10 @@ function fftRange(log, n) {
   }
   sample.sort((a, b) => a - b);
   const at = (q) => sample[Math.min(sample.length - 1, Math.floor(q * sample.length))];
+  if (inferno) {
+    const peak = at(0.9995);
+    return [peak - 4.5, peak];
+  }
   return [at(0.02), at(0.998)];
 }
 
@@ -2039,16 +2105,27 @@ function drawFft(error) {
   }
   const { n, log } = d;
   img.width = img.height = n;
-  const [lo, hi] = fftRange(log, n);
+  const [lo, hi] = fftRange(log, n, F.inferno);
   const k = 255 / Math.max(1e-6, hi - lo);
   const im = g.createImageData(n, n);
-  for (let i = 0; i < n * n; i++) {
-    const v = Math.max(0, Math.min(255, (log[i] - lo) * k));
-    im.data[i * 4] = im.data[i * 4 + 1] = im.data[i * 4 + 2] = v;
-    im.data[i * 4 + 3] = 255;
+  if (F.inferno) {
+    for (let i = 0; i < n * n; i++) {
+      const idx = Math.max(0, Math.min(255, Math.round((log[i] - lo) * k))) * 3;
+      im.data[i * 4] = INFERNO_LUT[idx];
+      im.data[i * 4 + 1] = INFERNO_LUT[idx + 1];
+      im.data[i * 4 + 2] = INFERNO_LUT[idx + 2];
+      im.data[i * 4 + 3] = 255;
+    }
+  } else {
+    for (let i = 0; i < n * n; i++) {
+      const v = Math.max(0, Math.min(255, (log[i] - lo) * k));
+      im.data[i * 4] = im.data[i * 4 + 1] = im.data[i * 4 + 2] = v;
+      im.data[i * 4 + 3] = 255;
+    }
   }
   g.putImageData(im, 0, 0);
-  $("fft-info").textContent = `${n}×${n}，平均 ${d.tiles} 块`;
+  const modeNote = `${d.stackAvg ? " · 多层平均" : ""}${F.inferno ? " · 5阶对数伪彩" : ""}`;
+  $("fft-info").textContent = `${n}×${n}，平均 ${d.tiles} 块${modeNote}`;
   drawFftProfile();
   showFftHover();
   // Pro's CTF fit redraws its overlay on this.
@@ -2125,6 +2202,23 @@ $("fft-close").addEventListener("click", () => setFft(false));
 $("fft-n").addEventListener("change", () => {
   pref.set("fft-n", $("fft-n").value);
   scheduleFft();
+});
+$("fft-stack").addEventListener("click", () => {
+  F.stack = !F.stack;
+  pref.set("fft-stack", F.stack);
+  if (F.stack && !F.inferno && pref.get("fft-inferno", null) === null) {
+    F.inferno = true;
+    pref.set("fft-inferno", true);
+  }
+  syncFftUi();
+  F.key = "";
+  scheduleFft();
+});
+$("fft-inferno").addEventListener("click", () => {
+  F.inferno = !F.inferno;
+  pref.set("fft-inferno", F.inferno);
+  syncFftUi();
+  if (F.data) drawFft();
 });
 $("fft-img").addEventListener("mousemove", (e) => {
   if (!F.data) return;
@@ -4118,8 +4212,10 @@ let thumbObserver = null;
 
 // The side panel groups a folder's files by format; groups of formats that
 // are not electron microscopy start folded.
+const FIGURE_GROUP = { id: "figure", name: "3D 渲染图", em: true, figure: true };
 const STACK_GROUP = { id: "stack", name: "Z 堆叠", em: true };
 const FILE_GROUPS = [
+  FIGURE_GROUP,
   STACK_GROUP,
   { id: "mrc", name: "MRC", em: true, ext: ["mrc", "mrcs", "rec", "st", "map", "ali", "preali"] },
   { id: "tiff", name: "TIFF", em: true, ext: ["tif", "tiff"] },
@@ -4226,6 +4322,7 @@ function buildStrip() {
     el.innerHTML = `<div class="box"></div><div class="nm"></div><div class="meta"></div>`;
     const stack = S.folder.stacks[f];
     const one = S.folder.series && S.folder.series[f];
+    const fig = S.folder.figures && S.folder.figures[f];
     if (one) {
       const [file] = splitSeriesKey(f);
       el.title = `${one.name}（${one.detail}）\n${file}`;
@@ -4242,6 +4339,13 @@ function buildStrip() {
       el.title = `${stack.name}：${stack.slices} 张切片组成的 Z 堆叠\n${f}`;
       el.querySelector(".nm").textContent = stack.name;
       el.querySelector(".meta").textContent = `堆叠 · ${stack.slices} 层`;
+    } else if (fig) {
+      el.classList.add("figure-thumb");
+      el.querySelector(".nm").textContent = basename(f);
+      const kind = fig.panorama ? "三视图" : "论文图";
+      const preset = fig.preset ? ` · ${fig.preset}` : "";
+      el.querySelector(".meta").textContent = `3D 渲染 · ${kind} · ${fmtBytes(S.folder.sizes[i] || 0)}`;
+      el.title = `${basename(f)}\n3D 渲染图（${kind}${preset}）${fig.source ? `\n源体数据：${basename(fig.source)}` : ""}\n${f}`;
     } else {
       el.querySelector(".nm").textContent = basename(f);
       const ext = (f.match(/\.([^.\\/]+)$/) || [, ""])[1].toUpperCase();
@@ -4258,7 +4362,17 @@ function buildStrip() {
     el.addEventListener("contextmenu", (e) => {
       if (!window.TifMrcViewPro?.documents) return;
       e.preventDefault();
-      openMenu(el, [{ value: "tab", label: "在新标签页打开" }], () => openPath(f));
+      const items = [{ value: "tab", label: "在新标签页打开" }];
+      if (fig && window.TifMrcViewPro?.figure?.openFromSpec) {
+        items.push({ value: "edit-fig", label: "在 3D 出图中编辑此场景" });
+      }
+      openMenu(el, items, (val) => {
+        if (val === "edit-fig" && fig) {
+          window.TifMrcViewPro.figure.openFromSpec(fig.spec, fig.source || null);
+        } else {
+          openPath(f);
+        }
+      });
       const m = $("dropmenu");
       m.style.left = `${Math.max(8, Math.min(e.clientX, window.innerWidth - m.offsetWidth - 8))}px`;
       m.style.top = `${Math.max(8, Math.min(e.clientY, window.innerHeight - m.offsetHeight - 8))}px`;
@@ -4378,6 +4492,9 @@ function renderRecent() {
 
 S.scaleBar = pref.get("scalebar-on", true);
 $("fft-n").value = String(pref.get("fft-n", "512"));
+F.stack = !!pref.get("fft-stack", false);
+F.inferno = !!pref.get("fft-inferno", false);
+syncFftUi();
 if (pref.get("fft-on", false)) setFft(true);
 renderRecent();
 toggleSidebar(pref.get("sidebar", true));

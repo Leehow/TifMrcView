@@ -161,6 +161,15 @@ pub struct State {
     /// pictures have on it (`circled::Circled::by_others`).
     #[serde(default)]
     pub by_others: Vec<Option<f32>>,
+    /// True when one or more sources had neither a verified raw 3D tomogram nor
+    /// a raw tilt series (`StaEvidence::PickOnly`): coordinates/tiles may be
+    /// inspected, but STA averaging is refused (`MissingRawEvidence`).
+    #[serde(default)]
+    pub pick_only: bool,
+    /// True when one or more sources had `StaEvidence::SeriesOnly` (raw tilt
+    /// series without a raw 3D volume on disk): tomogram-only averaging is forbidden.
+    #[serde(default)]
+    pub series_only: bool,
 }
 
 /// What a place is, for the user.
@@ -221,7 +230,7 @@ impl State {
     pub fn new(found: Found, template: String, diameter_a: f64, card: sp::Card, inputs: Vec<String>, looks: Vec<Option<Look>>, pixels: Vec<f64>, route: Route) -> State {
         let stamps = input_stamps(inputs.iter().map(String::as_str));
         let unsure = found.limit.is_none();
-        let mut s = State { found, template, diameter_a, card, inputs, stamps, looks, pixels, edits: Edits::new(0), route, unsure, filter: None, mine: vec![], by_others: vec![] };
+        let mut s = State { found, template, diameter_a, card, inputs, stamps, looks, pixels, edits: Edits::new(0), route, unsure, filter: None, mine: vec![], by_others: vec![], pick_only: false, series_only: false };
         s.edits.keep = s.suggest();
         s
     }
@@ -231,14 +240,19 @@ impl State {
         self.found.places.len()
     }
 
+    pub fn suggest_up_to(&self, limit: usize) -> usize {
+        let cap = limit.max(1);
+        let n = match self.found.limit {
+            Some(lim) => self.found.places.iter().filter(|p| p.score >= lim).count(),
+            None => UNSURE_KEEP,
+        };
+        n.clamp(1, cap).min(self.total())
+    }
+
     /// What the program would keep: the places above the limit; when there is
     /// none (the scores do not part), the best `UNSURE_KEEP`.
     pub fn suggest(&self) -> usize {
-        let n = match self.found.limit {
-            Some(_) => self.found.sure(),
-            None => UNSURE_KEEP,
-        };
-        n.clamp(1, MOST_KEPT).min(self.total())
+        self.suggest_up_to(MOST_KEPT)
     }
 
     /// What a place is. `taught`: the lists of "find again" count; `filtered`:
@@ -908,18 +922,35 @@ fn circled_review(inputs: &[String], marks: &[Mark], out: &str, device: Option<D
     let inputs = raw_inputs(inputs)?;
     let out = out_of(&inputs, out)?;
     let dir = out.join(CIRCLED);
+    let opts = super::options::load(&out);
     events(emit, b64, |progress, _live, note| {
         let sources: Vec<sp::Source> = inputs.iter().map(|i| resolve_tomogram(i, note).source()).collect();
         let (inputs, sources) = marks::without_looks(&inputs, sources);
-        let examples = marks::examples_in(marks, &inputs, &sources, Some(&out))?;
+        let resolved = super::input::resolve_all(&inputs, &sources, &opts.picking)?;
+        for r in &resolved {
+            eprintln!(
+                "sta: source {} pick={} raw={} domain={} evidence={} wedge={:?}",
+                r.source_idx,
+                r.pick.at.path,
+                r.evidence.raw().map_or("<none>", |x| x.path()),
+                r.pick.domain.as_str(),
+                r.evidence.kind_name(),
+                r.pick.wedge
+            );
+            for w in &r.warnings {
+                eprintln!("sta: warning: {w}");
+            }
+        }
+        let examples = marks::examples_in_resolved(marks, &inputs, &sources, Some(&resolved), Some(&out))?;
         if examples.is_empty() {
             bail!("请先涂（或圈）出 2 到 3 个要找的东西作例子");
         }
         let device_given = device.is_none();
-        let c = match device {
+        let mut c = match device {
             Some(device) => {
                 let (dev, _) = device()?;
-                crate::ctf_gpu::guarded(|| circled::find(dev, &sources, &examples, progress))??
+                let turns = grid(30.0);
+                crate::ctf_gpu::guarded(|| circled::find_with_resolved(dev, &sources, &resolved, &examples, &opts.picking, &turns, progress))??
             }
             None => circled::given(&sources, &examples)?,
         };
@@ -943,20 +974,87 @@ fn circled_review(inputs: &[String], marks: &[Mark], out: &str, device: Option<D
             likely: false,
         };
         std::fs::write(dir.join("card.json"), serde_json::to_string_pretty(&card)?)?;
-        let looks = sources.iter().map(|s| s.look.clone()).collect();
-        let pixels = sources.iter().map(|s| sp::pixel_of(&s.path).unwrap_or(0.0)).collect();
+        let sta_sources: Vec<sp::Source> = sources.iter().zip(&resolved).map(|(s, r)| r.sta_source(s)).collect();
+        let sta_inputs: Vec<String> = sta_sources.iter().map(|s| s.path.clone()).collect();
+        let looks: Vec<Option<Look>> = resolved
+            .iter()
+            .zip(&sources)
+            .map(|(r, s)| {
+                if r.pick.domain != super::input::VolumeDomain::Raw {
+                    Some(r.pick.at.clone())
+                } else {
+                    s.look.clone()
+                }
+            })
+            .collect();
+        let pixels: Vec<f64> = resolved.iter().map(|r| r.ref_pixel_a).collect();
         let route = Route { kind: "circled".into(), card: None, points: Some(examples.len()), only: device_given };
-        let mut state = State::new(c.found, path, c.diameter_a, card, inputs.clone(), looks, pixels, route);
+        let keep_cap = opts.max_particles;
+        let mut state = State::new(c.found, path, c.diameter_a, card, sta_inputs.clone(), looks, pixels, route);
+        state.edits.keep = state.suggest_up_to(keep_cap);
         state.mine = c.mine;
         state.by_others = c.by_others;
+        state.pick_only = resolved.iter().any(|r| matches!(r.evidence, super::input::StaEvidence::PickOnly));
+        state.series_only = resolved.iter().any(|r| matches!(r.evidence, super::input::StaEvidence::SeriesOnly { .. }));
         state.filter = shapes_filter(&out, &state);
         save(&dir, &state)?;
+        // Finalize and write `picks.report.json`.
+        c.report.keep_cap = keep_cap;
+        c.report.capped = c.report.sure_uncapped > keep_cap;
+        if c.report.capped {
+            let msg = format!(
+                "W_CAPPED: {} particles passed limit ({:?}), truncated to keep_cap={} (pass --max-particles N to raise)",
+                c.report.sure_uncapped, c.report.limit, keep_cap
+            );
+            eprintln!("sta: warning: {msg}");
+            c.report.warnings.push(msg);
+        }
+        let kept_indices = state.kept_up_to(keep_cap);
+        for &idx in &kept_indices {
+            if let Some(p) = state.found.places.get(idx) {
+                if let Some(sf) = c.report.sources.get_mut(p.source) {
+                    sf.kept_final += 1;
+                }
+            }
+        }
+        {
+            let mut csv = String::from("tomogram,x,y,z,score,like,size\n");
+            for &idx in &kept_indices {
+                if let Some(p) = state.found.places.get(idx) {
+                    let at = p.at();
+                    let tname = sta_inputs.get(p.source).map(String::as_str).unwrap_or("");
+                    csv.push_str(&format!("{tname},{:.2},{:.2},{:.2},{:.6},{},{}\n", at[0], at[1], at[2], p.score, p.like, p.size));
+                }
+            }
+            std::fs::write(dir.join("picks.csv"), csv)?;
+        }
+        let default_report_path = dir.join("picks.report.json");
+        let report_bytes = serde_json::to_vec_pretty(&c.report)?;
+        std::fs::write(&default_report_path, &report_bytes)?;
+        let report_out_path = if let Some(custom) = &opts.picking.report_path {
+            let p = PathBuf::from(custom);
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&p, &report_bytes)?;
+            p
+        } else {
+            default_report_path
+        };
+
         progress("画出找到的", 0, 1);
-        if let Err(e) = write_tiles(&dir, &state, &sources) {
+        let tile_sources: Vec<sp::Source> = sta_sources
+            .iter()
+            .zip(&state.looks)
+            .map(|(s, l)| sp::Source { look: l.clone(), ..s.clone() })
+            .collect();
+        if let Err(e) = write_tiles(&dir, &state, &tile_sources) {
             eprintln!("sta: the pictures of the places could not be written: {e:#}");
         }
         progress("画出找到的", 1, 1);
-        Ok(review_value(&state, &dir, &inputs[0]))
+        let mut val = review_value(&state, &dir, &sta_inputs[0]);
+        val["reportPath"] = json!(report_out_path);
+        Ok(val)
     })
 }
 
@@ -1017,11 +1115,17 @@ pub fn tile(dir: &Path, i: usize) -> Result<Vec<u8>> {
 /// workspace shows it as it does today.
 pub fn average_found(dir: &Path, device: Device, emit: Emit, b64: &(dyn Fn(&[u8]) -> String + Sync)) -> Result<Value> {
     let s = load(dir).context("这里还没有找出的结果")?;
+    if s.pick_only {
+        bail!("MissingRawEvidence: picks were generated on an enhanced volume with no verified raw reconstruction or raw tilt series; pass --raw/--raw-dir or use --pick-only");
+    }
     let limit = super::options::load(dir).max_particles;
     let places = kept_places_up_to(&s, limit)?;
     let (removed, added) = s.changes();
     events(emit, b64, |progress, live, note| {
         let sources: Vec<sp::Source> = s.inputs.iter().map(|i| resolve_tomogram(i, note).source()).collect();
+        if s.series_only && sources.iter().any(|src| src.series.is_none()) {
+            bail!("MissingRawEvidence: series-only picks cannot fall back to tomogram-only averaging on an enhanced volume");
+        }
         let (dev, _) = device()?;
         let (cube, _) = sp::read_card(&s.template)?;
         let report = crate::ctf_gpu::guarded(|| sp::run_places(dev, &sources, &cube, s.diameter_a, &s.found, &places, sp::Pass::Fine, &dir.to_string_lossy(), progress, live))??;

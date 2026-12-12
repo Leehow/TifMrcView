@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "verified_from": "Tier-0 nvidia-smi / lscpu / nvcc logs on Google Colab Pro",
+  "nodes": {
+    "colab_g4_blackwell": {
+      "gpu_model": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+      "gpu_vram_mib": 97887,
+      "platform": "Google Colab Pro (G4)",
+      "experiments": [
+        "Main 8-dataset benchmark (Raw WBP, TifMrcView Pro v2 L3/L2, IsoNet2 n2n, IsoNet2 Denoise, DeepDeWedge) on: phantom_shapes_128, EMPIAR-10164 TS_01 bin4/bin2/bin1, EMPIAR-10988 TS_026, EMPIAR-10045 TS_05, lab_nav24_lowsnr, lab_nav43_falcon4i_bin4",
+        "Partial SHREC 2021 SNR=1/2 (raw_wbp, tifmrcview_v2, tifmrcview_v2_L2)"
+      ],
+      "same_gpu_comparison_valid": true
+    },
+    "colab_t4": {
+      "gpu_model": "NVIDIA Tesla T4",
+      "gpu_vram_mib": 15360,
+      "platform": "Google Colab Pro (T4)",
+      "experiments": [
+        "Capacity scaling & Self-Wiener ablation (L1 0.15M, L3 2.4M SW, L3-b24 5.4M) on phantom_shapes_128, TS_01 bin4, EMPIAR-10988 (t4_all_results.json)"
+      ],
+      "same_gpu_comparison_valid": true,
+      "note": "Demonstrates TifMrcView Pro v2 fits in 16 GB consumer/entry GPU (6.1-13.0 GB VRAM), whereas IsoNet2 (39-48 GB) and DeepDeWedge (43-44 GB) OOM on T4."
+    },
+    "colab_l4": {
+      "gpu_model": "NVIDIA L4",
+      "gpu_vram_mib": 23034,
+      "driver_version": "580.82.07",
+      "cuda_version": "13.0",
+      "pytorch_version": "2.14.1+cu130",
+      "cpu_model": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+      "cpu_cores": 12,
+      "ram_gib": 52,
+      "platform": "Google Colab Pro (L4)",
+      "experiments": [
+        "WUCON (2024 CoordinateNet) full 3D benchmarks on phantom_shapes_128 & EMPIAR-10164 TS_01 bin4 (wucon_complete_audit.json)",
+        "Same-GPU L4 timing & quality match of TifMrcView Pro v2 (L3 2.4M) on phantom_shapes_128 (466s) & TS_01 bin4 (853s train / 906s total)",
+        "SHREC 2021 (SNR=1/2) 6-group multi-tomogram cohort scaling & zero-shot generalization experiment (G0..G6)"
+      ],
+      "same_gpu_comparison_valid": true
+    }
+  }
+}

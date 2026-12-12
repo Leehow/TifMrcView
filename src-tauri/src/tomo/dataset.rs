@@ -53,6 +53,12 @@ pub struct Ctf {
     /// +1 or −1: whether defocus grows (+1) or shrinks across the axis
     /// toward +x of the aligned view for positive tilts; 0 when unknown.
     pub gradient: i8,
+    /// Paired z-score confidence of the gradient sign determination.
+    #[serde(default)]
+    pub gradient_confidence: f64,
+    /// Optional specimen pretilt across the tilt axis inferred from CTF defocus plane (°).
+    #[serde(default)]
+    pub pretilt_x: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,6 +95,13 @@ pub struct Tomogram {
     /// For a tomogram whose missing wedge was filled: how far to trust it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust: Option<WedgeTrust>,
+    /// Optional path to the `tmv.pyramid/1` companion manifest emitted alongside OctaWedge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pyramid_manifest: Option<String>,
+    /// For derived volumes (`denoised`, `wedge`, `deconvolved`): explicit path
+    /// of the parent raw (`full`) reconstruction this volume was produced from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<String>,
 }
 
 /// How far a wedge-filled tomogram can be trusted, measured on tilt views
@@ -175,6 +188,9 @@ pub struct Dataset {
     #[serde(default)]
     pub odd: Option<String>,
     pub angles: Vec<f64>,
+    /// Cumulative pre-exposure dose per stack section (e⁻/Å²), empty when unknown.
+    #[serde(default)]
+    pub pre_exposure: Vec<f64>,
     /// Axis angle from the acquisition metadata, our convention (see geometry).
     #[serde(default)]
     pub axis_hint: Option<f64>,
@@ -221,6 +237,12 @@ pub struct Dataset {
     /// Per-section cumulative pre-exposure (`PriorRecordDose` in `.mdoc`), e⁻/Å².
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prior_doses: Vec<Option<f64>>,
+    /// Partner tilt-series stack (`*b.st` / `*a.st`) when part of a dual-axis pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_partner: Option<String>,
+    /// Fitted 3D affine registration (`Axis B → Axis A`) from dual-axis combination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dual_registration: Option<super::dual::DualRegistration>,
 }
 
 /// Where the dataset of a stack is kept: `2_tomograms/<stem>.tomo.json` of
@@ -244,19 +266,50 @@ impl Dataset {
                 d.stack = stack.into();
             }
             if d.version <= VERSION && d.angles.len() == sections {
+                if d.dual_partner.is_none() {
+                    if let Some(pair) = super::dual::detect_pair(Path::new(stack)) {
+                        let p = if pair.axis_a == Path::new(stack) { pair.axis_b } else { pair.axis_a };
+                        d.dual_partner = Some(p.to_string_lossy().into_owned());
+                    }
+                }
+                if d.pre_exposure.is_empty() {
+                    if let Ok(meta) = geometry::metadata(stack, sections) {
+                        if meta.pre_exposures.len() == sections
+                            && meta.pre_exposures.iter().all(|v| v.is_some())
+                        {
+                            d.pre_exposure = meta.pre_exposures.into_iter().map(Option::unwrap).collect();
+                        }
+                    }
+                }
                 return Ok(d);
             }
             eprintln!("tomo: {} does not match the stack, starting over", file.display());
         }
         let meta = geometry::metadata(stack, sections).unwrap_or_default();
+        let dual_partner = super::dual::detect_pair(Path::new(stack)).map(|pair| {
+            let p = if pair.axis_a == Path::new(stack) { pair.axis_b } else { pair.axis_a };
+            p.to_string_lossy().into_owned()
+        });
+        let pre_exposure = if meta.pre_exposures.len() == sections
+            && meta.pre_exposures.iter().all(|v| v.is_some())
+        {
+            meta.pre_exposures.into_iter().map(Option::unwrap).collect()
+        } else {
+            Vec::new()
+        };
         Ok(Dataset {
             version: VERSION,
             stack: stack.into(),
             even: sibling(stack, "even"),
             odd: sibling(stack, "odd"),
             angles: meta.angles,
+            pre_exposure,
             axis_hint: meta.axis,
-            optics: Optics { pixel_a: pixel_a.or(meta.pixel_a), ..Default::default() },
+            optics: Optics {
+                pixel_a: pixel_a.or(meta.pixel_a),
+                kv: meta.kv.unwrap_or_else(|| Optics::default().kv),
+                ..Default::default()
+            },
             alignment: None,
             ctf: None,
             tomograms: Vec::new(),
@@ -270,6 +323,8 @@ impl Dataset {
             fine_aligned: None,
             doses: meta.doses,
             prior_doses: meta.prior_doses,
+            dual_partner,
+            dual_registration: None,
         })
     }
 
@@ -346,7 +401,7 @@ mod tests {
         std::fs::create_dir_all(&old).unwrap();
         let stack = s(&old.join("ts.mrc"));
         let mut d = started(&stack);
-        d.add_tomogram(Tomogram { path: s(&old.join("2_tomograms/ts_wbp.mrc")), kind: "full".into(), bin: 4, thickness: 10, method: "wbp".into(), phase_flipped: false, halves: None, look: Some(Look { path: s(&old.join("3_clean/ts_look.mrc")), scale: 2.0, offset: [0.0; 3] }), z_offset: None, sloped: None, trust: None });
+        d.add_tomogram(Tomogram { path: s(&old.join("2_tomograms/ts_wbp.mrc")), kind: "full".into(), bin: 4, thickness: 10, method: "wbp".into(), phase_flipped: false, halves: None, look: Some(Look { path: s(&old.join("3_clean/ts_look.mrc")), scale: 2.0, offset: [0.0; 3] }), z_offset: None, sloped: None, trust: None, pyramid_manifest: None, raw: None });
         d.save().unwrap();
         assert_eq!(path_for(&stack), old.join("2_tomograms/ts.tomo.json"));
         assert!(old.join("2_tomograms/ts.tomo.json").is_file());
@@ -369,7 +424,7 @@ mod tests {
         let stack = s(&old.join("1_motion/ts.mrc"));
         let mut d = started(&stack);
         d.even = Some(s(&old.join("1_motion/ts_even.mrc")));
-        d.add_tomogram(Tomogram { path: s(&old.join("2_tomograms/ts_wbp.mrc")), kind: "full".into(), bin: 4, thickness: 10, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None });
+        d.add_tomogram(Tomogram { path: s(&old.join("2_tomograms/ts_wbp.mrc")), kind: "full".into(), bin: 4, thickness: 10, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None, pyramid_manifest: None, raw: None });
         d.save().unwrap();
         assert!(old.join("2_tomograms/ts.tomo.json").is_file());
         assert!(!old.join("1_motion/ts.tomo.json").exists());

@@ -103,6 +103,8 @@
         <div class="fft-head">
           <b>FFT 功率谱</b>
           <select id="fft-n" title="FFT 尺寸：越大越细，区域更大时会分块平均"><option>256</option><option>512</option><option>1024</option><option>2048</option></select>
+          <button id="fft-stack" class="small toggle" hidden title="沿第三维抽样多层平均功率谱（切到 XZ/YZ 侧视图看缺失楔/缺失锥最清晰）">多层</button>
+          <button id="fft-inferno" class="small toggle" title="5 阶归一化对数 inferno 伪彩显示（突出微弱高频条纹与缺失楔边界）">伪彩</button>
           <button id="fft-close" class="small" title="关闭">✕</button>
         </div>
         <canvas id="fft-img" width="512" height="512"></canvas>

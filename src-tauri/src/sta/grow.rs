@@ -1049,6 +1049,123 @@ impl Problem<'_> {
     }
 }
 
+/// TmvSeg v2 external-unary continuous minimal cut (Chambolle–Pock primal-dual solver)
+/// strictly intended for **compact / volumetric** classes (vesicle lumens, lipid droplets,
+/// dense plaques, organelle interiors). Thin 1–2 voxel sheets/filaments must NOT use TV
+/// minimal cut due to shrinkage bias.
+///
+/// - `n`: ROI dimensions `[nx, ny, nz]` (X fastest).
+/// - `log_odds_fg`: positive where voxel favors foreground (`f = -log_odds_fg`).
+/// - `edge_weights`: non-negative surface cost `g` (smaller at strong image gradients).
+/// - `fix`: `0` free, `1` hard background/excluded, `2` hard foreground seed.
+/// - `lambda`: edge smoothness scale (typical `0.15..0.6`).
+pub fn cut_with_unary(
+    n: [usize; 3],
+    log_odds_fg: &[f32],
+    edge_weights: &[f32],
+    fix: &[u8],
+    lambda: f32,
+    max_rounds: usize,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<(Vec<bool>, usize)> {
+    let total = n[0] * n[1] * n[2];
+    if log_odds_fg.len() != total || edge_weights.len() != total || fix.len() != total {
+        bail!("cut_with_unary: buffer size mismatch for dims {:?}", n);
+    }
+    let f: Vec<f32> = log_odds_fg.iter().map(|&v| if v.is_finite() { -v } else { 0.0 }).collect();
+    let g: Vec<f32> = edge_weights.iter().map(|&v| if v.is_finite() { (v * lambda).max(0.0) } else { 0.0 }).collect();
+    let mut u: Vec<f32> = fix
+        .iter()
+        .zip(log_odds_fg.iter())
+        .map(|(&fx, &lo)| match fx {
+            1 => 0.0f32,
+            2 => 1.0f32,
+            _ => (1.0f32 / (1.0f32 + (-lo).exp())).clamp(0.0, 1.0),
+        })
+        .collect();
+    let prob = Problem { n, f: &f, g: &g, fix };
+    let rounds = prob.solve(&mut u, max_rounds.clamp(40, ROUNDS), cancel, &|_| {})?;
+    let mask = u.into_iter().zip(fix).map(|(val, &fx)| fx == 2 || (fx != 1 && val > 0.5)).collect();
+    Ok((mask, rounds))
+}
+
+/// Computes isotropic normalized edge weights `g = exp(-|∇I|^2 / (2 * beta))` in `[0.05, 1.0]`
+/// for `cut_with_unary` on a bounded scalar ROI `vol` (`dims`).
+pub fn edge_weights_from_volume(vol: &[f32], n: [usize; 3]) -> Vec<f32> {
+    let [nx, ny, nz] = n;
+    let plane = nx * ny;
+    let total = plane * nz;
+    let mut g2 = vec![0.0f32; total];
+    g2.par_chunks_mut(plane).enumerate().for_each(|(z, dst)| {
+        let zm = z.saturating_sub(1);
+        let zp = (z + 1).min(nz - 1);
+        for y in 0..ny {
+            let ym = y.saturating_sub(1);
+            let yp = (y + 1).min(ny - 1);
+            for x in 0..nx {
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(nx - 1);
+                let gx = 0.5 * (vol[z * plane + y * nx + xp] - vol[z * plane + y * nx + xm]);
+                let gy = 0.5 * (vol[z * plane + yp * nx + x] - vol[z * plane + ym * nx + x]);
+                let gz = 0.5 * (vol[zp * plane + y * nx + x] - vol[zm * plane + y * nx + x]);
+                dst[y * nx + x] = gx * gx + gy * gy + gz * gz;
+            }
+        }
+    });
+    let mean_g2 = (g2.iter().map(|&v| v as f64).sum::<f64>() / total.max(1) as f64).max(1e-6) as f32;
+    let inv2b = 0.5 / mean_g2;
+    g2.into_par_iter().map(|v| (-v * inv2b).exp().clamp(0.05, 1.0)).collect()
+}
+
+/// Sequential binary minimal cut with mutual-exclusion `fix` for multiple compact classes
+/// (ordered by `class_order`; already-claimed voxels become `fix = 1` for subsequent classes).
+pub fn sequential_multiclass_cut(
+    n: [usize; 3],
+    probs: &[f32],
+    num_classes: usize,
+    class_labels: &[u16],
+    compact_class_indices: &[usize],
+    vol: &[f32],
+    scribbles_fix: &[u16],
+    lambda: f32,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<u16>> {
+    let total = n[0] * n[1] * n[2];
+    if probs.len() != total * num_classes || scribbles_fix.len() != total {
+        bail!("sequential_multiclass_cut: input length mismatch");
+    }
+    let edges = edge_weights_from_volume(vol, n);
+    let mut out = vec![0u16; total];
+    let mut claimed = vec![false; total];
+    for &ci in compact_class_indices {
+        if ci >= num_classes || ci >= class_labels.len() {
+            continue;
+        }
+        let lid = class_labels[ci];
+        let mut log_odds = vec![0.0f32; total];
+        let mut fix = vec![0u8; total];
+        for i in 0..total {
+            let p = probs[i * num_classes + ci].clamp(1e-4, 1.0 - 1e-4);
+            log_odds[i] = (p / (1.0 - p)).ln();
+            if claimed[i] {
+                fix[i] = 1;
+            } else if scribbles_fix[i] == lid {
+                fix[i] = 2;
+            } else if scribbles_fix[i] != 0 {
+                fix[i] = 1;
+            }
+        }
+        let (mask, _) = cut_with_unary(n, &log_odds, &edges, &fix, lambda, 240, cancel)?;
+        for i in 0..total {
+            if mask[i] && !claimed[i] {
+                out[i] = lid;
+                claimed[i] = true;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Keeps of `on` what hangs together with a voxel of `from` (by faces).
 fn connected(on: &mut [bool], from: &[usize], n: [usize; 3]) {
     let [nx, ny, nz] = n;
@@ -2085,5 +2202,40 @@ mod real {
                 s.save(&dir.join(format!("example{}.sel", i + 1))).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn cut_with_unary_snaps_compact_blob_cleanly() {
+        let dims = [20, 20, 12];
+        let [nx, ny, nz] = dims;
+        let total = nx * ny * nz;
+        let mut vol = vec![0.0f32; total];
+        let mut log_odds = vec![-1.5f32; total];
+        let mut fix = vec![0u8; total];
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let i = (z * ny + y) * nx + x;
+                    let r2 = ((x as f32 - 10.0).powi(2) + (y as f32 - 10.0).powi(2) + (z as f32 - 6.0).powi(2)).sqrt();
+                    if r2 <= 4.5 {
+                        vol[i] = -3.0;
+                        log_odds[i] = 2.0;
+                        if r2 <= 1.5 {
+                            fix[i] = 2;
+                        }
+                    } else if x == 0 || x + 1 == nx || y == 0 || y + 1 == ny || z == 0 || z + 1 == nz {
+                        fix[i] = 1;
+                    }
+                }
+            }
+        }
+        // Inject a few isolated noisy foreground spikes outside the sphere
+        log_odds[(2 * ny + 2) * nx + 2] = 0.8;
+        let edges = edge_weights_from_volume(&vol, dims);
+        let (mask, _rounds) = cut_with_unary(dims, &log_odds, &edges, &fix, 0.35, 160, &|| false).unwrap();
+        let center_on = mask[(6 * ny + 10) * nx + 10];
+        let spike_on = mask[(2 * ny + 2) * nx + 2];
+        assert!(center_on, "sphere core must stay foreground");
+        assert!(!spike_on, "isolated unary noise spike should be smoothed away");
     }
 }

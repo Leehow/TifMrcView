@@ -1,0 +1,297 @@
+% !TEX program = xelatex
+\documentclass[10.5pt,a4paper]{ctexart}
+
+\usepackage[margin=2.1cm,top=2.3cm,bottom=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{hyperref}
+
+\definecolor{Navy}{HTML}{1B365D}
+\definecolor{Teal}{HTML}{0F8B8D}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=Navy,
+  urlcolor=Teal,
+  citecolor=Navy,
+  pdftitle={面向冷冻电子断层成像缺失楔修复的物理自监督协同设计、三层自动金字塔子断层平均与纯 Rust GPU 算力追平},
+  pdfauthor={TifMrcView Pro 研究团队}
+}
+
+\captionsetup{font=small,labelfont={bf,color=Navy},margin=4pt}
+
+\title{\vspace{-0.8cm}\bfseries\color{Navy}
+  面向冷冻电子断层成像缺失楔修复的物理自监督协同设计、\\
+  三层自动金字塔子断层平均与纯 Rust GPU 算力追平}
+\author{TifMrcView Pro 研究团队}
+\date{2026 年 12 月 7 日}
+
+\begin{document}
+\maketitle
+\vspace{-0.5cm}
+
+\begin{abstract}
+在冷冻电子断层成像（cryo-ET）缺失楔修复领域，自监督深度学习已衍生出多条技术路线，包括基于迭代自举的 IsoNet~\cite{liu2022isonet}、统一去噪与衬度传递函数（CTF）校正的 IsoNet2~\cite{liu2025isonet2}、投影域自监督方法 DeepDeWedge~\cite{wiedemann2024deepdewedge} 以及隐式坐标网络 WUCON~\cite{vanveen2024wucon}。然而，在统一高端 GPU 硬件平台上，仍有四项核心科学与工程问题缺乏严格的定量界定：多卷真实断层联合训练能否跨越离焦差异实现零样本泛化且不诱发金珠与衣壳伪影；端到端运行加速中有多少归功于算法设计、多少源于底层算子优化；三层递归自动金字塔（\texttt{bin4}$\to$\texttt{bin2}$\to$\texttt{bin1}）能否提升满分辨率修复质量并助力下游子断层平均（STA）颗粒挑选与姿态对齐；系统性的数学假设消融与纯 Rust/CubeCL 算子协同优化，能否在零 cuDNN/cuBLAS/cuFFT 依赖下追平 PyTorch+cuDNN 吞吐，同时挽救极端低信噪比（SNR）下的高频生物信号。本文在单张 \texttt{NVIDIA A100-SXM4-80GB}（CUDA 13.0，代码提交 \texttt{e855612} 至 \texttt{0c77f3d}；全部实测归类为事前未预注册验证）上系统开展了四组受控实验。在真实 \texttt{EMPIAR-10164} 五卷未成熟 HIV-1 Gag 类病毒颗粒（VLP）队列~\cite{schur2016hiv}上，无缝多卷训练将无偏前景 SNR 由原始加权反投影（WBP）的 $+0.92$\,dB 与单卷基线的 $+2.67$\,dB 提升至 $+3.16$\,dB，对比度噪声比（CNR）由 $3.426$ 升至 $6.101$；仅在其余四卷训练的模型直接零样本推理未见 \texttt{TS\_01}，取得全场最高 3DFSC 球形度（$0.7633$）与最低轴向拉长比（$1.502$）。同卡速度归因消融拆解出纯 Rust 算子栈相对原版 Burn F32 的 $34.17\times$ 加速（$3310.53 \to 96.88$\,ms/step），并量化了算法与流水线贡献（立方体由 $96^3$ 降至 $64^3$ 带来 $3.15\times$ 收益，零插值 $O_h$ 旋转较 CPU SciPy 快 $3900\times$，显存常驻裁切较磁盘读取快 $72.7\times$）。在满分辨率 $1.71$\,GB \texttt{TS\_01 bin1}（$5.4$\,\AA/px，$-10.63$\,dB）上，三层递归金字塔将留出倾角傅里叶环相关性（FRC）由单尺度 $0.2165$ 与两层金字塔 $0.2275$ 稳步提升至 $0.2325$（$+7.4\%$），并在校准 \texttt{RELION-5} $3.32$\,\AA\ 六聚体 STA 基准中取得六法最高的挑选 AUPRC（$0.9404$）与 $86.67\%$ 联合对齐召回率。针对 GPU 瓶颈实施四项定制 CubeCL 优化（\texttt{Opt A--D}：非重叠 $2^3$ 池化分块 GEMM、直算 NDHWC $16\times 16\times 16$ CMMA 张量核 Split-K 权重梯度、256-CTA 协同批归一化与原生 \texttt{cubek-fft} 三维 RFFT 及其解析反传）并结合原生 Ampere BF16 后，\texttt{TS\_01 bin2} 单步训练耗时降至 $57.62$\,ms（FP16，$1.69\times$）与 $52.98$\,ms（BF16，$1.84\times$，GPU 利用率 $84.8\%$），与同卡 PyTorch+cuDNN 完整训练步（$52.51$\,ms）差距缩小至 $0.9\%$。数学消融方面，将低信噪比硬关断跳连（\texttt{SkipKind::Off}）替换为 $7\times 7\times 7$ 各向同性径向维纳 FIR 跳连（\texttt{M3}，\texttt{SkipKind::Wiener}）后，$-10.63$\,dB \texttt{bin1} 在全部四个留出 FRC 频段均胜出（总体 $+4.80\%$，高频 $+17.84\%$），生物高频保留率提升 $+86.8\%$（$0.0559 \to 0.1044$），前景拉普拉斯相关性增至 $2.41\times$（$0.2990 \to 0.7211$），STA 对齐召回率由 $83.75\%$ 增至 $85.00\%$；同时，假设 \texttt{M1}（\texttt{PROJECT\_TARGET=1}）因有限立方体三维吉布斯环绕振铃，在合成体模（缺失楔相关 $-0.0090$）与真实 \texttt{bin2}（留出 FRC $-0.0096$）上均获明确证伪。
+\end{abstract}
+
+% ==============================================================================
+\section{引言}
+% ==============================================================================
+
+冷冻电子断层成像（cryo-ET）可在近生理状态下解析细胞内大分子复合物的三维空间分布，但受样品台倾转范围（通常 $\pm 60^\circ$）限制，三维傅里叶空间中缺失一组楔形扇区，导致重建密度沿电子束轴向拉长、水平生物膜顶底缺失、细纤维断裂~\cite{tan2017fsc3d}。自监督深度学习依托独立奇偶半图 Noise2Noise 理论~\cite{lehtinen2018noise2noise} 及借鉴自监督磁共振重建（SSDU）的频域留出思想~\cite{yaman2020ssdu}，无需洁净真值即可联合完成去噪与缺失楔补全。现有代表工作涵盖逐轮伪标签自举的 IsoNet（第一代）~\cite{liu2022isonet}、端到端联合去噪与 CTF/缺失楔恢复的 IsoNet2（第二代）~\cite{liu2025isonet2}、投影域自监督的 DeepDeWedge~\cite{wiedemann2024deepdewedge} 以及隐式坐标网络 WUCON~\cite{vanveen2024wucon}。
+
+TifMrcView Pro v2 基于 Rust 生态（Burn 0.22.1 与 CubeCL 0.11.3）构建了零 Python 依赖的单轮物理自监督修复引擎，集成奇偶帧双半图监督、真实倾角包络掩膜、零插值八面体对称群（$O_h$）等变增强、20 掩膜原位倾角留出（\texttt{SSDU-tilt v2}）配合 $2n$ 防泄漏裁切以及径向傅里叶壳层相关性（FSC）自适应滤波。前期跨越 \texttt{EMPIAR-10164}~\cite{schur2016hiv}、\texttt{EMPIAR-10988}~\cite{deteresatrueba2023deeplet} 与 \texttt{EMPIAR-10045}~\cite{bharat2016relion} 的多数据集评测验证了跨形态保真能力，但仍有四项核心问题亟需在同卡受控条件下系统回答：
+\begin{enumerate}
+  \item \textbf{真实多卷队列缩放与跨离焦零样本泛化}：在离焦量各异的真实断层队列上无缝联合训练，能否稳定提升信噪比且零微调泛化至未见断层？
+  \item \textbf{算法优势与算子优化的速度归因}：在相同 GPU 硬件上，训练加速中算法预算与底层定制算子各占多大比重？纯 Rust 引擎距 PyTorch+cuDNN 尚有多远？
+  \item \textbf{三层递归自动金字塔与下游 STA 价值}：在满分辨率 $1.71$\,GB 断层（$5.4$\,\AA/px）上构建 \texttt{bin4}$\to$\texttt{bin2}$\to$\texttt{bin1} 三层递归级联，能否在扩大视野的同时切实改善基于 \texttt{RELION-5}~\cite{burt2024relion5} $3.32$\,\AA\ 真值的自动挑粒与三维对齐？
+  \item \textbf{可证伪数学假设审计与 GPU 系统级协同优化}：对核心数学近似（\texttt{M1--M5}）及反向传播/FFT 算子瓶颈（\texttt{S1--S2}、\texttt{Opt A--D}）逐一建立可证伪检验，厘清真正有效的增益与实测证伪项。
+\end{enumerate}
+
+% ==============================================================================
+\section{方法}
+% ==============================================================================
+
+\subsection{统一硬件环境、软件版本与防泄漏协议}
+全部四组实验均运行于同一张 \texttt{NVIDIA A100-SXM4-80GB}（$81{,}920$\,MiB HBM2e，计算能力 $8.0$，功耗上限 $400$\,W，驱动 \texttt{580.82.07}，\texttt{CUDA 13.0}，\texttt{cuDNN 9.2.8.1}，\texttt{PyTorch 2.14.1+cu130}，Ubuntu 24.04.4 LTS，12 核 Intel Xeon vCPU，167\,GiB 内存）。奇偶帧双半图从 WBP 重建、训练至独立半图推理全程隔离；留出验证倾角（如 \texttt{TS\_01} 的 $+40^\circ\text{--}+61^\circ$）在 WBP 重建前彻底剔除，全流程不可见。所有 3DFSC~\cite{tan2017fsc3d}、无偏前景 SNR、CNR 及生物高频（BioHF）指标均在独立双半图上测算，并在评估前景拉普拉斯相关性前屏蔽 $>5.5\,\sigma$ 膨胀金珠掩膜。各阶段精确代码提交依次为 \texttt{e855612}/\texttt{49848a4}（Task 1）、\texttt{2700172}/\texttt{7f8594d}（Task 2）、\texttt{1bab3f8}/\texttt{759a6d0}（Task 3）、\texttt{a58c1d6}/\texttt{b38a7c6}/\texttt{f6eb86c}（Task 4）与 \texttt{0c77f3d}（低信噪比 \texttt{SkipKind::Auto} 维纳默认切换）。
+
+\subsection{三层递归自动金字塔与 \texttt{RELION-5} STA 校准}
+满分辨率 \texttt{bin1}（$5.4$\,\AA/px）下，$64^3$ 训练块边长仅 $34.6$\,nm，不足直径约 $120$\,nm 的未成熟 HIV-1 病毒颗粒的三分之一。我们将两层金字塔（\texttt{bin2}$\to$\texttt{bin1}）拓展为三层递归级联（\texttt{bin4}$\to$\texttt{bin2}$\to$\texttt{bin1}），并在 \texttt{src-tauri/src/wedge\_d1.rs}（\texttt{build\_low\_ball\_3d}，提交 \texttt{0c77f3d}）落实五项数值护栏：三维球壳低频界限（$r_{\mathrm{3D}} = \sqrt{k_x^2 + k_y^2 + k_z^2} \le f_{\mathrm{cut}}$）阻断沿 $k_y$ 轴的柱状泄漏；独立于粗块尺寸的二次幂分析 FFT 尺度；粗尺度楔区跨半图功率非正时自动弃权（$f_{\mathrm{cut}}=0$）的自适应截止频段；仅在缺失楔内部平缓移植粗尺度骨架、对实测倾角锥原封不动的平滑高斯融合：
+\begin{equation}
+  V_{\mathrm{fill}}(\mathbf{k}) =
+  \begin{cases}
+    V_{\mathrm{raw}}(\mathbf{k}), & \mathbf{k} \in \mathcal{M}_{\mathrm{env}}, \\
+    V_{\mathrm{raw}}(\mathbf{k}) + w_{\mathrm{Gauss}}(|\mathbf{k}|; f_{\mathrm{cut}})\,\bigl(V_{\mathrm{prior}}(\mathbf{k}) - V_{\mathrm{raw}}(\mathbf{k})\bigr), & \mathbf{k} \notin \mathcal{M}_{\mathrm{env}};
+  \end{cases}
+\end{equation}
+以及细尺度径向 FSC 估计与 \texttt{SSDU-tilt} 监督全程采用纯物理倾角掩膜 \texttt{phys\_keep} 实行实测与先验分账。
+
+在下游 STA 评测中，采用官方 \texttt{RELION-5}~\cite{burt2024relion5} 对 \texttt{EMPIAR-10164 TS\_01} 解析得到的 $3.32$\,\AA\ HIV-1 Gag CA-SP1 六聚体坐标与欧拉角真值（共 $1{,}829$ 颗，边界内有效 $1{,}808$ 颗）。经严格欧拉矩阵与原始 WBP 坐标系配准（极性 $-1.0$、合成顺序 \texttt{sub\_then\_part}、平移偏移 $[-35,-1,-2]$\,px，相关系数 $\mathrm{cc}=0.3102$），对六种重建体（\texttt{Raw WBP}、单尺度 \texttt{P1}、两层 \texttt{P2}、三层 \texttt{P3}、\texttt{IsoNet2 n2n} 与 \texttt{DeepDeWedge}）在同等口径下评估三项任务：全部 $1{,}808$ 颗真值颗粒的三维模板挑选 AUPRC（附零假设基准）；$240$ 颗颗粒的局部 $C_6$ 姿态与平移对齐精度（$C_6$ 角度中位误差、膜面法向中位误差、平移中位误差及 $\le 12^\circ$ 且 $\le 16$\,\AA\ 联合召回率）；将各方法估得姿态回迁至未修改原始 WBP 子断层后计算无偏姿态迁移 STA 的中频 FSC、FSC$_{0.143}$ 分辨率与参考相关系数（RefCC）。
+
+\subsection{纯 Rust CubeCL 算子协同设计（\texttt{Opt A--D}、\texttt{S1--S2}）与数学假设（\texttt{M1--M5}）}
+九阶段 GPU 同步剖析器（\texttt{TMV\_D1\_STEP\_PROFILE=1}）定位出 Wave-7 FP16（干净单步 $97.44$\,ms；同步总计 $101.37$\,ms）的主要耗时分布：反向传播占 $56.48$\,ms（$55.7\%$）、教师重填 $16.94$\,ms（$16.7\%$）、前向传播 $12.04$\,ms（$11.9\%$）、旋转与频谱截断 $8.78$\,ms（$8.7\%$）。据此在 \texttt{src-tauri/src/conv\_grad.rs} 与 \texttt{src-tauri/src/wedge.rs}（提交 \texttt{a58c1d6}、\texttt{b38a7c6}）落地四项纯 Rust CubeCL 优化：
+\begin{itemize}
+  \item \textbf{\texttt{Opt A}（$2^3$ 池化分块 GEMM 输入梯度）}：以精确非重叠分块 GEMM $[P, C_{\mathrm{out}}] \times [C_{\mathrm{out}}, 8 C_{\mathrm{in}}]$ 衔接融合 NDHWC 深度转空间核（\texttt{patch2\_x\_grad}，FP64 误差 $8.9 \times 10^{-16}$），替代步长 2 无填充 $k=2$ 下采样层回落至标量 NCDHW 反卷积的路径。
+  \item \textbf{\texttt{Opt B}（直算 NDHWC $16\times 16\times 16$ CMMA Split-K 权重梯度）}：实现带硬件探测（\texttt{has\_cmma\_16x16x16}）的直算张量核并行 Split-K 权重梯度算子（\texttt{tmv\_wgrad\_cmma}，临时缓冲 $\le 64$\,MiB），配套 \texttt{Vector<F,4>} 向量化 \texttt{tmv\_wgrad\_4} 并将 BF16 容差设为 \texttt{TOLERANCE\_BF16 = 2.5e-2}，恢复 $1\to 16$ $k=3$ 前向直算核。
+  \item \textbf{\texttt{Opt C}（256-CTA 协同共享内存批归一化）}：针对 108-SM A100 上 $4\times 16\times 64^3$ 张量仅启动 4 个 CTA 的归约瓶颈，改写为两阶段 256-CTA 协同归约（\texttt{tmv\_bn\_stats\_part}/\texttt{finalize} 及对应反传核），并以独立 \texttt{LinearView} 传入统计与仿射参数，彻底消除全部 3 处 \texttt{float\_cat} 拷贝。
+  \item \textbf{\texttt{Opt D}（原生 \texttt{cubek-fft} 三维 RFFT 与显存 $128^3$ 裁切）}：启用 \texttt{cubek 0.3.1} 的 \texttt{fft} 特性实现 GPU 原生三维 RFFT（$\mathrm{rfft}(\mathrm{dim}=3) \to \mathrm{cfft}(\mathrm{dim}=2) \to \mathrm{cfft}(\mathrm{dim}=1)$）、共轭对称融合掩膜及精确解析反传（\texttt{rfft3\_cut}、\texttt{rfft3\_spectral\_l2}），联动显存 $128^3$ \texttt{ssdu\_ctx} 裁切（\texttt{VolStore::try\_crop\_side}）与面向 \texttt{bin1} 的 2\,GiB CUDA Z-slab \texttt{VolStore}（\texttt{S2}）。
+\end{itemize}
+
+同步检验五项数学假设与原生 Ampere BF16 AMP（\texttt{S1}，省去 \texttt{LossScaler} 及 \texttt{all\_finite} 主机同步）：\texttt{M1}（\texttt{PROJECT\_TARGET=1}，在空间汉宁窗 $A$ 之前施加傅里叶掩膜 $T$）；\texttt{M2}（\texttt{REFILL\_PROJECTED=1}，复用 $\mathrm{dft}_3(x_{\mathrm{work}})$ 执行投影重填）；\texttt{M3}（\texttt{SkipKind::Wiener}，以 $7\times 7\times 7$ 各向同性径向 FSC 维纳 FIR 跳连取代低信噪比硬关断 \texttt{SkipKind::Off}）；\texttt{M4}（\texttt{SPLIT\_HALF\_BN=1}，奇偶半图分算批统计量）；以及 \texttt{M5}（常开的奈奎斯特平面共轭对称化 $\min(m(\mathbf{k}), m(-\mathbf{k}))$）。依据 Gate C 实测证据，\texttt{SkipKind::Auto}（\texttt{resolve\_auto\_skip}，提交 \texttt{0c77f3d}）已更新为：
+\begin{equation}
+  \hat{y} =
+  \begin{cases}
+    x + f_\theta(x), & \mathrm{FSC}(0.20) \ge 0.55 \;\; (\text{高信噪比}), \\
+    K_W * x + f_\theta(x), & \mathrm{FSC}(0.20) < 0.55,\; \mathrm{FSC}(0.05) \ge 0.10 \;\; (7^3\text{ 维纳 FIR}), \\
+    f_\theta(x), & \mathrm{FSC}(0.05) < 0.10 \text{ 或未测} \;\; (\text{纯噪兜底}).
+  \end{cases}
+\end{equation}
+全部新增核函数与数学不变量均已通过单元测试验证（\texttt{conv\_grad::tests} $8/8$、\texttt{rfft3\_cut\_and\_l2\_match\_dft3\_forward\_and\_backward}、\texttt{task4\_math\_and\_systems\_invariants} 以及 \texttt{auto\_skip\_selects\_wiener\_on\_low\_snr\_and\_off\_on\_degenerate\_noise}）。
+
+% ==============================================================================
+\section{实验结果}
+% ==============================================================================
+
+\subsection{Task 1：\texttt{EMPIAR-10164} 五卷真实队列缩放与跨离焦零样本泛化}
+表~\ref{tab:cohort_zh} 及图~\ref{fig:cohort_metrics_zh}--\ref{fig:cohort_zoom_zh} 汇总了五卷真实 \texttt{EMPIAR-10164} HIV-1 Gag 断层（单卷 $400\times 400\times 200$，$10.0$\,\AA/px，无缝步幅 \texttt{multi\_y\_stride=400}）六组对照实验（\texttt{E0--E5}）在 \texttt{TS\_01} 独立双半图上的表现。五卷联合长训（\texttt{E4}，18k 步）将无偏前景 SNR 由原始 WBP 的 $+0.92$\,dB 和单卷 6k 基线的 $+2.67$\,dB 提高至 $+3.16$\,dB，CNR 由 $3.426$ 升至 $6.101$，同时保持高水平去金珠前景拉普拉斯相关性（$0.9300$）。更为关键的是，仅在 \texttt{TS\_03/43/45/54} 四卷上训练并直接零样本推理未见 \texttt{TS\_01} 的 \texttt{E5} 组取得全场最高 3DFSC 球形度（$0.7633$）与最低轴向拉长比（$1.502$），表明模型能够跨越真实离焦变化稳定泛化，无需逐卷微调。
+
+\begin{table}[H]
+\centering
+\caption{\textbf{Task 1：\texttt{EMPIAR-10164} 五卷 HIV-1 Gag 队列缩放与跨离焦零样本在 \texttt{TS\_01}（$10.0$\,\AA/px，A100-SXM4-80GB）上的定量评测。}粗体表示每列最优，箭头标示更优方向。}
+\label{tab:cohort_zh}
+\small\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{实验组} & \textbf{总耗时 (s)} & \textbf{3DFSC 球形度 $\uparrow$} & \textbf{楔区 FSC $\uparrow$} & \textbf{实测 FSC $\uparrow$} & \textbf{前景 SNR (dB) $\uparrow$} & \textbf{CNR $\uparrow$} & \textbf{Z 轴拉长 $\downarrow$} \\
+\midrule
+\texttt{E0\_raw\_wbp} & --- & 0.4927 & 0.7545 & 0.7231 & $+0.92$ & 3.426 & 1.720 \\
+\texttt{E1\_1T\_6k} & 681.4 & 0.6963 & 0.9860 & 0.8626 & $+2.67$ & 4.983 & 1.604 \\
+\texttt{E2\_1T\_18k} & 1818.7 & 0.7278 & 0.9882 & 0.8711 & $+2.88$ & 4.552 & 1.584 \\
+\texttt{E3\_5T\_6k} & 727.8 & 0.6887 & 0.9920 & 0.9078 & $+2.11$ & 5.591 & 1.535 \\
+\texttt{E4\_5T\_18k} & 2005.4 & 0.6959 & \textbf{0.9933} & \textbf{0.9220} & \textbf{+3.16} & \textbf{6.101} & 1.524 \\
+\texttt{E5\_4T\_unseen\_18k}（零样本） & 2005.3 & \textbf{0.7633} & 0.9932 & 0.9212 & $+2.53$ & 5.655 & \textbf{1.502} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.96\textwidth]{benchmarks/empiar10164_cohort_metrics.jpg}
+  \caption{\textbf{Task 1 真实 \texttt{EMPIAR-10164} 五卷 HIV-1 Gag 队列缩放定量对比。}无缝多卷联合训练（\texttt{E3--E4}）持续推高 CNR 与楔区/实测 FSC；严格跨卷零样本推理（\texttt{E5}）取得全场最佳 3DFSC 球形度（$0.7633$）与各向同性（$1.502$）。}
+  \label{fig:cohort_metrics_zh}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.90\textwidth]{benchmarks/empiar10164_cohort_zoom_goldfree.jpg}
+  \caption{\textbf{\texttt{E0--E5} 无金珠区 HIV-1 Gag 病毒衣壳 $X$--$Z$ 纵切面局部放大图。}上下极缺失楔区衣壳连续补全，未见球化编造或金珠衍射条纹污染。}
+  \label{fig:cohort_zoom_zh}
+\end{figure}
+
+\subsection{Task 2：同卡算法优势与算子优化速度归因}
+在开展 Task 4 底层核函数改写前，我们先在同一张 A100 上逐项拆解端到端耗时来源（图~\ref{fig:speed_attr_zh}、表~\ref{tab:speed_attr_zh}）。逐级关闭定制 CubeCL 算子揭示纯 Rust 算子栈相对原版 Burn F32 共贡献 $34.17\times$ 加速（$3310.53 \to 96.88$\,ms/step），其中显式卷积反向梯度占 $2.66\times$（$3310.53 \to 1246.18$\,ms），NDHWC 融合 CubeCL 算子占 $11.96\times$（$1246.18 \to 104.19$\,ms）。算法与数据流水线方面，即便对同一 24M 参数 IsoNet2 复刻网络在 PyTorch+cuDNN 下测速，采用 $64^3$ 而非 $96^3$ 训练块即可带来 $3.15\times$ 单块吞吐优势（$210.02$\,ms/8 块 vs.\ $36.74$\,ms/4 块）；零插值 GPU $O_h$ 置换（$0.030$\,ms/$4\times 64^3$）较 GPU \texttt{grid\_sample}（$0.390$\,ms）快 $13.0\times$、较 CPU SciPy 旋转（$117.72$\,ms）快 $3{,}924\times$；显存常驻裁切（$0.045$\,ms）较磁盘 MRC 读取（$3.27$\,ms）快 $72.7\times$。然而在 Wave-7（\texttt{R7}）阶段，纯 Rust 单步耗时（$96.88$\,ms）仍慢于同卡 PyTorch+cuDNN 完整步（$52.51$\,ms）约 $1.85\times$，成为 Task 4 系统攻坚的直接标靶。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.96\textwidth]{benchmarks/fig_speed_attribution_ablation.jpg}
+  \caption{\textbf{Task 2 同卡 A100 算法与算子速度归因消融。}左：纯 Rust 算子逐项消融（\texttt{R0--R8}，$34.17\times$ 总加速）；中：PyTorch+cuDNN 架构与立方体尺度对齐（$96^3 \to 64^3$ 带来 $3.15\times$ 收益）；右：三维旋转与裁切微基准对比。}
+  \label{fig:speed_attr_zh}
+\end{figure}
+
+\subsection{Task 3：三层递归自动金字塔与校准 \texttt{RELION-5} $3.32$\,\AA\ STA 评测}
+表~\ref{tab:pyramid3_zh} 及图~\ref{fig:pyr3_metrics_zh}--\ref{fig:pyr3_ortho_zh} 显示，在满分辨率 $1.71$\,GB \texttt{TS\_01 bin1} 上，将两层金字塔（\texttt{P2}）拓展为三层递归级联（\texttt{bin4}$\to$\texttt{bin2}$\to$\texttt{bin1}，\texttt{P3}）后，留出倾角 FRC 从单尺度 $0.2165$（\texttt{P1}）与两层 $0.2275$（\texttt{P2}）单调增至 $0.2325$（\texttt{P3}，较 \texttt{P1} 提高 $+7.4\%$），其中高频段 $0.20\text{--}0.35$\,cyc/px 增幅达 $+20.5\%$（$0.0389 \to 0.0469$）。在基于 $1{,}808$ 颗边界内 \texttt{RELION-5} $3.32$\,\AA\ HIV-1 Gag 六聚体真值的六法同口径 STA 基准中，\texttt{P3} 取得全场最高模板挑选 AUPRC（$0.9404$，高于原始 WBP 的 $0.8932$、\texttt{P1} 的 $0.9073$、\texttt{P2} 的 $0.9348$、IsoNet2 n2n 的 $0.9346$ 与 DeepDeWedge 的 $0.9323$），并将联合姿态对齐召回率由原始 WBP 的 $81.25\%$ 推高至 $86.67\%$（法向误差 $5.14^\circ$、$C_6$ 误差 $6.57^\circ$）。将修复图估得姿态回迁至未修改原始 WBP 子断层平均后，FSC$_{0.143}$ 达 $22.54$\,\AA（原始 WBP 姿态为 $24.69$\,\AA），参考相关性为 $0.8008$，印证三层金字塔满分辨率断层可直接服务于上游自动挑粒与初始三维对齐，再交由原始数据执行高分辨 STA 精修。
+
+\begin{table}[H]
+\centering
+\caption{\textbf{Task 3：\texttt{EMPIAR-10164 TS\_01 bin1}（$5.4$\,\AA/px，$-10.63$\,dB）六法修复与校准 \texttt{RELION-5} $3.32$\,\AA\ STA 评测（$1{,}808$ 颗真值六聚体，$240$ 颗对齐测试）。}}
+\label{tab:pyramid3_zh}
+\small\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{方法} & \textbf{留出 FRC $\uparrow$} & \textbf{b4 高频 $\uparrow$} & \textbf{挑选 AUPRC $\uparrow$} & \textbf{C6 ($^\circ$) $\downarrow$} & \textbf{法向 ($^\circ$) $\downarrow$} & \textbf{联合召回 $\uparrow$} & \textbf{原图 STA RefCC $\uparrow$} \\
+\midrule
+\texttt{P0\_raw\_wbp\_bin1} & --- & --- & 0.8932 & 7.08 & 5.51 & 81.25\% & \textbf{0.8212} \\
+\texttt{P1\_single\_scale\_6k} & 0.2165 & 0.0389 & 0.9073 & 6.65 & 5.33 & 86.25\% & 0.7989 \\
+\texttt{P2\_pyramid\_2lvl\_6k} & 0.2275 & 0.0452 & 0.9348 & \textbf{6.55} & \textbf{5.12} & 86.25\% & 0.7985 \\
+\textbf{\texttt{P3\_pyramid\_3lvl\_4\_4\_6k}} & \textbf{0.2325} & \textbf{0.0469} & \textbf{0.9404} & 6.57 & 5.14 & 86.67\% & 0.8008 \\
+\texttt{IsoNet2\_n2n\_bin1} & --- & --- & 0.9346 & \textbf{6.55} & 5.26 & 83.33\% & 0.8014 \\
+\texttt{DeepDeWedge\_bin1} & --- & --- & 0.9323 & 6.62 & 5.26 & \textbf{87.50\%} & 0.7902 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.95\textwidth]{benchmarks/pyramid3_sta_metrics.jpg}
+  \caption{\textbf{Task 3 三层递归自动金字塔（\texttt{bin4}$\to$\texttt{bin2}$\to$\texttt{bin1}）与六法 \texttt{RELION-5} $3.32$\,\AA\ STA 评测。}\texttt{P3} 在模板挑选 AUPRC（$0.9404$）与留出 FRC（$0.2325$）双双领先，且较原始 WBP 显著压低姿态误差。}
+  \label{fig:pyr3_metrics_zh}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.92\textwidth]{benchmarks/pyramid3_bin1_ortho_zoom.jpg}
+  \caption{\textbf{满分辨率 $1.71$\,GB \texttt{TS\_01 bin1}（$5.4$\,\AA/px）正交切片与 HIV-1 Gag 晶格局部放大对比（原始 WBP、单尺度、两层/三层金字塔及 IsoNet2、DeepDeWedge）。}}
+  \label{fig:pyr3_ortho_zh}
+\end{figure}
+
+\subsection{Task 4A：纯 Rust CubeCL 追平 PyTorch+cuDNN 吞吐}
+集成 \texttt{Opt A--D} 与 \texttt{S1/S2}（提交 \texttt{b38a7c6}）后，独立算子基准 \texttt{conv\_bench} 单步耗时腰斩：FP16 \texttt{auto} 由 $51.6$\,ms 降至 $26.3$\,ms（$1.96\times$，反向传播 $45.1 \to 19.8$\,ms，$2.28\times$）；BF16 \texttt{auto} 由 $52.4$\,ms 降至 $25.0$\,ms（$2.10\times$，反向传播 $46.5 \to 19.9$\,ms，$2.34\times$，较原版 Burn 基准 $803.7$\,ms 快 $32.1\times$）。代表单层中，池化层输入梯度（\texttt{Opt A}）提速 $8.00\times\text{--}10.12\times$（$64^3$ 层 $3.36 \to 0.42$\,ms，$32^3$ 层 $1.62 \to 0.16$\,ms），9 个最重权重梯度形状（\texttt{Opt B} \texttt{tc-splitk}）提速 $1.52\times\text{--}3.00\times$（$32\times 64^3>16$ 层 $5.27 \to 2.38$\,ms，四层 $16\times 64^3>16$ 各由 $2.89 \to 1.28$\,ms）。
+
+端到端实测于真实 \texttt{TS\_01 bin2}（$64^3$，$b=4$，$n_{\mathrm{conv}}=3$，BatchNorm；图~\ref{fig:task4_gpu_zh}、表~\ref{tab:speed_attr_zh}），完整训练单步由 Wave-7 基线 \texttt{G0} 的 $97.44$\,ms 降至 FP16 模式 $57.62$\,ms（\texttt{B0}，$1.69\times$，GPU 利用率 $81.0\%$）及 BF16 模式 $52.98$\,ms（\texttt{B4}，$1.84\times$，GPU 利用率 $84.8\%$）——在完全不依赖 cuDNN、cuBLAS、cuFFT 与 Python 的条件下，距同卡 PyTorch+cuDNN 完整步（$52.51$\,ms）仅差 $+0.47$\,ms（$+0.9\%$）。在 $927\times 959\times 480$ 满分辨率 \texttt{bin1}（$4.26\text{ 亿}$ 体素）上，结合 2\,GiB CUDA Z-slab \texttt{VolStore}（\texttt{S2}）与 \texttt{Opt A--D} 将单步耗时由 \texttt{P1} 的 $106.04$\,ms 压缩 $1.85\times$ 至 $57.45$\,ms（\texttt{C0}，FP16），同时峰值显存由 $13{,}792$\,MiB 降至 $8{,}127$\,MiB。
+
+\begin{table}[H]
+\centering
+\caption{\textbf{Task 2 与 Task 4 同卡 \texttt{NVIDIA A100-SXM4-80GB} 端到端训练单步加速瀑布表（$64^3$，$b=4$，$n_{\mathrm{conv}}=3$，BatchNorm）。}}
+\label{tab:speed_attr_zh}
+\small\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llcccc}
+\toprule
+\textbf{运行编号与配置} & \textbf{数据集} & \textbf{干净单步 (ms)} & \textbf{加速比} & \textbf{GPU 利用率 / 功耗} & \textbf{峰值显存} \\
+\midrule
+\texttt{R0} 原版 Burn F32（Task 2） & \texttt{TS\_01 bin2} & 3310.53 & $0.03\times$ & --- & --- \\
+\texttt{G0} Wave-7 FP16 基线 & \texttt{TS\_01 bin2} & 97.44 & $1.00\times$ & $45.4\%$ / $127.5$\,W & $6{,}681$\,MiB \\
+\texttt{G4} +\texttt{S1} BF16 AMP & \texttt{TS\_01 bin2} & 92.92 & $1.05\times$ & $48.0\%$ / $130.2$\,W & $6{,}681$\,MiB \\
+\texttt{B0b} +\texttt{Opt A--C} FP16（600 步） & \texttt{TS\_01 bin2} & 59.40 & $1.64\times$ & $55.2\%$ / $149.9$\,W & $6{,}681$\,MiB \\
+\textbf{\texttt{B0} +\texttt{Opt A--D} FP16（3k，默认）} & \texttt{TS\_01 bin2} & \textbf{57.62} & \textbf{$1.69\times$} & $81.0\%$ / $192.0$\,W & $15{,}843$\,MiB \\
+\textbf{\texttt{B4} +\texttt{Opt A--D + S1} BF16（3k）} & \texttt{TS\_01 bin2} & \textbf{52.98} & \textbf{$1.84\times$} & \textbf{$84.8\%$ / $194.4$\,W} & $15{,}843$\,MiB \\
+\textit{对照：PyTorch+cuDNN 完整步 AMP} & \texttt{TS\_01 bin2} & \textit{52.51} & \textit{$1.86\times$} & --- & --- \\
+\midrule
+\texttt{P1} 旧版 \texttt{bin1} CPU 裁切（Task 3） & \texttt{TS\_01 bin1} & 106.04 & $1.00\times$ & --- & $13{,}792$\,MiB \\
+\texttt{G5} +\texttt{S2} 2\,GiB GPU Z-slab & \texttt{TS\_01 bin1} & 97.09 & $1.09\times$ & $29.3\%$ / $113.8$\,W & $8{,}127$\,MiB \\
+\textbf{\texttt{C0} +\texttt{Opt A--D} FP16（3k）} & \texttt{TS\_01 bin1} & \textbf{57.45} & \textbf{$1.85\times$} & $60.1\%$ / $178.8$\,W & \textbf{$8{,}127$\,MiB} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.98\textwidth]{benchmarks/fig_task4_gpu_opt.jpg}
+  \caption{\textbf{Task 4 \texttt{NVIDIA A100-SXM4-80GB} GPU 系统优化与算子归因。}（A）\texttt{bin2} 与 \texttt{bin1} 端到端干净单步瀑布图，\texttt{B4}（$52.98$\,ms）与 PyTorch+cuDNN（$52.51$\,ms）仅差 $0.9\%$；（B）九阶段 GPU 同步剖析显示反向传播耗时减半（$56.5 \to 28.8$\,ms）；（C）\texttt{Opt A}（\texttt{patch}）与 \texttt{Opt B}（\texttt{tc-splitk} CMMA）逐层 \texttt{conv\_bench} 加速对比。}
+  \label{fig:task4_gpu_zh}
+\end{figure}
+
+\subsection{Task 4B：三关卡数学假设审计（\texttt{M3} 突破与 \texttt{M1} 诚实证伪）}
+表~\ref{tab:math_ablation_zh} 与图~\ref{fig:task4_math_zh} 呈现了合成体模 \texttt{phantom\_shapes\_128}（Gate A，双配对种子，2k 步）、真实 \texttt{TS\_01 bin2}（Gate B，3k 步）与极端低信噪比真实 \texttt{TS\_01 bin1}（Gate C，$-10.63$\,dB，3k 步）三道实证关卡的完整检验结果：
+\begin{itemize}
+  \item \textbf{\texttt{M3}（\texttt{SkipKind::Wiener}）在 $-10.63$\,dB \texttt{bin1} 上全面胜出（Gate C）}：以 $7\times 7\times 7$ 各向同性径向维纳 FIR 跳连（\texttt{C1}，$H_{\mathrm{ax}}=[0.945,0.797,0.418,0.180]$）替代硬关断 \texttt{SkipKind::Off}（\texttt{C0}），全部四个留出倾角 FRC 频段一致走高（总体 $0.19518 \to 0.20454$，增幅 $+4.80\%$；\texttt{b1} $0.6897 \to 0.7100$、\texttt{b2} $0.3280 \to 0.3514$ [$+7.14\%$]、\texttt{b3} $0.1555 \to 0.1620$、\texttt{b4} $0.0361 \to 0.0425$ [$+17.84\%$]），仅用 3k 步即在 \texttt{b1}（$0.7048$）与 \texttt{b4}（$0.0389$）反超 6k 步单尺度 \texttt{P1}。生物高频保留率（\texttt{0.20--0.35}）近乎翻倍（$0.0559 \to 0.1044$，$+86.8\%$），前景拉普拉斯相关性跃升 $2.41\times$（$0.2990 \to 0.7211$），各高频壳层相对原图交叉相位相关性全面抬升，校准 \texttt{RELION-5} STA 对齐同步改善（联合召回率 $83.75\% \to 85.00\%$、法向误差 $5.36^\circ \to 5.19^\circ$、$C_6$ 误差 $6.81^\circ \to 6.75^\circ$、原图迁移 STA RefCC $0.8013 \to 0.8058$），单步代价仅 $+1.67$\,ms（$59.12$\,ms）。诚实代价在于背景纹理未遭强力抹平（\texttt{bg\_std} $0.1308 \to 0.1864$、3DFSC 球形度 $0.699 \to 0.584$、原始模板挑选 AUPRC $0.9204 \to 0.8910$），反映出 \texttt{SkipKind::Off} 是以抹除 $94.4\%$ 生物高频换取背景平滑。
+  \item \textbf{\texttt{M1}（\texttt{PROJECT\_TARGET=1}）跨合成与真实数据一致证伪}：在空间汉宁窗 $A$ 前先施加间断傅里叶掩膜 $T$，导致合成真值（\texttt{A1}：留出 FRC $-0.0033$、缺失楔相关 $-0.0090$、细棒无关能量 $+8.3\%$）与真实 \texttt{bin2}（\texttt{B1}：留出 FRC $0.47590 \to 0.46629$，$-0.0096$）双双下滑。物理根源在于有限 $64^3$ 立方体边界处的阶跃不连续经周期性傅里叶硬截断引发三维吉布斯环绕振铃，其负面效应超过消除 $25.3\%$ 窗函数旁瓣泄漏的收益。
+  \item \textbf{精度与批方差权衡（\texttt{S1 BF16}、\texttt{M2}、\texttt{M4}）}：原生 BF16（\texttt{B4}）吞吐居首（$52.98$\,ms）且 \texttt{bin2} 生物高频保留率（$0.8516$）与 3DFSC 球形度（$0.8046$）领先，但 7-bit 尾数在无噪合成体上令细棒无关能量上升 $+28.6\%$（\texttt{A4}）、真实 \texttt{bin2} 留出 FRC 微降 $-0.0046$，故生产版维持 FP16（$57.62$\,ms）为默认精度，将 BF16 设为可选高速开关。\texttt{M2}（\texttt{B2}）取得 \texttt{bin2} 最高留出 FRC（$0.47630$）并免费提速 $3.22$\,ms，但以实测区 FRC 下降 $-0.020$ 为代价；\texttt{M4}（\texttt{B3}）在合成留出 FRC（$0.88332$）与真实实测区 FRC（$0.63901$）、各向同性（$1.754$）居首，却因未融合 \texttt{narrow+cat} 耗时增至 $2.3\times$（$131.65$\,ms）且批统计样本减半（$4 \to 2$）。
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\caption{\textbf{Task 4 三关卡数学假设消融总表：Gate A 合成体模（双种子）、Gate B 真实 \texttt{TS\_01 bin2}（3k 步）与 Gate C 真实 $-10.63$\,dB \texttt{TS\_01 bin1}（3k 步）。}}
+\label{tab:math_ablation_zh}
+\small\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llccccc}
+\toprule
+\textbf{关卡/编号} & \textbf{假设变体} & \textbf{单步 (ms)} & \textbf{留出 FRC $\uparrow$} & \textbf{核心次级指标} & \textbf{采纳决策} \\
+\midrule
+A0 & 合成基线（FP16） & 95.57 & 0.88218 & \texttt{miss\_c}=0.8204, \texttt{rods}=0.1104 & 对照基线 \\
+A1 & \texttt{M1} \texttt{PROJECT\_TARGET} & 96.71 & 0.87892 & \texttt{miss\_c}=0.8113, \texttt{rods}=0.1196 (+8.3\%) & \textbf{证伪弃用} \\
+A2 & \texttt{M2} \texttt{REFILL\_PROJECTED} & 91.48 & 0.88154 & \texttt{miss\_c}=0.8192, \texttt{rods}=0.1225 & 中性 \\
+A3 & \texttt{M4} \texttt{SPLIT\_HALF\_BN} & 171.53 & \textbf{0.88332} & \texttt{used}=0.8948, \texttt{rods}=0.1143 & 暂缓（慢） \\
+A4 & \texttt{S1} BF16 AMP & 91.77 & 0.87921 & \texttt{miss\_c}=0.8179, \texttt{rods}=0.1421 (+28.6\%) & 可选高速 \\
+\midrule
+B0 & 真实 \texttt{bin2} 基线（FP16） & 57.62 & 0.47590 & \texttt{used}=0.6382, \texttt{bio\_hf}=0.7026 & \textbf{默认配置} \\
+B1 & \texttt{M1} \texttt{PROJECT\_TARGET} & 58.30 & 0.46629 & \texttt{used}=0.6350, \texttt{sph}=0.8046 & \textbf{证伪弃用} \\
+B2 & \texttt{M2} \texttt{REFILL\_PROJECTED} & 54.40 & \textbf{0.47630} & \texttt{used}=0.6177, \texttt{bio\_hf}=0.7943 & 可选实验 \\
+B3 & \texttt{M4} \texttt{SPLIT\_HALF\_BN} & 131.65 & 0.46966 & \texttt{used}=\textbf{0.6390}, \texttt{z\_elong}=\textbf{1.754} & 暂缓（未融合） \\
+B4 & \texttt{S1} BF16 AMP & \textbf{52.98} & 0.47128 & \texttt{sph}=\textbf{0.8046}, \texttt{bio\_hf}=\textbf{0.8516} & 可选高速 \\
+\midrule
+C0 & 真实 \texttt{bin1} \texttt{SkipKind::Off} & 57.45 & 0.19518 & \texttt{b4}=0.0361, \texttt{bio\_hf}=0.0559, \texttt{JointOK}=83.75\% & 过度平滑高频 \\
+\textbf{C1} & \textbf{\texttt{M3} \texttt{SkipKind::Wiener}} & 59.12 & \textbf{0.20454} & \textbf{\texttt{b4}=0.0425, \texttt{bio\_hf}=0.1044, \texttt{JointOK}=85.00\%} & \textbf{并入 Auto 默认} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.98\textwidth]{benchmarks/fig_task4_math_ablation.jpg}
+  \caption{\textbf{Task 4 三关卡数学假设验证总览。}（A）Gate A 合成体模差值图显示 \texttt{M1} 证伪及 BF16 细棒精度代价；（B）Gate B 真实 \texttt{bin2} 速度--精度帕累托前沿；（C）Gate C $-10.63$\,dB \texttt{bin1} 显示 \texttt{M3} 维纳跳连在全部四个留出 FRC 频段获胜（总体 $+4.8\%$、高频 $+17.8\%$），生物高频保留率提高 $+86.8\%$、拉普拉斯相关性增至 $2.41\times$ 且改进 \texttt{RELION-5} STA 对齐。}
+  \label{fig:task4_math_zh}
+\end{figure}
+
+% ==============================================================================
+\section{讨论、已核验范围与局限性}
+% ==============================================================================
+
+\subsection{算法与系统协同启示}
+综合四项 A100 实验可见，物理建模与底层 GPU 算子优化在冷冻电镜缺失楔修复中互为支撑。纯 Rust+CubeCL 单一二进制将单步耗时压至 $52.98$\,ms，与同卡 PyTorch+cuDNN（$52.51$\,ms）相差不到 $0.9\%$，既省去 Python/cuDNN 部署成本，又令满分辨率 $1.71$\,GB \texttt{bin1} 训练加速 $1.85\times$（$106.04 \to 57.45$\,ms，显存仅 $8.1$\,GiB）。另一方面，将正面突破（\texttt{M3} 径向维纳跳连、三层递归金字塔、跨离焦零样本泛化）与诚实负结果（\texttt{M1} 证伪、BF16 合成精度权衡、\texttt{C0}/\texttt{C1} 挑粒与对齐分工）并列呈现，确保每一项默认参数皆扎根于实机一级数据，避免无效复杂度堆积。
+
+\subsection{已核验范围}
+\begin{itemize}
+  \item Task 1--4 全部实验均在同一张 \texttt{NVIDIA A100-SXM4-80GB}（CUDA 13.0）完成，保留完整遥测日志、精确 Git 提交号（\texttt{e855612}--\texttt{0c77f3d}）及一级 JSON 审计档案。
+  \item 全部新增 CubeCL 核函数与数学不变量（\texttt{Opt A--D}、\texttt{resolve\_auto\_skip}）均通过确定性 CPU/CubeCL 单元测试与有限差分校验。
+  \item 竞品文献严格区分第一代 IsoNet（2022）~\cite{liu2022isonet} 与第二代 IsoNet2（2025）~\cite{liu2025isonet2}，每条引用均锚定原始 PDF 原文与核验 DOI。
+\end{itemize}
+
+\subsection{未核验项与局限性}
+\begin{itemize}
+  \item \textbf{\texttt{M3} 维纳跳连与三层金字塔协同效应}：\texttt{C1} 仅在 3k 步单尺度 \texttt{bin1} 上验证；将 \texttt{M3} 维纳跳连嵌入 \texttt{bin4}$\to$\texttt{bin2}$\to$\texttt{bin1} 细尺度层级以兼得 \texttt{P3} 的 $0.9404$ 挑粒 AUPRC 与 \texttt{M3} 的 $+86.8\%$ 生物高频保留及对齐增益，尚待后续联合实测。
+  \item \textbf{剩余教师重填开销}：反向传播耗时减半（$56.48 \to 28.79$\,ms）后，EMA 教师重填（$16.60$\,ms，占同步单步 $25.5\%$）成为最大非反向瓶颈；异步流重叠或降频重填策略仍待探索。
+  \item \textbf{单样本 Phase 3 消融与分析依赖性}：Phase 3 真实消融（\texttt{B0--B4}、\texttt{C0--C1}）采用单种子 3k 步设置于 \texttt{EMPIAR-10164 TS\_01}；\texttt{TS\_01} 内 $1{,}808$ 颗 STA 颗粒及同一 EMPIAR-10164 载网五卷断层属卷内/队列内依赖观测，不等同于独立生物学重复。
+  \item \textbf{非 Ampere 架构实测}：\texttt{Opt A--D} 仅在 Ampere A100 上完成实测；尽管 \texttt{tmv\_wgrad\_cmma} 具备 \texttt{has\_cmma\_16x16x16} 硬件保护并自动回退至向量化 \texttt{tmv\_wgrad\_4}，其在 Apple Metal、Vulkan 及消费级 RTX 4090 上的实际加速比仍属当前局限，有待后续实验验证。
+\end{itemize}
+
+\subsection{代码、数据获取与可复现声明}
+全部源代码、评测脚本、绘图程序与一级 JSON 审计文件均以开源 MIT 许可发布于 TifMrcView 代码库（\url{https://github.com/Leehow/TifMrcView}，分支 \texttt{claude/wedge-quality-1796439082}，提交 \texttt{e855612}--\texttt{0c77f3d}）。全部真实冷冻电镜实验均采用公开 EMPIAR 数据集（\texttt{EMPIAR-10164}、\texttt{EMPIAR-10988}、\texttt{EMPIAR-10045}）；确定性随机种子（单种子实验 \texttt{seed=1}；Gate A 合成体模配对种子 \texttt{seeds=1,2}）与完整软硬件环境已归档于 \texttt{experiment\_provenance.yaml}。
+
+\bibliographystyle{unsrt}
+\bibliography{references}
+
+\end{document}

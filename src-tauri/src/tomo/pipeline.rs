@@ -96,11 +96,29 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
     } else {
         None
     };
-    let mut sources = vec![("full", d.stack.clone())];
+    let mut sources: Vec<(&str, String, super::Alignment)> = vec![("full", d.stack.clone(), a.clone())];
     if req.halves {
         match (&d.even, &d.odd) {
-            (Some(e), Some(o)) => sources.extend([("even", e.clone()), ("odd", o.clone())]),
-            _ => bail!("没有奇偶帧半叠层（运动校正时生成），无法重构两半"),
+            (Some(e), Some(o)) => sources.extend([("even", e.clone(), a.clone()), ("odd", o.clone(), a.clone())]),
+            _ => {
+                // Non-movie tilt series (e.g. CCD/dual-axis `.st`): split alternating sorted tilts
+                // into independent even/odd half stacks so N2N, Self-Wiener, and missing-cone
+                // filling have genuinely noise-independent half tomograms.
+                let mut usable: Vec<usize> = a.views.iter().enumerate().filter(|(_, v)| !v.excluded).map(|(i, _)| i).collect();
+                if usable.len() < 16 {
+                    bail!("没有奇偶帧半叠层（运动校正时生成），且可用倾角不足 16 个，无法重构两半");
+                }
+                usable.sort_by(|&i, &j| a.views[i].refined().total_cmp(&a.views[j].refined()));
+                let (mut a_even, mut a_odd) = (a.clone(), a.clone());
+                for (rank, &idx) in usable.iter().enumerate() {
+                    if rank % 2 == 1 {
+                        a_even.views[idx].excluded = true;
+                    } else {
+                        a_odd.views[idx].excluded = true;
+                    }
+                }
+                sources.extend([("even", d.stack.clone(), a_even), ("odd", d.stack.clone(), a_odd)]);
+            }
         }
     }
     // The method is in the name, so WBP and SIRT of the same data both stay.
@@ -119,18 +137,18 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
     let tag = format!("{method}_b{}{}{}", req.bin, if three_d { "_ctf3d" } else if flip.is_some() { "_flip" } else { "" }, req.label.as_ref().map_or(String::new(), |l| format!("_{l}")));
     let mut made: Vec<Tomogram> = Vec::new();
     let mut backend = String::new();
-    for (kind, src) in sources {
+    for (kind, src, align_use) in sources {
         check_cancel()?;
         let img = open(&src)?;
         let px = pixel_a(d, &img);
-        output::validate(&img, &a, req.bin)?;
-        let stage = format!("重构 {}", match kind { "even" => "偶数帧半", "odd" => "奇数帧半", _ => "全部" });
+        output::validate(&img, &align_use, req.bin)?;
+        let stage = format!("重构 {}", match kind { "even" => "偶数半", "odd" => "奇数半", _ => "全部" });
         // The look companion (and its halves) is made to look at: `3_clean`.
         let step = if req.label.as_deref() == Some(super::auto::LOOK_LABEL) { crate::project_dirs::CLEAN } else { crate::project_dirs::TOMOGRAMS };
         let path = output_path(d, step, &if kind == "full" { tag.clone() } else { format!("{tag}_{kind}") });
-        let (stack, w, h, angles) = output::aligned(&img, &a, req.bin, 0, 0, &|i, n| progress(&format!("{stage}：对齐叠层"), i, n))?;
+        let (stack, w, h, angles) = output::aligned(&img, &align_use, req.bin, 0, 0, &|i, n| progress(&format!("{stage}：对齐叠层"), i, n))?;
         let mut out = output::VolumeFile::create(&path, [w, h, req.params.thickness], px * req.bin as f64)?;
-        let how = Build { alignment: &a, bin: req.bin, params: &req.params, ctf: flip.as_ref().map(|c| (c, &d.optics, px)), ctf_3d: three_d };
+        let how = Build { alignment: &align_use, bin: req.bin, params: &req.params, ctf: flip.as_ref().map(|c| (c, &d.optics, px)), ctf_3d: three_d };
         // The middle section shows in the workspace as its rows are made.
         let mid = req.params.thickness / 2;
         crate::live::begin(&format!("{stage}：中间层"), w, h);
@@ -154,6 +172,8 @@ pub fn reconstruct(d: &mut Dataset, req: &ReconStep, progress: Progress) -> Resu
             z_offset: (req.params.y_slope == 0.0).then_some(req.params.z_offset),
             sloped: (req.params.y_slope != 0.0).then_some([req.params.z_offset, req.params.y_slope]),
             trust: None,
+            pyramid_manifest: None,
+            raw: None,
         });
     }
     if made.len() == 3 {
@@ -323,7 +343,8 @@ pub fn deconvolve(d: &mut Dataset, source: Option<&str>, progress: Progress) -> 
     let path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_deconv", stem_suffix(&src.path, &d.stack)));
     output::write_mrc(&path, &v, shape, px, false)?;
     progress("反卷积", 1, 1);
-    d.add_tomogram(Tomogram { path: path.clone(), kind: "deconvolved".into(), method: "wiener".into(), halves: None, ..src });
+    let raw = if src.kind == "full" { Some(src.path.clone()) } else { src.raw.clone() };
+    d.add_tomogram(Tomogram { path: path.clone(), kind: "deconvolved".into(), method: "wiener".into(), halves: None, look: None, raw, ..src });
     d.save()?;
     Ok(Made { paths: vec![path], backend: "CPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note: None })
 }
@@ -412,12 +433,157 @@ fn source<'a>(d: &'a Dataset, path: Option<&str>) -> Result<&'a Tomogram> {
     .ok_or_else(|| anyhow::anyhow!("先完成重构"))
 }
 
-#[derive(Clone, Deserialize)]
+fn default_denoise_steps() -> usize {
+    150
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DenoiseStep {
     #[serde(default)]
     pub source: Option<String>,
+    #[serde(default = "default_denoise_steps")]
     pub steps: usize,
+    /// `"icosym"` (default when omitted on 3D volumes) or `"n2n"` (legacy 2D Noise2Noise).
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Optional `.icosym` model path for ~2s Zero-Shot inference (0 training steps).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional output path to save the trained `0.27 MB` `.icosym` checkpoint.
+    #[serde(default)]
+    pub save_model: Option<String>,
+    /// Apply 3.5σ Rosenthal–Henderson raw-FSC spectral guard when even/odd halves exist.
+    #[serde(default)]
+    pub rh_guard: bool,
+}
+
+fn dataset_tilt_range(d: &Dataset) -> [f32; 2] {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &a in &d.angles {
+        if a.is_finite() {
+            lo = lo.min(a);
+            hi = hi.max(a);
+        }
+    }
+    if lo.is_finite() && hi.is_finite() && hi > lo + 5.0 {
+        [lo as f32, hi as f32]
+    } else {
+        [-60.0, 60.0]
+    }
+}
+
+fn read_volume_all(img: &OpenImage) -> Result<Vec<f32>> {
+    let [w, h, nz] = dims(img);
+    let mut out = Vec::with_capacity(w * h * nz);
+    for z in 0..nz {
+        check_cancel()?;
+        out.extend_from_slice(&section(img, z)?);
+    }
+    Ok(out)
+}
+
+fn denoise_icosym(dev: &burn::tensor::Device, d: &mut Dataset, full: Tomogram, present: Option<[String; 2]>, req: &DenoiseStep, progress: Progress) -> Result<Made> {
+    use crate::denoise_icosym::{self as ico, IcoSymConfig, IcoSymInferMode};
+    let now = std::time::Instant::now();
+    ico::clear_cancel();
+    let tilt_range = dataset_tilt_range(d);
+    let full_img = open(&full.path)?;
+    let shape = dims(&full_img);
+    let px = output::pixel_a(&full_img);
+    let [w, h, nz] = shape;
+
+    let halves_vols: Option<(Vec<f32>, Vec<f32>)> = if let Some([ref e, ref o]) = present {
+        let ie = open(e)?;
+        let io = open(o)?;
+        if dims(&ie) != shape || dims(&io) != shape {
+            bail!("奇偶半断层尺寸不一致");
+        }
+        Some((read_volume_all(&ie)?, read_volume_all(&io)?))
+    } else {
+        None
+    };
+
+    let (denoised, method_tag, note) = if let Some(model_path) = req.model.as_deref().filter(|s| !s.trim().is_empty()) {
+        progress("IcoSym-3D 加载零样本模型", 0, 1);
+        let active = ico::load_icosym_bundle(dev, Path::new(model_path))?;
+        let mut out = if let Some((ref ev, ref od)) = halves_vols {
+            ico::apply_icosym_zeroshot_with_progress(
+                dev,
+                &active.model,
+                &[ev.as_slice(), od.as_slice()],
+                shape,
+                IcoSymInferMode::SinglePassFull,
+                true,
+                &mut |done, tot| progress("IcoSym-3D 零样本推理", done, tot),
+            )?
+        } else {
+            let vol = read_volume_all(&full_img)?;
+            ico::apply_icosym_zeroshot_single_with_progress(dev, &active.model, &vol, shape, true, &mut |done, tot| {
+                progress("IcoSym-3D 零样本推理", done, tot);
+            })?
+        };
+        let mut note = Some(format!("IcoSym-3D 零样本推理（模型来源：{}）", active.source));
+        if req.rh_guard {
+            if let Some((ref ev, ref od)) = halves_vols {
+                let (g, rep) = ico::apply_rh_fsc_guard(&out, &[ev.as_slice(), od.as_slice()], shape, tilt_range, 32)?;
+                out = g;
+                note = Some(format!("IcoSym-3D 零样本 + 3.5σ RH-FSC 护栏（截止 {:.3} cyc/px）", rep.cutoff_cyc));
+            }
+        }
+        ico::set_active_model(active.model, active.source, active.has_halves, req.rh_guard);
+        (out, "icosym-zeroshot", note)
+    } else if let Some((ref ev, ref od)) = halves_vols {
+        let cfg = IcoSymConfig::for_dims(shape, if req.steps == 0 { 150 } else { req.steps }, tilt_range);
+        let trained = ico::train_icosym_with_progress(dev, &[ev.as_slice(), od.as_slice()], shape, &cfg, &mut |s, n, _| {
+            progress("IcoSym-3D 训练", s, n);
+        })?;
+        let mut out = ico::apply_icosym_full_dose_with_progress(
+            dev,
+            &trained,
+            &[ev.as_slice(), od.as_slice()],
+            shape,
+            IcoSymInferMode::CrossFold,
+            &mut |done, tot| progress("IcoSym-3D 推理", done, tot),
+        )?;
+        let mut note = Some(format!("IcoSym-3D（{} 参数，奇偶两半 CrossFold）", trained.report.param_count));
+        if req.rh_guard {
+            let (g, rep) = ico::apply_rh_fsc_guard(&out, &[ev.as_slice(), od.as_slice()], shape, tilt_range, 32)?;
+            out = g;
+            note = Some(format!("IcoSym-3D（{} 参数 + 3.5σ RH-FSC 护栏，截止 {:.3} cyc/px）", trained.report.param_count, rep.cutoff_cyc));
+        }
+        let active = ico::set_active_model(trained, full.path.clone(), true, req.rh_guard);
+        if let Some(save_to) = req.save_model.as_deref().filter(|s| !s.trim().is_empty()) {
+            ico::save_icosym_bundle(&active, Path::new(save_to))?;
+        }
+        (out, "icosym-halves", note)
+    } else {
+        let vol = read_volume_all(&full_img)?;
+        let (ev, od, sdims) = ico::split_single_volume_for_self_supervised(&vol, shape)?;
+        let cfg = IcoSymConfig::for_dims(sdims, if req.steps == 0 { 150 } else { req.steps }, tilt_range);
+        let trained = ico::train_icosym_with_progress(dev, &[ev.as_slice(), od.as_slice()], sdims, &cfg, &mut |s, n, _| {
+            progress("IcoSym-3D 训练（单断层 Z-交错）", s, n);
+        })?;
+        let out = ico::apply_icosym_zeroshot_single_with_progress(dev, &trained, &vol, shape, true, &mut |done, tot| {
+            progress("IcoSym-3D 推理", done, tot);
+        })?;
+        let note = Some(format!("IcoSym-3D（{} 参数，单断层 Z-交错自监督）", trained.report.param_count));
+        let active = ico::set_active_model(trained, full.path.clone(), false, false);
+        if let Some(save_to) = req.save_model.as_deref().filter(|s| !s.trim().is_empty()) {
+            ico::save_icosym_bundle(&active, Path::new(save_to))?;
+        }
+        (out, "icosym-single", note)
+    };
+
+    let mid = nz / 2;
+    crate::live::show("IcoSym-3D 去噪：中间层", w, h, &denoised[mid * w * h..(mid + 1) * w * h], &[]);
+    let path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_icosym", stem_suffix(&full.path, &d.stack)));
+    output::write_mrc(&path, &denoised, shape, px, false)?;
+    d.add_tomogram(Tomogram { path: path.clone(), kind: "denoised".into(), method: method_tag.into(), halves: None, ..full });
+    d.save()?;
+    crate::compute::executed("IcoSym-3D 三维去噪", dev);
+    Ok(Made { paths: vec![path], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note })
 }
 
 pub fn denoise(dev: &burn::tensor::Device, d: &mut Dataset, req: &DenoiseStep, progress: Progress) -> Result<Made> {
@@ -425,6 +591,24 @@ pub fn denoise(dev: &burn::tensor::Device, d: &mut Dataset, req: &DenoiseStep, p
     let now = std::time::Instant::now();
     let full = source(d, req.source.as_deref())?.clone();
     let present = full.halves.clone().filter(|[e, o]| Path::new(e).exists() && Path::new(o).exists());
+    let method = req.method.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let explicit_icosym = matches!(method, Some("icosym" | "icosym3d" | "icosym-3d")) || req.model.is_some();
+    let explicit_n2n = matches!(method, Some("n2n" | "noise2noise"));
+    if !explicit_n2n {
+        let probe = open(&full.path)?;
+        let [w, h, nz] = dims(&probe);
+        let n_vox = w.saturating_mul(h).saturating_mul(nz);
+        const MAX_3D_VOXELS: usize = 256_000_000;
+        if nz >= 16 && n_vox <= MAX_3D_VOXELS {
+            drop(probe);
+            return denoise_icosym(dev, d, full, present, req, progress);
+        } else if explicit_icosym {
+            if nz < 16 {
+                bail!("IcoSym-3D 需要至少 16 层的三维断层（当前 {nz} 层）");
+            }
+            bail!("断层体素数 {w}×{h}×{nz} 超过 3D 内存安全上限，请先分箱（如 bin4/bin8）或改用逐层 N2N");
+        }
+    }
     // Section by section: a 2048×2048×600 tomogram is 10 GB as floats, and holding both
     // halves and the result at once (30 GB) was more than a 32 GB server could give.
     // Only the sampled training sections and a few working sections are ever in memory.
@@ -496,7 +680,8 @@ pub fn denoise(dev: &burn::tensor::Device, d: &mut Dataset, req: &DenoiseStep, p
         Ok(())
     })?;
     let path = file.finish()?;
-    d.add_tomogram(Tomogram { path: path.clone(), kind: "denoised".into(), method: if mode == Mode::Frames { "n2n-halves" } else { "n2n-neighbours" }.into(), halves: None, ..full });
+    let raw = if full.kind == "full" { Some(full.path.clone()) } else { full.raw.clone() };
+    d.add_tomogram(Tomogram { path: path.clone(), kind: "denoised".into(), method: if mode == Mode::Frames { "n2n-halves" } else { "n2n-neighbours" }.into(), halves: None, look: None, raw, ..full });
     d.save()?;
     crate::compute::executed("自监督去噪", dev);
     Ok(Made { paths: vec![path], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note: None })
@@ -531,7 +716,7 @@ fn stem_suffix(path: &str, stack: &str) -> String {
     name.strip_prefix(stem).map(|s| s.trim_start_matches('_').to_string()).unwrap_or_else(|| name.to_string())
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WedgeStep {
     #[serde(default)]
@@ -547,6 +732,23 @@ pub struct WedgeStep {
     /// (judged after the first half minute); the error is `TooSlow`.
     #[serde(default)]
     pub budget_s: Option<f64>,
+    /// When true, return and open the zero-retrain Self-Wiener (`2F/(1+F)`)
+    /// display companion (`_wedge_wiener.mrc`) first; in halves mode, BOTH the
+    /// full-bandwidth high-frequency volume (`_wedge.mrc`, for STA/quantitative
+    /// analysis) and the Self-Wiener display companion (`_wedge_wiener.mrc`) are
+    /// always written from the same single training pass.
+    #[serde(default)]
+    pub self_wiener: bool,
+    /// Tri-Party Option 3 Hybrid Display: when true in halves mode (on GPU with `nz >= 16`),
+    /// runs `IcoSym-3D` strictly on the SAME raw uncoupled halves (zero leakage into `Wedge3D`),
+    /// fuses `IcoSym-3D` inside the measured support `M(k)` with `Wedge3D` inside `1 - M(k)`,
+    /// and applies truth-anchored CTF-LF + RH-Guard + linear gold-bead split to `_wedge_wiener.mrc`
+    /// while leaving full-bandwidth quantitative `_wedge.mrc` untouched.
+    #[serde(default)]
+    pub hybrid_icosym: bool,
+    /// Optional `.icosym` model bundle for zero-shot Option 3 Hybrid display.
+    #[serde(default)]
+    pub denoise_model: Option<String>,
 }
 
 /// `wedge` stopped because its training would overrun `budget_s`.
@@ -578,25 +780,123 @@ impl std::fmt::Display for NoGpu {
 impl std::error::Error for NoGpu {}
 
 /// Even/odd halves: trained across the halves with each input's wedge
-/// refilled (`TrainConfig::refill`), on cubes where the specimen shows.
-/// No settings for the user: the size follows the card's memory (MB;
-/// None: unknown), for at most about 45 minutes a tomogram on a 16 GB
-/// desktop card (RTX 5080). The sum: a network step of cube 48 takes about
-/// 0.15 s there, the refill's extra pass (no gradients) a third more,
-/// 0.2 s; cube 64 has 2.4 times the voxels, 0.47 s; 4200 steps make 33
-/// minutes, the two extra reconstructions, the check and the two passes
-/// over the tomogram the rest. Not measured yet with this training
-/// (docs/active-plans/wedge-d1-howto-20261203.md, §7). A Mac's GPU takes
-/// several times as long per step and keeps the smaller training. Slower
-/// cards run the same steps, longer.
+/// refilled (`TrainConfig::refill`), using our proven multi-dataset Grand-Slam
+/// v2 configuration: fused NDHWC `BatchNorm` + AdamW (`wd=0.01`), 3-conv U-Net
+/// (`base=16, levels=3`, 2.4M params), 32 Z-rotating zero-interpolation octahedral
+/// symmetries `O_h` (`drop_zkept=3`: 32 Z-rotating deep-cone symmetries plus 4 asymmetric-wedge
+/// mirrors when the tilt range is asymmetric, identical 32 on symmetric series; `free_turns=0.0`),
+/// EMA teacher (`0.995`) with inference-
+/// distribution BN recalibration, empirical colored refill noise from `even - odd`,
+/// `cut_refill`, pure Wiener half-map `FSC(r)` corner-noise damping
+/// (`freq_weight=-1.0`), three-regime physics `SkipKind::Auto`
+/// (`FSC(0.35) >= 0.65 && FSC(0.20) >= 0.75 → On` for noiseless data, `FSC(0.05) >= 0.10 → 7³ Wiener FIR`
+/// for all real cryo-ET data to block raw WBP high-freq aliasing spokes, `< 0.10 → Off`),
+/// deep-cone polar wedge boost (`omega=2.0, deep_cone=0.5`), cosine LR annealing (`4e-4 → 4e-5`,
+/// `lr_min_ratio=0.1`), Parseval-exact projected refill noise
+/// (`refill_projected=true`), thickness/SNR-adaptive native-orientation `SSDU-tilt v2` with M5 Nyquist
+/// symmetrization and leak-free `2n`-context cutting (`ssdu_auto=true`, `ssdu_ctx=true`),
+/// `±4σ`-robust cross-half covariance sampling + N2N-unbiased per-cube RMS loss balancing,
+/// automatic recursive smooth-Gaussian Auto-Pyramid up to 3 levels (`bin4 → bin2 → bin1` on full-res
+/// volumes, `bin4 → bin2` on `10 Å/px` volumes; `max_xy >= 6 * cube`, `voxels >= 24M`, `dims/2 >= cube`),
+/// and exact 4-fold Friedel-invariant TTA.
 pub fn halves_config(card_mb: Option<u64>) -> crate::wedge::TrainConfig {
-    let base = crate::wedge::TrainConfig { refill: true, signal: true, iterations: 3, ..Default::default() };
+    let base = crate::wedge::TrainConfig {
+        refill: true,
+        refill_projected: true,
+        signal: true,
+        iterations: 3,
+        batch: 4,
+        lr: 4e-4,
+        lr_min_ratio: 0.1,
+        omega: 2.0,
+        deep_cone: 0.5,
+        free_turns: 0.0,
+        norm: crate::wedge::NormKind::Batch,
+        n_conv: 3,
+        slope: 0.01,
+        weight_decay: 0.01,
+        oct: true,
+        drop_zkept: 3,
+        tta: 4,
+        ema: 0.995,
+        color_noise: true,
+        cut_refill: true,
+        freq_weight: -1.0,
+        skip: crate::wedge::SkipKind::Auto,
+        specimen_mask: true,
+        auto_cont_crop: true,
+        allow_gold_cont: true,
+        ssdu_p: crate::wedge::SSDU_P_LOW_SNR,
+        ssdu_auto: true,
+        ssdu_ctx: true,
+        stratified: true,
+        pyramid: true,
+        pyramid_max_depth: 3,
+        self_wiener: false,
+        adaptive_stop: true,
+        ..Default::default()
+    };
     match card_mb {
-        _ if cfg!(target_os = "macos") => crate::wedge::TrainConfig { cube: 48, steps: 1000, ..base },
-        Some(mb) if mb >= 20_000 => crate::wedge::TrainConfig { cube: 64, steps: 1400, batch: 6, count: 240, ..base },
-        Some(mb) if mb >= 11_000 => crate::wedge::TrainConfig { cube: 64, steps: 1400, count: 240, ..base },
+        _ if cfg!(target_os = "macos") => crate::wedge::TrainConfig { cube: 48, steps: 1400, count: 240, ..base },
+        Some(mb) if mb >= 8_000 => crate::wedge::TrainConfig { cube: 64, steps: 2000, count: 240, ..base },
         _ => crate::wedge::TrainConfig { cube: 48, steps: 2000, count: 240, ..base },
     }
+}
+
+/// Populates network-embedded Forward `|CTF(s)|` amplitude loss parameters from dataset
+/// optics/CTF when the source tomogram was reconstructed with phase flipping (`src.phase_flipped`)
+/// and the caller did not provide an explicit `ctf_defocus_um` override. Automatically skips when:
+/// 1. The first CTF zero does not sit strictly inside Nyquist (`pixel_a / d_zero1 > 0.42`, so no
+///    2nd CTF lobe exists inside Nyquist to restore), OR
+/// 2. Measured Thon-ring `fit_res` fails to reach the first CTF zero (`median_fit_res > 1.15 * d_zero1`).
+pub(crate) fn apply_dataset_ctf(cfg: &mut crate::wedge::TrainConfig, d: &Dataset, src: &Tomogram, px: f64) {
+    if cfg.display_bfactor > 0.0 && cfg.ctf_pixel_a <= 0.0 && px.is_finite() && px > 0.0 {
+        cfg.ctf_pixel_a = px as f32;
+    }
+    if !src.phase_flipped || cfg.ctf_defocus_um > 0.0 || !px.is_finite() || px <= 0.0 {
+        return;
+    }
+    let Some(ctf) = d.ctf.as_ref() else { return };
+    let mut dfs: Vec<f64> = ctf
+        .tilts
+        .iter()
+        .map(|t| 0.5 * (t.df1 + t.df2) * 1e-4)
+        .filter(|v| v.is_finite() && *v > 0.05 && *v < 30.0)
+        .collect();
+    if dfs.is_empty() {
+        return;
+    }
+    dfs.sort_by(f64::total_cmp);
+    let df_um = dfs[dfs.len() / 2] as f32;
+    let kv = if d.optics.kv.is_finite() && d.optics.kv > 0.0 { d.optics.kv as f32 } else { cfg.ctf_kv };
+    let cs_mm = if d.optics.cs_mm.is_finite() && d.optics.cs_mm >= 0.0 { d.optics.cs_mm as f32 } else { cfg.ctf_cs_mm };
+    let amp = if d.optics.amplitude.is_finite() && (0.0..1.0).contains(&d.optics.amplitude) {
+        d.optics.amplitude as f32
+    } else {
+        cfg.ctf_amp_contrast
+    };
+    let d_z1 = crate::wedge::ctf_first_zero_a(df_um, kv, cs_mm, amp);
+    if !d_z1.is_finite() || (px as f32) / d_z1 > crate::wedge::CTF_AMP_MAX_R_Z1 {
+        return;
+    }
+    let mut fits: Vec<f64> = ctf
+        .tilts
+        .iter()
+        .filter(|t| !t.estimated && t.fit_res.is_finite() && t.fit_res > 0.0 && t.fit_res < 500.0)
+        .map(|t| t.fit_res)
+        .collect();
+    if !fits.is_empty() {
+        fits.sort_by(f64::total_cmp);
+        let med_fit_res = fits[fits.len() / 2] as f32;
+        if med_fit_res > 1.15 * d_z1 {
+            return;
+        }
+    }
+    cfg.ctf_defocus_um = df_um;
+    cfg.ctf_pixel_a = px as f32;
+    cfg.ctf_kv = kv;
+    cfg.ctf_cs_mm = cs_mm;
+    cfg.ctf_amp_contrast = amp;
 }
 
 /// Memory of the card the training runs on, MB.
@@ -818,12 +1118,30 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
                 bail!("两半体积与原始重构的尺寸或像素标定不一致，不能训练缺失楔补偿");
             }
             let tilts: Vec<f32> = used.iter().map(|&t| t as f32).collect();
-            let cfg = req.cfg.clone().unwrap_or_else(|| halves_config(card_mb()));
+            // Always resolve production defaults + dataset CTF first, so an L2 override
+            // never silently drops CTF calibration unless the caller explicitly sets CTF params.
+            let cfg = match &req.cfg {
+                Some(custom) => {
+                    let mut base = custom.clone();
+                    if base.ctf_defocus_um <= 0.0 && base.ctf_pixel_a <= 0.0 {
+                        apply_dataset_ctf(&mut base, d, &src, px);
+                    } else if base.display_bfactor > 0.0 && base.ctf_pixel_a <= 0.0 && px.is_finite() && px > 0.0 {
+                        base.ctf_pixel_a = px as f32;
+                    }
+                    base
+                }
+                None => {
+                    let mut base = halves_config(card_mb());
+                    apply_dataset_ctf(&mut base, d, &src, px);
+                    base
+                }
+            };
+            let prefer_wiener = req.self_wiener || cfg.self_wiener;
             let method = if cfg.refill { "halves-refill" } else if cfg.equivariant > 0.0 { "icecream" } else { "halves" };
             // The check on views kept back: part of the step, however long
             // the two extra reconstructions take on this computer.
             let total = cfg.iterations * cfg.steps;
-            let out = match check_data(d, &src, shape, progress)? {
+            let dual = match check_data(d, &src, shape, progress)? {
                 Ok(c) => {
                     let mut score = |r: [&[f32]; 2], at: usize| -> Result<bool> {
                         progress("缺失楔补偿：留出倾转验证", 0, 1);
@@ -833,48 +1151,153 @@ pub fn wedge(dev: &burn::tensor::Device, d: &mut Dataset, req: &WedgeStep, progr
                         Ok(restore)
                     };
                     let check = crate::wedge::Check { even: &c.halves[0], odd: &c.halves[1], tilts: &c.tilts, score: &mut score };
-                    let (out, fit) = crate::wedge::train_halves_and_apply_on(dev, true, &a, &b, shape, &tilts, &cfg, Some(check), tick)?;
-                    map = fit.map;
-                    out
+                    let dual = crate::wedge::train_halves_and_apply_dual(dev, true, &a, &b, shape, &tilts, &cfg, Some(check), true, tick)?;
+                    map = dual.fit.map.clone();
+                    dual
                 }
                 Err(reason) => {
                     trust = Some(super::dataset::WedgeTrust { line: format!("缺失楔补偿：未做留出倾转验证（{reason}）"), reason: Some(reason), restored_low: true, ..Default::default() });
-                    let (out, fit) = crate::wedge::train_halves_and_apply_on(dev, true, &a, &b, shape, &tilts, &cfg, None, tick)?;
-                    map = fit.map;
-                    out
+                    let dual = crate::wedge::train_halves_and_apply_dual(dev, true, &a, &b, shape, &tilts, &cfg, None, true, tick)?;
+                    map = dual.fit.map.clone();
+                    dual
                 }
             };
-            (out, shape, px, method)
+            let mut wiener_disp = dual.wiener;
+            if req.hybrid_icosym && shape[2] >= 16 && *dev != burn::tensor::Device::flex() {
+                use crate::denoise_icosym::{self as ico, IcoSymConfig, IcoSymInferMode};
+                ico::clear_cancel();
+                let folds: [&[f32]; 2] = [&a[..], &b[..]];
+                let tilt_range = range;
+                let ico_res = if let Some(mp) = req.denoise_model.as_deref().filter(|s| !s.trim().is_empty()) {
+                    progress("混合展示：IcoSym-3D 加载零样本模型", 0, 1);
+                    ico::load_icosym_bundle(dev, Path::new(mp)).and_then(|active| {
+                        ico::apply_icosym_zeroshot_with_progress(
+                            dev,
+                            &active.model,
+                            &folds,
+                            shape,
+                            IcoSymInferMode::SinglePassFull,
+                            true,
+                            &mut |done, tot| progress("混合展示：IcoSym-3D 零样本推理", done, tot),
+                        )
+                    })
+                } else {
+                    let ico_cfg = IcoSymConfig::for_dims(shape, 150, tilt_range);
+                    ico::train_icosym_with_progress(dev, &folds, shape, &ico_cfg, &mut |s, n, _| {
+                        progress("混合展示：IcoSym-3D 训练", s, n);
+                    })
+                    .and_then(|trained| {
+                        ico::apply_icosym_full_dose_with_progress(
+                            dev,
+                            &trained,
+                            &folds,
+                            shape,
+                            IcoSymInferMode::CrossFold,
+                            &mut |done, tot| progress("混合展示：IcoSym-3D 推理", done, tot),
+                        )
+                    })
+                };
+                if let Ok(ico_vol) = ico_res {
+                    progress("混合展示：融合实测锥与缺失楔", 0, 1);
+                    wiener_disp = Some(crate::wedge::fuse_measured_and_missing_display_buf(
+                        &ico_vol,
+                        &dual.raw,
+                        &a,
+                        &b,
+                        shape,
+                        &tilts,
+                        &cfg,
+                    ));
+                }
+            }
+            let check_active = trust.as_ref().is_some_and(|t| t.checked);
+            (dual.raw, wiener_disp, dual.pyramid_levels, check_active, shape, px, method, prefer_wiener)
         }
         _ => {
             let (v, shape, px) = load(&src.path)?;
             let cfg = req.cfg.clone().unwrap_or_else(single_config);
-            (crate::wedge::train_and_apply(dev, &v, shape, range, &cfg, tick)?.into(), shape, px, "isonet")
+            (crate::wedge::train_and_apply(dev, &v, shape, range, &cfg, tick)?.into(), None, Vec::new(), false, shape, px, "isonet", false)
         }
     }) })();
     if let Some(projected_s) = *projected.lock().unwrap() {
         crate::wedge::CANCEL.store(false, Ordering::SeqCst);
         return Err(TooSlow { projected_s }.into());
     }
-    let (out, shape, px, method) = trained?;
+    let (raw_out, wiener_opt, pyramid_levels, check_active, shape, px, method, prefer_wiener) = trained?;
     if CANCEL.load(Ordering::SeqCst) {
         bail!("已取消");
     }
-    crate::live::show_section("缺失楔补偿：中间层", &out, shape, shape[2] / 2, &[]);
-    let path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_wedge", stem_suffix(&src.path, &d.stack)));
-    output::write_mrc(&path, &out, shape, px, false)?;
+    let suffix = stem_suffix(&src.path, &d.stack);
+    let raw_path = output_path(d, crate::project_dirs::CLEAN, &format!("{suffix}_wedge"));
+    output::write_mrc(&raw_path, &raw_out, shape, px, false)?;
+    let mut wiener_path: Option<String> = None;
+    if let Some(wiener_out) = &wiener_opt {
+        let wp = output_path(d, crate::project_dirs::CLEAN, &format!("{suffix}_wedge_wiener"));
+        output::write_mrc(&wp, wiener_out, shape, px, false)?;
+        wiener_path = Some(wp);
+    }
+    let pyramid_manifest = crate::wedge_pyramid::commit_pyramid_outputs(
+        Path::new(&raw_path),
+        wiener_path.as_deref().map(Path::new),
+        shape,
+        px,
+        check_active,
+        &pyramid_levels,
+    )?
+    .map(|p| p.to_string_lossy().into_owned());
+    if prefer_wiener {
+        if let Some(wiener_out) = &wiener_opt {
+            crate::live::show_section("缺失楔补偿：Self-Wiener 展示版（中间层）", wiener_out, shape, shape[2] / 2, &[]);
+        } else {
+            crate::live::show_section("缺失楔补偿：中间层", &raw_out, shape, shape[2] / 2, &[]);
+        }
+    } else {
+        crate::live::show_section("缺失楔补偿：中间层", &raw_out, shape, shape[2] / 2, &[]);
+    }
     if let (Some(m), Some(t)) = (map, trust.as_mut()) {
-        let map_path = output_path(d, crate::project_dirs::CLEAN, &format!("{}_wedge_trust", stem_suffix(&src.path, &d.stack)));
+        let map_path = output_path(d, crate::project_dirs::CLEAN, &format!("{suffix}_wedge_trust"));
         // Boxes with nothing to compare hold 0: no evidence either way.
         let values: Vec<f32> = m.corr.iter().map(|c| if c.is_finite() { *c } else { 0.0 }).collect();
         output::write_mrc(&map_path, &values, m.boxes, px * m.side as f64, false)?;
         record_map(t, &m, map_path);
     }
     let note = trust.as_ref().map(|t| t.line.clone());
-    d.add_tomogram(Tomogram { path: path.clone(), kind: "wedge".into(), method: method.into(), halves: None, trust, ..src });
+    let parent_raw = if src.kind == "full" { Some(src.path.clone()) } else { src.raw.clone() };
+    // Register the Self-Wiener display companion first, then the primary full-bandwidth
+    // high-frequency volume so both appear in the dataset while `tomograms.last()` stays
+    // the full-bandwidth quantitative output.
+    if let Some(wp) = &wiener_path {
+        d.add_tomogram(Tomogram {
+            path: wp.clone(),
+            kind: "wedge".into(),
+            method: format!("{method}-wiener"),
+            halves: None,
+            look: None,
+            trust: trust.clone(),
+            pyramid_manifest: pyramid_manifest.clone(),
+            raw: parent_raw.clone(),
+            ..src.clone()
+        });
+    }
+    d.add_tomogram(Tomogram {
+        path: raw_path.clone(),
+        kind: "wedge".into(),
+        method: method.into(),
+        halves: None,
+        look: None,
+        trust,
+        pyramid_manifest,
+        raw: parent_raw,
+        ..src
+    });
     d.save()?;
     crate::compute::executed("缺失楔学习与补全", dev);
-    Ok(Made { paths: vec![path], backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note })
+    let paths = match wiener_path {
+        Some(wp) if prefer_wiener => vec![wp, raw_path],
+        Some(wp) => vec![raw_path, wp],
+        None => vec![raw_path],
+    };
+    Ok(Made { paths, backend: "GPU".into(), ms: now.elapsed().as_secs_f64() * 1e3, note })
 }
 
 /// Segments the membranes of `source` (else the latest tomogram that is not
@@ -918,7 +1341,7 @@ mod layout {
         // An unlisted existing file is kept: the next gets _2; a listed one is replaced.
         std::fs::write(&full, b"x").unwrap();
         assert_eq!(output_path(&d, TOMOGRAMS, "wbp_b4"), dir.path().join("2_tomograms/ts_wbp_b4_2.mrc").to_string_lossy());
-        d.tomograms.push(Tomogram { path: full.clone(), kind: "full".into(), bin: 4, thickness: 1, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None });
+        d.tomograms.push(Tomogram { path: full.clone(), kind: "full".into(), bin: 4, thickness: 1, method: "wbp".into(), phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None, pyramid_manifest: None, raw: None });
         assert_eq!(output_path(&d, TOMOGRAMS, "wbp_b4"), full);
     }
 
@@ -975,7 +1398,7 @@ mod wedge_acceptance {
             let mut d = fixture(dir.path(), halves);
             let original = std::fs::read(&d.tomograms[0].path).unwrap();
             let cfg = if method == "halves-refill" { crate::wedge::TrainConfig { refill:true, equivariant:0.0, ..settings() } } else { settings() };
-            let req = WedgeStep { source:None, cfg:Some(cfg), single, budget_s:None };
+            let req = WedgeStep { source:None, cfg:Some(cfg), single, budget_s:None, self_wiener:false, ..Default::default() };
             let made = wedge(&dev, &mut d, &req, &|_,_,_| {}).unwrap();
             let (values, shape, px) = load(&made.paths[0]).unwrap();
             assert_eq!(shape, [16;3]);
@@ -1064,7 +1487,7 @@ mod wedge_acceptance {
             "tomograms":[{"path":path("source.mrc"),"kind":"full","bin":1,"thickness":z,"method":"wbp","zOffset":0.0,"halves":[path("even.mrc"),path("odd.mrc")]}]
         })).unwrap();
         let cfg = crate::wedge::TrainConfig { cube:16, count:4, iterations:1, steps:10, batch:2, base:4, levels:2, seed:7, refill:true, lr:1e-3, ..Default::default() };
-        let made = wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None }, &|_,_,_| {}).unwrap();
+        let made = wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None, self_wiener:false, ..Default::default() }, &|_,_,_| {}).unwrap();
         let saved = d.tomograms.last().unwrap();
         assert_eq!((saved.kind.as_str(), saved.method.as_str()), ("wedge", "halves-refill"));
         let t = saved.trust.as_ref().expect("a trust record");
@@ -1091,7 +1514,7 @@ mod wedge_acceptance {
         // Without half stacks the step still runs, and says why it made no check.
         d.even = None;
         let cfg = crate::wedge::TrainConfig { cube:16, count:2, iterations:1, steps:2, batch:2, base:2, levels:2, seed:7, refill:true, ..Default::default() };
-        wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None }, &|_,_,_| {}).unwrap();
+        wedge(&dev, &mut d, &WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:None, self_wiener:false, ..Default::default() }, &|_,_,_| {}).unwrap();
         let t = d.tomograms.last().unwrap().trust.clone().unwrap();
         assert!(!t.checked && t.reason.is_some() && t.line.contains("未做留出倾转验证"), "{t:?}");
     }
@@ -1103,13 +1526,13 @@ mod wedge_acceptance {
         let dir = tempfile::tempdir().unwrap();
         let mut d = fixture(dir.path(), true);
         let raw = d.tomograms[0].path.clone();
-        d.ctf = Some(Ctf { gradient:0, tilts:vec![TiltCtf { z:0,df1:20000.0,df2:20000.0,angle:0.0,fit_res:30.0,score:1.0,estimated:false }] });
-        let denoised = denoise(&dev, &mut d, &DenoiseStep { source:Some(raw.clone()),steps:20 }, &|_,_,_| {}).unwrap().paths.remove(0);
+        d.ctf = Some(Ctf { gradient: 0, gradient_confidence: 0.0, pretilt_x: 0.0, tilts: vec![TiltCtf { z: 0, df1: 20000.0, df2: 20000.0, angle: 0.0, fit_res: 30.0, score: 1.0, estimated: false }] });
+        let denoised = denoise(&dev, &mut d, &DenoiseStep { source: Some(raw.clone()), steps: 10, method: Some("icosym".into()), ..Default::default() }, &|_, _, _| {}).unwrap().paths.remove(0);
         let display = deconvolve(&mut d, Some(&denoised), &|_,_,_| {}).unwrap().paths.remove(0);
         assert!(d.tomograms.last().unwrap().halves.is_none());
         let (selected, paired) = super::super::auto::display_wedge_source(&d, &raw, &display);
         assert!(paired);
-        let req = WedgeStep { source:Some(selected.to_owned()),cfg:Some(crate::wedge::TrainConfig { refill:true, equivariant:0.0, ..settings() }),single:false,budget_s:None };
+        let req = WedgeStep { source:Some(selected.to_owned()),cfg:Some(crate::wedge::TrainConfig { refill:true, equivariant:0.0, ..settings() }),single:false,budget_s:None,self_wiener:false, ..Default::default() };
         // The step's result is the display tomogram: nothing deconvolved after it.
         let final_path = wedge(&dev, &mut d, &req, &|_,_,_| {}).unwrap().paths.remove(0);
         assert_eq!(d.tomograms.last().unwrap().method, "halves-refill");
@@ -1131,7 +1554,7 @@ mod wedge_acceptance {
             d.save().unwrap();
             let metadata = super::super::dataset::path_for(&d.stack);
             let before = std::fs::read(&metadata).unwrap();
-            let req = WedgeStep { source:None,cfg:Some(settings()),single:false,budget_s:None };
+            let req = WedgeStep { source:None,cfg:Some(settings()),single:false,budget_s:None,self_wiener:false, ..Default::default() };
             let err = wedge(&burn::tensor::Device::flex(), &mut d, &req, &|_,_,_| {}).err().expect("incompatible half grid must fail");
             assert!(err.to_string().contains("尺寸或像素标定不一致"),"{err:#}");
             assert_eq!(d.tomograms.len(),1);
@@ -1150,14 +1573,109 @@ mod wedge_acceptance {
         let before = std::fs::read(super::super::dataset::path_for(&d.stack)).unwrap();
         let mut cfg = settings();
         cfg.steps = 1_000_000;
-        let req = WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:Some(0.001) };
+        let req = WedgeStep { source:None, cfg:Some(cfg), single:false, budget_s:Some(0.001), self_wiener:false, ..Default::default() };
         let err = wedge(&burn::tensor::Device::flex(), &mut d, &req, &|_,_,_| {}).err().expect("budget should stop training");
         assert!(err.downcast_ref::<TooSlow>().is_some(), "{err:#}");
         assert_eq!(d.tomograms.len(), 1);
         assert_eq!(std::fs::read(super::super::dataset::path_for(&d.stack)).unwrap(), before);
         assert!(!std::fs::read_dir(dir.path()).unwrap().any(|p| p.unwrap().file_name().to_string_lossy().contains("wedge")));
         assert!(!crate::wedge::CANCEL.load(Ordering::SeqCst));
-        let req = WedgeStep { source:None, cfg:Some(settings()), single:false, budget_s:None };
+        let req = WedgeStep { source:None, cfg:Some(settings()), single:false, budget_s:None, self_wiener:false, ..Default::default() };
         assert!(wedge(&burn::tensor::Device::flex(), &mut d, &req, &|_,_,_| {}).is_ok());
+    }
+
+    #[test]
+    fn halves_config_enables_drop_zkept_ssdu_auto_and_gold_cont_crop() {
+        for card in [None, Some(6_000), Some(24_000)] {
+            let cfg = halves_config(card);
+            assert!(cfg.oct);
+            assert_eq!(cfg.drop_zkept, 3);
+            assert!(cfg.ssdu_auto);
+            assert!(cfg.ssdu_ctx);
+            assert!(cfg.refill_projected);
+            assert_eq!(cfg.ssdu_p, crate::wedge::SSDU_P_LOW_SNR);
+            assert!(cfg.auto_cont_crop);
+            assert!(cfg.allow_gold_cont);
+            assert!(cfg.stratified);
+            assert!(cfg.pyramid);
+            assert_eq!(cfg.pyramid_max_depth, 3);
+            assert_eq!(cfg.omega, 2.0);
+            assert_eq!(cfg.deep_cone, 0.5);
+            assert_eq!(cfg.lr_min_ratio, 0.1);
+            assert_eq!(cfg.skip, crate::wedge::SkipKind::Auto);
+        }
+    }
+
+    #[test]
+    fn wedge_halves_writes_both_highfreq_and_self_wiener_display() {
+        let dev = burn::tensor::Device::flex();
+        for prefer_wiener in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut d = fixture(dir.path(), true);
+            let cfg = crate::wedge::TrainConfig { refill: true, equivariant: 0.0, ..settings() };
+            let req = WedgeStep { source: None, cfg: Some(cfg), single: false, budget_s: None, self_wiener: prefer_wiener, ..Default::default() };
+            let made = wedge(&dev, &mut d, &req, &|_, _, _| {}).unwrap();
+            assert_eq!(made.paths.len(), 2, "halves mode must produce both high-freq and Self-Wiener display files");
+            assert!(made.paths.iter().all(|p| std::path::Path::new(p).exists()));
+            if prefer_wiener {
+                assert!(made.paths[0].ends_with("_wedge_wiener.mrc"), "got {}", made.paths[0]);
+                assert!(made.paths[1].ends_with("_wedge.mrc"), "got {}", made.paths[1]);
+            } else {
+                assert!(made.paths[0].ends_with("_wedge.mrc"), "got {}", made.paths[0]);
+                assert!(made.paths[1].ends_with("_wedge_wiener.mrc"), "got {}", made.paths[1]);
+            }
+            assert!(d.tomograms.iter().any(|t| t.method == "halves-refill"));
+            assert!(d.tomograms.iter().any(|t| t.method == "halves-refill-wiener"));
+            assert_eq!(d.tomograms.last().unwrap().method, "halves-refill");
+        }
+    }
+
+    #[test]
+    fn apply_dataset_ctf_populates_only_for_phase_flipped_tomograms() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = Dataset::open(&dir.path().join("s.mrc").to_string_lossy(), 3, Some(5.4)).unwrap();
+        d.optics = super::super::dataset::Optics { kv: 300.0, cs_mm: 2.7, amplitude: 0.07, pixel_a: Some(5.4) };
+        d.ctf = Some(super::super::dataset::Ctf {
+            gradient: 1,
+            gradient_confidence: 0.0,
+            pretilt_x: 0.0,
+            tilts: vec![
+                super::super::dataset::TiltCtf { z: 0, df1: 38_000.0, df2: 38_400.0, angle: 0.0, fit_res: 10.0, score: 0.5, estimated: false },
+                super::super::dataset::TiltCtf { z: 1, df1: 39_500.0, df2: 39_700.0, angle: 0.0, fit_res: 10.0, score: 0.5, estimated: false },
+                super::super::dataset::TiltCtf { z: 2, df1: 41_000.0, df2: 41_200.0, angle: 0.0, fit_res: 10.0, score: 0.5, estimated: false },
+            ],
+        });
+        let mut src = Tomogram {
+            path: "t.mrc".into(), kind: "full".into(), bin: 1, thickness: 480, method: "wbp+ctf3d".into(),
+            phase_flipped: false, halves: None, look: None, z_offset: None, sloped: None, trust: None,
+            pyramid_manifest: None, raw: None,
+        };
+        let mut cfg = halves_config(Some(24_000));
+        apply_dataset_ctf(&mut cfg, &d, &src, 5.4);
+        assert_eq!(cfg.ctf_defocus_um, 0.0, "non-phase-flipped tomogram must not enable forward |CTF| loss");
+
+        src.phase_flipped = true;
+        apply_dataset_ctf(&mut cfg, &d, &src, 5.4);
+        assert!((cfg.ctf_defocus_um - 3.96).abs() < 1e-3, "got {}", cfg.ctf_defocus_um);
+        assert!((cfg.ctf_pixel_a - 5.4).abs() < 1e-4);
+        assert!((cfg.ctf_kv - 300.0).abs() < 1e-3);
+        assert!((cfg.ctf_cs_mm - 2.7).abs() < 1e-3);
+        assert!((cfg.ctf_amp_contrast - 0.07).abs() < 1e-4);
+        assert!((cfg.ctf_reg - 0.04).abs() < 1e-4);
+
+        // Binned lamella (13.48 A/px at 3.96 um -> r_z1 = 0.477 > 0.42) must auto-skip CTF loss
+        // while still propagating pixel_a if display_bfactor is enabled.
+        let mut cfg_coarse = halves_config(Some(24_000));
+        cfg_coarse.display_bfactor = 150.0;
+        apply_dataset_ctf(&mut cfg_coarse, &d, &src, 13.48);
+        assert_eq!(cfg_coarse.ctf_defocus_um, 0.0, "r_z1 > 0.42 must skip forward |CTF| loss");
+        assert!((cfg_coarse.ctf_pixel_a - 13.48).abs() < 1e-3, "display_bfactor still needs pixel_a");
+
+        // Thick low-SNR lamella whose Thon-ring fit died before Zero #1 (fit_res = 42 A > 1.15 * 28.2 A)
+        // must auto-skip forward |CTF| loss even at fine bin1 sampling (5.4 A/px)!
+        d.ctf.as_mut().unwrap().tilts.iter_mut().for_each(|t| t.fit_res = 42.0);
+        let mut cfg_poor_fit = halves_config(Some(24_000));
+        apply_dataset_ctf(&mut cfg_poor_fit, &d, &src, 5.4);
+        assert_eq!(cfg_poor_fit.ctf_defocus_um, 0.0, "poor Thon-ring fit_res must skip forward |CTF| loss");
     }
 }

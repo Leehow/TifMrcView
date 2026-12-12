@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -30,6 +30,19 @@ struct AppState {
     save_paths: SavePaths,
     /// Pro label maps of the open images.
     labels: crate::labels::Store,
+    /// Per-document raw-density isosurface & smoothed grid caches.
+    density: Mutex<HashMap<u64, Arc<Mutex<DensityDocCache>>>>,
+    /// Parsed PDB / mmCIF structure cache keyed by canonical path.
+    structures: Mutex<HashMap<String, Arc<crate::pdb_mesh::Structure>>>,
+    /// Monotonic mesh identifier for `TMVM` v2 payloads.
+    iso_mesh_seq: AtomicU64,
+}
+
+#[derive(Default)]
+struct DensityDocCache {
+    grid: Option<Arc<crate::density_grid::DensityGrid>>,
+    iso: Option<Arc<crate::iso_pipeline::CachedIsoMesh>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Paths the user chose (or quick-save picked) to write to; `save_file`
@@ -47,7 +60,14 @@ impl SavePaths {
     }
 
     fn allowed(&self, path: &str) -> bool {
-        self.0.lock().unwrap().contains(Path::new(path))
+        let set = self.0.lock().unwrap();
+        if set.contains(Path::new(path)) {
+            return true;
+        }
+        if let Some(base) = path.strip_suffix(".figure.json") {
+            return set.contains(Path::new(base));
+        }
+        false
     }
 }
 
@@ -274,6 +294,16 @@ fn prune_labels(state: &AppState) {
             if let Err(err) = e.labels.save(&path) {
                 eprintln!("saving {}: {err}", path.display());
             }
+        }
+    }
+    let dropped_density: Vec<_> = {
+        let mut dstore = state.density.lock().unwrap();
+        let tokens: Vec<u64> = dstore.keys().copied().filter(|t| !open.contains(t)).collect();
+        tokens.into_iter().filter_map(|t| dstore.remove(&t)).collect()
+    };
+    for d in dropped_density {
+        if let Some(c) = d.lock().unwrap().cancel.take() {
+            c.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -524,7 +554,12 @@ async fn labels_surfaces_export(
     let e = labels_entry(&state, token)?;
     blocking(move || {
         let s = e.lock().unwrap().surfaces.clone().ok_or_else(|| anyhow::anyhow!("3D 表面已过期，请刷新"))?;
-        s.write_obj(Path::new(&path), &materials, &skip, scale, &unit)
+        let p = Path::new(&path);
+        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("glb")) {
+            s.write_glb(p, &materials, &skip, scale, &unit)
+        } else {
+            s.write_obj(p, &materials, &skip, scale, &unit)
+        }
     })
     .await
 }
@@ -929,8 +964,26 @@ async fn trained_model_restore(window: WebviewWindow, app: AppHandle, token: u64
             match model {
                 crate::trained_models::Model::Wedge(m) => *crate::wedge::MODEL.lock().unwrap() = Some(Arc::new(m)),
                 crate::trained_models::Model::Denoise(m) => *crate::denoise_learn::MODEL.lock().unwrap() = Some(Arc::new(m)),
+                crate::trained_models::Model::IcoSym(m) => {
+                    *crate::denoise_icosym::MODEL.lock().unwrap() = Some(Arc::new(m));
+                    *img.denoise_icosym.lock().unwrap() = None;
+                }
                 crate::trained_models::Model::Unet(m) => labels_entry(&state, token).map_err(anyhow::Error::msg)?.lock().unwrap().unet = Some(Arc::new(m)),
-                crate::trained_models::Model::Classifier(m) => labels_entry(&state, token).map_err(anyhow::Error::msg)?.lock().unwrap().classifier = Some(Arc::new(m)),
+                crate::trained_models::Model::Classifier(m) => {
+                    let entry = labels_entry(&state, token).map_err(anyhow::Error::msg)?;
+                    let mut g = entry.lock().unwrap();
+                    g.classifier = Some(Arc::new(m));
+                    g.classifier3d = None;
+                }
+                crate::trained_models::Model::Classifier3d(m) => {
+                    let entry = labels_entry(&state, token).map_err(anyhow::Error::msg)?;
+                    let mut g = entry.lock().unwrap();
+                    g.classifier3d = Some(Arc::new(m));
+                    g.classifier = None;
+                    if g.features3d_cache.is_none() {
+                        g.features3d_cache = Some(Arc::new(Mutex::new(crate::autoseg::features3d::Feature3dCache::new(512 * 1024 * 1024))));
+                    }
+                }
             }
             Ok(Some(serde_json::to_value(saved)?))
         }).await
@@ -990,18 +1043,66 @@ async fn classify_scribbles(state: State<'_, AppState>, token: u64, z: usize) ->
 #[tauri::command]
 async fn classify_clear(state: State<'_, AppState>, token: u64) -> CmdResult<()> {
     #[cfg(feature = "pro")]
-    crate::model_store::disable(current(&state, token)?.as_ref(), "classifier").map_err(err)?;
+    {
+        let img = current(&state, token)?;
+        crate::model_store::disable(img.as_ref(), "classifier").map_err(err)?;
+        let _ = crate::model_store::disable(img.as_ref(), "classifier3d");
+    }
     let e = labels_entry(&state, token)?;
     let mut e = e.lock().unwrap();
     e.scribbles = None;
     #[cfg(feature = "pro")]
     {
         e.classifier = None;
+        e.classifier3d = None;
+        e.features3d_cache = None;
     }
     Ok(())
 }
 
+#[cfg(feature = "pro")]
+static NEXT_RAW3D_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Maximum volume voxels for resident 3D physical-scale forest caching (~1 GiB f32).
+#[cfg(feature = "pro")]
+const MAX_3D_CLASSIFY_VOXELS: usize = 256_000_000;
+
+#[cfg(feature = "pro")]
+fn load_or_cached_raw3d(
+    e: &Arc<Mutex<crate::labels::Entry>>,
+    img: &Arc<OpenImage>,
+    c: usize,
+    t: usize,
+) -> anyhow::Result<Arc<crate::labels::RawVolumeCache>> {
+    use crate::labels::Values;
+    if let Some(cached) = e.lock().unwrap().raw3d_cache.clone() {
+        if cached.c == c && cached.t == t {
+            return Ok(cached);
+        }
+    }
+    let info = img.info();
+    let dims = [info.width, info.height, info.size_z];
+    let plane = dims[0] * dims[1];
+    let total = plane.saturating_mul(dims[2]);
+    let mut raw = Vec::with_capacity(total);
+    let vals = crate::labels::ChannelValues { img: img.clone(), c, t };
+    for z in 0..dims[2] {
+        raw.extend_from_slice(&vals.slice(z)?);
+    }
+    let apix_a = match crate::autoseg::grid::VolumeAffine::from_image(img, None) {
+        Ok(aff) if aff.spacing_calibrated => aff.spacing_a,
+        _ => [10.0, 10.0, 10.0],
+    };
+    let norm = crate::autoseg::features3d::RobustNorm::from_volume(&raw);
+    let vol_gen = NEXT_RAW3D_GEN.fetch_add(1, Ordering::Relaxed);
+    let cache = Arc::new(crate::labels::RawVolumeCache { c, t, dims, apix_a, norm, vol_gen, raw });
+    e.lock().unwrap().raw3d_cache = Some(cache.clone());
+    Ok(cache)
+}
+
 /// Trains a random forest on the scribbled pixels of every slice.
+/// Uses the 37-channel physical-scale 3D pyramid forest (`Classifier3d`, pure CPU) on 3D stacks
+/// (`size_z >= 4`, `<= 256M` voxels), and preserves legacy 2D `Classifier` for 2D images.
 #[tauri::command]
 async fn classify_train(state: State<'_, AppState>, req: ClassifyReq) -> CmdResult<ClassifierInfo> {
     #[cfg(not(feature = "pro"))]
@@ -1023,6 +1124,57 @@ async fn classify_train(state: State<'_, AppState>, req: ClassifyReq) -> CmdResu
             };
             let info = img.info();
             let (w, h) = (info.width, info.height);
+            let total_vox = w.saturating_mul(h).saturating_mul(info.size_z);
+            if info.size_z >= 4 && total_vox <= MAX_3D_CLASSIFY_VOXELS {
+                let rc = load_or_cached_raw3d(&e, &img, req.c, req.t)?;
+                let scrib_refs: Vec<(usize, &[u16])> = scrib.iter().map(|(z, v)| (*z, v.as_slice())).collect();
+                let cfg = crate::classify::Classifier3d::default_config();
+                let session = crate::model_store::Session::start(
+                    &img,
+                    "classifier3d",
+                    req.c,
+                    req.t,
+                    crate::trained_models::CLASSIFIER_3D,
+                    serde_json::json!({
+                        "requested": req,
+                        "effective": {
+                            "config": cfg,
+                            "schema": crate::autoseg::features3d::SCHEMA_3D_V1,
+                            "sigmasNm": crate::autoseg::features3d::SIGMAS_NM,
+                            "apixA": rc.apix_a,
+                            "maxSamplesPerClass": crate::classify::MAX_3D_PER_CLASS
+                        },
+                        "trainingSlices": scrib.iter().map(|(z, _)| *z).collect::<Vec<_>>(),
+                        "trainingLabelsSha256": crate::model_store::training_labels_sha256(&scrib),
+                        "normalization": {"median": rc.norm.median, "std": rc.norm.std}
+                    }),
+                )?;
+                let c3d = crate::classify::Classifier3d::train_from_volume(&rc.raw, rc.dims, rc.apix_a, &scrib_refs, &cfg)?;
+                let backend = "3D森林 (CPU, 37特征)";
+                let persistence = crate::trained_models::Persistence::from_result(
+                    crate::trained_models::save_classifier3d(&session, &c3d, backend),
+                );
+                let out = ClassifierInfo {
+                    labels: c3d.labels.clone(),
+                    samples: c3d.samples,
+                    accuracy: c3d.forest.oob_accuracy,
+                    backend: backend.to_string(),
+                    seconds: started.elapsed().as_secs_f32(),
+                    persistence,
+                };
+                eprintln!(
+                    "classifier3d: {} samples, {} labels, oob {:.3}, apix={:?} Å, {} in {:.2} s",
+                    out.samples, out.labels.len(), out.accuracy, rc.apix_a, out.backend, out.seconds
+                );
+                let mut g = e.lock().unwrap();
+                g.classifier3d = Some(Arc::new(c3d));
+                g.classifier = None;
+                if g.features3d_cache.is_none() {
+                    g.features3d_cache = Some(Arc::new(Mutex::new(crate::autoseg::features3d::Feature3dCache::new(512 * 1024 * 1024))));
+                }
+                return Ok(out);
+            }
+
             let vals = crate::labels::ChannelValues { img: img.clone(), c: req.c, t: req.t };
             let mut slices = Vec::with_capacity(scrib.len());
             for (z, s) in &scrib {
@@ -1042,7 +1194,9 @@ async fn classify_train(state: State<'_, AppState>, req: ClassifyReq) -> CmdResu
                 persistence,
             };
             eprintln!("classifier: {} samples, {} labels, oob {:.3}, {} in {:.2} s", out.samples, out.labels.len(), out.accuracy, out.backend, out.seconds);
-            e.lock().unwrap().classifier = Some(Arc::new(c));
+            let mut g = e.lock().unwrap();
+            g.classifier = Some(Arc::new(c));
+            g.classifier3d = None;
             Ok(out)
         })
         .await
@@ -1064,11 +1218,27 @@ async fn classify_predict(state: State<'_, AppState>, req: ClassifyReq, z: usize
         let img = current(&state, req.token)?;
         let bytes = blocking(move || {
             use crate::labels::Values;
-            let Some(c) = e.lock().unwrap().classifier.clone() else { anyhow::bail!("还没有训练分类器") };
+            let (c3d_opt, fcache_opt, c2d_opt) = {
+                let g = e.lock().unwrap();
+                (g.classifier3d.clone(), g.features3d_cache.clone(), g.classifier.clone())
+            };
             let info = img.info();
             let (w, h) = (info.width, info.height);
-            let values = crate::labels::ChannelValues { img: img.clone(), c: req.c, t: req.t }.slice(z)?;
-            let ((labels, conf), _) = crate::classify::on_device(|dev| Ok(c.predict(dev, &values, w, h)))?;
+            let (labels, conf) = if let Some(c3d) = c3d_opt {
+                let rc = load_or_cached_raw3d(&e, &img, req.c, req.t)?;
+                if let Some(fcache) = fcache_opt {
+                    let mut guard = fcache.lock().unwrap();
+                    c3d.predict_roi(&rc.raw, rc.dims, rc.apix_a, Some(rc.norm), [0, 0, z], [w, h, 1], Some(&mut guard), rc.vol_gen)
+                } else {
+                    c3d.predict_roi(&rc.raw, rc.dims, rc.apix_a, Some(rc.norm), [0, 0, z], [w, h, 1], None, rc.vol_gen)
+                }
+            } else if let Some(c) = c2d_opt {
+                let values = crate::labels::ChannelValues { img: img.clone(), c: req.c, t: req.t }.slice(z)?;
+                let (res, _) = crate::classify::on_device(|dev| Ok(c.predict(dev, &values, w, h)))?;
+                res
+            } else {
+                anyhow::bail!("还没有训练分类器");
+            };
             let mut out = Vec::with_capacity(8 + labels.len() * 3);
             out.extend_from_slice(&(w as u32).to_le_bytes());
             out.extend_from_slice(&(h as u32).to_le_bytes());
@@ -1102,26 +1272,59 @@ async fn classify_apply(app: AppHandle, req: ClassifyReq, z0: usize, z1: usize, 
         crate::classify::CANCEL.store(false, Ordering::SeqCst);
         blocking(move || {
             use crate::labels::Values;
-            let Some(c) = e.lock().unwrap().classifier.clone() else { anyhow::bail!("还没有训练分类器") };
+            let (c3d_opt, c2d_opt) = {
+                let g = e.lock().unwrap();
+                (g.classifier3d.clone(), g.classifier.clone())
+            };
             let info = img.info();
             let (w, h) = (info.width, info.height);
             let z1 = z1.min(info.size_z);
-            let vals = crate::labels::ChannelValues { img: img.clone(), c: req.c, t: req.t };
             let total = z1.saturating_sub(z0);
             let mut out = Vec::with_capacity(total);
-            for (i, z) in (z0..z1).enumerate() {
-                if crate::classify::CANCEL.load(Ordering::SeqCst) {
-                    anyhow::bail!("已取消");
-                }
-                let values = vals.slice(z)?;
-                let ((mut labels, conf), _) = crate::classify::on_device(|dev| Ok(c.predict(dev, &values, w, h)))?;
-                for (l, p) in labels.iter_mut().zip(&conf) {
-                    if *p < min_conf {
-                        *l = 0;
+
+            if let Some(c3d) = c3d_opt {
+                let rc = load_or_cached_raw3d(&e, &img, req.c, req.t)?;
+                let plane = w * h;
+                let slab_z = (2_500_000 / plane.max(1)).clamp(1, 16);
+                let mut done = 0usize;
+                let mut z = z0;
+                while z < z1 {
+                    if crate::classify::CANCEL.load(Ordering::SeqCst) {
+                        anyhow::bail!("已取消");
                     }
+                    let sz = slab_z.min(z1 - z);
+                    let (mut labels, conf) = c3d.predict_roi(&rc.raw, rc.dims, rc.apix_a, Some(rc.norm), [0, 0, z], [w, h, sz], None, rc.vol_gen);
+                    for (l, p) in labels.iter_mut().zip(&conf) {
+                        if *p < min_conf {
+                            *l = 0;
+                        }
+                    }
+                    for dz in 0..sz {
+                        let start = dz * plane;
+                        out.push((z + dz, labels[start..start + plane].to_vec()));
+                    }
+                    done += sz;
+                    let _ = app2.emit("classify-apply", serde_json::json!({ "done": done, "total": total }));
+                    z += sz;
                 }
-                out.push((z, labels));
-                let _ = app2.emit("classify-apply", serde_json::json!({ "done": i + 1, "total": total }));
+            } else if let Some(c) = c2d_opt {
+                let vals = crate::labels::ChannelValues { img: img.clone(), c: req.c, t: req.t };
+                for (i, z) in (z0..z1).enumerate() {
+                    if crate::classify::CANCEL.load(Ordering::SeqCst) {
+                        anyhow::bail!("已取消");
+                    }
+                    let values = vals.slice(z)?;
+                    let ((mut labels, conf), _) = crate::classify::on_device(|dev| Ok(c.predict(dev, &values, w, h)))?;
+                    for (l, p) in labels.iter_mut().zip(&conf) {
+                        if *p < min_conf {
+                            *l = 0;
+                        }
+                    }
+                    out.push((z, labels));
+                    let _ = app2.emit("classify-apply", serde_json::json!({ "done": i + 1, "total": total }));
+                }
+            } else {
+                anyhow::bail!("还没有训练分类器");
             }
             let mut e = e.lock().unwrap();
             let zs = e.labels.apply_classes(&out, guard);
@@ -1567,6 +1770,20 @@ async fn pixel_values(
 }
 
 #[derive(Serialize)]
+struct FigureEntry {
+    /// Path to the sibling `.figure.json` sidecar describing this render.
+    spec: String,
+    /// Style preset name when recorded (`goodsell`, `studio`, `glass`, `clean`, `flat`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
+    /// Whether this figure is a 3-panel Goodsell orthogonal panorama.
+    panorama: bool,
+    /// Source volume path recorded in `.figure.json`, if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+}
+
+#[derive(Serialize)]
 struct Folder {
     files: Vec<String>,
     sizes: Vec<u64>,
@@ -1584,6 +1801,46 @@ struct Folder {
     /// positions…), so the side panel lists each one.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     series: HashMap<String, Vec<SeriesEntry>>,
+    /// Rendered 3D publication figures (`*.png` paired with `*.png.figure.json`)
+    /// so the side panel promotes them into a dedicated preview list at the top.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    figures: HashMap<String, FigureEntry>,
+}
+
+/// Detects rendered 3D figures in `files` by checking for a sibling `<path>.figure.json` sidecar.
+fn folder_figures(files: &[String]) -> HashMap<String, FigureEntry> {
+    let mut out = HashMap::new();
+    for f in files {
+        let ext = Path::new(f).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff") {
+            continue;
+        }
+        let spec_path = format!("{f}.figure.json");
+        let sp = Path::new(&spec_path);
+        if !sp.is_file() {
+            continue;
+        }
+        let mut preset = None;
+        let mut panorama = f.to_ascii_lowercase().contains("panorama");
+        let mut source = None;
+        if let Ok(meta) = std::fs::metadata(sp) {
+            if meta.len() <= 2 * 1024 * 1024 {
+                if let Ok(text) = std::fs::read_to_string(sp) {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        preset = v.pointer("/style/preset").and_then(|x| x.as_str()).map(|s| s.to_string());
+                        if let Some(m) = v.pointer("/layout/mode").and_then(|x| x.as_str()) {
+                            panorama = m.eq_ignore_ascii_case("panorama");
+                        } else if let Some(b) = v.get("panorama").and_then(|x| x.as_bool()) {
+                            panorama = b;
+                        }
+                        source = v.pointer("/source/path").and_then(|x| x.as_str()).map(|s| s.to_string());
+                    }
+                }
+            }
+        }
+        out.insert(f.clone(), FigureEntry { spec: spec_path, preset, panorama, source });
+    }
+    out
 }
 
 /// Files of the folder that hold several images, with their images. Only
@@ -1747,9 +2004,10 @@ async fn list_folder(path: String) -> CmdResult<Folder> {
                 let index = listed.iter().position(|(f, _)| Path::new(f) == p);
                 let sizes = listed.iter().map(|(f, _)| std::fs::metadata(f).map(|m| m.len()).unwrap_or(0)).collect();
                 let steps = listed.iter().map(|(_, g)| g.to_string()).collect();
-                let files = listed.into_iter().map(|(f, _)| f).collect();
+                let files: Vec<String> = listed.into_iter().map(|(f, _)| f).collect();
+                let figures = folder_figures(&files);
                 let root: PathBuf = root.components().collect();
-                return Ok(Folder { files, sizes, index, stacks: vec![], steps: Some(steps), root: Some(root.to_string_lossy().into_owned()), series: HashMap::new() });
+                return Ok(Folder { files, sizes, index, stacks: vec![], steps: Some(steps), root: Some(root.to_string_lossy().into_owned()), series: HashMap::new(), figures });
             }
         }
         let mut files: Vec<String> = std::fs::read_dir(&dir)?
@@ -1764,7 +2022,8 @@ async fn list_folder(path: String) -> CmdResult<Folder> {
         let sizes = files.iter().map(|f| std::fs::metadata(f).map(|m| m.len()).unwrap_or(0)).collect();
         let dir: PathBuf = dir.components().collect();
         let series = folder_series(&files);
-        Ok(Folder { files, sizes, index, stacks: folder_stacks(&dir), steps: None, root: None, series })
+        let figures = folder_figures(&files);
+        Ok(Folder { files, sizes, index, stacks: folder_stacks(&dir), steps: None, root: None, series, figures })
     })
     .await
 }
@@ -1862,7 +2121,8 @@ async fn spectrum_values(
     blocking(move || spectrum::values(&img, &axis, c, z, t, region)).await
 }
 
-/// Power spectrum of a region of one slice; see `fft::power_spectrum`.
+/// Power spectrum of a region of one slice (or averaged across the Z stack
+/// when `stack_avg` is true); see `fft::power_spectrum_stack`.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 async fn power_spectrum(
@@ -1873,9 +2133,11 @@ async fn power_spectrum(
     c: usize,
     region: [f64; 4],
     n: usize,
+    stack_avg: Option<bool>,
 ) -> CmdResult<Response> {
     let img = current(&state, token)?;
-    let bytes = blocking(move || fft::power_spectrum(&img, c, z, t, region, n)).await?;
+    let avg = stack_avg.unwrap_or(false);
+    let bytes = blocking(move || fft::power_spectrum_stack(&img, c, z, t, region, n, avg)).await?;
     Ok(Response::new(bytes))
 }
 
@@ -2031,11 +2293,81 @@ async fn tomo_align(app: AppHandle, stack: String, req: crate::tomo::AlignReq, c
         // counting views from the start: number the rounds.
         let round = std::sync::atomic::AtomicUsize::new(0);
         let last = std::sync::atomic::AtomicUsize::new(usize::MAX);
-        let a = crate::tomo::align(&img, &req, &|done, total| {
+        let mut a = crate::tomo::align(&img, &req, &|done, total| {
             use std::sync::atomic::Ordering::Relaxed;
             if done < last.swap(done, Relaxed) { round.fetch_add(1, Relaxed); }
             emit(&format!("倾转对齐 · 第 {} 轮跟踪", round.load(Relaxed)), done, total)
         })?;
+        // When High-Precision 3D refinement is enabled (now default ON), run the same
+        // 1D-LOO + BA 3D deformation + holdout-gated Tier-3A refinement as `tomo::auto::run`!
+        if req.high_precision {
+            let px = d.optics.pixel_a.unwrap_or_else(|| crate::tomo::output::pixel_a(&img));
+            let info = img.info();
+            let ref_bin = crate::tomo::auto::output_bin(info.width, info.height, px, 9.0).max(4);
+            let ref_depth = 128usize;
+            let ref_zoff = 0.0f64;
+            let ctf_ref = d.ctf.as_ref().map(|c| (c, &d.optics, px));
+            let mut refined_al = a.clone();
+            if let Ok(r) = crate::tomo::refine::refine_with_ctf(
+                &img,
+                &mut refined_al,
+                ctf_ref,
+                &d.pre_exposure,
+                ref_bin,
+                ref_depth,
+                ref_zoff,
+                2,
+                true,
+                &|s, i, n| emit(&format!("高精对齐 · {s}"), i, n),
+            ) {
+                if !r.rounds.is_empty() || r.deform_accepted {
+                    a = refined_al;
+                }
+            }
+            if let Some((dev, _)) = crate::ctf_gpu::device() {
+                let mut neural_al = a.clone();
+                let ncfg = crate::tomo::neural::Config {
+                    mode: crate::tomo::neural::Mode::DiffHalfNcc,
+                    bin: ref_bin,
+                    thickness: ref_depth,
+                    z_offset: ref_zoff,
+                    cube: 32,
+                    patches: 16,
+                    lbfgs_iters: 20,
+                    fit_deform: true,
+                    iterative_anchoring: false,
+                    deform_reg: 0.002,
+                    require_holdout_gate: true,
+                    ..Default::default()
+                };
+                if let Ok(Ok(nr)) = crate::ctf_gpu::guarded(|| {
+                    crate::tomo::neural::align_neural(
+                        dev,
+                        &img,
+                        &mut neural_al,
+                        ctf_ref,
+                        &d.pre_exposure,
+                        &ncfg,
+                        &|s, i, n| emit(&format!("高精对齐 · {s}"), i, n),
+                    )
+                }) {
+                    if nr.accepted {
+                        if let Some((res, per_view)) = crate::tomo::deform::track_reprojection_residual(&neural_al) {
+                            if res < neural_al.residual && per_view.len() == neural_al.views.len() {
+                                neural_al.residual = res;
+                                neural_al.quality = crate::tomo::quality(res).into();
+                                for (v, r) in neural_al.views.iter_mut().zip(per_view) {
+                                    if !v.excluded {
+                                        v.residual = r;
+                                    }
+                                }
+                            }
+                        }
+                        a = neural_al;
+                    }
+                }
+            }
+        }
         let mut angles = vec![0.0; a.views.len()];
         for v in &a.views { angles[v.file_index] = v.angle; }
         d.angles = angles;
@@ -2132,7 +2464,17 @@ async fn tomo_denoise(app: AppHandle, req: TomoStepReq<crate::tomo::pipeline::De
 async fn tomo_auto(app: AppHandle, req: TomoStepReq<crate::tomo::auto::AutoReq>, compute_id: Option<String>) -> CmdResult<serde_json::Value> {
     tomo_step(app, req, compute_id, |d, s, p| {
         let Some((dev, _)) = crate::ctf_gpu::device() else { anyhow::bail!("没有可用 GPU") };
-        crate::ctf_gpu::guarded(|| crate::tomo::auto::run(dev, d, s, p))?
+        if let Some(pair) = crate::tomo::dual::detect_pair(std::path::Path::new(&d.stack)) {
+            let a_str = pair.axis_a.to_string_lossy().into_owned();
+            let b_str = pair.axis_b.to_string_lossy().into_owned();
+            let (_, mut da) = tomo_open(&a_str)?;
+            let (_, mut db) = tomo_open(&b_str)?;
+            let r = crate::ctf_gpu::guarded(|| crate::tomo::dual::run_dual_auto(dev, &mut da, &mut db, s, p))??;
+            *d = da;
+            return Ok(serde_json::to_value(&r)?);
+        }
+        let r = crate::ctf_gpu::guarded(|| crate::tomo::auto::run(dev, d, s, p))??;
+        Ok(serde_json::to_value(&r)?)
     }).await
 }
 
@@ -2245,6 +2587,7 @@ fn tomo_cancel() {
     use std::sync::atomic::Ordering;
     crate::tomo::CANCEL.store(true, Ordering::SeqCst);
     crate::denoise_learn::CANCEL.store(true, Ordering::SeqCst);
+    crate::denoise_icosym::cancel();
     crate::wedge::CANCEL.store(true, Ordering::SeqCst);
     crate::ctf::CANCEL.store(true, Ordering::SeqCst);
     // A pass over a folder also corrects movies.
@@ -2254,18 +2597,24 @@ fn tomo_cancel() {
 #[cfg(feature = "pro")]
 static TOMO_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "pro")]
-struct TomoJob;
+struct TomoJob {
+    _gpu_turn: Option<crate::cli::GpuTurn>,
+}
 #[cfg(feature = "pro")]
 impl TomoJob {
     fn begin() -> CmdResult<Self> {
         use std::sync::atomic::Ordering;
         TOMO_BUSY.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).map_err(|_| "断层任务正在运行".to_string())?;
+        let gpu_turn = match crate::cli::try_acquire_gpu_turn_nonblocking("desktop:tomo") {
+            Ok(t) => t,
+            Err(e) => {
+                TOMO_BUSY.store(false, Ordering::SeqCst);
+                return Err(format!("GPU 正被其他进程占用（{e:#}）"));
+            }
+        };
         // Everything `tomo_cancel` raises: a stop of the last job must not stop this one.
-        crate::tomo::CANCEL.store(false, Ordering::SeqCst);
-        crate::denoise_learn::CANCEL.store(false, Ordering::SeqCst);
-        crate::wedge::CANCEL.store(false, Ordering::SeqCst);
-        crate::ctf::CANCEL.store(false, Ordering::SeqCst);
-        Ok(Self)
+        crate::jobs::clear_all_cancel();
+        Ok(Self { _gpu_turn: gpu_turn })
     }
 }
 #[cfg(feature = "pro")]
@@ -2910,6 +3259,172 @@ async fn sta_shapes_average(app: AppHandle, out: String) -> CmdResult<serde_json
     }).await
 }
 
+// --- Minimalist Desktop STA Selection & Review + `.tmvrecipe` Card Commands ---
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_session_open(
+    out: String,
+    inputs: Vec<String>,
+    intent: Option<String>,
+    label_source: Option<String>,
+) -> CmdResult<serde_json::Value> {
+    blocking(move || {
+        crate::sta::selection::open_or_get_session(
+            &out,
+            &inputs,
+            intent.as_deref().unwrap_or("membrane"),
+            label_source.as_deref().unwrap_or("auto"),
+        )
+    })
+    .await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_index_tomogram(app: AppHandle, session_id: String, tomo_idx: u16) -> CmdResult<serde_json::Value> {
+    blocking(move || {
+        let progress = |label: &str, done: usize, total: usize| {
+            let _ = app.emit("sta-progress", serde_json::json!({ "label": label, "done": done, "total": total }));
+        };
+        crate::sta::selection::index_tomogram_cmd(&session_id, tomo_idx, &progress)
+    })
+    .await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_summary(session_id: String) -> CmdResult<serde_json::Value> {
+    blocking(move || crate::sta::selection::summary_cmd(&session_id)).await
+}
+
+/// Binary zero-IPC `TMVSCOR1` `ScoreTable` delivered directly via Tauri 2 `tauri::ipc::Response`.
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_score_table(session_id: String) -> CmdResult<Response> {
+    let bytes = blocking(move || crate::sta::selection::score_table_bytes_cmd(&session_id)).await?;
+    Ok(Response::new(bytes))
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_overlay_chunk(session_id: String, tomo_idx: u16, z_chunk: usize) -> CmdResult<serde_json::Value> {
+    blocking(move || crate::sta::selection::overlay_chunk_cmd(&session_id, tomo_idx, z_chunk)).await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_probe(
+    session_id: String,
+    tomo_idx: u16,
+    pos_vox: [f32; 3],
+    view_frame_id: Option<String>,
+) -> CmdResult<Option<crate::sta::selection::ProbeHit>> {
+    blocking(move || {
+        crate::sta::selection::probe_cmd(
+            &session_id,
+            tomo_idx,
+            pos_vox,
+            view_frame_id.as_deref().unwrap_or("default"),
+        )
+    })
+    .await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_add_example(
+    session_id: String,
+    op_id: String,
+    hit_id: String,
+    side_pos_vox: [f32; 3],
+    is_negative: Option<bool>,
+) -> CmdResult<serde_json::Value> {
+    blocking(move || {
+        crate::sta::selection::add_example_cmd(
+            &session_id,
+            op_id,
+            &hit_id,
+            side_pos_vox,
+            is_negative.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_decide(
+    session_id: String,
+    op_id: String,
+    action: crate::sta::selection::JournalAction,
+) -> CmdResult<serde_json::Value> {
+    blocking(move || crate::sta::selection::decide_cmd(&session_id, op_id, action)).await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_undo(session_id: String, op_id: String) -> CmdResult<serde_json::Value> {
+    blocking(move || crate::sta::selection::undo_cmd(&session_id, op_id)).await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_pick_freeze_and_run(
+    app: AppHandle,
+    session_id: String,
+    op_id: String,
+    selection_digest: String,
+    t_q: u8,
+    ready_mode: Option<String>,
+    size_a: Option<f32>,
+) -> CmdResult<serde_json::Value> {
+    let job = StaJob::begin()?;
+    blocking(move || {
+        let _job = job;
+        let emit = |name: &str, v: serde_json::Value| { let _ = app.emit(name, v); };
+        crate::sta::selection::freeze_and_run_cmd(
+            &session_id,
+            op_id,
+            &selection_digest,
+            t_q,
+            ready_mode.as_deref().unwrap_or("ready_only"),
+            size_a,
+            &emit,
+            &base64,
+        )
+    })
+    .await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_recipe_load(path: String) -> CmdResult<crate::sta::recipe::ValidatedRecipeCard> {
+    blocking(move || crate::sta::recipe::load_recipe_card(std::path::Path::new(&path))).await
+}
+
+#[cfg(feature = "pro")]
+#[tauri::command]
+async fn sta_recipe_run(
+    card: crate::sta::recipe::ValidatedRecipeCard,
+    named_inputs: std::collections::BTreeMap<String, String>,
+    params: std::collections::BTreeMap<String, serde_json::Value>,
+    journal: Option<Vec<serde_json::Value>>,
+    out: String,
+) -> CmdResult<serde_json::Value> {
+    blocking(move || {
+        let (v, _) = crate::sta::recipe::run_recipe_card(
+            &card,
+            named_inputs,
+            params,
+            journal.unwrap_or_default(),
+            std::path::Path::new(&out),
+        )?;
+        Ok(v)
+    })
+    .await
+}
+
 /// "Are there different kinds?" (Pro): the particles of the average `which`
 /// ("auto", "points", "drawn", "own"; none: the newest) of `out` are sorted into
 /// kinds (`sta::placed::run_kinds`). Events as `sta_run`. Returns {kinds: [{id
@@ -3192,7 +3707,10 @@ fn denoise_cancel() {
     crate::denoise_nad::cancel();
     crate::denoise::CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
     #[cfg(feature = "pro")]
-    crate::denoise_learn::CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        crate::denoise_learn::CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+        crate::denoise_icosym::cancel();
+    }
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -3330,6 +3848,216 @@ async fn denoise_train(app: AppHandle, req: DenoiseTrainReq, compute_id: Option<
         })
         .await
     }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IcoSymTrainReq {
+    token: u64,
+    c: usize,
+    t: usize,
+    #[serde(default = "default_icosym_steps")]
+    steps: usize,
+    #[serde(default)]
+    rh_guard: bool,
+    #[serde(default)]
+    even_path: Option<String>,
+    #[serde(default)]
+    odd_path: Option<String>,
+}
+
+fn default_icosym_steps() -> usize {
+    150
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IcoSymTrained {
+    params: usize,
+    steps: usize,
+    loss: f32,
+    has_halves: bool,
+    rh_guard: bool,
+    source: String,
+    backend: String,
+    seconds: f32,
+    #[cfg(feature = "pro")]
+    persistence: crate::trained_models::Persistence,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IcoSymModelInfo {
+    params: usize,
+    steps: usize,
+    source: String,
+    has_halves: bool,
+    rh_guard: bool,
+    path: String,
+}
+
+/// Trains unified zero-phase `IcoSym-3D` (68k params) on the open 3D tomogram;
+/// auto-discovers sibling `_even/_odd` halves when available, else uses exact
+/// zero-phase Z-interleaved self-supervision.
+#[tauri::command]
+async fn denoise_icosym_train(app: AppHandle, req: IcoSymTrainReq, compute_id: Option<String>) -> CmdResult<IcoSymTrained> {
+    #[cfg(not(feature = "pro"))]
+    {
+        let _ = (app, req, compute_id);
+        pro_only()
+    }
+    #[cfg(feature = "pro")]
+    {
+        use crate::denoise_icosym as ico;
+        let img = current(&app.state::<AppState>(), req.token)?;
+        ico::clear_cancel();
+        local_compute(app.clone(), compute_id, move || {
+            let started = std::time::Instant::now();
+            let info = img.info().clone();
+            if info.is_rgb || info.size_z < 16 {
+                anyhow::bail!("IcoSym-3D 三维降噪需要至少 16 层的灰度三维体数据（当前 {} 层）", info.size_z);
+            }
+            let (vol, dims) = ico::read_open_volume(&img, req.c, req.t)?;
+            let halves_paths = match (req.even_path.as_deref(), req.odd_path.as_deref()) {
+                (Some(e), Some(o)) if !e.is_empty() && !o.is_empty() => Some((PathBuf::from(e), PathBuf::from(o))),
+                _ => ico::discover_sibling_halves(Path::new(&info.path)),
+            };
+            let (ev, od, train_dims, has_halves) = if let Some((ep, op)) = halves_paths {
+                let open_h = |p: &Path| -> anyhow::Result<Vec<f32>> {
+                    let src = crate::formats::open(p)?;
+                    let hi = src.info().clone();
+                    if [hi.width, hi.height, hi.size_z] != dims {
+                        anyhow::bail!("奇偶半断层尺寸与主断层不一致");
+                    }
+                    let h_img = crate::image::OpenImage::new(0, src, 0);
+                    Ok(ico::read_open_volume(&h_img, 0, 0)?.0)
+                };
+                (open_h(&ep)?, open_h(&op)?, dims, true)
+            } else {
+                let (a, b, sdims) = ico::split_single_volume_for_self_supervised(&vol, dims)?;
+                (a, b, sdims, false)
+            };
+            drop(vol);
+
+            let cfg = ico::IcoSymConfig::for_dims(train_dims, req.steps.clamp(20, 2000), [-60.0, 60.0]);
+            let session = crate::model_store::Session::start(
+                &img,
+                "icosym",
+                req.c,
+                req.t,
+                crate::trained_models::ICOSYM,
+                serde_json::json!({
+                    "requested": req,
+                    "effective": { "config": cfg, "hasHalves": has_halves, "rhGuard": req.rh_guard, "dims": dims, "trainDims": train_dims }
+                }),
+            )?;
+            let app2 = app.clone();
+            let (trained, backend) = crate::classify::on_device(|dev| {
+                crate::ctf_gpu::guarded(|| {
+                    ico::train_icosym_with_progress(dev, &[ev.as_slice(), od.as_slice()], train_dims, &cfg, &mut |step, steps, loss| {
+                        let _ = app2.emit("denoise-train", serde_json::json!({ "step": step, "steps": steps, "loss": loss }));
+                    })
+                })?
+            })?;
+            let params = trained.report.param_count;
+            let loss = trained.report.best_val_loss;
+            let active = ico::set_active_model(trained, info.name.clone(), has_halves, req.rh_guard);
+            *img.denoise_icosym.lock().unwrap() = None;
+            let persistence = crate::trained_models::Persistence::from_result(crate::trained_models::save_icosym(
+                &session,
+                &active,
+                true,
+                serde_json::json!({ "step": cfg.steps, "totalSteps": cfg.steps }),
+                backend,
+            ));
+            let out = IcoSymTrained {
+                params,
+                steps: cfg.steps,
+                loss,
+                has_halves,
+                rh_guard: req.rh_guard,
+                source: info.name.clone(),
+                backend: backend.to_string(),
+                seconds: started.elapsed().as_secs_f32(),
+                persistence,
+            };
+            crate::compute::report("IcoSym-3D 三维训练", backend, None);
+            Ok(out)
+        })
+        .await
+    }
+}
+
+/// Loads a portable `0.27 MB` `.icosym` model (or `.tmv-models/.../model.json`) into
+/// memory for instant ~2s Zero-Shot inference on any open 3D tomogram.
+#[tauri::command]
+async fn denoise_icosym_load(app: AppHandle, path: String, token: Option<u64>) -> CmdResult<IcoSymModelInfo> {
+    #[cfg(not(feature = "pro"))]
+    {
+        let _ = (app, path, token);
+        pro_only()
+    }
+    #[cfg(feature = "pro")]
+    {
+        blocking(move || {
+            let dev = burn::tensor::Device::flex();
+            let loaded = crate::denoise_icosym::load_icosym_bundle(&dev, Path::new(&path))?;
+            let info = IcoSymModelInfo {
+                params: loaded.model.report.param_count,
+                steps: loaded.model.cfg.steps,
+                source: loaded.source.clone(),
+                has_halves: loaded.has_halves,
+                rh_guard: loaded.rh_guard,
+                path: path.clone(),
+            };
+            let active = Arc::new(loaded);
+            *crate::denoise_icosym::MODEL.lock().unwrap() = Some(active);
+            if let Some(tok) = token {
+                if let Ok(img) = current(&app.state::<AppState>(), tok) {
+                    *img.denoise_icosym.lock().unwrap() = None;
+                }
+            }
+            Ok(info)
+        })
+        .await
+    }
+}
+
+/// Exports the active in-memory `IcoSym-3D` model to a portable single-file `.icosym` archive.
+#[tauri::command]
+async fn denoise_icosym_export(app: AppHandle, path: String) -> CmdResult<String> {
+    #[cfg(not(feature = "pro"))]
+    {
+        let _ = (app, path);
+        pro_only()
+    }
+    #[cfg(feature = "pro")]
+    {
+        {
+            let state = app.state::<AppState>();
+            if !state.save_paths.allowed(&path) {
+                return Err(format!("不允许写入：{path}"));
+            }
+        }
+        blocking(move || {
+            let Some(active) = crate::denoise_icosym::MODEL.lock().unwrap().clone() else {
+                anyhow::bail!("当前没有可导出的 IcoSym-3D 模型，请先训练或加载模型");
+            };
+            crate::denoise_icosym::save_icosym_bundle(&active, Path::new(&path))?;
+            Ok(path)
+        })
+        .await
+    }
+}
+
+#[tauri::command]
+async fn pick_icosym_model(app: AppHandle, dir: String) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    let mut dialog = app.dialog().file().add_filter("IcoSym-3D 模型", &["icosym", "json"]);
+    if !dir.is_empty() {
+        dialog = dialog.set_directory(dir);
+    }
+    dialog.blocking_pick_file().and_then(|f| f.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -3703,6 +4431,744 @@ async fn find_models(path: String) -> Vec<String> {
 #[tauri::command]
 async fn load_model(path: String) -> CmdResult<imod::Model> {
     blocking(move || imod::load(Path::new(&path))).await
+}
+
+/// Loads a PDB / mmCIF atomic structure and meshes its protein (CA) / nucleic (P)
+/// backbones as smooth 3D tubes registered to the open image's voxel grid.
+#[tauri::command]
+async fn pdb_overlay_mesh(
+    state: State<'_, AppState>,
+    token: u64,
+    path: String,
+    radius_a: Option<f32>,
+    pixel_size_a: Option<[f32; 3]>,
+) -> CmdResult<Response> {
+    let img = current(&state, token)?;
+    let info = img.info().clone();
+    let bytes = blocking(move || {
+        let dims = [info.width, info.height, info.size_z];
+        let unit_scale = match info.unit.trim() {
+            "nm" => 10.0f64,
+            "µm" | "μm" | "um" => 10_000.0f64,
+            _ => 1.0f64,
+        };
+        let apix_a = match pixel_size_a {
+            Some(p) if p[0] > 0.0 && p[1] > 0.0 && p[2] > 0.0 => p,
+            _ => match info.pixel_size {
+                Some([x, y, z]) if x > 0.0 && y > 0.0 => [
+                    (x * unit_scale) as f32,
+                    (y * unit_scale) as f32,
+                    ((if z > 0.0 { z } else { x }) * unit_scale) as f32,
+                ],
+                _ => [1.0, 1.0, 1.0],
+            },
+        };
+        let origin_a = crate::formats::mrc::read_mrc_origin(Path::new(&info.path));
+        let mesh = crate::pdb_mesh::load_and_mesh(
+            Path::new(&path),
+            dims,
+            apix_a,
+            origin_a,
+            radius_a.unwrap_or(4.0),
+        )?;
+        mesh.encode()
+    })
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+fn density_cache_entry(state: &AppState, token: u64) -> Arc<Mutex<DensityDocCache>> {
+    let mut map = state.density.lock().unwrap();
+    map.entry(token)
+        .or_insert_with(|| Arc::new(Mutex::new(DensityDocCache::default())))
+        .clone()
+}
+
+/// Extracts a raw-density Flying-Edges isosurface (+ connected components & optional Color Zone)
+/// from the open volume and returns a `TMVM` v2 binary payload. No label map required!
+#[tauri::command]
+async fn density_iso(
+    state: State<'_, AppState>,
+    req: crate::iso_pipeline::DensityIsoReq,
+) -> CmdResult<Response> {
+    let img = current(&state, req.token)?;
+    let entry = density_cache_entry(&state, req.token);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cached_grid = {
+        let mut guard = entry.lock().unwrap();
+        if let Some(prev) = guard.cancel.replace(cancel.clone()) {
+            prev.store(true, Ordering::Relaxed);
+        }
+        guard.grid.clone()
+    };
+    let labels_arc = state.labels.lock().unwrap().get(&req.token).cloned();
+    let struct_cache_snap = if let Some(crate::iso_pipeline::IsoColorSpec::Pdb { ref path, .. }) = req.color {
+        state.structures.lock().unwrap().get(path).cloned()
+    } else {
+        None
+    };
+    let mesh_id = (state.iso_mesh_seq.fetch_add(1, Ordering::Relaxed) + 1) as u32;
+
+    let (grid, cached, bytes, parsed_struct) = blocking(move || {
+        let info = img.info();
+        let (w, h, d) = (info.width, info.height, info.size_z);
+        let roi = match req.roi {
+            Some([x0, y0, z0, x1, y1, z1]) => [
+                x0.min(w.saturating_sub(2)),
+                y0.min(h.saturating_sub(2)),
+                z0.min(d.saturating_sub(2)),
+                x1.clamp(x0.min(w.saturating_sub(2)) + 2, w),
+                y1.clamp(y0.min(h.saturating_sub(2)) + 2, h),
+                z1.clamp(z0.min(d.saturating_sub(2)) + 2, d),
+            ],
+            None => [0, 0, 0, w, h, d],
+        };
+        let (rw, rh, rd) = (roi[3] - roi[0], roi[4] - roi[1], roi[5] - roi[2]);
+        let bin = match req.bin_override {
+            Some([a, b]) if a >= 1 && b >= 1 => [a, b],
+            _ => {
+                let (f, fz) = crate::volume::factors(rw, rh, rd, crate::density_grid::MAX_ISO_VOXELS);
+                [f, fz]
+            }
+        };
+        let want_key = crate::density_grid::GridKey {
+            token: req.token,
+            c: req.c,
+            t: req.t,
+            roi,
+            bin,
+            smooth_milli: (req.smooth_sigma.max(0.0) * 1000.0).round() as u32,
+        };
+        let grid = match cached_grid {
+            Some(g) if g.key == want_key => g,
+            _ => Arc::new(crate::density_grid::DensityGrid::load(
+                &img,
+                req.token,
+                req.c,
+                req.t,
+                req.roi,
+                req.bin_override,
+                req.smooth_sigma,
+                req.apix_override,
+                &cancel,
+            )?),
+        };
+
+        let mut newly_parsed: Option<(String, Arc<crate::pdb_mesh::Structure>)> = None;
+        let structure_opt: Option<Arc<crate::pdb_mesh::Structure>> =
+            if let Some(crate::iso_pipeline::IsoColorSpec::Pdb { ref path, .. }) = req.color {
+                if let Some(s) = struct_cache_snap {
+                    Some(s)
+                } else {
+                    let s = Arc::new(crate::pdb_mesh::parse_structure(Path::new(path))?);
+                    newly_parsed = Some((path.clone(), s.clone()));
+                    Some(s)
+                }
+            } else {
+                None
+            };
+
+        let aux_vol: Option<crate::density_grid::DensityGrid> =
+            if let Some(crate::iso_pipeline::IsoColorSpec::Volume { ref path, .. }) = req.color {
+                let aux_img = OpenImage::new(0, crate::formats::open(Path::new(path))?, 128 << 20);
+                Some(crate::density_grid::DensityGrid::load(
+                    &aux_img,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    0.0,
+                    None,
+                    &cancel,
+                )?)
+            } else {
+                None
+            };
+
+        let labels_guard = labels_arc.as_ref().map(|a| a.lock().unwrap());
+        let labels_ref = labels_guard.as_ref().map(|e| &e.labels);
+        let (cached, bytes) = crate::iso_pipeline::build_density_iso(
+            grid.clone(),
+            mesh_id,
+            &req,
+            labels_ref,
+            structure_opt.as_deref(),
+            aux_vol.as_ref(),
+            &cancel,
+        )?;
+        Ok((grid, Arc::new(cached), bytes, newly_parsed))
+    })
+    .await?;
+
+    if let Some((path, st)) = parsed_struct {
+        let mut smap = state.structures.lock().unwrap();
+        if smap.len() >= 16 {
+            smap.clear();
+        }
+        smap.insert(path, st);
+    }
+    {
+        let mut guard = entry.lock().unwrap();
+        guard.grid = Some(grid);
+        guard.iso = Some(cached);
+    }
+    Ok(Response::new(bytes))
+}
+
+/// Recolors the cached raw-density isosurface (Uniform / Labels / PDB / Scalar / Volume)
+/// without re-extracting triangles, returning an updated `TMVM` v2 payload.
+#[tauri::command]
+async fn density_iso_recolor(
+    state: State<'_, AppState>,
+    token: u64,
+    color: crate::iso_pipeline::IsoColorSpec,
+) -> CmdResult<Response> {
+    let entry = density_cache_entry(&state, token);
+    let prev = entry
+        .lock()
+        .unwrap()
+        .iso
+        .clone()
+        .ok_or_else(|| "尚未提取等值面，请先生成密度等值面".to_string())?;
+    let labels_arc = state.labels.lock().unwrap().get(&token).cloned();
+    let struct_cache_snap = if let crate::iso_pipeline::IsoColorSpec::Pdb { ref path, .. } = color {
+        state.structures.lock().unwrap().get(path).cloned()
+    } else {
+        None
+    };
+
+    let (updated, bytes, newly_parsed) = blocking(move || {
+        let mut newly_parsed = None;
+        let structure_opt = if let crate::iso_pipeline::IsoColorSpec::Pdb { ref path, .. } = color {
+            if let Some(s) = struct_cache_snap {
+                Some(s)
+            } else {
+                let s = Arc::new(crate::pdb_mesh::parse_structure(Path::new(path))?);
+                newly_parsed = Some((path.clone(), s.clone()));
+                Some(s)
+            }
+        } else {
+            None
+        };
+        let cancel = AtomicBool::new(false);
+        let aux_vol = if let crate::iso_pipeline::IsoColorSpec::Volume { ref path, .. } = color {
+            let aux_img = OpenImage::new(0, crate::formats::open(Path::new(path))?, 128 << 20);
+            Some(crate::density_grid::DensityGrid::load(
+                &aux_img, 0, 0, 0, None, None, 0.0, None, &cancel,
+            )?)
+        } else {
+            None
+        };
+        let labels_guard = labels_arc.as_ref().map(|a| a.lock().unwrap());
+        let labels_ref = labels_guard.as_ref().map(|e| &e.labels);
+        let (new_color, mode_name) = crate::iso_pipeline::apply_color_spec(
+            &prev.pos,
+            &prev.tri,
+            &prev.grid,
+            &color,
+            labels_ref,
+            structure_opt.as_deref(),
+            aux_vol.as_ref(),
+        )?;
+        let other_rgb = match &color {
+            crate::iso_pipeline::IsoColorSpec::Labels { other_rgb, .. }
+            | crate::iso_pipeline::IsoColorSpec::Pdb { other_rgb, .. }
+            | crate::iso_pipeline::IsoColorSpec::Scalar { other_rgb, .. }
+            | crate::iso_pipeline::IsoColorSpec::Volume { other_rgb, .. } => *other_rgb,
+            crate::iso_pipeline::IsoColorSpec::Uniform { .. } => prev.other_rgb,
+        };
+        let updated = crate::iso_pipeline::CachedIsoMesh {
+            mesh_id: prev.mesh_id,
+            grid: prev.grid.clone(),
+            pos: prev.pos.clone(),
+            nrm: prev.nrm.clone(),
+            tri: prev.tri.clone(),
+            comp: prev.comp.clone(),
+            ctab: prev.ctab.clone(),
+            color: new_color,
+            color_mode: mode_name,
+            other_rgb,
+            requested_level: prev.requested_level,
+            level: prev.level,
+            sigma: prev.sigma,
+            sign: prev.sign,
+            volume_frac: prev.volume_frac,
+            stride: prev.stride,
+            cap: prev.cap,
+            smooth_sigma: prev.smooth_sigma,
+            dust_max_size: prev.dust_max_size,
+            elapsed_ms: prev.elapsed_ms,
+        };
+        let bytes = updated.encode_tmvm()?;
+        Ok((Arc::new(updated), bytes, newly_parsed))
+    })
+    .await?;
+
+    if let Some((path, st)) = newly_parsed {
+        let mut smap = state.structures.lock().unwrap();
+        if smap.len() >= 16 {
+            smap.clear();
+        }
+        smap.insert(path, st);
+    }
+    entry.lock().unwrap().iso = Some(updated);
+    Ok(Response::new(bytes))
+}
+
+/// Exports the cached raw-density isosurface as a colored binary glTF 2.0 (`.glb`)
+/// with per-zone named nodes or a vertex-colored `.obj`, honoring the active Hide-Dust filter.
+#[tauri::command]
+async fn density_iso_export(
+    state: State<'_, AppState>,
+    token: u64,
+    path: String,
+    filter: crate::mesh_components::DustFilter,
+    scale: [f32; 3],
+    unit: String,
+) -> CmdResult<crate::mesh_export::ExportStats> {
+    if !state.save_paths.allowed(&path) {
+        return Err(format!("不允许写入：{path}"));
+    }
+    let entry = density_cache_entry(&state, token);
+    let cached = entry
+        .lock()
+        .unwrap()
+        .iso
+        .clone()
+        .ok_or_else(|| "尚未提取等值面，请先生成密度等值面".to_string())?;
+    blocking(move || cached.export_mesh_file(Path::new(&path), &filter, scale, &unit)).await
+}
+
+/// Loads a PDB / mmCIF structure and returns a `TMVM` v2 payload (Cartoon Ribbons,
+/// Tube, or Goodsell/vdW Spheres) in native Ångström coordinates with `molToPixel` metadata.
+#[tauri::command]
+async fn molecule_mesh(
+    state: State<'_, AppState>,
+    token: u64,
+    path: String,
+    repr: crate::pdb_mesh::MolRepresentation,
+    color_mode: crate::pdb_mesh::MolColorMode,
+    apix_override: Option<[f32; 3]>,
+    transform: Option<crate::geom3::Mat4d>,
+) -> CmdResult<Response> {
+    let img = current(&state, token)?;
+    let cached_st = state.structures.lock().unwrap().get(&path).cloned();
+    let mesh_id = (state.iso_mesh_seq.fetch_add(1, Ordering::Relaxed) + 1) as u32;
+    let path_clone = path.clone();
+
+    let (bytes, newly_parsed) = blocking(move || {
+        let info = img.info();
+        let dims = [info.width as u32, info.height as u32, info.size_z as u32];
+        let (apix_a, origin_a) = crate::iso_pipeline::image_physical_frame(&img, apix_override);
+        let t = transform.unwrap_or(crate::geom3::MAT4_IDENTITY);
+        let (st, newly) = match cached_st {
+            Some(s) => (s, None),
+            None => {
+                let s = Arc::new(crate::pdb_mesh::parse_structure(Path::new(&path_clone))?);
+                (s.clone(), Some(s))
+            }
+        };
+        let bytes = crate::pdb_mesh::encode_structure_tmvm_in_frame(
+            &st, dims, apix_a, origin_a, &t, mesh_id, &repr, color_mode,
+        )?;
+        Ok((bytes, newly))
+    })
+    .await?;
+
+    if let Some(st) = newly_parsed {
+        let mut smap = state.structures.lock().unwrap();
+        if smap.len() >= 16 {
+            smap.clear();
+        }
+        smap.insert(path, st);
+    }
+    Ok(Response::new(bytes))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MoleculeFitReply {
+    fit: crate::fitmap::FitResult,
+    mol_to_pixel: [f32; 16],
+    mol_normal_mat: [f32; 9],
+}
+
+/// Runs bounded local rigid-body correlation fitting (`fitmap`) of an atomic model
+/// into the open volume, returning the updated transform + GPU matrices (zero re-meshing!).
+#[tauri::command]
+async fn molecule_fit(
+    state: State<'_, AppState>,
+    token: u64,
+    path: String,
+    opts: crate::fitmap::FitOpts,
+    c: Option<usize>,
+    t: Option<usize>,
+    smooth_sigma: Option<f32>,
+    apix_override: Option<[f32; 3]>,
+) -> CmdResult<MoleculeFitReply> {
+    let img = current(&state, token)?;
+    let entry = density_cache_entry(&state, token);
+    let cached_grid = entry.lock().unwrap().grid.clone();
+    let cached_st = state.structures.lock().unwrap().get(&path).cloned();
+    let path_clone = path.clone();
+
+    let (reply, newly_grid, newly_st) = blocking(move || {
+        let cancel = AtomicBool::new(false);
+        let (grid, ng) = match cached_grid {
+            Some(g) => (g, None),
+            None => {
+                let g = Arc::new(crate::density_grid::DensityGrid::load(
+                    &img,
+                    token,
+                    c.unwrap_or(0),
+                    t.unwrap_or(0),
+                    None,
+                    None,
+                    smooth_sigma.unwrap_or(0.0),
+                    apix_override,
+                    &cancel,
+                )?);
+                (g.clone(), Some(g))
+            }
+        };
+        let (st, ns) = match cached_st {
+            Some(s) => (s, None),
+            None => {
+                let s = Arc::new(crate::pdb_mesh::parse_structure(Path::new(&path_clone))?);
+                (s.clone(), Some(s))
+            }
+        };
+        let atom_xyz: Vec<[f32; 3]> = st.atoms.iter().map(|a| a.xyz).collect();
+        let atom_z: Vec<u8> = st.atoms.iter().map(|a| a.atomic_num).collect();
+        let pts = match opts.mode {
+            crate::fitmap::FitMode::SimMap { resolution_a, mask_frac, .. } => {
+                crate::fitmap::build_sim_map_points(&atom_xyz, &atom_z, resolution_a, mask_frac)
+            }
+            crate::fitmap::FitMode::Atoms => crate::fitmap::build_atom_points(&atom_xyz, 0.0),
+        };
+        let fit = crate::fitmap::fit_rigid(&pts, &grid, &opts, &cancel);
+        let (apix_a, origin_a) = crate::iso_pipeline::image_physical_frame(&img, apix_override);
+        let mol_to_pixel = crate::iso_pipeline::mol_to_pixel_mat4(apix_a, origin_a, &fit.transform);
+        let mol_normal_mat = crate::iso_pipeline::mol_normal_mat3(apix_a, &fit.transform);
+        Ok((MoleculeFitReply { fit, mol_to_pixel, mol_normal_mat }, ng, ns))
+    })
+    .await?;
+
+    if let Some(g) = newly_grid {
+        entry.lock().unwrap().grid = Some(g);
+    }
+    if let Some(s) = newly_st {
+        let mut smap = state.structures.lock().unwrap();
+        if smap.len() >= 16 {
+            smap.clear();
+        }
+        smap.insert(path, s);
+    }
+    Ok(reply)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DockInstanceGpu {
+    id: usize,
+    mol_to_pixel: [f32; 16],
+    mol_normal_mat: [f32; 9],
+    score: f64,
+    raw_cc: f64,
+    decoy_delta: f64,
+    status: String,
+    pick_id: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MoleculeDockReply {
+    outcome: String,
+    summary: String,
+    domain_kind: String,
+    recommended_next: Option<String>,
+    certification_locked_p0: bool,
+    instances: Vec<DockInstanceGpu>,
+}
+
+/// Runs automated geometry-constrained molecular docking (`crate::dock::run`) on the open volume,
+/// returning multi-instance GPU matrices & honest epistemic status without re-meshing.
+#[tauri::command]
+async fn molecule_dock(
+    state: State<'_, AppState>,
+    token: u64,
+    path: String,
+    target: Option<String>,
+    labels_path: Option<String>,
+    multiplicity: Option<String>,
+    top_k: Option<usize>,
+    apix_override: Option<[f32; 3]>,
+) -> CmdResult<MoleculeDockReply> {
+    #[cfg(not(feature = "pro"))]
+    {
+        let _ = (state, token, path, target, labels_path, multiplicity, top_k, apix_override);
+        pro_only()
+    }
+    #[cfg(feature = "pro")]
+    {
+        let img = current(&state, token)?;
+        let vol_path = img.info().path.clone();
+        let (apix_a, origin_a) = crate::iso_pipeline::image_physical_frame(&img, apix_override);
+        let reply = blocking(move || {
+            let mut req = crate::dock::DockRequest::default();
+            req.input = vol_path;
+            req.model = path;
+            req.labels = labels_path;
+            if let Some(t) = target {
+                req.domain.kind = t;
+            }
+            if let Some(m) = multiplicity {
+                req.multiplicity = m;
+            }
+            if let Some(k) = top_k {
+                req.top_k = k.clamp(1, 64);
+            }
+            req.pixel_override = apix_override.map(|a| a[0] as f64);
+            let manifest = crate::dock::run(&req, None)?;
+            let instances = manifest
+                .instances
+                .iter()
+                .enumerate()
+                .map(|(i, inst)| {
+                    let m4 = inst.pose.to_mat4();
+                    DockInstanceGpu {
+                        id: inst.id,
+                        mol_to_pixel: crate::iso_pipeline::mol_to_pixel_mat4(apix_a, origin_a, &m4),
+                        mol_normal_mat: crate::iso_pipeline::mol_normal_mat3(apix_a, &m4),
+                        score: inst.score,
+                        raw_cc: inst.raw_cc,
+                        decoy_delta: inst.decoy_delta,
+                        status: inst.status.clone(),
+                        pick_id: (i as u32) + 1,
+                    }
+                })
+                .collect();
+            Ok(MoleculeDockReply {
+                outcome: manifest.outcome,
+                summary: manifest.summary,
+                domain_kind: manifest.domain_kind,
+                recommended_next: manifest.recommended_next,
+                certification_locked_p0: manifest.certification_locked_p0,
+                instances,
+            })
+        })
+        .await?;
+        Ok(reply)
+    }
+}
+
+#[tauri::command]
+async fn pick_pdb(app: AppHandle, dir: String) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog()
+        .file()
+        .add_filter("分子结构 (PDB / mmCIF)", &["pdb", "cif", "mmcif", "ent", "gz"])
+        .set_directory(dir)
+        .blocking_pick_file()
+        .and_then(|f| f.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn pick_figure_json(app: AppHandle, dir: String) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog()
+        .file()
+        .add_filter("3D 出图参数档 (.figure.json)", &["json"])
+        .set_directory(dir)
+        .blocking_pick_file()
+        .and_then(|f| f.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn pick_scalar_volume(app: AppHandle, dir: String) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    app.dialog()
+        .file()
+        .add_filter("3D 标量体数据 (MRC / MAP / TIFF)", &["mrc", "map", "rec", "tif", "tiff"])
+        .set_directory(dir)
+        .blocking_pick_file()
+        .and_then(|f| f.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn read_text_file(path: String) -> CmdResult<String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("{e}"))?;
+    if meta.len() > 8 * 1024 * 1024 {
+        return Err("JSON 文件超过 8 MB 限制".into());
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("{e}"))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopAutoSegReq {
+    token: u64,
+    #[serde(default)]
+    c: usize,
+    #[serde(default)]
+    t: usize,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    quality: Option<String>,
+    #[serde(default)]
+    sam: Option<String>,
+    #[serde(default)]
+    pixel_a: Option<f32>,
+    #[serde(default)]
+    filament_bridge: Option<String>,
+    #[serde(default)]
+    filament_pyramid: Option<String>,
+    #[serde(default)]
+    filament_anchor: Option<String>,
+    #[serde(default)]
+    auto_discover_pyramid: Option<bool>,
+    #[serde(default)]
+    pyramid_volumes: Option<Vec<String>>,
+}
+
+#[tauri::command]
+fn autoseg_cancel() {
+    #[cfg(feature = "pro")]
+    crate::autoseg::CANCEL.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+async fn autoseg_run(app: AppHandle, req: DesktopAutoSegReq) -> CmdResult<serde_json::Value> {
+    #[cfg(not(feature = "pro"))]
+    {
+        let _ = (app, req);
+        pro_only()
+    }
+    #[cfg(feature = "pro")]
+    {
+        use crate::autoseg::{self, AutoSegOpts, AutoSegProfile, AutoSegQuality};
+        use crate::autoseg::sam_auto::SamPolicy;
+        use crate::labels::Values;
+
+        let state = app.state::<AppState>();
+        let e = labels_entry(&state, req.token)?;
+        let img = current(&state, req.token)?;
+        let app2 = app.clone();
+        autoseg::CANCEL.store(false, Ordering::SeqCst);
+
+        blocking(move || {
+            let info = img.info();
+            let n = [info.width, info.height, info.size_z];
+            let (apix_file, _) = crate::iso_pipeline::image_physical_frame(&img, req.pixel_a.map(|p| [p; 3]));
+            let vals = crate::labels::ChannelValues { img: img.clone(), c: req.c, t: req.t };
+            let mut v = Vec::with_capacity(n[0] * n[1] * n[2]);
+            for z in 0..n[2] {
+                if autoseg::CANCEL.load(Ordering::SeqCst) {
+                    anyhow::bail!("已取消");
+                }
+                v.extend(vals.slice(z)?);
+            }
+            let opts = AutoSegOpts {
+                profile: match req.profile.as_deref().unwrap_or("auto") {
+                    "cell" => AutoSegProfile::Cell,
+                    "complex" => AutoSegProfile::Complex,
+                    "resin" => AutoSegProfile::Resin,
+                    _ => AutoSegProfile::Auto,
+                },
+                quality: match req.quality.as_deref().unwrap_or("standard") {
+                    "fast" => AutoSegQuality::Fast,
+                    "full" => AutoSegQuality::Full,
+                    _ => AutoSegQuality::Standard,
+                },
+                sam: match req.sam.as_deref().unwrap_or("off") {
+                    "auto" => SamPolicy::Auto,
+                    "2.1" | "sam21" => SamPolicy::Sam21,
+                    "3.1" | "sam31" => SamPolicy::Sam31,
+                    "hybrid" => SamPolicy::Hybrid,
+                    _ => SamPolicy::Off,
+                },
+                pixel_a_override: req.pixel_a,
+                filament_bridge: match req.filament_bridge.as_deref().unwrap_or("auto") {
+                    "off" => crate::autoseg::rods::BridgeMode::Off,
+                    _ => crate::autoseg::rods::BridgeMode::Auto,
+                },
+                filament_pyramid: match req.filament_pyramid.as_deref().unwrap_or("auto") {
+                    "off" | "none" | "false" => crate::autoseg::rods::PyramidMode::Off,
+                    _ => crate::autoseg::rods::PyramidMode::Auto,
+                },
+                filament_anchor: req
+                    .filament_anchor
+                    .as_deref()
+                    .and_then(|s| crate::autoseg::FilamentAnchorOpt::parse_spec(s).ok())
+                    .unwrap_or(crate::autoseg::FilamentAnchorOpt::None),
+                pyramid_volumes: crate::autoseg::scale_stack::PyramidVolumeOpts {
+                    auto_discover: req.auto_discover_pyramid.unwrap_or(true),
+                    explicit: req
+                        .pyramid_volumes
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|s| crate::autoseg::scale_stack::CompanionSpec::parse_spec(&s).ok())
+                        .collect(),
+                    require_external: false,
+                },
+                ..Default::default()
+            };
+            let emit = |stage: &str, done: usize, total: usize| {
+                let _ = app2.emit("autoseg-progress", serde_json::json!({ "stage": stage, "done": done, "total": total }));
+            };
+            let (auto_labels, _ves, report) = autoseg::segment_in_memory_or_multiscale(
+                &v, n, apix_file, &info.path, &opts, &autoseg::CANCEL, &emit,
+            )?;
+            drop(v);
+
+            // Merge auto classes non-destructively into document labels:
+            // never overwrite existing manual voxels (only write into empty voxels `cur == 0`),
+            // and create dedicated materials tagged with `source`!
+            let mut e = e.lock().unwrap();
+            let mut remap: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
+            for m in &auto_labels.materials {
+                let rgb = m.color.unwrap_or([168, 200, 224]);
+                let id = e.labels.material_label(&m.name, rgb);
+                if let Some(dst_m) = e.labels.materials.iter_mut().find(|x| x.label == id) {
+                    if dst_m.source.is_empty() {
+                        dst_m.source = m.source.clone();
+                    }
+                }
+                remap.insert(m.label, id);
+            }
+            let plane = n[0] * n[1];
+            let mut changes: Vec<(usize, Vec<u16>)> = Vec::new();
+            for z in 0..n[2] {
+                if let Some(src_sl) = auto_labels.slice(z) {
+                    let existing = e.labels.slice(z);
+                    let mut merged = vec![0u16; plane];
+                    let mut any = false;
+                    for i in 0..plane {
+                        let cur = existing.map(|s| s[i]).unwrap_or(0);
+                        if cur != 0 {
+                            merged[i] = cur;
+                        } else if src_sl[i] != 0 {
+                            merged[i] = *remap.get(&src_sl[i]).unwrap_or(&0);
+                            if merged[i] != 0 { any = true; }
+                        }
+                    }
+                    if any {
+                        changes.push((z, merged));
+                    }
+                }
+            }
+            if !changes.is_empty() {
+                e.labels.apply_classes(&changes, 0);
+            }
+            Ok(serde_json::to_value(&report)?)
+        })
+        .await
+    }
 }
 
 #[tauri::command]
@@ -4089,6 +5555,18 @@ pub fn run() {
             #[cfg(feature = "pro")] sta_shapes_section,
             #[cfg(feature = "pro")] sta_shapes_set,
             #[cfg(feature = "pro")] sta_shapes_average,
+            #[cfg(feature = "pro")] sta_pick_session_open,
+            #[cfg(feature = "pro")] sta_pick_index_tomogram,
+            #[cfg(feature = "pro")] sta_pick_summary,
+            #[cfg(feature = "pro")] sta_pick_score_table,
+            #[cfg(feature = "pro")] sta_pick_overlay_chunk,
+            #[cfg(feature = "pro")] sta_pick_probe,
+            #[cfg(feature = "pro")] sta_pick_add_example,
+            #[cfg(feature = "pro")] sta_pick_decide,
+            #[cfg(feature = "pro")] sta_pick_undo,
+            #[cfg(feature = "pro")] sta_pick_freeze_and_run,
+            #[cfg(feature = "pro")] sta_recipe_load,
+            #[cfg(feature = "pro")] sta_recipe_run,
             #[cfg(feature = "pro")] sta_kinds,
             #[cfg(feature = "pro")] sta_kinds_saved,
             #[cfg(feature = "pro")] sta_kinds_keep,
@@ -4117,6 +5595,10 @@ pub fn run() {
             denoise_save,
             denoise_cancel,
             denoise_train,
+            denoise_icosym_train,
+            denoise_icosym_load,
+            denoise_icosym_export,
+            pick_icosym_model,
             wedge_detect,
             wedge_train,
             wedge_preview,
@@ -4151,6 +5633,19 @@ pub fn run() {
             find_models,
             load_model,
             pick_model,
+            pick_pdb,
+            pick_figure_json,
+            pick_scalar_volume,
+            read_text_file,
+            autoseg_run,
+            autoseg_cancel,
+            pdb_overlay_mesh,
+            density_iso,
+            density_iso_recolor,
+            density_iso_export,
+            molecule_mesh,
+            molecule_fit,
+            molecule_dock,
         ])
         .build(tauri::generate_context!())
         .expect("error while building TifMrcView")
@@ -4172,6 +5667,8 @@ pub fn run() {
             if let tauri::RunEvent::Exit = &_event {
                 let state = _app.state::<AppState>();
                 state.current.lock().unwrap().clear();
+                state.density.lock().unwrap().clear();
+                state.structures.lock().unwrap().clear();
                 #[cfg(feature = "pro")]
                 state.documents.close_all();
                 prune_labels(&state);

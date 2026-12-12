@@ -31,11 +31,13 @@ use rayon::prelude::*;
 
 use super::cc::{ball, rotate, wedge};
 use super::check_cancel;
+use super::options::WhitenMode;
 use super::pick::robust;
 use super::project::{split, GOLD};
 use crate::spa::fourier::{ft3, ift3};
 use crate::spa::geom::Mat;
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
 /// Side of the cubes the tomogram is worked through in.
 const TILE: usize = 64;
@@ -112,6 +114,24 @@ pub fn search(
     allowed: Option<&[bool]>,
     tick: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<Found> {
+    search_with_stats(v, dims, template, n, radius, tilts, turns, allowed, None, tick)
+}
+
+/// As `search`, accepting a precomputed `(mean, flat_variance)` override so real
+/// and scrambled-control searches clamp local variance identically.
+#[allow(clippy::too_many_arguments)]
+pub fn search_with_stats(
+    v: &[f32],
+    dims: [usize; 3],
+    template: &[f32],
+    n: usize,
+    radius: f64,
+    tilts: [f64; 2],
+    turns: &[Mat],
+    allowed: Option<&[bool]>,
+    stats_override: Option<(f32, f64)>,
+    tick: &(dyn Fn(usize, usize) + Sync),
+) -> Result<Found> {
     let t = TILE;
     assert!(n.is_power_of_two() && n <= t / 2 && template.len() == n * n * n);
     let [nx, ny, nz] = dims;
@@ -130,8 +150,7 @@ pub fn search(
         }
     }
     let (mask_re, mask_im) = ft3(t, &big);
-    let mean = (v.iter().map(|x| *x as f64).sum::<f64>() / v.len() as f64) as f32;
-    let flat = flat_variance(v, mean);
+    let (mean, flat) = stats_override.unwrap_or_else(|| volume_stats(v, allowed));
 
     // Each tile answers for the centres in its middle half.
     let step = t / 2;
@@ -205,7 +224,11 @@ pub fn search(
         check_cancel()?;
         let prepared: Vec<_> = chunk.par_iter().map(|r| turned(template, n, &mask, &wedge, r)).collect();
         tiles.par_iter().zip(best.par_iter_mut()).for_each(|(o, (best_score, best_turn))| {
-            let cube = fill(*o);
+            let mut cube = fill(*o);
+            // Subtract per-tile f64 mean before squaring to prevent f32 cancellation
+            // on high-pedestal flat regions (templates are zero-mean so CC is invariant).
+            let tile_mean = cube.iter().map(|&x| x as f64).sum::<f64>() / cube.len() as f64;
+            cube.iter_mut().for_each(|x| *x = (*x as f64 - tile_mean) as f32);
             let (dr, di) = ft3(t, &cube);
             // Standard deviation of the tomogram under the mask at each shift.
             let m1 = correlate(&dr, &di, &mask_re, &mask_im);
@@ -267,6 +290,11 @@ pub fn search(
 /// Local maxima of the score at least `apart` voxels from any better one,
 /// best first, at most `most`.
 pub fn peaks(found: &Found, apart: f64, most: usize) -> Vec<Peak> {
+    peaks_with_total(found, apart, most).0
+}
+
+/// As `peaks`, also returning the total number of non-clashing local maxima before `most` truncation.
+pub fn peaks_with_total(found: &Found, apart: f64, most: usize) -> (Vec<Peak>, usize) {
     let [nx, ny, nz] = found.dims;
     let s = &found.score;
     let mut all: Vec<usize> = (0..s.len())
@@ -293,15 +321,14 @@ pub fn peaks(found: &Found, apart: f64, most: usize) -> Vec<Peak> {
             true
         })
         .collect();
-    all.sort_by(|a, b| s[*b].total_cmp(&s[*a]));
+    // Deterministic tie-break by flat index (z, y, x) order.
+    all.sort_by(|a, b| s[*b].total_cmp(&s[*a]).then_with(|| a.cmp(b)));
     let cell = apart.max(1.0);
     let key = |p: [usize; 3]| [(p[0] as f64 / cell) as i64, (p[1] as f64 / cell) as i64, (p[2] as f64 / cell) as i64];
     let mut grid: std::collections::HashMap<[i64; 3], Vec<[usize; 3]>> = Default::default();
     let mut out = vec![];
+    let mut total = 0usize;
     for i in all {
-        if out.len() >= most {
-            break;
-        }
         let p = [i % nx, i / nx % ny, i / nx / ny];
         let k = key(p);
         let mut clash = false;
@@ -319,10 +346,13 @@ pub fn peaks(found: &Found, apart: f64, most: usize) -> Vec<Peak> {
         }
         if !clash {
             grid.entry(k).or_default().push(p);
-            out.push(Peak { pos: p, score: s[i], turn: found.turn[i] as usize });
+            total += 1;
+            if out.len() < most {
+                out.push(Peak { pos: p, score: s[i], turn: found.turn[i] as usize });
+            }
         }
     }
-    out
+    (out, total)
 }
 
 /// The score above which a peak is a particle. The peaks of a search fall
@@ -359,10 +389,101 @@ const CHANCE: f64 = 0.01;
 /// every particle a thousandfold.
 const FLAT: f64 = 0.05;
 
+/// Deterministic chunked `f64` `(mean, flat_variance)` over `ok` voxels (or all
+/// voxels when `ok` is `None` or has fewer than 16 allowed voxels). Unclipped so
+/// sparse denoised particles are never trimmed away, while gold/blank outside `ok`
+/// cannot inflate the variance floor.
+pub(crate) fn volume_stats(v: &[f32], ok: Option<&[bool]>) -> (f32, f64) {
+    const CHUNK: usize = 4096;
+    let use_ok = ok.filter(|m| m.len() == v.len() && m.iter().filter(|&&b| b).count() >= 16);
+    let (sum, count) = match use_ok {
+        Some(mask) => {
+            let partials: Vec<(f64, usize)> = v
+                .par_chunks(CHUNK)
+                .zip(mask.par_chunks(CHUNK))
+                .map(|(vc, mc)| {
+                    let mut s = 0.0f64;
+                    let mut c = 0usize;
+                    for (&x, &b) in vc.iter().zip(mc) {
+                        if b && x.is_finite() {
+                            s += x as f64;
+                            c += 1;
+                        }
+                    }
+                    (s, c)
+                })
+                .collect();
+            partials.into_iter().fold((0.0f64, 0usize), |(sa, ca), (s, c)| (sa + s, ca + c))
+        }
+        None => {
+            let partials: Vec<(f64, usize)> = v
+                .par_chunks(CHUNK)
+                .map(|vc| {
+                    let mut s = 0.0f64;
+                    let mut c = 0usize;
+                    for &x in vc {
+                        if x.is_finite() {
+                            s += x as f64;
+                            c += 1;
+                        }
+                    }
+                    (s, c)
+                })
+                .collect();
+            partials.into_iter().fold((0.0f64, 0usize), |(sa, ca), (s, c)| (sa + s, ca + c))
+        }
+    };
+    if count == 0 {
+        return (0.0, 1e-12);
+    }
+    let mean = sum / count as f64;
+    let sq = match use_ok {
+        Some(mask) => {
+            let partials: Vec<f64> = v
+                .par_chunks(CHUNK)
+                .zip(mask.par_chunks(CHUNK))
+                .map(|(vc, mc)| {
+                    let mut s = 0.0f64;
+                    for (&x, &b) in vc.iter().zip(mc) {
+                        if b && x.is_finite() {
+                            let d = x as f64 - mean;
+                            s += d * d;
+                        }
+                    }
+                    s
+                })
+                .collect();
+            partials.into_iter().sum::<f64>()
+        }
+        None => {
+            let partials: Vec<f64> = v
+                .par_chunks(CHUNK)
+                .map(|vc| {
+                    let mut s = 0.0f64;
+                    for &x in vc {
+                        if x.is_finite() {
+                            let d = x as f64 - mean;
+                            s += d * d;
+                        }
+                    }
+                    s
+                })
+                .collect();
+            partials.into_iter().sum::<f64>()
+        }
+    };
+    let var = sq / count as f64;
+    (mean as f32, (FLAT * FLAT * var).max(1e-12))
+}
+
 /// The least variance under the mask a score is divided by (`FLAT`), for
 /// a tomogram `v` of mean `mean`.
+#[allow(dead_code)]
 pub(super) fn flat_variance(v: &[f32], mean: f32) -> f64 {
-    let var = v.par_iter().map(|x| (*x as f64 - mean as f64).powi(2)).sum::<f64>() / v.len().max(1) as f64;
+    const CHUNK: usize = 4096;
+    let m = mean as f64;
+    let partials: Vec<f64> = v.par_chunks(CHUNK).map(|c| c.iter().map(|&x| (x as f64 - m).powi(2)).sum::<f64>()).collect();
+    let var = partials.into_iter().sum::<f64>() / v.len().max(1) as f64;
     (FLAT * FLAT * var).max(1e-12)
 }
 
@@ -374,17 +495,120 @@ const FLATTEN: usize = 6;
 /// sampling limit in full and fades out towards the limit: the last part
 /// holds little but what binning and interpolation left there.
 const FLAT_TO: f64 = 0.6;
+/// Base Tikhonov regularization relative to mid-band particle power `p_mid`
+/// (bounds amplitude boost to <= 1/sqrt(0.005) ≈ 14.1x instead of legacy 1000x,
+/// while preserving flat whitening on steep red spectra up to `FLAT_TO`).
+const TIKHONOV_RHO: f64 = 0.005;
+/// Maximum allowed post-truncation `13³` FIR amplitude ratio `max|H| / median_{3..8}|H|`.
+const MAX_FIR_GAIN_RATIO: f64 = 15.0;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WhitenReport {
+    pub mode: String,
+    pub clean_cubes: usize,
+    pub total_cubes: usize,
+    pub p_mid: f64,
+    pub reg: f64,
+    pub fir_ratio: f64,
+    pub retries: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn median_f64(xs: &[f64]) -> f64 {
+    if xs.is_empty() {
+        return 0.0;
+    }
+    let mut v = xs.to_vec();
+    v.sort_by(f64::total_cmp);
+    let m = v.len();
+    if m % 2 == 1 {
+        v[m / 2]
+    } else {
+        0.5 * (v[m / 2 - 1] + v[m / 2])
+    }
+}
+
+fn build_fir_from_gain(n: usize, shells: usize, gain: &[f64]) -> (Vec<f32>, f64) {
+    use crate::spa::fourier::{freq, ft3, ift3};
+    let mut re = vec![0f32; n * n * n];
+    for i in 0..re.len() {
+        let k = [freq(i % n, n), freq(i / n % n, n), freq(i / n / n, n)];
+        let r = ((k[0] * k[0] + k[1] * k[1] + k[2] * k[2]) as f64).sqrt();
+        let (lo, part) = (r.floor() as usize, r.fract());
+        if lo + 1 < shells {
+            re[i] = (gain[lo] * (1.0 - part) + gain[lo + 1] * part) as f32;
+        } else if lo < shells {
+            re[i] = (gain[lo] * (1.0 - part)) as f32;
+        }
+    }
+    let full = ift3(n, &re, &vec![0f32; n * n * n]);
+    // Its middle, faded to nothing at the edge, summing to zero.
+    let c = FLATTEN as isize;
+    let k = 2 * FLATTEN + 1;
+    let mut kernel = vec![0f64; k * k * k];
+    let mut fade = vec![0f64; k * k * k];
+    for z in -c..=c {
+        for y in -c..=c {
+            for x in -c..=c {
+                let r = ((x * x + y * y + z * z) as f64).sqrt() / (c + 1) as f64;
+                let w = if r < 1.0 { (0.5 * std::f64::consts::PI * r).cos().powi(2) } else { 0.0 };
+                let at = (((z + c) * k as isize + y + c) * k as isize + x + c) as usize;
+                let from = (((z + (n / 2) as isize) * n as isize + y + (n / 2) as isize) * n as isize + x + (n / 2) as isize) as usize;
+                kernel[at] = full[from] as f64 * w;
+                fade[at] = w;
+            }
+        }
+    }
+    let off = kernel.iter().sum::<f64>() / fade.iter().sum::<f64>();
+    let kernel: Vec<f64> = kernel.iter().zip(&fade).map(|(kv, w)| kv - off * w).collect();
+    let norm = kernel.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
+    let kernel_f32: Vec<f32> = kernel.iter().map(|x| (x / norm) as f32).collect();
+
+    // Measure actual post-truncation 13³ FIR amplitude response via zero-padded 32³ FFT.
+    let mut pad = vec![0f32; n * n * n];
+    for z in -c..=c {
+        for y in -c..=c {
+            for x in -c..=c {
+                let at = (((z + c) * k as isize + y + c) * k as isize + x + c) as usize;
+                let pz = (z.rem_euclid(n as isize)) as usize;
+                let py = (y.rem_euclid(n as isize)) as usize;
+                let px = (x.rem_euclid(n as isize)) as usize;
+                pad[(pz * n + py) * n + px] = kernel_f32[at];
+            }
+        }
+    }
+    let (hr, hi) = ft3(n, &pad);
+    let mut amp = vec![0f64; shells];
+    let mut cnt = vec![0f64; shells];
+    for i in 0..hr.len() {
+        let kv = [freq(i % n, n), freq(i / n % n, n), freq(i / n / n, n)];
+        let r = ((kv[0] * kv[0] + kv[1] * kv[1] + kv[2] * kv[2]) as f64).sqrt().round() as usize;
+        if r < shells {
+            amp[r] += ((hr[i] as f64).powi(2) + (hi[i] as f64).powi(2)).sqrt();
+            cnt[r] += 1.0;
+        }
+    }
+    let h_shell: Vec<f64> = amp.iter().zip(&cnt).map(|(a, cnt)| a / cnt.max(1.0)).collect();
+    let h_max = h_shell.iter().skip(1).copied().fold(0.0, f64::max);
+    let h_mid = median_f64(&h_shell[3..=8.min(shells - 1)]);
+    let fir_ratio = if h_mid > 1e-30 { h_max / h_mid } else { f64::INFINITY };
+    (kernel_f32, fir_ratio)
+}
 
 /// The kernel (side `2 · FLATTEN + 1`, the same in every direction) that
-/// gives `v` the same power at every spatial frequency: the inverse root
-/// of its spectrum, measured over cubes taken through it. None for a
-/// tomogram that holds nothing.
-pub fn flattener(v: &[f32], dims: [usize; 3]) -> Option<Vec<f32>> {
-    use crate::spa::fourier::{freq, ft3, ift3};
+/// flattens `v` with Tikhonov regularization anchored to the mid-band particle
+/// spectrum (`s = 3..=8`), estimating power over clean `ok`-only cubes so gold
+/// beads cannot pollute the radial spectrum.
+pub fn flattener_with_mask(v: &[f32], dims: [usize; 3], ok: Option<&[bool]>, mode: WhitenMode) -> Option<(Vec<f32>, WhitenReport)> {
+    use crate::spa::fourier::{freq, ft3};
     let [nx, ny, nz] = dims;
     assert_eq!(v.len(), nx * ny * nz);
+    if mode == WhitenMode::Off {
+        return None;
+    }
     let n = SPECTRUM;
-    // Mirrored back into the volume, so a thin tomogram gives cubes too.
     let within = |i: usize, len: usize| -> usize {
         let k = i % (2 * len);
         if k < len { k } else { 2 * len - 1 - k }
@@ -392,8 +616,65 @@ pub fn flattener(v: &[f32], dims: [usize; 3]) -> Option<Vec<f32>> {
     let window: Vec<f32> = (0..n).map(|i| (0.5 - 0.5 * (std::f64::consts::TAU * (i as f64 + 0.5) / n as f64).cos()) as f32).collect();
     let shells = n / 2 + 1;
     let mut rng = crate::spa::Rng(0xf1a7);
-    let starts: Vec<[usize; 3]> = (0..200).map(|_| [rng.below(nx), rng.below(ny), rng.below(nz)]).collect();
-    let (power, count) = starts
+
+    // Sample up to 200 unique-origin cubes; when `ok` is provided, prefer cubes
+    // whose voxels are all allowed (excluding gold beads and blank borders).
+    let mut seen_starts = std::collections::HashSet::new();
+    let mut clean_starts: Vec<[usize; 3]> = Vec::with_capacity(200);
+    let mut fallback_starts: Vec<[usize; 3]> = Vec::with_capacity(200);
+    let max_draws = if ok.is_some() { 2000 } else { 200 };
+    for _ in 0..max_draws {
+        let o = [rng.below(nx), rng.below(ny), rng.below(nz)];
+        if !seen_starts.insert(o) {
+            continue;
+        }
+        if let Some(mask) = ok {
+            let mut is_clean = true;
+            'check: for z in 0..n {
+                let sz = within(o[2] + z, nz);
+                for y in 0..n {
+                    let sy = within(o[1] + y, ny);
+                    for x in 0..n {
+                        if !mask[(sz * ny + sy) * nx + within(o[0] + x, nx)] {
+                            is_clean = false;
+                            break 'check;
+                        }
+                    }
+                }
+            }
+            if is_clean {
+                clean_starts.push(o);
+                if clean_starts.len() >= 200 {
+                    break;
+                }
+            } else if fallback_starts.len() < 200 {
+                fallback_starts.push(o);
+            }
+        } else {
+            clean_starts.push(o);
+            if clean_starts.len() >= 200 {
+                break;
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    let use_clean = ok.is_none() || clean_starts.len() >= 50;
+    let starts: Vec<[usize; 3]> = if use_clean {
+        clean_starts.clone()
+    } else {
+        warnings.push(format!(
+            "W_FEW_CLEAN_CUBES: only {} fully-allowed 32³ cubes found; using top-10% power-trimmed mean across {} cubes with 2× Tikhonov regularization",
+            clean_starts.len(),
+            (clean_starts.len() + fallback_starts.len()).min(200)
+        ));
+        clean_starts.iter().chain(&fallback_starts).copied().take(200).collect()
+    };
+    if starts.is_empty() {
+        return None;
+    }
+
+    let per_cube: Vec<(Vec<f64>, Vec<f64>, f64)> = starts
         .par_iter()
         .map(|o| {
             let mut cube = vec![0f32; n * n * n];
@@ -425,82 +706,134 @@ pub fn flattener(v: &[f32], dims: [usize; 3]) -> Option<Vec<f32>> {
                     count[r] += 1.0;
                 }
             }
-            (power, count)
+            let total_p: f64 = power.iter().skip(1).sum();
+            (power, count, total_p)
         })
-        .reduce(
-            || (vec![0f64; shells], vec![0f64; shells]),
-            |mut a, b| {
-                for s in 0..shells {
-                    a.0[s] += b.0[s];
-                    a.1[s] += b.1[s];
-                }
-                a
-            },
-        );
-    let power: Vec<f64> = power.iter().zip(&count).map(|(p, c)| p / c.max(1.0)).collect();
+        .collect();
+
+    let kept_indices: Vec<usize> = if use_clean {
+        (0..per_cube.len()).collect()
+    } else {
+        // Trim top 10% highest-total-power cubes (drops gold-contaminated cubes).
+        let mut order: Vec<usize> = (0..per_cube.len()).collect();
+        order.sort_by(|&a, &b| per_cube[a].2.total_cmp(&per_cube[b].2).then_with(|| a.cmp(&b)));
+        let keep = ((order.len() * 9) / 10).max(1);
+        order.truncate(keep);
+        order
+    };
+
+    let mut sum_p = vec![0f64; shells];
+    let mut sum_c = vec![0f64; shells];
+    for i in kept_indices {
+        for s in 0..shells {
+            sum_p[s] += per_cube[i].0[s];
+            sum_c[s] += per_cube[i].1[s];
+        }
+    }
+    let power: Vec<f64> = sum_p.iter().zip(&sum_c).map(|(p, c)| p / c.max(1.0)).collect();
     let most = power.iter().skip(1).copied().fold(0.0, f64::max);
     if most <= 0.0 {
         return None;
     }
-    // The gain at each shell: the inverse root of the power there (not
-    // below a millionth of the most: a shell binning emptied stays empty),
-    // nothing at zero frequency, fading out towards the sampling limit.
+
     let limit = (n / 2) as f64;
-    let gain: Vec<f64> = (0..shells)
-        .map(|s| {
-            if s == 0 {
-                return 0.0;
-            }
-            let f = s as f64 / limit;
-            let fade = if f <= FLAT_TO { 1.0 } else { (0.5 * std::f64::consts::PI * (f - FLAT_TO) / (1.0 - FLAT_TO)).cos().powi(2) };
-            fade / power[s].max(1e-6 * most).sqrt()
-        })
-        .collect();
-    let mut re = vec![0f32; n * n * n];
-    for i in 0..re.len() {
-        let k = [freq(i % n, n), freq(i / n % n, n), freq(i / n / n, n)];
-        let r = ((k[0] * k[0] + k[1] * k[1] + k[2] * k[2]) as f64).sqrt();
-        let (lo, part) = (r.floor() as usize, r.fract());
-        if lo + 1 < shells {
-            re[i] = (gain[lo] * (1.0 - part) + gain[lo + 1] * part) as f32;
-        } else if lo < shells {
-            re[i] = (gain[lo] * (1.0 - part)) as f32;
-        }
+    let mid_slice = &power[3..=8.min(shells - 1)];
+    let p_mid = median_f64(mid_slice);
+    let p_mid_max = mid_slice.iter().copied().fold(0.0, f64::max);
+    let p_anchor = if p_mid > 0.0 { p_mid } else if p_mid_max > 0.0 { p_mid_max } else { most };
+
+    if mode == WhitenMode::Legacy {
+        let floor = 1e-6 * most;
+        let gain: Vec<f64> = (0..shells)
+            .map(|s| {
+                if s == 0 {
+                    return 0.0;
+                }
+                let f = s as f64 / limit;
+                let fade = if f <= FLAT_TO { 1.0 } else { (0.5 * std::f64::consts::PI * (f - FLAT_TO) / (1.0 - FLAT_TO)).cos().powi(2) };
+                fade / power[s].max(floor).sqrt()
+            })
+            .collect();
+        let (kernel, fir_ratio) = build_fir_from_gain(n, shells, &gain);
+        return Some((
+            kernel,
+            WhitenReport {
+                mode: "legacy".into(),
+                clean_cubes: clean_starts.len(),
+                total_cubes: starts.len(),
+                p_mid: p_anchor,
+                reg: floor,
+                fir_ratio,
+                retries: 0,
+                warnings,
+            },
+        ));
     }
-    let full = ift3(n, &re, &vec![0f32; n * n * n]);
-    // Its middle, faded to nothing at the edge, summing to zero.
-    let c = FLATTEN as isize;
-    let k = 2 * FLATTEN + 1;
-    let mut kernel = vec![0f64; k * k * k];
-    let mut fade = vec![0f64; k * k * k];
-    for z in -c..=c {
-        for y in -c..=c {
-            for x in -c..=c {
-                let r = ((x * x + y * y + z * z) as f64).sqrt() / (c + 1) as f64;
-                let w = if r < 1.0 { (0.5 * std::f64::consts::PI * r).cos().powi(2) } else { 0.0 };
-                let at = (((z + c) * k as isize + y + c) * k as isize + x + c) as usize;
-                let from = (((z + (n / 2) as isize) * n as isize + y + (n / 2) as isize) * n as isize + x + (n / 2) as isize) as usize;
-                kernel[at] = full[from] as f64 * w;
-                fade[at] = w;
-            }
+
+    let rho = if use_clean { TIKHONOV_RHO } else { 2.0 * TIKHONOV_RHO };
+    let mut reg = (rho * p_anchor).max(1e-3 * p_mid_max);
+    let mut final_kernel = Vec::new();
+    let mut final_ratio = 0.0;
+    let mut retries = 0usize;
+    for attempt in 0..=3 {
+        let gain: Vec<f64> = (0..shells)
+            .map(|s| {
+                if s == 0 {
+                    return 0.0;
+                }
+                let f = s as f64 / limit;
+                let fade = if f <= FLAT_TO { 1.0 } else { (0.5 * std::f64::consts::PI * (f - FLAT_TO) / (1.0 - FLAT_TO)).cos().powi(2) };
+                fade / (power[s] + reg).sqrt()
+            })
+            .collect();
+        let (kernel, fir_ratio) = build_fir_from_gain(n, shells, &gain);
+        final_kernel = kernel;
+        final_ratio = fir_ratio;
+        retries = attempt;
+        if fir_ratio <= MAX_FIR_GAIN_RATIO || attempt == 3 {
+            break;
         }
+        reg *= 4.0;
     }
-    let off = kernel.iter().sum::<f64>() / fade.iter().sum::<f64>();
-    let kernel: Vec<f64> = kernel.iter().zip(&fade).map(|(k, w)| k - off * w).collect();
-    let norm = kernel.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
-    Some(kernel.iter().map(|x| (x / norm) as f32).collect())
+    if final_ratio > MAX_FIR_GAIN_RATIO {
+        warnings.push(format!("W_FIR_GAIN_HIGH: actual 13³ FIR gain ratio {final_ratio:.2} exceeded {MAX_FIR_GAIN_RATIO:.1} even after 3 reg increases"));
+    }
+    Some((
+        final_kernel,
+        WhitenReport {
+            mode: "tikhonov".into(),
+            clean_cubes: clean_starts.len(),
+            total_cubes: starts.len(),
+            p_mid: p_anchor,
+            reg,
+            fir_ratio: final_ratio,
+            retries,
+            warnings,
+        },
+    ))
 }
 
-/// `v` with the same power at every spatial frequency (`flattener`). A
-/// tomogram's power lies mostly in its slow variations, and in a cell in
-/// its membranes: two pieces of it then correlate whatever they hold, and
-/// a picture that holds a piece of membrane fits every membrane. With the
-/// spectrum flat, each frequency counts the same, so what is particular
-/// to a picture counts as much as what it shares with everything
-/// (whitening before matched filtering; as used in template matching,
-/// e.g. Rickgauer, Grigorieff and Denk, eLife 6, 2017).
-pub fn flattened(v: &[f32], dims: [usize; 3]) -> Vec<f32> {
-    let Some(kernel) = flattener(v, dims) else { return v.to_vec() };
+/// The kernel (side `2 · FLATTEN + 1`, the same in every direction) that
+/// gives `v` the same power at every spatial frequency: Tikhonov-regularized
+/// inverse root of its spectrum, measured over cubes taken through it.
+pub fn flattener(v: &[f32], dims: [usize; 3]) -> Option<Vec<f32>> {
+    flattener_with_mask(v, dims, None, WhitenMode::Tikhonov).map(|(k, _)| k)
+}
+
+/// `v` flattened with `flattener_with_mask`, returning `(volume, report)`.
+pub fn flattened_with_mask(v: &[f32], dims: [usize; 3], ok: Option<&[bool]>, mode: WhitenMode) -> (Vec<f32>, WhitenReport) {
+    if mode == WhitenMode::Off {
+        let (mean, _) = volume_stats(v, ok);
+        let out: Vec<f32> = v.par_iter().map(|&x| x - mean).collect();
+        return (out, WhitenReport { mode: "off".into(), ..Default::default() });
+    }
+    let Some((kernel, report)) = flattener_with_mask(v, dims, ok, mode) else {
+        return (v.to_vec(), WhitenReport { mode: "identity_empty".into(), ..Default::default() });
+    };
+    (convolve_3d_kernel(v, dims, &kernel), report)
+}
+
+fn convolve_3d_kernel(v: &[f32], dims: [usize; 3], kernel: &[f32]) -> Vec<f32> {
     let [nx, ny, nz] = dims;
     let c = FLATTEN;
     let k = 2 * c + 1;
@@ -531,6 +864,11 @@ pub fn flattened(v: &[f32], dims: [usize; 3]) -> Vec<f32> {
         }
     });
     out
+}
+
+/// `v` with the same power at every spatial frequency (`flattener`).
+pub fn flattened(v: &[f32], dims: [usize; 3]) -> Vec<f32> {
+    flattened_with_mask(v, dims, None, WhitenMode::Tikhonov).0
 }
 
 /// The tomogram with its phases scrambled, block by block (`block`³, a
@@ -700,19 +1038,18 @@ fn gold_limit(v: &[f32], blank: &[bool]) -> f32 {
     median - GOLD * sd
 }
 
-/// `allowed`, with `gold` (voxels of `v`, (x, y, z)) counted as gold too:
-/// gold found where it stands out, for a grid so coarse that a bead is
-/// averaged away with what is around it (a bead of 100 Å in voxels of 100 Å
-/// is no longer `GOLD` deviations dark, and was found as a candidate).
-pub fn allowed_but(v: &[f32], dims: [usize; 3], radius: f64, gold: &[[usize; 3]]) -> Vec<bool> {
+/// Pure geometry exclusion from explicit `blank` mask and explicit `gold`
+/// voxel coordinates: X/Y borders within `radius` and exact 3D Euclidean
+/// distance `2 * radius` around every blank or gold seed. NEVER calls
+/// `gold_limit()` on volume intensities.
+pub fn allowed_from_seeds(dims: [usize; 3], blank: &[bool], radius: f64, gold: &[[usize; 3]]) -> Vec<bool> {
     let [nx, ny, nz] = dims;
-    assert_eq!(v.len(), nx * ny * nz);
-    let blank = blank(v, dims);
-    let limit = gold_limit(v, &blank);
+    let n = nx * ny * nz;
+    assert_eq!(blank.len(), n);
     // Squared distance to the nearest gold or blank voxel, one axis at a
     // time (exact; Felzenszwalb and Huttenlocher, Theory of Computing 8, 2012).
     const FAR: f32 = 1e9;
-    let mut near: Vec<f32> = v.iter().zip(&blank).map(|(x, b)| if *x < limit || *b { 0.0 } else { FAR }).collect();
+    let mut near: Vec<f32> = blank.iter().map(|&b| if b { 0.0 } else { FAR }).collect();
     for g in gold.iter().filter(|g| (0..3).all(|k| g[k] < dims[k])) {
         near[(g[2] * ny + g[1]) * nx + g[0]] = 0.0;
     }
@@ -721,7 +1058,6 @@ pub fn allowed_but(v: &[f32], dims: [usize; 3], radius: f64, gold: &[[usize; 3]]
             let mut line = vec![0f64; len];
             let mut out = vec![0f64; len];
             for k in 0..lines {
-                // First voxel of line k: the other two axes counted off.
                 let first = if stride == 1 {
                     k * nx
                 } else if stride == nx {
@@ -740,7 +1076,7 @@ pub fn allowed_but(v: &[f32], dims: [usize; 3], radius: f64, gold: &[[usize; 3]]
         }
     }
     let keep = 4.0 * radius * radius;
-    let mut ok = vec![true; v.len()];
+    let mut ok = vec![true; n];
     for z in 0..nz {
         for y in 0..ny {
             for x in 0..nx {
@@ -751,6 +1087,23 @@ pub fn allowed_but(v: &[f32], dims: [usize; 3], radius: f64, gold: &[[usize; 3]]
         }
     }
     ok
+}
+
+/// `allowed`, with `gold` (voxels of `v`, (x, y, z)) counted as gold too:
+/// gold found where it stands out, for a grid so coarse that a bead is
+/// averaged away with what is around it (a bead of 100 Å in voxels of 100 Å
+/// is no longer `GOLD` deviations dark, and was found as a candidate).
+pub fn allowed_but(v: &[f32], dims: [usize; 3], radius: f64, gold: &[[usize; 3]]) -> Vec<bool> {
+    let [nx, ny, nz] = dims;
+    assert_eq!(v.len(), nx * ny * nz);
+    let blank = blank(v, dims);
+    let limit = gold_limit(v, &blank);
+    let mut seeds: Vec<[usize; 3]> = (0..v.len())
+        .filter(|&i| v[i] < limit)
+        .map(|i| [i % nx, (i / nx) % ny, i / (nx * ny)])
+        .collect();
+    seeds.extend_from_slice(gold);
+    allowed_from_seeds(dims, &blank, radius, &seeds)
 }
 
 /// out[q] = min over p of (q - p)² + f[p], in one dimension.
@@ -849,5 +1202,86 @@ mod flat_tests {
         let mean = flat.iter().map(|x| *x as f64).sum::<f64>() / flat.len() as f64;
         let sd = (flat.iter().map(|x| (*x as f64 - mean).powi(2)).sum::<f64>() / flat.len() as f64).sqrt();
         assert!(mean.abs() < 0.05 * sd, "{mean} {sd}");
+    }
+
+    #[test]
+    fn flattener_tikhonov_bounds_empty_high_freq_and_ignores_gold() {
+        use crate::spa::fourier::ift3;
+        let dims = [64usize, 64, 64];
+        let n = 64;
+        // 1) Synthesize a denoised-like spectrum: strong mid-band s=3..8, heavily attenuated high-freq (~1e-5 * p_mid).
+        let mut rng = crate::spa::Rng(42);
+        let noise: Vec<f32> = (0..n * n * n).map(|_| rng.gauss() as f32).collect();
+        let (mut re, mut im) = ft3(n, &noise);
+        for i in 0..re.len() {
+            let k = [freq(i % n, n), freq(i / n % n, n), freq(i / n / n, n)];
+            let s32 = ((k[0] * k[0] + k[1] * k[1] + k[2] * k[2]) as f64).sqrt() * (32.0 / n as f64);
+            let scale = if s32 < 0.5 {
+                0.0
+            } else if s32 <= 8.5 {
+                (1.0 / (s32 * 0.4).max(1.0)) as f32
+            } else {
+                // Amplitude 3e-3 -> power ~1e-5 relative to mid-band!
+                3e-3f32
+            };
+            re[i] *= scale;
+            im[i] *= scale;
+        }
+        let denoised = ift3(n, &re, &im);
+
+        let (k_tik, rep_tik) = flattener_with_mask(&denoised, dims, None, WhitenMode::Tikhonov).unwrap();
+        let (k_leg, rep_leg) = flattener_with_mask(&denoised, dims, None, WhitenMode::Legacy).unwrap();
+        assert!(rep_tik.fir_ratio <= MAX_FIR_GAIN_RATIO, "Tikhonov FIR ratio {} exceeded cap", rep_tik.fir_ratio);
+        assert!(rep_tik.fir_ratio < rep_leg.fir_ratio, "Tikhonov ({}) should have strictly smaller gain amplification than Legacy ({})", rep_tik.fir_ratio, rep_leg.fir_ratio);
+
+        let out_tik = convolve_3d_kernel(&denoised, dims, &k_tik);
+        let out_leg = convolve_3d_kernel(&denoised, dims, &k_leg);
+        let sh_tik = shells(&out_tik, dims);
+        let sh_leg = shells(&out_leg, dims);
+        let mid_tik = median_f64(&sh_tik[4..=8]);
+        let hi_tik = median_f64(&sh_tik[9..=12]);
+        let mid_leg = median_f64(&sh_leg[4..=8]);
+        let hi_leg = median_f64(&sh_leg[9..=12]);
+        assert!(hi_tik / mid_tik < 0.15, "Tikhonov should suppress empty high-freq shells: hi/mid = {:.4}", hi_tik / mid_tik);
+        assert!(hi_tik / mid_tik < 0.5 * (hi_leg / mid_leg), "Tikhonov hi/mid ({:.4}) must strongly beat Legacy ({:.4})", hi_tik / mid_tik, hi_leg / mid_leg);
+
+        // 2) Single dark gold bead (-50, 4x4x4) excluded via `ok` mask changes kernel/spectrum by < 5%.
+        let mut with_gold = denoised.clone();
+        let mut ok = vec![true; with_gold.len()];
+        for z in 28..32 {
+            for y in 28..32 {
+                for x in 28..32 {
+                    let idx = (z * dims[1] + y) * dims[0] + x;
+                    with_gold[idx] = -50.0;
+                    ok[idx] = false;
+                }
+            }
+        }
+        let (k_clean, _) = flattener_with_mask(&denoised, dims, Some(&ok), WhitenMode::Tikhonov).unwrap();
+        let (k_gold_masked, rep_gm) = flattener_with_mask(&with_gold, dims, Some(&ok), WhitenMode::Tikhonov).unwrap();
+        assert!(rep_gm.clean_cubes >= 50, "expected >= 50 clean cubes, got {}", rep_gm.clean_cubes);
+        let dot: f64 = k_clean.iter().zip(&k_gold_masked).map(|(&a, &b)| a as f64 * b as f64).sum();
+        assert!(dot > 0.995, "gold-masked kernel cosine similarity dropped to {dot:.5}");
+        let sh_a = shells(&convolve_3d_kernel(&denoised, dims, &k_clean), dims);
+        let sh_b = shells(&convolve_3d_kernel(&denoised, dims, &k_gold_masked), dims);
+        for s in 3..=9 {
+            let rel = ((sh_a[s] - sh_b[s]) / sh_a[s].max(1e-12)).abs();
+            assert!(rel < 0.05, "shell {s} differed by {:.2}% (>5%)", rel * 100.0);
+        }
+
+        // 3) Cliff spectrum (s >= 5 completely zeroed so median(3..=8) collapses): p_mid_max guard holds.
+        let (mut cre, mut cim) = ft3(n, &noise);
+        for i in 0..cre.len() {
+            let k = [freq(i % n, n), freq(i / n % n, n), freq(i / n / n, n)];
+            let s32 = ((k[0] * k[0] + k[1] * k[1] + k[2] * k[2]) as f64).sqrt() * (32.0 / n as f64);
+            if s32 >= 4.5 {
+                cre[i] = 0.0;
+                cim[i] = 0.0;
+            }
+        }
+        let cliff = ift3(n, &cre, &cim);
+        let (k_cliff, rep_cliff) = flattener_with_mask(&cliff, dims, None, WhitenMode::Tikhonov).unwrap();
+        assert!(k_cliff.iter().all(|x| x.is_finite()));
+        assert!(rep_cliff.reg > 0.0 && rep_cliff.fir_ratio <= MAX_FIR_GAIN_RATIO, "{rep_cliff:?}");
     }
 }

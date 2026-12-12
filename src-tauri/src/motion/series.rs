@@ -709,6 +709,7 @@ pub fn run(
     // what each view shows on its own.
     let mut d = crate::tomo::dataset::Dataset::open(&req.output, good.len(), Some(px))?;
     d.angles = result.angles.clone();
+    d.pre_exposure = good.iter().map(|&k| records[k].pre_exposure).collect();
     d.even = result.even.clone();
     d.odd = result.odd.clone();
     d.alignment = None;

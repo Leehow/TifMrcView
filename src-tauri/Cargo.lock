@@ -8537,6 +8537,7 @@ dependencies = [
  "burn-cubecl",
  "burn-store",
  "core-foundation 0.10.1",
+ "cubek",
  "dirs 7.0.0",
  "flate2",
  "image",

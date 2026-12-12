@@ -157,14 +157,36 @@ fn sample(v: &[f32], m: [usize; 3], p: [f32; 3]) -> f32 {
     s
 }
 
+/// Detailed microtubule search result separating lumen-verified hollow tubes
+/// from straight thick rods / tube bundles where the hollow lumen was not resolved or verified.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindResult {
+    /// Hollow tubes verified by the wall-vs-lumen t-test (`微管`).
+    pub filaments: Vec<Filament>,
+    /// Long straight thick rods/bundles without verified hollow lumen (`管状束`).
+    pub bundles: Vec<Filament>,
+    /// Whether voxel resolution allowed running the hollow-lumen test (`pixel_a <= 16 Å`).
+    pub lumen_checked: bool,
+}
+
 /// Finds the microtubules of a tomogram (`values`, dims `n`, X fastest,
-/// `pixel_a` Å per voxel).
+/// `pixel_a` Å per voxel). Backward-compatible wrapper around `find_detailed`.
 pub fn find(values: &[f32], n: [usize; 3], pixel_a: f32) -> Vec<Filament> {
-    let f = WORK_NM * 10.0 / pixel_a;
+    let r = find_detailed(values, n, pixel_a, true);
+    if r.lumen_checked { r.filaments } else { r.bundles }
+}
+
+/// Detailed microtubule & thick-tube-bundle search with polarity and lumen-verification reporting.
+pub fn find_detailed(values: &[f32], n: [usize; 3], pixel_a: f32, dark_density: bool) -> FindResult {
+    let f = WORK_NM * 10.0 / pixel_a.max(0.5);
     let m: [usize; 3] = std::array::from_fn(|a| ((n[a] as f32 / f).round() as usize).max(4));
     let (mean, std) = crate::wedge::stats(values);
-    // Dense is dark in cryo-ET: flip so microtubules are bright.
-    let inv: Vec<f32> = values.par_iter().map(|&x| if x.is_finite() { (mean - x) / std.max(1e-12) } else { 0.0 }).collect();
+    let sign = if dark_density { -1.0f32 } else { 1.0f32 };
+    let inv: Vec<f32> = values
+        .par_iter()
+        .map(|&x| if x.is_finite() { sign * (x - mean) / std.max(1e-12) } else { 0.0 })
+        .collect();
     let work = crate::membrane::resample(&inv, n, m);
     drop(inv);
     let sigma = RADIUS_NM / std::f32::consts::SQRT_2 / WORK_NM;
@@ -174,47 +196,58 @@ pub fn find(values: &[f32], n: [usize; 3], pixel_a: f32) -> Vec<Filament> {
     let (med, sd) = robust(&score);
     let lumen = pixel_a <= LUMEN_MAX_A;
     let light = crate::wedge::smooth(&crate::wedge::Vol { n: m, v: work.into() }, 0.6).v.into_vec();
-    // Lines come out at several thresholds: too low and a microtubule merges
-    // with its neighbours, too high and it breaks up, and where that happens
-    // depends on the rest of the tomogram. Strictest first; a line is kept
-    // unless most of it lies on one kept already.
-    let mut kept: Vec<Vec<[f32; 3]>> = vec![];
+
+    let mut kept_hollow: Vec<Vec<[f32; 3]>> = vec![];
+    let mut kept_bundles: Vec<Vec<[f32; 3]>> = vec![];
     let mut template_lines = Vec::new();
+    let r2 = (RADIUS_NM / WORK_NM).powi(2);
+    let overlaps = |l: &[[f32; 3]], pool: &[Vec<[f32; 3]>]| -> bool {
+        let on = l
+            .iter()
+            .filter(|p| pool.iter().any(|q| q.iter().any(|c| (0..3).map(|a| (p[a] - c[a]).powi(2)).sum::<f32>() <= r2)))
+            .count();
+        on * 2 >= l.len()
+    };
+
     for k in K_LEVELS {
         for l in lines_at(&score, &axis, m, med + k * sd.max(1e-12)) {
+            if !accept(&l, &light, m, false) {
+                continue;
+            }
             if lumen && polyline_len(&l) >= MIN_LENGTH_NM / WORK_NM {
                 template_lines.push(l.clone());
             }
-            if !accept(&l, &light, m, lumen) {
-                continue;
-            }
-            let r2 = (RADIUS_NM / WORK_NM).powi(2);
-            let on = l.iter().filter(|p| kept.iter().any(|q| q.iter().any(|c| (0..3).map(|a| (p[a] - c[a]).powi(2)).sum::<f32>() <= r2))).count();
-            if on * 2 < l.len() {
-                kept.push(l);
+            if lumen && accept(&l, &light, m, true) {
+                if !overlaps(&l, &kept_hollow) {
+                    kept_hollow.push(l);
+                }
+            } else if k >= 5.0
+                && accept_solid_bundle(&l, &light, m)
+                && !overlaps(&l, &kept_hollow)
+                && !overlaps(&l, &kept_bundles)
+            {
+                kept_bundles.push(l);
             }
         }
     }
-    // A ridge may follow a wall rather than the hollow centre. A finite
-    // cylinder supplies both a centre and an orientation for tracing it.
-    // Keep the existing accepted lines, and require the same geometric and
-    // lumen checks of additional traces. Coarse data cannot resolve the lumen.
     if lumen {
         for line in cylinder::trace(&light, m, &template_lines) {
-            let r2 = (RADIUS_NM / WORK_NM).powi(2);
-            let on = line.iter().filter(|p| kept.iter().any(|q| q.iter().any(|c| (0..3).map(|a| (p[a] - c[a]).powi(2)).sum::<f32>() <= r2))).count();
-            if on * 2 < line.len() {
-                kept.push(line);
+            if !overlaps(&line, &kept_hollow) {
+                kept_hollow.push(line);
             }
         }
+        // Reconcile: drop any thick bundle candidate now claimed by a lumen-verified hollow MT.
+        kept_bundles.retain(|b| !overlaps(b, &kept_hollow));
     }
-    kept.into_iter()
-        .map(|fl| {
-            // Back to the tomogram's voxels.
-            let to = |p: [f32; 3]| std::array::from_fn(|a| (p[a] + 0.5) * n[a] as f32 / m[a] as f32 - 0.5);
-            Filament { points: fl.iter().map(|&p| to(p)).collect(), length: polyline_len(&fl) * WORK_NM }
-        })
-        .collect()
+    let to_fil = |fl: Vec<[f32; 3]>| {
+        let to = |p: [f32; 3]| std::array::from_fn(|a| (p[a] + 0.5) * n[a] as f32 / m[a] as f32 - 0.5);
+        Filament { points: fl.iter().map(|&p| to(p)).collect(), length: polyline_len(&fl) * WORK_NM }
+    };
+    FindResult {
+        filaments: kept_hollow.into_iter().map(to_fil).collect(),
+        bundles: kept_bundles.into_iter().map(to_fil).collect(),
+        lumen_checked: lumen,
+    }
 }
 
 /// Centre lines of the ridges above `thr` (see the module notes).
@@ -464,6 +497,49 @@ fn accept(centre: &[[f32; 3]], light: &[f32], m: [usize; 3], lumen: bool) -> boo
     true
 }
 
+/// Positive cross-sectional contrast + missing-wedge Z-streak guard for non-hollow thick bundles.
+/// Rejects missing-wedge vertical noise columns (`|d_z| > 0.82`) and requires the solid core to
+/// be consistently denser than its surrounding 1.5R annulus (≥70% positive sections, t ≥ 4.0).
+fn accept_solid_bundle(centre: &[[f32; 3]], light: &[f32], m: [usize; 3]) -> bool {
+    if centre.len() < 4 {
+        return false;
+    }
+    let e2e = dir(centre[0], centre[centre.len() - 1]);
+    if e2e[2].abs() > 0.82 {
+        return false;
+    }
+    let r_out = 1.5 * RADIUS_NM / WORK_NM;
+    let mut diffs = Vec::with_capacity(centre.len());
+    for (k, p) in centre.iter().enumerate() {
+        let next = if k + 1 < centre.len() { centre[k + 1] } else { centre[k] };
+        let prev = if k > 0 { centre[k - 1] } else { centre[k] };
+        let mut d = [next[0] - prev[0], next[1] - prev[1], next[2] - prev[2]];
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        d = if l > 1e-6 { d.map(|x| x / l) } else { e2e };
+        let (u, v) = across(d);
+        let mut ring = 0.0;
+        for j in 0..8 {
+            let ang = j as f32 * std::f32::consts::FRAC_PI_4;
+            let q = [0, 1, 2].map(|i| p[i] + r_out * (ang.cos() * u[i] + ang.sin() * v[i]));
+            ring += sample(light, m, q) / 8.0;
+        }
+        diffs.push(sample(light, m, *p) - ring);
+    }
+    let step = (RADIUS_NM / WORK_NM).round().max(1.0) as usize;
+    let d: Vec<f32> = diffs.iter().copied().step_by(step).collect();
+    if d.len() < 3 {
+        return false;
+    }
+    let pos_frac = d.iter().filter(|&&x| x > 0.0).count() as f32 / d.len() as f32;
+    if pos_frac < 0.70 {
+        return false;
+    }
+    let mean = d.iter().sum::<f32>() / d.len() as f32;
+    let var = d.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / (d.len() as f32 - 1.0).max(1.0);
+    let t = mean / (var.sqrt() / (d.len() as f32).sqrt()).max(1e-12);
+    t >= 4.0
+}
+
 /// Marks the voxels within the microtubule radius of the centre lines
 /// (dims `n`, `pixel_a` Å per voxel).
 pub fn mask(fils: &[Filament], n: [usize; 3], pixel_a: f32) -> Vec<bool> {
@@ -471,7 +547,7 @@ pub fn mask(fils: &[Filament], n: [usize; 3], pixel_a: f32) -> Vec<bool> {
 }
 
 /// Voxels within `r` voxels of the centre lines.
-fn mask_r(fils: &[Filament], n: [usize; 3], r: f32) -> Vec<bool> {
+pub(crate) fn mask_r(fils: &[Filament], n: [usize; 3], r: f32) -> Vec<bool> {
     let mut out = vec![false; n[0] * n[1] * n[2]];
     for f in fils {
         // Points every half voxel along the line.

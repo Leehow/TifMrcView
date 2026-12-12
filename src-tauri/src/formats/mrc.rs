@@ -107,7 +107,14 @@ impl MrcSource {
             let b = [mmap[off], mmap[off + 1]];
             if little { i16::from_le_bytes(b) } else { i16::from_be_bytes(b) }
         };
-        let serial_em = (&mmap[104..108] == b"SERI").then(|| (rs(128).max(0) as usize, rs(130) as i32));
+        let nlabl = (rd(220, little).max(0) as usize).min(10);
+        let has_seri_label = (0..nlabl).any(|i| {
+            let s = String::from_utf8_lossy(&mmap[224 + i * 80..224 + (i + 1) * 80]);
+            s.contains("SerialEM") || s.contains("Tilt axis angle")
+        });
+        let (nint, nreal) = (rs(128).max(0) as usize, rs(130) as i32);
+        let serial_em = (&mmap[104..108] == b"SERI" || (has_seri_label && nint > 0 && nreal > 0))
+            .then_some((nint, nreal));
         let ext = 1024..data_offset.min(mmap.len());
         let mean = rf(84);
         Ok(MrcSource { mmap, movie_file: Mutex::new(file), info, data_offset, little, mode, ext, serial_em, mean })
@@ -138,6 +145,175 @@ impl MrcSource {
     pub fn info_mut(&mut self) -> &mut ImageInfo {
         &mut self.info
     }
+}
+
+/// Tilt-series metadata read quickly from an MRC / SerialEM `.st` header and
+/// extended header without mapping the full pixel data.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MrcTiltHeader {
+    pub width: usize,
+    pub height: usize,
+    pub sections: usize,
+    pub pixel_a: Option<f64>,
+    pub angles: Vec<f64>,
+    /// SerialEM tilt-axis angle converted to `tomo::geometry` convention (`a - 90.0`).
+    pub axis: Option<f64>,
+    /// Accelerating voltage parsed from MRC header labels (e.g. `"120kV"` → `120.0`).
+    pub kv: Option<f64>,
+}
+
+/// Parses `"Tilt axis angle = <deg>"` from MRC header labels into `tomo::geometry`
+/// convention (`a - 90.0`, matching `parse_mdoc`).
+fn parse_label_axis(labels: &[String]) -> Option<f64> {
+    for line in labels {
+        // Older SerialEM / IMOD headers store IMOD RotationAngle directly as
+        // "Tilt axis rotation angle = R" (CCW from +Y), which converts to
+        // TifMrcView's alpha = 90 - R (verified on BBa.st R=-12.5 -> alpha=102.5).
+        if let Some((_, tail)) = line.split_once("Tilt axis rotation angle") {
+            if let Some((_, v)) = tail.split_once('=') {
+                if let Some(r) = v
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.trim_end_matches([',', ']', ';']).parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                {
+                    return Some(90.0 - r);
+                }
+            }
+        }
+        if let Some((_, tail)) = line.split_once("Tilt axis angle") {
+            if let Some((_, v)) = tail.split_once('=') {
+                if let Some(a) = v
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.trim_end_matches([',', ']', ';']).parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                {
+                    return Some(a - 90.0);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parses an accelerating voltage token such as `"120kV"` or `"300 kV"` from MRC labels.
+fn parse_label_kv(labels: &[String]) -> Option<f64> {
+    for line in labels {
+        let lower = line.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut i = 0;
+        while i + 2 <= bytes.len() {
+            if &bytes[i..i + 2] == b"kv" && (i + 2 == bytes.len() || !bytes[i + 2].is_ascii_alphabetic()) {
+                let mut end = i;
+                while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                    end -= 1;
+                }
+                let mut start = end;
+                while start > 0 && (bytes[start - 1].is_ascii_digit() || bytes[start - 1] == b'.') {
+                    start -= 1;
+                }
+                if start < end {
+                    if let Ok(v) = lower[start..end].parse::<f64>() {
+                        if (50.0..=500.0).contains(&v) {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Reads only the 1024-byte MRC header and extended header (`<= 4 MiB`) to
+/// extract SerialEM embedded tilt angles, tilt axis angle, pixel size, and kV.
+/// Returns `None` if the file is not a valid MRC stack or has no valid embedded
+/// tilt-angle table (e.g. a plain tomogram or micrograph).
+pub fn read_tilt_header(path: &Path) -> Option<MrcTiltHeader> {
+    let mut file = File::open(path).ok()?;
+    let mut hdr = [0u8; 1024];
+    file.read_exact(&mut hdr).ok()?;
+    let mut little = hdr[212] != 0x11;
+    let rd = |off: usize, le: bool| {
+        let b: [u8; 4] = hdr[off..off + 4].try_into().unwrap();
+        if le { i32::from_le_bytes(b) } else { i32::from_be_bytes(b) }
+    };
+    let plausible = |m: i32| matches!(m, 0 | 1 | 2 | 3 | 4 | 6 | 12 | 101);
+    if !plausible(rd(12, little)) && plausible(rd(12, !little)) {
+        little = !little;
+    }
+    let rf = |off: usize| {
+        let b: [u8; 4] = hdr[off..off + 4].try_into().unwrap();
+        if little { f32::from_le_bytes(b) } else { f32::from_be_bytes(b) }
+    };
+    let rs = |off: usize| {
+        let b = [hdr[off], hdr[off + 1]];
+        if little { i16::from_le_bytes(b) } else { i16::from_be_bytes(b) }
+    };
+    let (nx, ny, nz, mode) = (rd(0, little), rd(4, little), rd(8, little), rd(12, little));
+    if nx <= 0 || ny <= 0 || nz < 3 || !plausible(mode) {
+        return None;
+    }
+    let (mx, cx) = (rd(28, little), rf(40));
+    let pixel_a = (mx > 0 && cx > 0.0 && cx.is_finite()).then(|| cx as f64 / mx as f64);
+    let nsymbt = rd(92, little).max(0) as usize;
+    let nlabl = (rd(220, little).max(0) as usize).min(10);
+    let labels: Vec<String> = (0..nlabl)
+        .map(|i| String::from_utf8_lossy(&hdr[224 + i * 80..224 + (i + 1) * 80]).trim_matches(['\0', ' ']).to_string())
+        .collect();
+    let axis = parse_label_axis(&labels);
+    let kv = parse_label_kv(&labels);
+    let is_seri = &hdr[104..108] == b"SERI"
+        || labels.iter().any(|l| {
+            l.contains("SerialEM")
+                || l.contains("Tilt axis angle")
+                || l.contains("Tilt axis rotation angle")
+        });
+    let nint = rs(128).max(0) as usize;
+    let nreal = rs(130) as i32;
+    let sections = nz as usize;
+    let mut angles = Vec::new();
+    // SerialEM/IMOD short-integer extended header: bit 0 of nreal = tilt angle * 100 (i16).
+    if nint >= 2 && (nreal & 1) != 0 && nsymbt >= sections * nint && nsymbt <= 4 * 1024 * 1024 {
+        let mut ext = vec![0u8; sections * nint];
+        if file.read_exact(&mut ext).is_ok() {
+            let mut decoded = Vec::with_capacity(sections);
+            let mut valid = true;
+            for z in 0..sections {
+                let off = z * nint;
+                let raw = if little {
+                    i16::from_le_bytes([ext[off], ext[off + 1]])
+                } else {
+                    i16::from_be_bytes([ext[off], ext[off + 1]])
+                };
+                let deg = raw as f64 / 100.0;
+                if !(-89.5..=89.5).contains(&deg) {
+                    valid = false;
+                    break;
+                }
+                decoded.push(deg);
+            }
+            if valid {
+                let lo = decoded.iter().copied().fold(f64::INFINITY, f64::min);
+                let hi = decoded.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                // Require genuine angular tilt span so non-tilt montages/stacks never false-trigger.
+                if (hi - lo) >= 10.0 && (is_seri || (hi - lo) >= 30.0) {
+                    angles = decoded;
+                }
+            }
+        }
+    }
+    if angles.is_empty() && axis.is_none() && kv.is_none() {
+        return None;
+    }
+    Some(MrcTiltHeader { width: nx as usize, height: ny as usize, sections, pixel_a, angles, axis, kv })
+}
+
+/// Fast check for whether an MRC / `.st` file carries a valid embedded tilt-angle table.
+pub fn has_embedded_tilts(path: &Path) -> bool {
+    read_tilt_header(path).is_some_and(|h| h.angles.len() == h.sections && h.angles.len() >= 3)
 }
 
 /// Whether mode-0 bytes are signed. The spec says signed, but IMOD marks it
@@ -284,6 +460,48 @@ impl MrcSource {
         Ok(vec![Plane { w, h, data }])
     }
 
+}
+
+/// Reads the MRC2014 physical origin in Angstroms (`origin` header bytes 196..208;
+/// if all zero, falls back to `nxstart/nystart/nzstart * apix`, matching ChimeraX).
+/// Returns `[0.0; 3]` for non-MRC files or headers with zero origin.
+pub fn read_mrc_origin(path: &Path) -> [f32; 3] {
+    use std::io::Read;
+    let Ok(mut f) = File::open(path) else { return [0.0; 3] };
+    let mut h = [0u8; 256];
+    if f.read_exact(&mut h).is_err() {
+        return [0.0; 3];
+    }
+    if &h[208..212] != b"MAP " {
+        // Accept legacy MRC files without MAP stamp if extension looks like MRC
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "mrc" | "map" | "rec" | "st" | "ali" | "mrcs") {
+            return [0.0; 3];
+        }
+    }
+    let little = h[212] != 0x11;
+    let rd = |off: usize| -> i32 {
+        let b = [h[off], h[off + 1], h[off + 2], h[off + 3]];
+        if little { i32::from_le_bytes(b) } else { i32::from_be_bytes(b) }
+    };
+    let rf = |off: usize| -> f32 {
+        let b = [h[off], h[off + 1], h[off + 2], h[off + 3]];
+        if little { f32::from_le_bytes(b) } else { f32::from_be_bytes(b) }
+    };
+    let ox = rf(196);
+    let oy = rf(200);
+    let oz = rf(204);
+    if ox.is_finite() && oy.is_finite() && oz.is_finite() && (ox != 0.0 || oy != 0.0 || oz != 0.0) {
+        return [ox, oy, oz];
+    }
+    let (nxs, nys, nzs) = (rd(16), rd(20), rd(24));
+    if nxs == 0 && nys == 0 && nzs == 0 {
+        return [0.0; 3];
+    }
+    let (mx, my, mz) = (rd(28), rd(32), rd(36));
+    let (cx, cy, cz) = (rf(40), rf(44), rf(48));
+    let apix = |c: f32, m: i32| if m > 0 && c > 0.0 { c / m as f32 } else { 1.0 };
+    [nxs as f32 * apix(cx, mx), nys as f32 * apix(cy, my), nzs as f32 * apix(cz, mz)]
 }
 
 #[cfg(test)]
@@ -681,5 +899,37 @@ mod tests {
         put_i32(&mut h, 32, 0, true); // my = 0 -> unknown
         let src = open(&write(&dir, "a.mrc", h, &[0; 4 * 4 * 2 * 4]));
         assert_eq!(src.info().pixel_size, Some([5.0, 0.0, 1.5]));
+    }
+
+    #[test]
+    fn legacy_serialem_st_embedded_tilt_header_is_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let nz = 5usize;
+        let mut h = header([4, 4, nz as i32], 1, true, [28.856, 28.856, 36.07]);
+        // Legacy pre-2016 exttyp (not "SERI"), nint=14 bytes/section, nreal=61 (bit 0 = tilts)
+        let nint = 14usize;
+        put_i32(&mut h, 92, (nz * nint) as i32, true);
+        h[104..108].copy_from_slice(&[0x50, 0x07, 0x00, 0x00]);
+        h[128..130].copy_from_slice(&(nint as i16).to_le_bytes());
+        h[130..132].copy_from_slice(&(61i16).to_le_bytes());
+        put_i32(&mut h, 220, 2, true);
+        let l0 = b"SerialEM: By Gatan 895 Camera on NIBS 120kV Spirit TWIN";
+        let l1 = b"Tilt axis angle = 2.6, binning = 1";
+        h[224..224 + l0.len()].copy_from_slice(l0);
+        h[304..304 + l1.len()].copy_from_slice(l1);
+        let mut payload = Vec::new();
+        for deg in [60.0f64, 30.0, 0.0, -30.0, -60.0] {
+            let mut rec = [0u8; 14];
+            rec[0..2].copy_from_slice(&((deg * 100.0).round() as i16).to_le_bytes());
+            payload.extend_from_slice(&rec);
+        }
+        payload.extend(vec![0u8; 4 * 4 * nz * 2]);
+        let p = write(&dir, "dual_a.st", h, &payload);
+        assert!(has_embedded_tilts(&p));
+        let meta = read_tilt_header(&p).unwrap();
+        assert_eq!(meta.angles, vec![60.0, 30.0, 0.0, -30.0, -60.0]);
+        assert!((meta.axis.unwrap() - (-87.4)).abs() < 1e-9);
+        assert!((meta.kv.unwrap() - 120.0).abs() < 1e-9);
+        assert!((meta.pixel_a.unwrap() - 7.214).abs() < 1e-3);
     }
 }

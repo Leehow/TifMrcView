@@ -14,7 +14,11 @@
 //! HOLDOUT_PRODUCT=1: instead of those, the training the pipeline runs
 //! (`pipeline::halves_config`: refill, sized by this card; STEPS and CUBE
 //! are not used), with the data's lowest frequencies or without as
-//! TMV_WEDGE_RESTORE_LOW says (1 or unset: with; 0: without).
+//! TMV_WEDGE_RESTORE_LOW says (1 or unset: with; 0: without);
+//! HOLDOUT_ODD=PATH: use STACK as the even-frame stack and PATH as the
+//! odd-frame stack (matching the movie-frame pipeline) instead of splitting
+//! kept views alternately;
+//! HOLDOUT_FULL=1 / HOLDOUT_FREE=0.2 override `full_loss` / `free_turns`.
 use anyhow::{bail, Context, Result};
 use std::{path::Path, time::Instant};
 use tifmrcview_lib::{formats, image::OpenImage, tomo::{quality, recon}, wedge};
@@ -37,13 +41,30 @@ fn main() -> Result<()> {
     if angles.len() != n {
         bail!("{n} views but {} tilts", angles.len());
     }
-    let mut views = Vec::with_capacity(n * w * h);
-    for v in 0..n {
-        let (page, s) = info.locate(0, v, 0);
-        let p = img.page(page)?;
-        let p = &p[s.min(p.len() - 1)];
-        views.extend((0..w * h).map(|i| p.data.get_f64(i) as f32));
-    }
+    let read_stack = |path: &str| -> Result<Vec<f32>> {
+        let im = OpenImage::new(1, formats::open(Path::new(path))?, 1 << 30);
+        let inf = im.info();
+        if (inf.width, inf.height, inf.size_z) != (w, h, n) {
+            bail!("{path} shape {}×{}×{} != {w}×{h}×{n}", inf.width, inf.height, inf.size_z);
+        }
+        let mut buf = Vec::with_capacity(n * w * h);
+        for v in 0..n {
+            let (page, s) = inf.locate(0, v, 0);
+            let p = im.page(page)?;
+            let p = &p[s.min(p.len() - 1)];
+            buf.extend((0..w * h).map(|i| p.data.get_f64(i) as f32));
+        }
+        Ok(buf)
+    };
+    let even_views = read_stack(stack)?;
+    let odd_views = match std::env::var("HOLDOUT_ODD") {
+        Ok(path) if !path.trim().is_empty() => Some(read_stack(&path)?),
+        _ => None,
+    };
+    let views: Vec<f32> = match &odd_views {
+        Some(ov) => even_views.iter().zip(ov).map(|(e, o)| 0.5 * (e + o)).collect(),
+        None => even_views.clone(),
+    };
     let held: Vec<usize> = (0..n).filter(|&v| (lo..=hi).contains(&angles[v])).collect();
     let mut kept: Vec<usize> = (0..n).filter(|v| !held.contains(v)).collect();
     kept.sort_by(|&a, &b| angles[a].total_cmp(&angles[b]));
@@ -53,8 +74,8 @@ fn main() -> Result<()> {
     println!("{w}×{h}, {n} views; leaving out {} ({lo}°..{hi}°), keeping {}, thickness {z}", held.len(), kept.len());
 
     // WBP of a set of views → volume X fastest, then Y, then Z (beam).
-    let wbp = |set: &[usize]| -> Result<Vec<f32>> {
-        let data: Vec<f32> = set.iter().flat_map(|&v| views[v * w * h..(v + 1) * w * h].iter().copied()).collect();
+    let wbp_from = |src: &[f32], set: &[usize]| -> Result<Vec<f32>> {
+        let data: Vec<f32> = set.iter().flat_map(|&v| src[v * w * h..(v + 1) * w * h].iter().copied()).collect();
         let a: Vec<f64> = set.iter().map(|&v| angles[v]).collect();
         let g = recon::Geometry::new(w, z, &a, 0.0)?;
         let p = recon::Params { thickness: z, ..Default::default() };
@@ -66,11 +87,21 @@ fn main() -> Result<()> {
         Ok(to_zyx(&yzx, w, h, z))
     };
     let t0 = Instant::now();
-    let full = wbp(&kept)?;
-    let even: Vec<usize> = kept.iter().copied().step_by(2).collect();
-    let odd: Vec<usize> = kept.iter().copied().skip(1).step_by(2).collect();
-    let (a, b) = (wbp(&even)?, wbp(&odd)?);
-    println!("WBP ×3 in {:.1} s", t0.elapsed().as_secs_f64());
+    let (a, b, full) = match &odd_views {
+        Some(ov) => {
+            let a = wbp_from(&even_views, &kept)?;
+            let b = wbp_from(ov, &kept)?;
+            let full: Vec<f32> = a.iter().zip(&b).map(|(x, y)| 0.5 * (x + y)).collect();
+            (a, b, full)
+        }
+        None => {
+            let full = wbp_from(&views, &kept)?;
+            let even: Vec<usize> = kept.iter().copied().step_by(2).collect();
+            let odd: Vec<usize> = kept.iter().copied().skip(1).step_by(2).collect();
+            (wbp_from(&views, &even)?, wbp_from(&views, &odd)?, full)
+        }
+    };
+    println!("WBP in {:.1} s", t0.elapsed().as_secs_f64());
 
     let dims = [w, h, z];
     let kept_tilts: Vec<f32> = kept.iter().map(|&v| angles[v] as f32).collect();
@@ -96,8 +127,14 @@ fn main() -> Result<()> {
         if let Some(seed) = seed {
             cfg.seed = seed;
         }
+        if let Some(v) = std::env::var("HOLDOUT_FULL").ok().and_then(|v| v.parse::<u8>().ok()) {
+            cfg.full_loss = v != 0;
+        }
+        if let Some(v) = std::env::var("HOLDOUT_FREE").ok().and_then(|v| v.parse::<f32>().ok()) {
+            cfg.free_turns = v;
+        }
         let total = cfg.iterations * cfg.steps;
-        println!("product: cube {}, {total} steps, batch {}, {} cubes, restore_low {}", cfg.cube, cfg.batch, cfg.count, std::env::var("TMV_WEDGE_RESTORE_LOW").unwrap_or_else(|_| "1 (default without a check)".into()));
+        println!("product: cube {}, {total} steps, batch {}, {} cubes, full_loss {}, free_turns {}, restore_low {}", cfg.cube, cfg.batch, cfg.count, cfg.full_loss, cfg.free_turns, std::env::var("TMV_WEDGE_RESTORE_LOW").unwrap_or_else(|_| "1 (default without a check)".into()));
         methods.push(("product (refill)", wedge::train_halves_and_apply(&dev, &a, &b, dims, &kept_tilts, &cfg, |p| {
             if p.iteration <= p.iterations && (p.step % 100 == 0 || p.step == p.steps) {
                 let done = (p.iteration - 1) * p.steps + p.step;

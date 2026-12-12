@@ -225,6 +225,152 @@ pub struct Pattern {
     pub symmetric: bool,
 }
 
+/// Record of a particle cap that truncated candidates or kept particles.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Truncation {
+    pub before: usize,
+    pub after: usize,
+    pub r#where: String,
+}
+
+pub(super) fn record_truncation(log: &mut Vec<Truncation>, before: usize, after: usize, where_: impl Into<String>) {
+    if before > after {
+        let place = where_.into();
+        eprintln!("sta: warning: truncated particles from {before} to {after} at {place}");
+        log.push(Truncation { before, after, r#where: place });
+    }
+}
+
+/// Reads and box-averages raw z-slices `[bz * bin .. (bz + 1) * bin]` into a single
+/// `w × h` plane via `movie_page` (zero mmap RSS accumulation and fast typed `PlaneData`).
+pub(super) fn read_binned_plane(img: &crate::image::OpenImage, w: usize, h: usize, bin: usize, bz: usize, out: &mut [f32]) -> Result<()> {
+    let info = img.info();
+    let in_w = info.width;
+    debug_assert_eq!(out.len(), w * h);
+    if bin == 1 {
+        check_cancel()?;
+        let (page, s) = info.locate(0, bz, 0);
+        let p = img.movie_page(page)?;
+        let p = &p[s.min(p.len() - 1)];
+        match &p.data {
+            crate::image::PlaneData::F32(d) if w == in_w => out.copy_from_slice(&d[..w * h]),
+            crate::image::PlaneData::F32(d) => {
+                out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                    row.copy_from_slice(&d[y * in_w..y * in_w + w]);
+                });
+            }
+            _ => {
+                out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                    let src = y * in_w;
+                    for (x, o) in row.iter_mut().enumerate() {
+                        *o = p.data.get_f64(src + x) as f32;
+                    }
+                });
+            }
+        }
+        return Ok(());
+    }
+    out.fill(0.0);
+    let scale = 1.0 / (bin * bin * bin) as f32;
+    for dz in 0..bin {
+        check_cancel()?;
+        let (page, s) = info.locate(0, bz * bin + dz, 0);
+        let p = img.movie_page(page)?;
+        let p = &p[s.min(p.len() - 1)];
+        match &p.data {
+            crate::image::PlaneData::F32(d) => {
+                out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                    for j in 0..bin {
+                        let src = (y * bin + j) * in_w;
+                        for (x, o) in row.iter_mut().enumerate() {
+                            let mut s_val = 0.0f32;
+                            for i in 0..bin {
+                                s_val += d[src + x * bin + i];
+                            }
+                            *o += s_val * scale;
+                        }
+                    }
+                });
+            }
+            _ => {
+                out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                    for j in 0..bin {
+                        let src = (y * bin + j) * in_w;
+                        for (x, o) in row.iter_mut().enumerate() {
+                            for i in 0..bin {
+                                *o += p.data.get_f64(src + x * bin + i) as f32 * scale;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A tomogram averaged over an explicit integer `bin`³ using `pixel_a` (Å) as
+/// the unbinned voxel size (used when header pixel size was inherited from `.tomo.json`).
+pub(crate) fn binned_by(path: &str, bin: usize, pixel_a: f64) -> Result<(Vec<f32>, [usize; 3], f64, usize)> {
+    let img = pipeline::open(path)?;
+    let info = img.info();
+    let bin = bin.max(1);
+    let (w, h, nz) = (info.width / bin, info.height / bin, info.size_z / bin);
+    if w < BOX || h < BOX || nz < 4 {
+        bail!("the tomogram is too small: {}", path);
+    }
+    let mut out = vec![0f32; w * h * nz];
+    for bz in 0..nz {
+        read_binned_plane(&img, w, h, bin, bz, &mut out[bz * w * h..(bz + 1) * w * h])?;
+    }
+    Ok((out, [w, h, nz], pixel_a * bin as f64, bin))
+}
+
+/// Extracts a single `BOX³` normalised cube from `path` by streaming only its overlapping binned z-slices.
+pub(super) fn cut_single_cube(path: &str, voxel_a: f64, c: [usize; 3]) -> Result<Option<Vec<f32>>> {
+    let img = pipeline::open(path)?;
+    let info = img.info();
+    let px = info
+        .pixel_size
+        .map(|p| (p[0] + p[1] + p[2]) / 3.0)
+        .filter(|&p| p > 0.0)
+        .context("断层图没有写像素尺寸")?;
+    let bin = ((voxel_a / px).round().max(1.0)) as usize;
+    let dims = [info.width / bin, info.height / bin, info.size_z / bin];
+    if !cube_fits(dims, c, BOX) {
+        return Ok(None);
+    }
+    let half = BOX / 2;
+    let x0 = c[0] - half;
+    let y0 = c[1] - half;
+    let mut out = vec![0f32; BOX * BOX * BOX];
+    let mut plane = vec![0f32; dims[0] * dims[1]];
+    let mut cached_z: Option<usize> = None;
+    for dz in 0..BOX {
+        let bz = (c[2] as isize + dz as isize - half as isize).clamp(0, dims[2] as isize - 1) as usize;
+        if cached_z != Some(bz) {
+            read_binned_plane(&img, dims[0], dims[1], bin, bz, &mut plane)?;
+            cached_z = Some(bz);
+        }
+        for dy in 0..BOX {
+            let src = (y0 + dy) * dims[0] + x0;
+            let dst = (dz * BOX + dy) * BOX;
+            out[dst..dst + BOX].copy_from_slice(&plane[src..src + BOX]);
+        }
+    }
+    let n = out.len() as f64;
+    let mean = out.iter().map(|&v| v as f64).sum::<f64>() / n;
+    let var = out.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / n;
+    let sd = var.sqrt();
+    if !sd.is_finite() || sd <= 1e-12 {
+        return Ok(None);
+    }
+    for v in &mut out {
+        *v = ((*v as f64 - mean) / sd) as f32;
+    }
+    Ok(Some(out))
+}
 /// A tomogram averaged over `bin`³ voxels: values, size, voxel size (Å).
 pub fn binned(path: &str, voxel_a: f64) -> Result<(Vec<f32>, [usize; 3], f64, usize)> {
     let img = pipeline::open(path)?;
@@ -1853,16 +1999,53 @@ pub struct Drawn {
 /// is the size of one particle, Å); `both` when the sense of the axes is
 /// not known. Seeds that end on the same particle are merged.
 pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, out_dir: &str, progress: Progress, live: Live) -> Result<Report> {
+    let (report, _) = run_drawn_with_cone(sources, drawn, both, size_a, None, out_dir, progress, live)?;
+    Ok(report)
+}
+
+/// Like `run_drawn`, with optional verified-seed polar cone enforcement (`polar_cone_deg`,
+/// e.g. `Some(60.0)`) and post-alignment `FlipAudit`. When `polar_cone_deg` is `Some`,
+/// verified seed positions and normals are preserved verbatim (skipping heuristic `on_surfaces`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_drawn_with_cone(
+    sources: &[Source],
+    drawn: &[Drawn],
+    both: bool,
+    size_a: f64,
+    polar_cone_deg: Option<f64>,
+    out_dir: &str,
+    progress: Progress,
+    live: Live,
+) -> Result<(Report, Option<super::seeds::FlipAudit>)> {
+    run_drawn_with_cone_and_halves(sources, drawn, both, size_a, polar_cone_deg, None, out_dir, progress, live)
+}
+
+/// Like `run_drawn_with_cone`, also preserving pre-locked per-seed gold-standard halves
+/// (`locked_halves`, carried from `TMVSEED1` `SEED_FLAG_HALF_LOCKED | SEED_FLAG_HALF_B`)
+/// directly through `Cut.half` into `align_halves_with_cone` (`04_final_design.md` §3.1).
+#[allow(clippy::too_many_arguments)]
+pub fn run_drawn_with_cone_and_halves(
+    sources: &[Source],
+    drawn: &[Drawn],
+    both: bool,
+    size_a: f64,
+    polar_cone_deg: Option<f64>,
+    locked_halves: Option<&[Option<u8>]>,
+    out_dir: &str,
+    progress: Progress,
+    live: Live,
+) -> Result<(Report, Option<super::seeds::FlipAudit>)> {
     let started = Instant::now();
     let mut size_a = size_a;
     let mut cuts: Vec<Cut> = vec![];
     let mut axes: Vec<[f64; 3]> = vec![];
+    let mut cut_locked_halves: Vec<Option<u8>> = vec![];
     let mut voxel_a = size_a / SPAN;
     // On a surface the places are first put on the layer that is really
     // there, and a pattern that repeats in it is aligned for itself.
     let mut on_layer: Vec<Drawn> = vec![];
     let mut lattice = None;
-    if !both {
+    if !both && polar_cone_deg.is_none() {
         match on_surfaces(sources, drawn, size_a, true, progress, live)? {
             Surfaces::Lattice(l) => lattice = Some(l),
             Surfaces::Plain(d) => on_layer = d,
@@ -1872,7 +2055,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
     let mut apart = None;
     let mut detail = None;
     let mut pattern: Option<Pattern> = None;
-    let drawn: &[Drawn] = if both || lattice.is_some() { drawn } else { &on_layer };
+    let drawn: &[Drawn] = if both || lattice.is_some() || polar_cone_deg.is_some() { drawn } else { &on_layer };
     if let Some(l) = lattice {
         cuts = l.cuts;
         size_a = l.size_a;
@@ -1890,7 +2073,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
             let (v, dims, voxel, bin) = binned(&s.path, size_a / SPAN)?;
             voxel_a = voxel;
             let (median, sd) = super::pick::robust(&v);
-            for d in drawn.iter().filter(|d| d.source == i) {
+            for (di, d) in drawn.iter().enumerate().filter(|(_, d)| d.source == i) {
                 // Source voxel p lies in working voxel p / bin.
                 let c = d.pos.map(|p| (p / bin as f64).floor().max(0.0) as usize);
                 if let Some(cube) = cube(&v, dims, c) {
@@ -1898,6 +2081,7 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
                     let darkest = darkest(&v, dims, c, 0.5 * size_a / voxel, median, sd);
                     cuts.push(Cut { source: i, at, bin, score: 0.0, strength: 0.0, darkest, half: 0, cube });
                     axes.push(d.axis);
+                    cut_locked_halves.push(locked_halves.and_then(|lh| lh.get(di).copied().flatten()));
                 }
             }
         }
@@ -1941,6 +2125,11 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
     let at: Vec<[f64; 3]> = keep.iter().map(|i| std::array::from_fn(|k| cuts[*i].at[k] / cuts[*i].bin as f64 + poses[*i].t[k])).collect();
     let of: Vec<usize> = keep.iter().map(|i| cuts[*i].source).collect();
     let keep: Vec<usize> = halves_by_groups(&at, &of, 1.5 * 0.5 * size_a / voxel_a).into_iter().map(|j| keep[j]).collect();
+    let kept_axes: Vec<[f64; 3]> = if axes.len() == candidates {
+        keep.iter().map(|&i| axes[i]).collect()
+    } else {
+        vec![]
+    };
     let poses: Vec<Pose> = keep.iter().map(|i| poses[*i]).collect();
     let particles: Vec<Vec<f32>> = keep.iter().map(|i| particles[*i].clone()).collect();
     let wedge_of: Vec<usize> = keep.iter().map(|i| wedge_of[*i]).collect();
@@ -1950,15 +2139,40 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
         bail!("合并重复位置后只剩 {} 个颗粒", cuts.len());
     }
     assign_halves(&mut cuts);
+    // Preserve pre-locked Gold-Standard halves from TMVSEED1 (`B-B5`, `C-B2`) whenever every kept cut carries one
+    // and both halves remain populated.
+    if cut_locked_halves.len() == candidates {
+        let kept_lh: Vec<Option<u8>> = keep.iter().map(|&i| cut_locked_halves[i]).collect();
+        if kept_lh.iter().all(|h| h.is_some()) {
+            let n0 = kept_lh.iter().filter(|&&h| h == Some(0)).count();
+            let n1 = kept_lh.iter().filter(|&&h| h == Some(1)).count();
+            if n0 >= 2 && n1 >= 2 {
+                for (c, lh) in cuts.iter_mut().zip(&kept_lh) {
+                    c.half = lh.unwrap() & 1;
+                }
+            }
+        }
+    }
     let opts = super::options::load(Path::new(out_dir));
     let sym = super::options::symmetry_group(Path::new(out_dir));
     let halves = halves_of(&cuts);
     let set = Set { n: BOX, particles: &particles, wedges: &wedges, wedge_of: &wedge_of, radius };
+    let cone_constraint = polar_cone_deg.filter(|_| !both && kept_axes.len() == cuts.len());
     let out = match detail {
         // The pattern was found at this detail: the first round must see it
         // too and may not slide a place onto the next row.
         Some((band, slide)) => super::refine::align_from_halves(&set, &model, &poses, &halves, band, slide, &sym, progress, live)?,
-        None => super::refine::align_halves_on(None, &set, [&model, &model], &poses, &halves, &sym, progress, live)?,
+        None => super::refine::align_halves_with_cone(
+            None,
+            &set,
+            [&model, &model],
+            &poses,
+            &halves,
+            &sym,
+            cone_constraint.map(|deg| (kept_axes.as_slice(), deg)),
+            progress,
+            live,
+        )?,
     };
     // A pattern is found at a sampling that only just shows it; what its
     // places look like is averaged from finer voxels where there are any.
@@ -2046,6 +2260,269 @@ pub fn run_drawn(sources: &[Source], drawn: &[Drawn], both: bool, size_a: f64, o
             }
         }
     }
+    save(&mut report, sources, &cuts, &out, out_dir, size_a, final_voxel, started)?;
+    let flip_audit = cone_constraint.map(|deg| super::seeds::FlipAudit::compute(&kept_axes, &out.poses, deg));
+    Ok((report, flip_audit))
+}
+
+/// Full 3D SO(3) de novo + `Pass::Fine` (64³) GPU refinement + raw 2D tilt-series high-resolution
+/// reconstruction for **unoriented globular particle seeds** (`TMVSEED1` with `!header.oriented()`,
+/// such as `tmv pick run` ribosome/complex picks), strictly preserving pre-locked Gold-Standard
+/// half assignments (`SEED_FLAG_HALF_LOCKED | SEED_FLAG_HALF_B`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_unoriented_seeds(
+    sources: &[Source],
+    drawn: &[Drawn],
+    locked_halves: Option<&[Option<u8>]>,
+    size_a: f64,
+    out_dir: &str,
+    progress: Progress,
+    live: Live,
+) -> Result<Report> {
+    let started = Instant::now();
+    let opts = super::options::load(Path::new(out_dir));
+    let sym = super::options::symmetry_group(Path::new(out_dir));
+    let dev = crate::ctf_gpu::device().map(|(d, _)| d);
+
+    let mut cuts: Vec<Cut> = vec![];
+    let mut cut_locked_halves: Vec<Option<u8>> = vec![];
+    let mut voxel_a = size_a / 18.0;
+    for (i, s) in sources.iter().enumerate() {
+        progress("裁出颗粒", i, sources.len());
+        if !drawn.iter().any(|d| d.source == i) {
+            continue;
+        }
+        // Match `circled::SPAN = 18.0` so coarse 32³ boxes step cleanly into 64³ Pass::Fine and 256³ raw-tilt!
+        let (v, dims, voxel, bin) = binned(&s.path, size_a / 18.0)?;
+        voxel_a = voxel;
+        let (median, sd) = super::pick::robust(&v);
+        for (di, d) in drawn.iter().enumerate().filter(|(_, d)| d.source == i) {
+            let c = d.pos.map(|p| (p / bin as f64).floor().max(0.0) as usize);
+            if let Some(cube) = cube(&v, dims, c) {
+                let at = c.map(|v| v as f64 * bin as f64 + (bin as f64 - 1.0) / 2.0);
+                let darkest = darkest(&v, dims, c, 0.5 * size_a / voxel, median, sd);
+                cuts.push(Cut { source: i, at, bin, score: 0.0, strength: 0.0, darkest, half: 0, cube });
+                cut_locked_halves.push(locked_halves.and_then(|lh| lh.get(di).copied().flatten()));
+            }
+        }
+    }
+    progress("裁出颗粒", sources.len(), sources.len());
+    let candidates = cuts.len();
+    if candidates < 20 {
+        bail!("种子里只取到 {candidates} 个有效颗粒，太少了");
+    }
+
+    // Preserve pre-locked Gold-Standard halves from TMVSEED1 (`B-B5`, `C-B2`)
+    assign_halves(&mut cuts);
+    if cut_locked_halves.len() == candidates && cut_locked_halves.iter().all(|h| h.is_some()) {
+        let n0 = cut_locked_halves.iter().filter(|&&h| h == Some(0)).count();
+        let n1 = cut_locked_halves.iter().filter(|&&h| h == Some(1)).count();
+        if n0 >= 4 && n1 >= 4 {
+            for (c, lh) in cuts.iter_mut().zip(&cut_locked_halves) {
+                c.half = lh.unwrap() & 1;
+            }
+        }
+    }
+
+    let wedges: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(BOX, s.tilts[0], s.tilts[1])).collect();
+    let radius = (0.5 * size_a / voxel_a + 2.0).min(BOX as f64 / 2.0 - 3.0);
+    let particles: Vec<Vec<f32>> = cuts.iter().map(|c| c.cube.clone()).collect();
+    let wedge_of: Vec<usize> = cuts.iter().map(|c| c.source).collect();
+    let set = Set { n: BOX, particles: &particles, wedges: &wedges, wedge_of: &wedge_of, radius };
+
+    // 1. 100% de novo 3D SO(3) initial model on an evenly strided subset (<= 240 particles)
+    let head_n = cuts.len().min(240);
+    let head_idx: Vec<usize> = (0..head_n).map(|k| k * cuts.len() / head_n).collect();
+    let head_p: Vec<Vec<f32>> = head_idx.iter().map(|&i| particles[i].clone()).collect();
+    let head_w: Vec<usize> = head_idx.iter().map(|&i| wedge_of[i]).collect();
+    let head_set = Set { n: BOX, particles: &head_p, wedges: &wedges, wedge_of: &head_w, radius };
+    let (init_model, _) = super::refine::first_model_on(dev, &head_set, 1, progress, live)?;
+
+    // 2. Global 3D SO(3) alignment of all particles against the de novo model, then Gold-Standard half refinement
+    let (settled_model, settled_poses) = super::refine::settled_on(dev, &set, &init_model, 1, progress, live)?;
+    let halves_id = halves_of(&cuts);
+    let mut out = super::refine::align_halves_on(
+        dev,
+        &set,
+        [&settled_model, &settled_model],
+        &settled_poses,
+        &halves_id,
+        &sym,
+        &|s, a, b| progress(&s.replacen("对齐", "粗对齐", 1), a, b),
+        live,
+    )?;
+
+    // 3. Multi-level Pass::Fine (`32³ -> 64³ -> 128³` while halves reach >=75% Nyquist and voxel > 5 Å),
+    // strictly resampling `out.halves[0]` & `out.halves[1]` independently to preserve Gold-Standard split!
+    let mut n_cur = BOX;
+    for _fine_lvl in 0..2 {
+        let next_n = 2 * n_cur;
+        if next_n > 128 {
+            break;
+        }
+        if _fine_lvl > 0 && (voxel_a <= 5.0 || super::refine::extent(&out.fsc) < 0.75 * (n_cur / 2) as f64) {
+            break;
+        }
+        let coarse = voxel_a;
+        let want = voxel_a / 2.0;
+        let mut big: Vec<Vec<f32>> = vec![];
+        let mut start_fine: Vec<Pose> = vec![];
+        let mut kept: Vec<bool> = vec![];
+        let mut new_voxel = voxel_a;
+        for (i, s) in sources.iter().enumerate() {
+            if !cuts.iter().any(|c| c.source == i) {
+                continue;
+            }
+            check_cancel()?;
+            progress("裁出更细的颗粒", i, sources.len());
+            let (v, dims, got, bin) = binned(&s.path, want)?;
+            for (c, p) in cuts.iter_mut().zip(&out.poses).filter(|(c, _)| c.source == i) {
+                let centre: [f64; 3] = std::array::from_fn(|k| c.at[k] + p.t[k] * c.bin as f64);
+                let at = centre.map(|x| ((x - (bin as f64 - 1.0) / 2.0) / bin as f64).round().max(0.0) as usize);
+                match cube_n(&v, dims, at, next_n) {
+                    Some(cube) => {
+                        big.push(cube);
+                        start_fine.push(Pose { r: p.r, t: [0.0; 3], score: p.score });
+                        c.at = at.map(|x| x as f64 * bin as f64 + (bin as f64 - 1.0) / 2.0);
+                        c.bin = bin;
+                        kept.push(true);
+                    }
+                    None => kept.push(false),
+                }
+            }
+            new_voxel = got;
+        }
+        if big.len() < 20 || (coarse / new_voxel) < 1.25 {
+            break;
+        }
+        voxel_a = new_voxel;
+        let mut order: Vec<usize> = (0..cuts.len()).collect();
+        order.sort_by_key(|i| cuts[*i].source);
+        let mut it = kept.iter();
+        let mut stays = vec![false; cuts.len()];
+        for i in &order {
+            stays[*i] = *it.next().unwrap();
+        }
+        let mut sorted: Vec<Cut> = vec![];
+        let mut taken: Vec<Option<Cut>> = cuts.drain(..).map(Some).collect();
+        for i in &order {
+            if stays[*i] {
+                sorted.push(taken[*i].take().unwrap());
+            }
+        }
+        cuts = sorted;
+        let wedges_f: Vec<Vec<f32>> = sources.iter().map(|s| cc::wedge(next_n, s.tilts[0], s.tilts[1])).collect();
+        let wedge_of_f: Vec<usize> = cuts.iter().map(|c| c.source).collect();
+        let fine_halves = halves_of(&cuts);
+        let radius_f = (0.5 * size_a / voxel_a + 2.0).min(next_n as f64 / 2.0 - 3.0);
+        let resample_half = |m: &[f32]| {
+            if (coarse / voxel_a - 2.0).abs() < 1e-3 {
+                crate::spa::fourier::resample3(m, n_cur, next_n)
+            } else {
+                rescale_cube(m, n_cur, coarse, next_n, voxel_a)
+            }
+        };
+        let half_refs = [resample_half(&out.halves[0]), resample_half(&out.halves[1])];
+        let set_f = Set { n: next_n, particles: &big, wedges: &wedges_f, wedge_of: &wedge_of_f, radius: radius_f };
+        out = super::refine::align_halves_on(
+            dev,
+            &set_f,
+            [&half_refs[0], &half_refs[1]],
+            &start_fine,
+            &fine_halves,
+            &sym,
+            &|s, a, b| progress(&s.replacen("对齐", "精细对齐", 1), a, b),
+            live,
+        )?;
+        n_cur = next_n;
+    }
+
+    let mut report = Report {
+        kinds: vec![],
+        diameter_a: None,
+        particles: 0,
+        candidates,
+        distinct: None,
+        voxel_a: 0.0,
+        searched: Some("multiscale_seeds".into()),
+        search_voxel_a: None,
+        resolution_a: None,
+        signal_a: None,
+        sharpen_b: None,
+        ctf_limited: false,
+        fsc: vec![],
+        averaged_from: None,
+        fsc_other: None,
+        views_refined: None,
+        pattern: None,
+        map: None,
+        halves: None,
+        table: None,
+        ms: 0,
+    };
+
+    // 4. Raw 2D tilt-series high-resolution reconstruction + 2D view/pose polishing + bin1 256³ step-up!
+    // Always polish the tilt-series average BEFORE comparing physical `strength` against the tomogram
+    // average (unpolished 2D tilts start lower than SART tomograms until per-view shifts & 2D poses align).
+    let mut final_voxel = voxel_a;
+    if sources.iter().all(|s| s.series.is_some()) {
+        let n = (out.map.len() as f64).cbrt().round() as usize;
+        if let Ok(mut tilted) = from_tilts(sources, &cuts, &out.poses, n, voxel_a, size_a, &sym, None, false, progress) {
+            let mut tilt_voxel = voxel_a;
+            let mut views_ref = None;
+            // Polish 2D view shifts (and 6-DOF per-particle poses when `opts.refine_2d_poses` is true)
+            let w0 = shell_weight(&tilted.fsc);
+            if let Ok(ref_t) = from_tilts(sources, &cuts, &tilted.poses, n, tilt_voxel, size_a, &sym, Some((&tilted.halves, &w0)), opts.refine_2d_poses, progress) {
+                let gained = strength(&ref_t.fsc, tilt_voxel) > strength(&tilted.fsc, tilt_voxel) * 1.005;
+                views_ref = Some(gained);
+                if gained {
+                    tilted = ref_t;
+                    live(&tilted.map);
+                }
+            }
+            // Step up to bin1 (`2 * n <= 256`, `tilt_voxel / 2.0`, e.g. `256³ @ 2.17 Å/px`) when
+            // halves reach >= 60% Nyquist or `opts.refine_2d_poses` requests full bin1 polishing!
+            for _step in 0..2 {
+                let n_cur = (tilted.map.len() as f64).cbrt().round() as usize;
+                let reach = super::refine::extent(&tilted.fsc) / (n_cur / 2).max(1) as f64;
+                if n_cur >= 256 || (reach < 0.60 && !opts.refine_2d_poses) {
+                    break;
+                }
+                let next_n = 2 * n_cur;
+                let next_vox = tilt_voxel / 2.0;
+                if let Ok(mut finer_t) = from_tilts(sources, &cuts, &tilted.poses, next_n, next_vox, size_a, &sym, None, false, progress) {
+                    if opts.refine_2d_poses {
+                        let wf = shell_weight(&finer_t.fsc);
+                        if let Ok(ref_f) = from_tilts(sources, &cuts, &finer_t.poses, next_n, next_vox, size_a, &sym, Some((&finer_t.halves, &wf)), true, progress) {
+                            if strength(&ref_f.fsc, next_vox) > strength(&finer_t.fsc, next_vox) * 1.002 {
+                                finer_t = ref_f;
+                                views_ref = Some(true);
+                            }
+                        }
+                    }
+                    if strength(&finer_t.fsc, next_vox) >= strength(&tilted.fsc, tilt_voxel) * 0.98 {
+                        tilted = finer_t;
+                        tilt_voxel = next_vox;
+                        live(&tilted.map);
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let better = strength(&tilted.fsc, tilt_voxel) >= strength(&out.fsc, voxel_a) || (opts.refine_2d_poses && tilt_voxel < voxel_a);
+            report.averaged_from = Some(if better { "tilt images" } else { "tomogram" }.into());
+            report.fsc_other = Some(if better { out.fsc.clone() } else { tilted.fsc.clone() });
+            report.views_refined = views_ref;
+            if better {
+                out = tilted;
+                final_voxel = tilt_voxel;
+                live(&out.map);
+            }
+        }
+    }
+
     save(&mut report, sources, &cuts, &out, out_dir, size_a, final_voxel, started)?;
     Ok(report)
 }
@@ -3029,6 +3506,8 @@ pub struct Found {
     /// empty when the sizes are as drawn.
     #[serde(default)]
     pub drawn_a: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncations: Vec<Truncation>,
 }
 
 fn one() -> f64 {
@@ -3038,7 +3517,7 @@ fn one() -> f64 {
 impl Found {
     /// The search of one template: nothing of what `circled` adds.
     pub fn plain(places: Vec<Place>, limit: Option<f32>, noise: Option<f32>, voxel_a: f64, searched: &str, search_voxel_a: Option<f64>) -> Found {
-        Found { places, limit, noise, voxel_a, searched: searched.to_string(), search_voxel_a, frames: vec![], sizes_a: vec![], alike: None, wide: 1.0, drawn_a: vec![] }
+        Found { places, limit, noise, voxel_a, searched: searched.to_string(), search_voxel_a, frames: vec![], sizes_a: vec![], alike: None, wide: 1.0, drawn_a: vec![], truncations: vec![] }
     }
 
     /// The orientation of the thing at `p` in the frame of the template
@@ -3243,7 +3722,7 @@ pub(super) fn chance(
     turns: &[crate::spa::geom::Mat],
     tick: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<Vec<(f32, f64)>> {
-    use super::search::{peaks, scrambled};
+    use super::search::scrambled;
     let t = super::search_gpu::TILE;
     let [nx, ny, nz] = dims;
     let tiles = [nx.div_ceil(t), ny.div_ceil(t), nz.div_ceil(t)];
@@ -3268,8 +3747,13 @@ pub(super) fn chance(
     let all: usize = held.iter().sum();
     let here: usize = order[..take].iter().map(|k| held[*k]).sum();
     let each = all as f64 / here as f64;
-    let found = super::search_gpu::search(dev, &scrambled(v, dims, t), dims, template, n, radius, tilts, turns, Some(&part), tick)?;
-    Ok(peaks(&found, 1.8 * radius, MOST).into_iter().map(|p| (p.score, each)).collect())
+    let stats = super::search::volume_stats(v, Some(allowed));
+    let (found, _) = super::search_gpu::search_with_stats(dev, &scrambled(v, dims, t), dims, template, n, radius, tilts, turns, Some(&part), Some(stats), tick)?;
+    let (got_peaks, total_peaks) = super::search::peaks_with_total(&found, 1.8 * radius, MOST);
+    if total_peaks > got_peaks.len() {
+        eprintln!("sta: warning: truncated chance peaks from {total_peaks} to {} at chance:MOST", got_peaks.len());
+    }
+    Ok(got_peaks.into_iter().map(|p| (p.score, each)).collect())
 }
 
 /// The cubes at `places` (and the poses the search found them at), one

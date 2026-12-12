@@ -145,6 +145,63 @@ fn expected(angle: &[f64], brightness: &[f64]) -> Option<Vec<f64>> {
     Some(angle.iter().map(|&t| (a + b / (t - level).to_radians().cos().max(0.05)).exp()).collect())
 }
 
+/// Minimum relative brightness for an unknown-dose exposure-step plateau
+/// (below this, the frame is effectively blank / shutter-closed).
+const PLATEAU_MIN_REL: f64 = 0.12;
+/// Maximum adjacent log-ratio drift `|ln(r_next / r_prev)|` inside a single
+/// constant-exposure plateau (distinguishes intentional microscope exposure
+/// steps from progressive grid-bar / holder shadowing).
+const PLATEAU_MAX_STEP_LN: f64 = 0.10;
+/// Minimum consecutive tilts required to recognise a uniform exposure-step
+/// plateau when per-view dose metadata is absent.
+const PLATEAU_MIN_RUN: usize = 3;
+
+/// Detects views belonging to clean multi-view exposure-step plateaus when
+/// per-view dose is unknown (`same_dose == true`), e.g. SerialEM stacks without
+/// `.mdoc` where exposure time / beam intensity is intentionally stepped down
+/// at steeper tilts. Every view in an accepted plateau must be unobstructed
+/// (`dark == 0.0`), illuminated (`relative >= PLATEAU_MIN_REL`), smooth in
+/// relative brightness (`|ln(r_{k+1}/r_k)| <= PLATEAU_MAX_STEP_LN`), and
+/// structurally correlated with its neighbour (`jump <= JUMP`).
+fn exposure_step_plateaus(checks: &[ViewCheck], rels: &[Option<f64>]) -> Vec<bool> {
+    let n = checks.len();
+    let mut keep = vec![false; n];
+    if n < PLATEAU_MIN_RUN {
+        return keep;
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| checks[a].angle.total_cmp(&checks[b].angle));
+    let zero_idx = (0..n).min_by(|&a, &b| checks[order[a]].angle.abs().total_cmp(&checks[order[b]].angle.abs()));
+    let zero_view = zero_idx.map(|k| order[k]);
+
+    let mut start = 0usize;
+    while start < n {
+        let mut end = start + 1;
+        while end < n {
+            let (Some(r0), Some(r1)) = (rels[order[end - 1]], rels[order[end]]) else { break };
+            if r0 <= 0.0 || r1 <= 0.0 || (r1 / r0).ln().abs() > PLATEAU_MAX_STEP_LN {
+                break;
+            }
+            end += 1;
+        }
+        let run = &order[start..end];
+        if run.len() >= PLATEAU_MIN_RUN {
+            let unobstructed = run.iter().all(|&i| checks[i].dark == 0.0);
+            let illuminated = run.iter().all(|&i| rels[i].is_some_and(|r| r >= PLATEAU_MIN_REL));
+            let tracked_ok = run.iter().all(|&i| {
+                Some(i) == zero_view || checks[i].jump.is_some_and(|j| j <= JUMP)
+            });
+            if unobstructed && illuminated && tracked_ok {
+                for &i in run {
+                    keep[i] = true;
+                }
+            }
+        }
+        start = end;
+    }
+    keep
+}
+
 /// Sets `bad` of every view from what was measured and says what the series
 /// is good for. Views are judged on their own first, then the series by
 /// what is left.
@@ -153,17 +210,25 @@ pub fn judge(checks: &mut [ViewCheck]) -> Verdict {
     let same_dose = checks.iter().any(|c| c.dose.is_none_or(|d| d <= 0.0));
     let brightness: Vec<f64> = checks.iter().map(|c| if same_dose { c.mean } else { c.mean / c.dose.unwrap() }).collect();
     let model = expected(&angles, &brightness);
+    let rels: Vec<Option<f64>> = (0..checks.len())
+        .map(|i| model.as_ref().map(|m| brightness[i] / m[i]).filter(|r| r.is_finite()))
+        .collect();
+    let plateau = if same_dose {
+        exposure_step_plateaus(checks, &rels)
+    } else {
+        vec![false; checks.len()]
+    };
     let mut drifts: Vec<f64> = checks.iter().filter_map(|c| c.drift_a).collect();
     let drift = median(&mut drifts);
     let mut rings: Vec<f64> = checks.iter().filter(|c| c.angle.abs() <= 30.0).filter_map(|c| c.fit_res_a).filter(|r| r.is_finite()).collect();
     let ring = (rings.len() >= 5).then(|| median(&mut rings));
     for (i, c) in checks.iter_mut().enumerate() {
-        c.relative = model.as_ref().map(|m| brightness[i] / m[i]).filter(|r| r.is_finite());
+        c.relative = rels[i];
         c.bad = if c.mean <= 0.0 {
             Some("没有信号".into())
         } else if c.dark > SHADOWED {
             Some(format!("被挡住了 {:.0}%", c.dark * 100.0))
-        } else if c.relative.is_some_and(|r| r < DIM) {
+        } else if c.relative.is_some_and(|r| r < DIM) && !plateau[i] {
             Some(format!("太暗，只有预期亮度的 {:.0}%", c.relative.unwrap() * 100.0))
         } else if c.jump.is_some_and(|j| j > JUMP) {
             Some("和相邻的图对不上（跟踪丢了）".into())
@@ -417,5 +482,71 @@ mod tests {
         assert!(j[1].is_none());
         assert!(j[0].unwrap() < 0.05, "{:?}", j[0]);
         assert!(j[2].unwrap() > 0.3, "{:?}", j[2]);
+    }
+
+    #[test]
+    fn unknown_dose_exposure_step_plateaus_are_kept() {
+        // Simulates a standalone SerialEM `.st` stack without `.mdoc` dose metadata
+        // where exposure time steps to 0.5x at <=-57° and >=+21°, and 0.3x at >=+45°,
+        // while every view remains unobstructed (`dark == 0`) and cleanly tracked.
+        let mut c: Vec<ViewCheck> = (0..41)
+            .map(|i| {
+                let angle = -60.0 + 3.0 * i as f64;
+                let step = if angle <= -51.0 {
+                    0.50
+                } else if angle >= 45.0 {
+                    0.30
+                } else if angle >= 21.0 {
+                    0.50
+                } else {
+                    1.0
+                };
+                ViewCheck {
+                    z: i,
+                    angle,
+                    mean: 10000.0 * step * (-0.4 / angle.to_radians().cos()).exp(),
+                    dark: 0.0,
+                    dose: None,
+                    jump: (angle.abs() > 0.5).then_some(0.01),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let v = judge(&mut c);
+        let bad: Vec<(f64, String)> = c.iter().filter_map(|v| v.bad.clone().map(|b| (v.angle, b))).collect();
+        assert!(bad.is_empty(), "expected all exposure-stepped views kept, got bad={bad:?}");
+        assert_eq!(v, Verdict { usable: true, reason: None, attention: false });
+    }
+
+    #[test]
+    fn unknown_dose_isolated_dim_and_untracked_or_blank_runs_stay_rejected() {
+        let mut c: Vec<ViewCheck> = (0..41)
+            .map(|i| {
+                let angle = -60.0 + 3.0 * i as f64;
+                ViewCheck {
+                    z: i,
+                    angle,
+                    mean: 10000.0 * (-0.4 / angle.to_radians().cos()).exp(),
+                    dark: 0.0,
+                    dose: None,
+                    jump: (angle.abs() > 0.5).then_some(0.01),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        // Isolated dim view: must still be rejected.
+        c[12].mean *= 0.4;
+        // Untracked dim run (blank/corrupted frames whose neighbour CC failed): must still be rejected.
+        for v in c.iter_mut().filter(|v| v.angle >= 51.0) {
+            v.mean *= 0.35;
+            v.jump = None;
+        }
+        // Shutter-closed near-zero run (<12%): rejected even if jump were populated.
+        for v in c.iter_mut().filter(|v| v.angle <= -54.0) {
+            v.mean *= 0.05;
+        }
+        judge(&mut c);
+        let bad: Vec<f64> = c.iter().filter(|v| v.bad.is_some()).map(|v| v.angle).collect();
+        assert_eq!(bad, [-60.0, -57.0, -54.0, -24.0, 51.0, 54.0, 57.0, 60.0]);
     }
 }

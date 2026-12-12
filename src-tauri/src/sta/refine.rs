@@ -572,7 +572,7 @@ pub fn align_from(set: &Set, model: &[f32], start: &[Pose], band: f64, shift: us
 /// and point-group symmetry (`sym`).
 #[allow(clippy::too_many_arguments)]
 pub fn align_from_halves(set: &Set, model: &[f32], start: &[Pose], half_of: &[u8], band: f64, shift: usize, sym: &[Mat], progress: Progress, live: Live) -> Result<Aligned> {
-    align_ranges(None, set, [model, model], start, Some(half_of), Some((band, shift)), &RANGES, sym, progress, live)
+    align_ranges(None, set, [model, model], start, Some(half_of), Some((band, shift)), &RANGES, sym, None, progress, live)
 }
 
 /// Local search ranges of `align_fine`, degrees.
@@ -581,7 +581,7 @@ const RANGES_FINE: [f64; 2] = [4.0, 2.0];
 /// `align_from` for places already aligned at twice the voxel: they stand
 /// right to a few degrees, so the rounds search `RANGES_FINE` only.
 pub fn align_fine(set: &Set, model: &[f32], start: &[Pose], band: f64, shift: usize, progress: Progress, live: Live) -> Result<Aligned> {
-    align_ranges(None, set, [model, model], start, None, Some((band, shift)), &RANGES_FINE, &[IDENTITY], progress, live)
+    align_ranges(None, set, [model, model], start, None, Some((band, shift)), &RANGES_FINE, &[IDENTITY], None, progress, live)
 }
 
 /// Gold-standard fine alignment continuing from two ALREADY independent half
@@ -589,7 +589,7 @@ pub fn align_fine(set: &Set, model: &[f32], start: &[Pose], band: f64, shift: us
 /// so the two halves never mix across coarse→fine transitions.
 #[allow(clippy::too_many_arguments)]
 pub fn align_fine_halves(set: &Set, start_halves: [&[f32]; 2], start: &[Pose], half_of: &[u8], band: f64, shift: usize, sym: &[Mat], progress: Progress, live: Live) -> Result<Aligned> {
-    align_ranges(None, set, start_halves, start, Some(half_of), Some((band, shift)), &RANGES_FINE, sym, progress, live)
+    align_ranges(None, set, start_halves, start, Some(half_of), Some((band, shift)), &RANGES_FINE, sym, None, progress, live)
 }
 
 /// Whether `align_on` runs its local searches on the device. Measured on
@@ -612,11 +612,28 @@ pub fn align_on(dev: Option<&Device>, set: &Set, model: &[f32], start: &[Pose], 
 /// point-group symmetry `sym` enforced strictly within each half.
 #[allow(clippy::too_many_arguments)]
 pub fn align_halves_on(dev: Option<&Device>, set: &Set, start_halves: [&[f32]; 2], start: &[Pose], half_of: &[u8], sym: &[Mat], progress: Progress, live: Live) -> Result<Aligned> {
-    align_ranges(dev, set, start_halves, start, Some(half_of), None, &RANGES, sym, progress, live)
+    align_ranges(dev, set, start_halves, start, Some(half_of), None, &RANGES, sym, None, progress, live)
+}
+
+/// Gold-standard local alignment with an optional per-particle polar cone clamp
+/// `(orig_axes, max_cone_deg)` so verified membrane/vesicle normals cannot silently flip 180°.
+#[allow(clippy::too_many_arguments)]
+pub fn align_halves_with_cone(
+    dev: Option<&Device>,
+    set: &Set,
+    start_halves: [&[f32]; 2],
+    start: &[Pose],
+    half_of: &[u8],
+    sym: &[Mat],
+    polar_cone: Option<(&[[f64; 3]], f64)>,
+    progress: Progress,
+    live: Live,
+) -> Result<Aligned> {
+    align_ranges(dev, set, start_halves, start, Some(half_of), None, &RANGES, sym, polar_cone, progress, live)
 }
 
 fn align_within(dev: Option<&Device>, set: &Set, model: &[f32], start: &[Pose], known: Option<(f64, usize)>, progress: Progress, live: Live) -> Result<Aligned> {
-    align_ranges(dev, set, [model, model], start, None, known, &RANGES, &[IDENTITY], progress, live)
+    align_ranges(dev, set, [model, model], start, None, known, &RANGES, &[IDENTITY], None, progress, live)
 }
 
 /// `align_within` with the local search range of each round given, degrees.
@@ -630,6 +647,7 @@ fn align_ranges(
     known: Option<(f64, usize)>,
     ranges: &[f64],
     sym: &[Mat],
+    polar_cone: Option<(&[[f64; 3]], f64)>,
     progress: Progress,
     live: Live,
 ) -> Result<Aligned> {
@@ -664,7 +682,7 @@ fn align_ranges(
         let against = [engine.reference(&refs[0]), engine.reference(&refs[1])];
         let done = std::sync::atomic::AtomicUsize::new(0);
         let stage = format!("对齐 第 {}/{} 轮", round + 1, ranges.len());
-        let on_device = dev.filter(|_| LOCAL_ON_DEVICE).and_then(|dev| match crate::ctf_gpu::guarded(|| local_on(dev, set, &engine, &against, &poses, half_of, &steps, &|n| progress(&stage, n, m))) {
+        let on_device = dev.filter(|_| LOCAL_ON_DEVICE && polar_cone.is_none()).and_then(|dev| match crate::ctf_gpu::guarded(|| local_on(dev, set, &engine, &against, &poses, half_of, &steps, &|n| progress(&stage, n, m))) {
             Ok(Ok(found)) => Some(found),
             Ok(Err(e)) | Err(e) => {
                 if super::CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
@@ -683,7 +701,28 @@ fn align_ranges(
                         return poses[i];
                     }
                     let x = engine.prepare(&set.particles[i], set.wedge(i));
-                    let p = engine.local(&x, &against[half_idx(i)], &poses[i], &steps, shift);
+                    let p = if let Some((orig_axes, cone_deg)) = polar_cone {
+                        let cos_min = cone_deg.to_radians().cos();
+                        let a = orig_axes[i];
+                        let an = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-12);
+                        let ax = [a[0] / an, a[1] / an, a[2] / an];
+                        let allowed: Vec<Mat> = steps
+                            .iter()
+                            .copied()
+                            .filter(|d| {
+                                let r = mul(d, &poses[i].r);
+                                let dot = r[0][2] * ax[0] + r[1][2] * ax[1] + r[2][2] * ax[2];
+                                dot >= cos_min
+                            })
+                            .collect();
+                        if allowed.is_empty() {
+                            engine.local(&x, &against[half_idx(i)], &poses[i], &[IDENTITY], shift)
+                        } else {
+                            engine.local(&x, &against[half_idx(i)], &poses[i], &allowed, shift)
+                        }
+                    } else {
+                        engine.local(&x, &against[half_idx(i)], &poses[i], &steps, shift)
+                    };
                     progress(&stage, done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, m);
                     p
                 })

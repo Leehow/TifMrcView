@@ -10,10 +10,14 @@ pub mod correlation_gpu;
 pub mod ctf;
 pub mod dataset;
 pub mod deconv;
+pub mod deform;
+pub mod dual;
 pub mod export;
 pub mod geometry;
 pub mod model;
+pub mod neural;
 pub mod output;
+pub mod physics;
 pub mod pipeline;
 pub mod quality;
 pub mod recon;
@@ -59,6 +63,10 @@ pub struct Stack {
     pub file_order: Vec<usize>,
 }
 
+fn default_align_high_precision() -> bool {
+    true
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlignReq {
@@ -82,6 +90,9 @@ pub struct AlignReq {
     pub groups: Option<model::Groups>,
     /// Reuse measured contours when only exclusions change.
     pub previous: Option<Alignment>,
+    /// High-precision 3D refinement (1D-LOO + BA 3D B-spline + holdout-gated Tier 3A; default: true).
+    #[serde(default = "default_align_high_precision")]
+    pub high_precision: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +108,9 @@ pub struct View {
     /// Refined tilt angle (°), used for reconstruction.
     #[serde(default)]
     pub tilt: f64,
+    /// Explicitly distinguishes a refined tilt of 0.0° from legacy unset tilt.
+    #[serde(default)]
+    pub tilt_set: bool,
     pub cc: f64,
     pub contours: usize,
     pub flagged: bool,
@@ -119,12 +133,40 @@ pub struct Alignment {
     /// a lamella milled at an angle lies flat in the tomogram.
     #[serde(default)]
     pub tilt_offset: f64,
+    /// Optional dose-ordered 3D B-spline specimen deformation field (Tier 2).
+    #[serde(default)]
+    pub deform: Option<deform::Field>,
 }
 
 impl View {
     /// The refined tilt angle (alignments saved before refinement have none).
     pub fn refined(&self) -> f64 {
-        if self.tilt != 0.0 { self.tilt } else { self.angle }
+        if self.tilt_set || self.tilt != 0.0 { self.tilt } else { self.angle }
+    }
+}
+
+impl Alignment {
+    /// Projects a 3D specimen point `[x, y, z]` (centered raw pixels) into
+    /// centered raw image coordinates of view `view_idx` (index into `self.views`),
+    /// applying rigid pose, per-view rotation/tilt/mag, and optional 3D deformation.
+    pub fn project_raw(&self, view_idx: usize, xyz: [f64; 3]) -> [f64; 2] {
+        let v = &self.views[view_idx];
+        let mut p3 = xyz;
+        if let Some(df) = &self.deform {
+            let xi = (xyz[0] / (self.width as f64 * 0.5).max(1.0)).clamp(-1.0, 1.0);
+            let eta = (xyz[1] / (self.height as f64 * 0.5).max(1.0)).clamp(-1.0, 1.0);
+            let d = df.displacement(xi, eta, df.dose_of(v.file_index));
+            p3[0] += d[0];
+            p3[1] += d[1];
+            p3[2] += d[2];
+        }
+        let (st, ct) = v.refined().to_radians().sin_cos();
+        let u = [ct * p3[0] + st * p3[2], p3[1]];
+        let r = geometry::rotation(self.axis + v.rotation);
+        [
+            v.mag * (r[0][0] * u[0] + r[0][1] * u[1]) + v.shift[0],
+            v.mag * (r[1][0] * u[0] + r[1][1] * u[1]) + v.shift[1],
+        ]
     }
 }
 
@@ -180,18 +222,51 @@ pub fn read_stack(
         let p = img.page(page)?;
         let p = &p[sample.min(p.len() - 1)];
         let mut v = vec![0.0; w * h];
+        let rem_x = info.width - w * bin;
+        let rem_y = info.height - h * bin;
+        let ox = rem_x / 2;
+        let oy = rem_y / 2;
+        let half_x = rem_x % 2 == 1;
+        let half_y = rem_y % 2 == 1;
         use rayon::prelude::*;
         v.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            let y0 = oy + y * bin;
             for (x, o) in row.iter_mut().enumerate() {
+                let x0 = ox + x * bin;
                 let mut sum = 0.0;
-                for dy in 0..bin {
-                    for dx in 0..bin {
-                        sum += p.data.get_f64(
-                            ((info.height - h * bin) / 2 + y * bin + dy) * p.w
-                                + (info.width - w * bin) / 2
-                                + x * bin
-                                + dx,
-                        );
+                if !half_x && !half_y {
+                    for dy in 0..bin {
+                        let base = (y0 + dy) * p.w + x0;
+                        for dx in 0..bin {
+                            sum += p.data.get_f64(base + dx);
+                        }
+                    }
+                } else {
+                    // Exact centered box integration when width - w*bin or height - h*bin
+                    // is odd, matching `output::aligned_flipped` to 0.0 px.
+                    let x_end = if half_x { bin + 1 } else { bin };
+                    let y_end = if half_y { bin + 1 } else { bin };
+                    for dy in 0..y_end {
+                        let wy = if !half_y {
+                            1.0
+                        } else if dy == 0 || dy == bin {
+                            0.5
+                        } else {
+                            1.0
+                        };
+                        let yy = (y0 + dy).min(p.h - 1);
+                        let base = yy * p.w;
+                        for dx in 0..x_end {
+                            let wx = if !half_x {
+                                1.0
+                            } else if dx == 0 || dx == bin {
+                                0.5
+                            } else {
+                                1.0
+                            };
+                            let xx = (x0 + dx).min(p.w - 1);
+                            sum += (wx * wy) * p.data.get_f64(base + xx);
+                        }
                     }
                 }
                 *o = (sum / (bin * bin) as f64) as f32;
@@ -240,6 +315,18 @@ fn filtered_tracks(tr: &Tracks, order: &[usize], excluded: &[usize]) -> Result<T
         per_view[o.view] += 1;
         active[o.point] = true;
     }
+    tr.edges.retain(|e| {
+        e.point < tr.points
+            && active[e.point]
+            && e.a < order.len()
+            && e.b < order.len()
+            && !excluded.contains(&order[e.a])
+            && !excluded.contains(&order[e.b])
+            && e.cc.is_finite()
+            && (0.0..=1.0).contains(&e.cc)
+            && e.pa.iter().all(|v| v.is_finite())
+            && e.pb.iter().all(|v| v.is_finite())
+    });
     let included = order.iter().filter(|i| !excluded.contains(i)).count();
     let covered = per_view
         .iter()
@@ -282,10 +369,21 @@ pub fn align(
     } else {
         req.bin
     };
-    let st = read_stack(img, req.c, req.t, bin, &angles)?;
-    let groups = req.groups.unwrap_or_else(|| model::Groups::default_for(st.angles.len()));
-    if st
-        .file_order
+    validate_bin(bin)?;
+    let info = img.info();
+    if req.c >= info.size_c
+        || req.t >= info.size_t
+        || angles.len() != info.size_z
+        || angles.len() < 3
+        || angles.iter().any(|a| !a.is_finite() || a.abs() >= 89.5)
+    {
+        bail!("层数、通道或倾转角无效（倾角需在 ±89.5° 内）");
+    }
+    let mut file_order: Vec<usize> = (0..angles.len()).collect();
+    file_order.sort_by(|&a, &b| angles[a].total_cmp(&angles[b]));
+    let sorted_angles: Vec<f64> = file_order.iter().map(|&i| angles[i]).collect();
+    let groups = req.groups.unwrap_or_else(|| model::Groups::default_for(sorted_angles.len()));
+    if file_order
         .iter()
         .filter(|i| !req.excluded.contains(i))
         .count()
@@ -296,26 +394,25 @@ pub fn align(
     let (mut chosen, mut tracks, mut solution);
     if let Some(prev) = &req.previous {
         if prev.bin != bin
-            || prev.width != img.info().width
-            || prev.height != img.info().height
-            || prev.views.len() != st.angles.len()
+            || prev.width != info.width
+            || prev.height != info.height
+            || prev.views.len() != sorted_angles.len()
             || prev
                 .views
                 .iter()
-                .zip(&st.file_order)
+                .zip(&file_order)
                 .any(|(v, &i)| v.file_index != i || (v.angle - angles[i]).abs() > 1e-8)
         {
             bail!("原对齐与输入几何不一致，请重新对齐");
         }
         chosen = prev.patch;
         tracks = prev.tracks.clone();
-        solution = model::solve(
-            &filtered_tracks(&tracks, &st.file_order, &req.excluded)?,
-            &st.angles,
-            prev.axis,
-            groups,
-        )?;
+        let fit = filtered_tracks(&tracks, &file_order, &req.excluded)?;
+        // Always start from rigid solve so the grouped plausibility gate below
+        // is enforced consistently on re-solves as well as fresh alignments.
+        solution = model::solve(&fit, &sorted_angles, prev.axis, model::Groups::NONE)?;
     } else {
+        let st = read_stack(img, req.c, req.t, bin, &angles)?;
         chosen = req
             .patch
             .unwrap_or_else(|| PatchConfig::default_for(st.w, st.h));
@@ -355,9 +452,10 @@ pub fn align(
         (tracks, solution) = best.ok_or_else(|| anyhow::anyhow!("各起始轴角都无法对齐，请检查倾转角或手动给出轴角"))?;
         if req.sweep {
             let fixed_axis = solution.axis;
+            let opts = track::TrackOpts { excluded: &req.excluded, ..Default::default() };
             for patch in PatchConfig::candidates(st.w, st.h) {
                 check_cancel()?;
-                let tr = match track::track(&st, fixed_axis, patch, progress) {
+                let tr = match track::track_with(&st, fixed_axis, patch, &opts, progress) {
                     Ok(tr) => tr,
                     Err(_) if !CANCEL.load(Ordering::Relaxed) => continue,
                     Err(e) => return Err(e),
@@ -368,7 +466,7 @@ pub fn align(
                 if fit.observations.len() < 12 || contours(&fit) < 12 {
                     continue;
                 }
-                let s = model::solve(&fit, &st.angles, fixed_axis, model::Groups::NONE)?;
+                let s = model::solve_joint(&fit, &st.angles, fixed_axis, model::Groups::NONE)?;
                 if s.residual < solution.residual {
                     solution = s;
                     chosen = patch;
@@ -376,16 +474,40 @@ pub fn align(
                 }
             }
         }
+        // One pass of model-predicted re-tracking around the rigid solution eliminates
+        // chaining drift and initial-axis compression bias.
+        if let Ok(re_tr) = track::retrack_from_solution(
+            &st,
+            &solution,
+            chosen,
+            &track::TrackOpts { excluded: &req.excluded, ..Default::default() },
+            progress,
+        ) {
+            if let Ok(re_fit) = filtered_tracks(&re_tr, &st.file_order, &req.excluded) {
+                if let Ok(re_sol) = model::solve_joint(&re_fit, &st.angles, solution.axis, model::Groups::NONE) {
+                    if re_sol.residual <= solution.residual * 1.05 {
+                        tracks = re_tr;
+                        solution = re_sol;
+                    }
+                }
+            }
+        }
     }
-    if req.previous.is_none() && groups != model::Groups::NONE {
-        // The shared groups refine the chosen rigid fit; kept only when
-        // they help and stay inside plausible bounds.
-        let fit = filtered_tracks(&tracks, &st.file_order, &req.excluded)?;
-        let refined = model::solve(&fit, &st.angles, solution.axis, groups)?;
-        if refined.residual < solution.residual && model::plausible(&refined) {
+    if groups != model::Groups::NONE {
+        // Smooth spline refinement of the rigid fit; kept only when it lowers
+        // both residual and DOF-corrected GCV while staying inside physical bounds.
+        let fit = filtered_tracks(&tracks, &file_order, &req.excluded)?;
+        let refined = model::solve(&fit, &sorted_angles, solution.axis, groups)?;
+        if refined.residual < solution.residual
+            && (refined.gcv <= solution.gcv * 1.02 || refined.residual < 0.92 * solution.residual)
+            && model::plausible(&refined)
+        {
             solution = refined;
         } else {
-            eprintln!("tomo: grouped refinement not used ({:.3} vs rigid {:.3})", refined.residual, solution.residual);
+            eprintln!(
+                "tomo: spline refinement not used (res {:.3} vs rigid {:.3}, gcv {:.3} vs {:.3})",
+                refined.residual, solution.residual, refined.gcv, solution.gcv
+            );
         }
     }
     let med = median(
@@ -393,33 +515,34 @@ pub fn align(
             .per_view
             .iter()
             .enumerate()
-            .filter(|(i, _)| !req.excluded.contains(&st.file_order[*i]))
+            .filter(|(i, _)| !req.excluded.contains(&file_order[*i]))
             .map(|(_, v)| *v)
             .collect::<Vec<_>>(),
     );
     let med_count = median(&tracks.counts.iter().map(|&n| n as f64).collect::<Vec<_>>());
     let med_cc = median(&tracks.cc);
-    let views = (0..st.angles.len())
+    let views = (0..sorted_angles.len())
         .map(|i| View {
-            file_index: st.file_order[i],
-            angle: st.angles[i],
+            file_index: file_order[i],
+            angle: sorted_angles[i],
             residual: solution.per_view[i] * bin as f64,
             shift: solution.shifts[i].map(|v| v * bin as f64),
             mag: solution.magnifications[i],
             rotation: solution.rotations[i],
-            tilt: st.angles[i] + solution.tilts[i],
+            tilt: sorted_angles[i] + solution.tilts[i],
+            tilt_set: true,
             cc: tracks.cc[i],
             contours: tracks.counts[i],
             flagged: solution.per_view[i] > (3.0 * med).max(0.5)
                 || (tracks.counts[i] as f64) < (med_count * 0.25).max(4.0)
                 || tracks.cc[i] < med_cc * 0.4,
-            excluded: req.excluded.contains(&st.file_order[i]),
+            excluded: req.excluded.contains(&file_order[i]),
         })
         .collect();
     let residual = solution.residual * bin as f64;
     Ok(Alignment {
-        width: img.info().width,
-        height: img.info().height,
+        width: info.width,
+        height: info.height,
         bin,
         axis: solution.axis,
         patch: chosen,
@@ -429,6 +552,7 @@ pub fn align(
         tracks,
         ms: now.elapsed().as_secs_f64() * 1e3,
         tilt_offset: 0.0,
+        deform: None,
     })
 }
 
@@ -474,7 +598,22 @@ pub fn track_and_solve(
     automatic: bool,
     progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<(Tracks, model::Solution)> {
-    let mut tr = track::track(st, axis, patch, progress)?;
+    track_and_solve_plane(st, axis, patch, excluded, track::Plane::default(), automatic, progress)
+}
+
+/// Plane-aware tracking + joint-LM solve (used when early specimen levelling
+/// provides pretilt / y-slope / thickness before final tracking).
+pub fn track_and_solve_plane(
+    st: &Stack,
+    axis: f64,
+    patch: PatchConfig,
+    excluded: &[usize],
+    plane: track::Plane,
+    automatic: bool,
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<(Tracks, model::Solution)> {
+    let opts = track::TrackOpts { excluded, plane, ..Default::default() };
+    let mut tr = track::track_with(st, axis, patch, &opts, progress)?;
     let fit = filtered_tracks(&tr, &st.file_order, excluded)?;
     let groups = model::Groups::NONE;
     let mut s = if automatic {
@@ -484,7 +623,8 @@ pub fn track_and_solve(
     };
     if automatic && (s.axis - axis).abs() > 0.2 {
         let current = s.axis;
-        tr = track::track(st, current, patch, progress)?;
+        tr = track::retrack_from_solution(st, &s, patch, &opts, progress)
+            .or_else(|_| track::track_with(st, current, patch, &opts, progress))?;
         let fit = filtered_tracks(&tr, &st.file_order, excluded)?;
         s = model::refine(&fit, &st.angles, current, groups)?;
     }
@@ -500,13 +640,14 @@ fn contours(tr: &Tracks) -> usize {
     seen.iter().filter(|&&v| v).count()
 }
 
-/// Closest supported bin to a 1024-pixel working short side; zero is UI auto.
+/// Closest supported bin to a 1024-pixel geometric-mean working side; zero is UI auto.
 pub fn auto_bin(w: usize, h: usize) -> usize {
+    let side = (w as f64 * h as f64).sqrt();
     [1usize, 2, 4, 8]
         .into_iter()
         .min_by(|&a, &b| {
-            ((w.min(h) as f64 / a as f64 / 1024.0).ln().abs())
-                .total_cmp(&((w.min(h) as f64 / b as f64 / 1024.0).ln().abs()))
+            ((side / a as f64 / 1075.0).ln().abs())
+                .total_cmp(&((side / b as f64 / 1075.0).ln().abs()))
         })
         .unwrap()
 }

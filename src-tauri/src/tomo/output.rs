@@ -68,6 +68,27 @@ pub fn aligned(
 /// CTF to phase flip with: the fits, the optics, the stack's pixel size (Å).
 pub type FlipWith<'a> = (&'a super::dataset::Ctf, &'a super::dataset::Optics, f64);
 
+/// Defocus parameters of aligned view `v` after affine pullback `x_raw = m·R·u + t`:
+/// magnification scales fitted defocus by 1/m² (raw pixel spacing was p_0/m), and
+/// translating the aligned origin to raw position `t` shifts the centre defocus along
+/// the tilt gradient by `gradient · (p_0/m) · tan θ · (across · t)`.
+pub(crate) fn aligned_defocus(
+    a: &Alignment,
+    v: &super::View,
+    f: &super::dataset::TiltCtf,
+    gradient: i8,
+    pixel_a: f64,
+) -> (f64, f64, f64) {
+    let m2 = v.mag * v.mag;
+    let r = geometry::rotation(a.axis + v.rotation);
+    let across_dot_t = r[0][0] * v.shift[0] + r[1][0] * v.shift[1];
+    let shift_df = gradient as f64
+        * (pixel_a / v.mag)
+        * v.refined().to_radians().tan()
+        * across_dot_t;
+    (f.df1 / m2 + shift_df, f.df2 / m2 + shift_df, shift_df)
+}
+
 /// Phase flips aligned views (as `aligned` returns them, excluded views
 /// left out) for a slab at `depth` output pixels from the mid-plane.
 pub fn flip_views(stack: &mut [f32], w: usize, h: usize, a: &Alignment, bin: usize, ctf: FlipWith, depth: f64) {
@@ -78,10 +99,11 @@ pub fn flip_views(stack: &mut [f32], w: usize, h: usize, a: &Alignment, bin: usi
         if let Some(f) = fits.tilts.iter().find(|f| f.z == v.file_index) {
             let psi = 90.0 - (a.axis + v.rotation);
             let px = pixel_a * bin as f64;
+            let (df1, df2, _) = aligned_defocus(a, v, f, fits.gradient, pixel_a);
             super::ctf::flip(plane, w, h, &super::ctf::Flip {
                 optics: crate::ctf::Optics::of(optics.kv, optics.cs_mm, optics.amplitude),
-                df1: f.df1,
-                df2: f.df2,
+                df1,
+                df2,
                 angle: (f.angle - psi).to_radians(),
                 theta: v.refined(),
                 gradient: fits.gradient,
@@ -90,6 +112,24 @@ pub fn flip_views(stack: &mut [f32], w: usize, h: usize, a: &Alignment, bin: usi
             });
         }
     });
+}
+
+/// Memory budget for the in-RAM aligned float32 tilt stack before reconstruction.
+/// Defaults to `clamp(available_ram / 3, 2 GiB, 16 GiB)` so low-RAM laptops still
+/// guard against OOM while 32 GiB+ workstations and servers can reconstruct `bin=1`
+/// K2/K3 tilt series (typically 2.2–4.0 GiB). Override with `TMV_MAX_STACK_GIB`.
+pub(crate) fn max_aligned_stack_bytes() -> u64 {
+    const MIN_BYTES: u64 = 2 << 30;
+    const MAX_BYTES: u64 = 16 << 30;
+    if let Ok(raw) = std::env::var("TMV_MAX_STACK_GIB") {
+        if let Ok(gib) = raw.trim().parse::<f64>() {
+            if gib.is_finite() && gib >= 0.5 && gib <= 128.0 {
+                return (gib * (1u64 << 30) as f64) as u64;
+            }
+        }
+    }
+    let avail = crate::resources::memory_available_bytes();
+    (avail / 3).clamp(MIN_BYTES, MAX_BYTES)
 }
 
 /// Aligned views, phase flipped when `ctf` is given.
@@ -108,8 +148,18 @@ pub fn aligned_flipped(
         bail!("通道或时间点无效");
     }
     let (w, h) = (info.width / bin, info.height / bin);
-    if w.saturating_mul(h).saturating_mul(info.size_z) > 1 << 29 {
-        bail!("对齐叠层超过 2 GiB，请提高 binning");
+    let kept_views = a.views.iter().filter(|v| !v.excluded).count();
+    let need_bytes = (w as u64)
+        .saturating_mul(h as u64)
+        .saturating_mul(kept_views as u64)
+        .saturating_mul(4);
+    let budget_bytes = max_aligned_stack_bytes();
+    if need_bytes > budget_bytes {
+        bail!(
+            "对齐叠层需要 {:.2} GiB，超过当前内存预算 {:.2} GiB（可提高 binning 或设置 TMV_MAX_STACK_GIB）",
+            need_bytes as f64 / (1u64 << 30) as f64,
+            budget_bytes as f64 / (1u64 << 30) as f64
+        );
     }
     let mut stack = Vec::new();
     let mut angles = Vec::new();
@@ -133,17 +183,32 @@ pub fn aligned_flipped(
             }
         };
         let mut plane = vec![0.0; w * h];
+        let theta_ref = v.refined();
+        let deform = a.deform.as_ref();
         use rayon::prelude::*;
         plane.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
             for (x, o) in row.iter_mut().enumerate() {
                 let mut sum = 0.0;
                 // Box integration in output coordinates prevents binning aliasing.
+                // When a Tier-2 3D B-spline deformation field is present, fold it
+                // into the single-pass pullback without double resampling.
+                let u_mid = (x * bin) as f64 + (bin as f64 - 1.0) / 2.0
+                    + (info.width - w * bin) as f64 / 2.0
+                    - (info.width - 1) as f64 / 2.0;
+                let v_mid = (y * bin) as f64 + (bin as f64 - 1.0) / 2.0
+                    + (info.height - h * bin) as f64 / 2.0
+                    - (info.height - 1) as f64 / 2.0;
+                let du = deform.map_or([0.0; 2], |df| {
+                    df.projected_shift(u_mid, v_mid, theta_ref, info.width, info.height, v.file_index)
+                });
                 for dy in 0..bin {
                     for dx in 0..bin {
                         let u = (x * bin + dx) as f64 + (info.width - w * bin) as f64 / 2.0
-                            - (info.width - 1) as f64 / 2.0;
+                            - (info.width - 1) as f64 / 2.0
+                            + du[0];
                         let vv = (y * bin + dy) as f64 + (info.height - h * bin) as f64 / 2.0
-                            - (info.height - 1) as f64 / 2.0;
+                            - (info.height - 1) as f64 / 2.0
+                            + du[1];
                         let sx = v.mag * (r[0][0] * u + r[0][1] * vv)
                             + v.shift[0]
                             + (info.width - 1) as f64 / 2.0;
@@ -160,10 +225,11 @@ pub fn aligned_flipped(
             if let Some(f) = fits.tilts.iter().find(|f| f.z == v.file_index) {
                 // The aligned view shows the stack turned by ψ = 90° − axis.
                 let psi = 90.0 - (a.axis + v.rotation);
+                let (df1, df2, _) = aligned_defocus(a, v, f, fits.gradient, pixel_a);
                 super::ctf::flip(&mut plane, w, h, &super::ctf::Flip {
                     optics: crate::ctf::Optics::of(optics.kv, optics.cs_mm, optics.amplitude),
-                    df1: f.df1,
-                    df2: f.df2,
+                    df1,
+                    df2,
                     angle: (f.angle - psi).to_radians(),
                     theta: v.refined(),
                     gradient: fits.gradient,
@@ -478,5 +544,11 @@ mod pixel_tests {
         set_pixel(&path, None);
         assert_eq!(pixel_a(&img), 1.0);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn aligned_stack_budget_stays_within_bounds() {
+        let b = max_aligned_stack_bytes();
+        assert!(b >= (2u64 << 30) && b <= (16u64 << 30), "unexpected budget {b}");
     }
 }

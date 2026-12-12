@@ -23,16 +23,24 @@
     <div class="al-row"><button id="rc-run" class="small primary">重构并打开</button></div>
     <div id="rc-list"></div>`;
 
+  let userTouchedFlip = false;
+  let userTouched3d = false;
+
   function show(d) {
     const a = d?.alignment;
     $("rc-geometry").textContent = a
       ? `对齐：轴 ${a.axis.toFixed(2)}° · 残差 ${a.residual.toFixed(2)} px · ${a.views.filter((v) => !v.excluded).length} 个倾角参与重构`
       : "先在③完成倾转对齐。";
     $("rc-run").disabled = !a;
-    $("rc-flip").disabled = !d?.ctf;
-    if (!d?.ctf) $("rc-flip").checked = false;
-    syncCtf3d();
-    const halves = !!(d?.even && d?.odd);
+    const hasCtf = !!d?.ctf;
+    $("rc-flip").disabled = !hasCtf;
+    if (!hasCtf) {
+      $("rc-flip").checked = false;
+    } else if (!userTouchedFlip) {
+      $("rc-flip").checked = true;
+    }
+    syncCtf3d(d);
+    const halves = !!((d?.even && d?.odd) || (d?.angles?.length ?? 0) >= 16);
     $("rc-halves").disabled = !halves;
     $("rc-halves").checked = halves;
     list(d);
@@ -45,7 +53,7 @@
     for (const t of d?.tomograms ?? []) {
       const row = document.createElement("div");
       row.className = "al-row";
-      const kinds = { full: "断层", even: "偶数帧半", odd: "奇数帧半", denoised: "去噪", wedge: "缺失楔补偿" };
+      const kinds = { full: "断层", dual: "双轴合并", even: "偶数半", odd: "奇数半", denoised: "去噪", wedge: "缺失楔/锥补偿" };
       row.innerHTML = `<span class="dim"></span><button class="small">打开</button>`;
       row.firstChild.textContent = `${kinds[t.kind] || t.kind} · ${t.method.toUpperCase()} · bin ${t.bin} · Z ${t.thickness}${t.phaseFlipped ? " · 相位翻转" : ""} · ${W.name(t.path)}`;
       row.lastChild.onclick = () => openPath(t.path);
@@ -53,13 +61,21 @@
     }
   }
 
-  // 3D CTF needs phase flipping and WBP.
-  function syncCtf3d() {
+  // 3D CTF needs phase flipping and WBP; auto-enable when output spacing <= 10 Å/px!
+  function syncCtf3d(d) {
     const ok = $("rc-flip").checked && $("rc-method").value === "wbp";
     $("rc-3d").disabled = !ok;
-    if (!ok) $("rc-3d").checked = false;
+    if (!ok) {
+      $("rc-3d").checked = false;
+    } else if (!userTouched3d) {
+      const px = (d || W.dataset)?.optics?.pixelA || 0;
+      const bin = +$("rc-bin").value || 4;
+      $("rc-3d").checked = px > 0 ? px * bin <= 10.0 : bin <= 2;
+    }
   }
-  $("rc-flip").onchange = syncCtf3d;
+  $("rc-flip").onchange = () => { userTouchedFlip = true; syncCtf3d(); };
+  $("rc-3d").onchange = () => { userTouched3d = true; };
+  $("rc-bin").onchange = () => syncCtf3d();
   $("rc-method").onchange = () => {
     syncCtf3d();
     $("rc-iters").value = $("rc-method").value === "sart" ? 3 : 15;

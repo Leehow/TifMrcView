@@ -80,8 +80,15 @@ pub fn fit_series(
         let wd = (SPREAD / (params.pixel_a * t)).max(n as f64);
         ((wd / n as f64).floor() * n as f64).min(side)
     };
-    let items: Vec<(usize, [f64; 4])> = d
-        .angles
+    let tilt_angles: Vec<f64> = (0..d.angles.len())
+        .map(|z| {
+            d.alignment
+                .as_ref()
+                .and_then(|a| a.views.iter().find(|v| v.file_index == z))
+                .map_or(d.angles[z], |v| v.refined())
+        })
+        .collect();
+    let items: Vec<(usize, [f64; 4])> = tilt_angles
         .iter()
         .enumerate()
         .map(|(z, &a)| {
@@ -101,37 +108,51 @@ pub fn fit_series(
             if (strip_df[i] - m).abs() > 0.2 * m { m } else { strip_df[i] }
         })
         .collect();
-    let powers: Vec<TilePowers> = (0..d.angles.len())
+    let powers: Vec<TilePowers> = (0..tilt_angles.len())
         .map(|z| {
-            progress(d.angles.len() + z, 2 * d.angles.len());
+            progress(tilt_angles.len() + z, 2 * tilt_angles.len());
             tile_powers(img, z, n, dir)
         })
         .collect::<Result<_>>()?;
-    // Gradient direction: the steeper half of the tilts decides.
-    let steep: Vec<usize> = (0..d.angles.len()).filter(|&z| d.angles[z].abs() >= 20.0).collect();
-    let score = |sign: f64| -> Result<f64> {
-        let scores = steep.par_iter().map(|&z| refine(&powers[z], d.angles[z], start[z], sign, params).map(|f| f.score)).collect::<Result<Vec<_>>>()?;
-        Ok(scores.iter().sum())
-    };
-    let gradient = if steep.is_empty() {
-        0i8
+    // Gradient direction: the steeper tilts decide, with paired z-score confidence.
+    let steep: Vec<usize> = (0..tilt_angles.len()).filter(|&z| tilt_angles[z].abs() >= 20.0).collect();
+    let (gradient, gradient_confidence) = if steep.is_empty() {
+        (0i8, 0.0)
     } else {
-        let (up, down) = (score(1.0)?, score(-1.0)?);
-        if up >= down { 1 } else { -1 }
+        let paired: Vec<(f64, f64)> = steep
+            .par_iter()
+            .map(|&z| {
+                let u = refine(&powers[z], tilt_angles[z], start[z], 1.0, params)?.score;
+                let dn = refine(&powers[z], tilt_angles[z], start[z], -1.0, params)?.score;
+                Ok((u, dn))
+            })
+            .collect::<Result<_>>()?;
+        let up: f64 = paired.iter().map(|p| p.0).sum();
+        let down: f64 = paired.iter().map(|p| p.1).sum();
+        let diffs: Vec<f64> = paired.iter().map(|p| p.0 - p.1).collect();
+        let m = diffs.len() as f64;
+        let mean = diffs.iter().sum::<f64>() / m;
+        let conf = if diffs.len() >= 2 {
+            let var = diffs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (m - 1.0);
+            mean.abs() / ((var / m).sqrt() + 1e-9)
+        } else {
+            (up - down).abs() / (up.abs() + down.abs()).max(1e-9)
+        };
+        (if up >= down { 1 } else { -1 }, conf)
     };
-    let tilts = (0..d.angles.len())
+    let tilts = (0..tilt_angles.len())
         .into_par_iter()
         .map(|z| {
-            let first = refine(&powers[z], d.angles[z], start[z], gradient as f64, params)?;
-            let f = refine(&powers[z], d.angles[z], 0.5 * (first.df1 + first.df2), gradient as f64, params)?;
+            let first = refine(&powers[z], tilt_angles[z], start[z], gradient as f64, params)?;
+            let f = refine(&powers[z], tilt_angles[z], 0.5 * (first.df1 + first.df2), gradient as f64, params)?;
             Ok(TiltCtf { z, df1: f.df1, df2: f.df2, angle: f.angle, fit_res: f.fit_res, score: f.score, estimated: false })
         })
         .collect::<Result<Vec<_>>>()?;
-    let tilts = repair(&d.angles, tilts, params, |z, df0| {
-        let f = refine(&powers[z], d.angles[z], df0, gradient as f64, params)?;
+    let tilts = repair(&tilt_angles, tilts, params, |z, df0| {
+        let f = refine(&powers[z], tilt_angles[z], df0, gradient as f64, params)?;
         Ok(TiltCtf { z, df1: f.df1, df2: f.df2, angle: f.angle, fit_res: f.fit_res, score: f.score, estimated: false })
     })?;
-    Ok(Ctf { gradient, tilts })
+    Ok(Ctf { gradient, gradient_confidence, pretilt_x: 0.0, tilts })
 }
 
 /// Tilts whose fit failed: at the edge of the search range, or far from the

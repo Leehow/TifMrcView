@@ -48,6 +48,29 @@ impl Conv {
     }
 }
 
+/// Public helper exposing the matmul-per-offset + Metal ImplicitGemm 3D convolution
+/// to `MemNet` inference without duplicating kernel logic.
+pub(crate) fn conv_fast(x: Tensor<5>, w: Tensor<5>, bias: Option<Tensor<1>>, stride: usize) -> Tensor<5> {
+    conv(x, w, bias, stride)
+}
+
+/// Public helper exposing two-stage reduced InstanceNorm (10x+ faster on Metal).
+pub(crate) fn fast_inorm(n: &InstanceNorm, x: Tensor<5>) -> Tensor<5> {
+    inorm(n, x)
+}
+
+/// Public helper exposing the 8-matmul ×2 transposed convolution with optional bias.
+pub(crate) fn fast_up2(x: Tensor<5>, w: Tensor<5>, bias: Option<Tensor<1>>) -> Tensor<5> {
+    let y = up2(x, w);
+    match bias {
+        Some(b) => {
+            let o = b.dims()[0];
+            y + b.reshape([1, o, 1, 1, 1])
+        }
+        None => y,
+    }
+}
+
 /// A cubic convolution (side 1 or 3, padding side/2, stride 1 or 2). Burn's
 /// direct kernel is slow wherever there are many channels (Metal, M1 Max:
 /// 1024 channels on 5³ took 0.54 s), so those are one matrix product per
@@ -58,12 +81,15 @@ fn conv(x: Tensor<5>, w: Tensor<5>, bias: Option<Tensor<1>>, stride: usize) -> T
     let [b, c, d, h, wd] = x.dims();
     let [o, _, k, ..] = w.dims();
     let p = k / 2;
-    // Only the four measured full-resolution convolutions use this path.
+    // Only the measured full-resolution convolutions use Metal ImplicitGemm.
     // Other shapes, backends, precision and autodiff keep their existing ops.
     #[cfg(all(target_os = "macos", not(feature = "train-fusion")))]
-    if [b, c, d, h, wd] == [1, 32, 160, 160, 160] && w.dims() == [32, 32, 3, 3, 3] && stride == 1 && bias.is_none() {
+    if stride == 1 && k == 3 && c >= 16 && c <= 32 && o >= 16 && o <= 32 && d >= 64 {
         if let Some(y) = metal_conv32(&x, &w) {
-            return y;
+            return match bias {
+                Some(b) => y + b.reshape([1, o, 1, 1, 1]),
+                None => y,
+            };
         }
     }
     if c <= 32 && stride == 1 && k == 3 {

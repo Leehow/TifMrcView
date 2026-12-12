@@ -436,6 +436,166 @@ impl Surfaces {
         w.flush()?;
         Ok(())
     }
+
+    /// Writes the shown objects as a self-contained binary glTF 2.0 (`.glb`) PBR model,
+    /// grouped into one named mesh node per biological label so structures can be toggled
+    /// independently in Blender, ChimeraX, macOS Quick Look, or PowerPoint.
+    pub fn write_glb(&self, path: &Path, mats: &[ExportMaterial], skip: &[u32], scale: [f32; 3], unit: &str) -> Result<()> {
+        let mut bin: Vec<u8> = Vec::new();
+        let mut buffer_views = Vec::new();
+        let mut accessors = Vec::new();
+        let mut materials = Vec::new();
+        let mut meshes = Vec::new();
+        let mut nodes = Vec::new();
+
+        let srgb_to_linear = |c: u8| -> f32 {
+            let x = c as f32 / 255.0;
+            if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+        };
+
+        for mat in mats {
+            let mut pos_out: Vec<[f32; 3]> = Vec::new();
+            let mut nrm_out: Vec<[f32; 3]> = Vec::new();
+            let mut idx_out: Vec<u32> = Vec::new();
+            let mut pmin = [f32::INFINITY; 3];
+            let mut pmax = [f32::NEG_INFINITY; 3];
+
+            for (id, o) in self.objects.iter().enumerate() {
+                if o.label != mat.label || skip.contains(&(id as u32)) {
+                    continue;
+                }
+                let base = pos_out.len() as u32;
+                let vs = o.first_vert as usize..(o.first_vert + o.verts) as usize;
+                for p in &self.pos[vs.clone()] {
+                    let q = [p[0] * scale[0], p[1] * scale[1], p[2] * scale[2]];
+                    for a in 0..3 {
+                        pmin[a] = pmin[a].min(q[a]);
+                        pmax[a] = pmax[a].max(q[a]);
+                    }
+                    pos_out.push(q);
+                }
+                for n in &self.nrm[vs] {
+                    let v = [n[0] as f32 / scale[0], n[1] as f32 / scale[1], n[2] as f32 / scale[2]];
+                    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+                    nrm_out.push([v[0] / l, v[1] / l, v[2] / l]);
+                }
+                for t in &self.tri[o.first_tri as usize..(o.first_tri + o.tris) as usize] {
+                    idx_out.push(base + (t[0] - o.first_vert));
+                    idx_out.push(base + (t[1] - o.first_vert));
+                    idx_out.push(base + (t[2] - o.first_vert));
+                }
+            }
+            if pos_out.is_empty() || idx_out.is_empty() {
+                continue;
+            }
+
+            let mat_idx = materials.len();
+            materials.push(serde_json::json!({
+                "name": if mat.name.is_empty() { format!("label{}", mat.label) } else { mat.name.clone() },
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [
+                        srgb_to_linear(mat.color[0]),
+                        srgb_to_linear(mat.color[1]),
+                        srgb_to_linear(mat.color[2]),
+                        1.0
+                    ],
+                    "metallicFactor": 0.08,
+                    "roughnessFactor": 0.38
+                },
+                "doubleSided": true
+            }));
+
+            // Append POSITION
+            while bin.len() % 4 != 0 { bin.push(0); }
+            let pos_off = bin.len();
+            for p in &pos_out {
+                for &v in p { bin.extend_from_slice(&v.to_le_bytes()); }
+            }
+            let pos_len = bin.len() - pos_off;
+            let pos_bv = buffer_views.len();
+            buffer_views.push(serde_json::json!({
+                "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len, "target": 34962
+            }));
+            let pos_acc = accessors.len();
+            accessors.push(serde_json::json!({
+                "bufferView": pos_bv, "componentType": 5126, "count": pos_out.len(), "type": "VEC3",
+                "min": pmin, "max": pmax
+            }));
+
+            // Append NORMAL
+            let nrm_off = bin.len();
+            for n in &nrm_out {
+                for &v in n { bin.extend_from_slice(&v.to_le_bytes()); }
+            }
+            let nrm_len = bin.len() - nrm_off;
+            let nrm_bv = buffer_views.len();
+            buffer_views.push(serde_json::json!({
+                "buffer": 0, "byteOffset": nrm_off, "byteLength": nrm_len, "target": 34962
+            }));
+            let nrm_acc = accessors.len();
+            accessors.push(serde_json::json!({
+                "bufferView": nrm_bv, "componentType": 5126, "count": nrm_out.len(), "type": "VEC3"
+            }));
+
+            // Append INDICES
+            let idx_off = bin.len();
+            for &i in &idx_out { bin.extend_from_slice(&i.to_le_bytes()); }
+            let idx_len = bin.len() - idx_off;
+            let idx_bv = buffer_views.len();
+            buffer_views.push(serde_json::json!({
+                "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len, "target": 34963
+            }));
+            let idx_acc = accessors.len();
+            accessors.push(serde_json::json!({
+                "bufferView": idx_bv, "componentType": 5125, "count": idx_out.len(), "type": "SCALAR"
+            }));
+
+            let mesh_name = if mat.name.is_empty() { format!("label{}", mat.label) } else { mat.name.clone() };
+            let mesh_idx = meshes.len();
+            meshes.push(serde_json::json!({
+                "name": mesh_name,
+                "primitives": [{
+                    "attributes": { "POSITION": pos_acc, "NORMAL": nrm_acc },
+                    "indices": idx_acc,
+                    "material": mat_idx
+                }]
+            }));
+            nodes.push(serde_json::json!({ "name": mesh_name, "mesh": mesh_idx }));
+        }
+
+        while bin.len() % 4 != 0 { bin.push(0); }
+        let node_indices: Vec<usize> = (0..nodes.len()).collect();
+        let gltf = serde_json::json!({
+            "asset": {
+                "version": "2.0",
+                "generator": format!("TifMrcView Pro SurfaceNets+Taubin (units: {unit})")
+            },
+            "scene": 0,
+            "scenes": [{ "name": "CryoET_3D_Model", "nodes": node_indices }],
+            "nodes": nodes,
+            "meshes": meshes,
+            "materials": materials,
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": buffer_views,
+            "accessors": accessors
+        });
+        let mut json_bytes = serde_json::to_vec(&gltf)?;
+        while json_bytes.len() % 4 != 0 { json_bytes.push(b' '); }
+
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+        w.write_all(b"glTF")?;
+        w.write_all(&2u32.to_le_bytes())?;
+        w.write_all(&(total_len as u32).to_le_bytes())?;
+        w.write_all(&(json_bytes.len() as u32).to_le_bytes())?;
+        w.write_all(&0x4E4F534Au32.to_le_bytes())?; // JSON
+        w.write_all(&json_bytes)?;
+        w.write_all(&(bin.len() as u32).to_le_bytes())?;
+        w.write_all(&0x004E4942u32.to_le_bytes())?; // BIN
+        w.write_all(&bin)?;
+        w.flush()?;
+        Ok(())
+    }
 }
 
 /// A material to export: label, name and colour.
@@ -606,5 +766,31 @@ mod tests {
         let b = s.encode();
         assert_eq!(b.len(), 24 + s.objects.len() * 32 + s.pos.len() * 16 + s.tri.len() * 12);
         assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize, s.objects.len());
+    }
+
+    #[test]
+    fn glb_export_writes_valid_gltf2_binary() {
+        let s = Surfaces::build(&scene(32, 8.0));
+        let mats = vec![
+            ExportMaterial { label: 1, name: "Vesicle".into(), color: [64, 192, 255] },
+            ExportMaterial { label: 2, name: "Membrane".into(), color: [240, 140, 60] },
+        ];
+        let tmp = std::env::temp_dir().join("tmv_test_surfaces_export.glb");
+        s.write_glb(&tmp, &mats, &[], [0.7214, 0.7214, 0.7214], "nm").unwrap();
+        let data = std::fs::read(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(&data[0..4], b"glTF");
+        assert_eq!(u32::from_le_bytes(data[4..8].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize, data.len());
+        let json_len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+        assert_eq!(u32::from_le_bytes(data[16..20].try_into().unwrap()), 0x4E4F534A);
+        let v: serde_json::Value = serde_json::from_slice(&data[20..20 + json_len]).unwrap();
+        assert_eq!(v["asset"]["version"], "2.0");
+        assert_eq!(v["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(v["meshes"].as_array().unwrap().len(), 2);
+        let bin_hdr = 20 + json_len;
+        let bin_len = u32::from_le_bytes(data[bin_hdr..bin_hdr + 4].try_into().unwrap()) as usize;
+        assert_eq!(u32::from_le_bytes(data[bin_hdr + 4..bin_hdr + 8].try_into().unwrap()), 0x004E4942);
+        assert_eq!(bin_hdr + 8 + bin_len, data.len());
     }
 }
