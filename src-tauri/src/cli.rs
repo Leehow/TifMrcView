@@ -334,13 +334,14 @@ pub fn main(args: Vec<String>) -> i32 {
 }
 
 fn needs_gpu(cmd: &str) -> bool {
-    matches!(cmd, "run" | "tomo" | "wedge" | "motion" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise" | "autoseg")
+    matches!(cmd, "run" | "tomo" | "recon" | "wedge" | "motion" | "sta" | "membranes" | "membrane" | "spa" | "ctf" | "denoise" | "autoseg")
 }
 
 fn dispatch(cmd: &str, opts: &Opts) -> Result<Value> {
     match cmd {
         "run" => run(opts),
         "tomo" => tomo(opts),
+        "recon" => recon_cmd(opts),
         "wedge" => wedge_cmd(opts),
         "motion" => motion_cmd(opts),
         "view" => view_cmd(opts),
@@ -435,7 +436,7 @@ fn hint(msg: &str) -> Option<&'static str> {
 /// `INPUT.survey.tmv.json`), so the results for one stack do not overwrite
 /// each other.
 fn result_file(cmd: &str, o: &Opts) -> Option<PathBuf> {
-    if matches!(cmd, "iso" | "mol" | "fitmap" | "dock" | "autoseg" | "seg-learn" | "seg-apply" | "seg-eval" | "ncc" | "figure" | "info" | "inspect" | "setup" | "view" | "wedge" | "motion") {
+    if matches!(cmd, "iso" | "mol" | "fitmap" | "dock" | "autoseg" | "seg-learn" | "seg-apply" | "seg-eval" | "ncc" | "figure" | "info" | "inspect" | "setup" | "view" | "wedge" | "motion" | "recon") {
         return None;
     }
     let input = o.input.as_deref()?;
@@ -516,6 +517,10 @@ impl Opts {
                 | "--no-auto-pyramid-volumes"
                 | "--require-pyramid-volumes"
                 | "--pick-only"
+                | "--phase-flip"
+                | "--no-phase-flip"
+                | "--ctf3d"
+                | "--non-negative"
         )
     }
 
@@ -1058,6 +1063,118 @@ fn tomo(o: &Opts) -> Result<Value> {
     }
     v["open"] = json!(r.path);
     Ok(v)
+}
+
+/// `tmv recon <stack> --out <out.mrc>`: reconstruct a single tomogram from an
+/// already-aligned dataset without modifying the source dataset on disk.
+fn recon_cmd(o: &Opts) -> Result<Value> {
+    use crate::tomo::{dataset::Dataset, output, pipeline, recon};
+    let input = o.input()?;
+    let out_path = o.get("out").context("recon requires --out <path.mrc>")?;
+    let bin = o.get("bin").map(|s| s.parse::<usize>().context("--bin")).transpose()?.unwrap_or(2);
+    crate::tomo::validate_bin(bin)?;
+    let method = match o.get("method").unwrap_or("wbp").to_ascii_lowercase().as_str() {
+        "wbp" => recon::Method::Wbp,
+        "sart" => recon::Method::Sart,
+        "sirt" => recon::Method::Sirt,
+        m => bail!("--method {m}: use wbp, sart or sirt"),
+    };
+    let filter = match o.get("filter").unwrap_or("ramp").to_ascii_lowercase().as_str() {
+        "ramp" | "ramlak" => recon::Filter::Ramp,
+        "cosine" => recon::Filter::Cosine,
+        "hamming" => recon::Filter::Hamming,
+        f => bail!("--filter {f}: use ramp, cosine or hamming"),
+    };
+    let iterations = o.get("iterations").map(|s| s.parse::<usize>().context("--iterations")).transpose()?.unwrap_or(match method {
+        recon::Method::Wbp => 1,
+        recon::Method::Sart => 3,
+        recon::Method::Sirt => 15,
+    });
+    let lambda = o.get("lambda").map(|s| s.parse::<f32>().context("--lambda")).transpose()?.unwrap_or(match method {
+        recon::Method::Sart => 0.5,
+        _ => 1.0,
+    });
+    let z_offset = o.get("z-offset").map(|s| s.parse::<f64>().context("--z-offset")).transpose()?.unwrap_or(0.0);
+    let y_slope = o.get("y-slope").map(|s| s.parse::<f64>().context("--y-slope")).transpose()?.unwrap_or(0.0);
+    let backend_req = o.get("backend").unwrap_or("auto").to_string();
+    let ctf_3d = o.flag("ctf3d");
+    let non_negative = o.flag("non-negative");
+    let pixel = o.number("pixel")?;
+
+    let img = pipeline::open(input)?;
+    let info = img.info();
+    let px = require_pixel("recon", input, &img, pixel)?;
+    let d = Dataset::open(&info.path, info.size_z, Some(px))?;
+    let Some(a) = d.alignment.clone() else { bail!("dataset has no tilt alignment yet") };
+    let thickness = o.get("thickness").map(|s| s.parse::<usize>().context("--thickness")).transpose()?.unwrap_or_else(|| {
+        d.tomograms.first().map(|t| ((t.thickness as f64) * (t.bin as f64) / (bin as f64)).round() as usize).unwrap_or(256)
+    });
+    let phase_flip = if o.flag("no-phase-flip") {
+        false
+    } else if o.flag("phase-flip") || ctf_3d {
+        true
+    } else {
+        d.ctf.is_some()
+    };
+    let flip = if phase_flip {
+        Some(d.ctf.as_ref().context("CTF not fitted (pass --no-phase-flip to skip)")?.clone())
+    } else {
+        None
+    };
+    if ctf_3d && method != recon::Method::Wbp {
+        bail!("--ctf3d is only supported with --method wbp");
+    }
+    let params = recon::Params {
+        thickness,
+        method,
+        iterations,
+        lambda,
+        non_negative,
+        z_offset,
+        y_slope,
+        filter,
+        backend: backend_req,
+    };
+    output::validate(&img, &a, bin)?;
+    if let Some(parent) = Path::new(out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let progress = Progress::new();
+    let report = |s: &str, i: usize, n: usize| progress.report(s, i, n);
+    let now = Instant::now();
+    let (stack, w, h, angles) = output::aligned(&img, &a, bin, 0, 0, &|i, n| report("对齐叠层", i, n))?;
+    let mut out = output::VolumeFile::create(out_path, [w, h, thickness], px * bin as f64)?;
+    let how = pipeline::Build {
+        alignment: &a,
+        bin,
+        params: &params,
+        ctf: flip.as_ref().map(|c| (c, &d.optics, px)),
+        ctf_3d,
+    };
+    let backend = pipeline::build(
+        &how,
+        stack,
+        w,
+        h,
+        &angles,
+        &mut |y0, n, z0, nz, block| out.write_block(y0, n, z0, nz, block),
+        &|label, i, n| report(&format!("重构{label}"), i, n),
+    )?;
+    out.finish()?;
+    progress.done();
+    Ok(json!({
+        "path": out_path,
+        "backend": backend,
+        "dims": [w, h, thickness],
+        "pixelA": px * bin as f64,
+        "bin": bin,
+        "method": format!("{:?}", method).to_lowercase(),
+        "phaseFlip": phase_flip,
+        "ctf3d": ctf_3d,
+        "ms": now.elapsed().as_secs_f64() * 1e3,
+    }))
 }
 
 /// `--out`, else the project's `4_sta/` for a tomogram of a new project (or
