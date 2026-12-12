@@ -2461,48 +2461,63 @@ pub fn run_unoriented_seeds(
         ms: 0,
     };
 
-    // 4. Raw 2D tilt-series high-resolution reconstruction (stepping up to bin1 256³ when halves agree!)
+    // 4. Raw 2D tilt-series high-resolution reconstruction + 2D view/pose polishing + bin1 256³ step-up!
+    // Always polish the tilt-series average BEFORE comparing physical `strength` against the tomogram
+    // average (unpolished 2D tilts start lower than SART tomograms until per-view shifts & 2D poses align).
     let mut final_voxel = voxel_a;
-    let mut tilted_kept = false;
     if sources.iter().all(|s| s.series.is_some()) {
         let n = (out.map.len() as f64).cbrt().round() as usize;
-        if let Ok(tilted) = from_tilts(sources, &cuts, &out.poses, n, final_voxel, size_a, &sym, None, false, progress) {
-            let area = |f: &[f64]| f.iter().skip(1).map(|v| v.max(0.0)).sum::<f64>();
-            let better = area(&tilted.fsc) >= area(&out.fsc);
-            report.averaged_from = Some(if better { "tilt images" } else { "tomogram" }.into());
-            report.fsc_other = Some(if better { out.fsc.clone() } else { tilted.fsc.clone() });
-            if better {
-                out = tilted;
-                tilted_kept = true;
-                live(&out.map);
-                for _step in 0..2 {
-                    let n_cur = (out.map.len() as f64).cbrt().round() as usize;
-                    if n_cur >= 256 || super::refine::extent(&out.fsc) < 0.8 * (n_cur / 2) as f64 {
-                        break;
-                    }
-                    if let Ok(finer_t) = from_tilts(sources, &cuts, &out.poses, 2 * n_cur, final_voxel / 2.0, size_a, &sym, None, false, progress) {
-                        if strength(&finer_t.fsc, final_voxel / 2.0) >= strength(&out.fsc, final_voxel) {
-                            out = finer_t;
-                            final_voxel /= 2.0;
-                            live(&out.map);
-                        } else {
-                            break;
+        if let Ok(mut tilted) = from_tilts(sources, &cuts, &out.poses, n, voxel_a, size_a, &sym, None, false, progress) {
+            let mut tilt_voxel = voxel_a;
+            let mut views_ref = None;
+            // Polish 2D view shifts (and 6-DOF per-particle poses when `opts.refine_2d_poses` is true)
+            let w0 = shell_weight(&tilted.fsc);
+            if let Ok(ref_t) = from_tilts(sources, &cuts, &tilted.poses, n, tilt_voxel, size_a, &sym, Some((&tilted.halves, &w0)), opts.refine_2d_poses, progress) {
+                let gained = strength(&ref_t.fsc, tilt_voxel) > strength(&tilted.fsc, tilt_voxel) * 1.005;
+                views_ref = Some(gained);
+                if gained {
+                    tilted = ref_t;
+                    live(&tilted.map);
+                }
+            }
+            // Step up to bin1 (`2 * n <= 256`, `tilt_voxel / 2.0`, e.g. `256³ @ 2.17 Å/px`) when
+            // halves reach >= 60% Nyquist or `opts.refine_2d_poses` requests full bin1 polishing!
+            for _step in 0..2 {
+                let n_cur = (tilted.map.len() as f64).cbrt().round() as usize;
+                let reach = super::refine::extent(&tilted.fsc) / (n_cur / 2).max(1) as f64;
+                if n_cur >= 256 || (reach < 0.60 && !opts.refine_2d_poses) {
+                    break;
+                }
+                let next_n = 2 * n_cur;
+                let next_vox = tilt_voxel / 2.0;
+                if let Ok(mut finer_t) = from_tilts(sources, &cuts, &tilted.poses, next_n, next_vox, size_a, &sym, None, false, progress) {
+                    if opts.refine_2d_poses {
+                        let wf = shell_weight(&finer_t.fsc);
+                        if let Ok(ref_f) = from_tilts(sources, &cuts, &finer_t.poses, next_n, next_vox, size_a, &sym, Some((&finer_t.halves, &wf)), true, progress) {
+                            if strength(&ref_f.fsc, next_vox) > strength(&finer_t.fsc, next_vox) * 1.002 {
+                                finer_t = ref_f;
+                                views_ref = Some(true);
+                            }
                         }
+                    }
+                    if strength(&finer_t.fsc, next_vox) >= strength(&tilted.fsc, tilt_voxel) * 0.98 {
+                        tilted = finer_t;
+                        tilt_voxel = next_vox;
+                        live(&tilted.map);
                     } else {
                         break;
                     }
+                } else {
+                    break;
                 }
             }
-        }
-    }
-    if tilted_kept {
-        let n_cur = (out.map.len() as f64).cbrt().round() as usize;
-        let weight = shell_weight(&out.fsc);
-        if let Ok(ref_t) = from_tilts(sources, &cuts, &out.poses, n_cur, final_voxel, size_a, &sym, Some((&out.halves, &weight)), opts.refine_2d_poses, progress) {
-            let better_r = strength(&ref_t.fsc, final_voxel) > strength(&out.fsc, final_voxel) * 1.01;
-            report.views_refined = Some(better_r);
-            if better_r {
-                out = ref_t;
+            let better = strength(&tilted.fsc, tilt_voxel) >= strength(&out.fsc, voxel_a) || (opts.refine_2d_poses && tilt_voxel < voxel_a);
+            report.averaged_from = Some(if better { "tilt images" } else { "tomogram" }.into());
+            report.fsc_other = Some(if better { out.fsc.clone() } else { tilted.fsc.clone() });
+            report.views_refined = views_ref;
+            if better {
+                out = tilted;
+                final_voxel = tilt_voxel;
                 live(&out.map);
             }
         }
